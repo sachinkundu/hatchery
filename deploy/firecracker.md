@@ -1,0 +1,174 @@
+# Hatchery Firecracker setup on homedesktop
+
+`sandbox-job` runs a command in a fresh workspace or a copy of a saved workspace. `software-factory` remains the Go smoke workflow. The worker uses its systemd dynamic user and the `hatchery-vm` group to reach the runner over `/run/hatchery-runner.sock`. Firecracker runs under its own `hatchery-vmm` account through the jailer. The guests boot a read-only image with Go and BusyBox and receive no network device. Supply any additional dependencies in the workspace or guest image. [Firecracker host guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) · [Jailer reference](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
+
+## Server defaults
+
+| Setting | Default |
+| --- | --- |
+| Concurrent VMs | 1 |
+| Guest resources | 2 vCPUs, 4 GiB RAM, 2 GiB workspace disk |
+| Runner service resources | 2 CPUs, 5 GiB RAM, zero swap |
+| VM lifetime | 24 hours including setup, boot, execution, and export |
+| Guest heartbeat | Every 2 seconds, with a 60-second watchdog |
+| Logs | First 8 MiB per stream, saved incrementally on the server |
+| Workspace transfer | 256 MiB input bundle, 128 MiB compressed output archive, 2 GiB saved workspace disk |
+
+The guest supervisor sends heartbeats while a command runs, including periods with silent output. It syncs the workspace every 10 seconds and at completion. A worker restart leaves the VM running, and a reassigned Hatchet task reconnects using the same run ID. The runner cleans up the VM and jail after the job finishes or is cancelled. A runner or host restart ends the live process. The runner marks the job interrupted at startup and keeps saved workspace files and logs for recovery.
+
+Hatchet allows up to 48 hours for scheduling and allows time for a running task to wait for the local VM slot. The runner starts its 24-hour clock once it accepts the job. Hatchet receives the job ID, exit status, byte counts, short text previews, and artifact location. The saved logs retain the original bytes, including binary output. Job artifacts stay on homedesktop until an operator removes them. The runner rejects new jobs when disk space falls below 12 GiB.
+
+## Install
+
+Run these commands over SSH on `homedesktop` from `/opt/hatchery/src` when the runner is idle. The server needs x86-64 Linux with `/dev/kvm`, systemd, Go, curl, e2fsprogs, and a static BusyBox at `/bin/busybox`. To use a different static BusyBox, set `HATCHERY_BUSYBOX` when building the guest. The pinned kernel has virtio block, ext4, and automatic devtmpfs mounting built in. [Firecracker getting started](https://github.com/firecracker-microvm/firecracker/blob/main/docs/getting-started.md) · [Firecracker v1.18.0 release](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.18.0)
+
+```bash
+set -euo pipefail
+cd /opt/hatchery/src
+export PATH=/usr/local/go/bin:$PATH
+test "$(uname -m)" = x86_64
+test -c /dev/kvm
+
+stage=$(mktemp -d)
+trap 'rm -rf -- "$stage"' EXIT
+(
+  cd "$stage"
+  curl -fsSLO https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz
+  curl -fsSLO https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261125-454a9e84e707-0/x86_64/vmlinux-6.18.62
+  sha256sum -c <<'SUMS'
+1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd  firecracker-v1.18.0-x86_64.tgz
+a05918a04e7e6a62b09d7ba6a5cc5c192c6b6cf3bbc8a7278906dc93bf066ddc  vmlinux-6.18.62
+SUMS
+  tar -xzf firecracker-v1.18.0-x86_64.tgz
+)
+
+go test ./...
+go vet ./...
+deploy/build-guest.sh "$stage/rootfs.ext4"
+truncate -s 2G "$stage/workspace.ext4"
+mkfs.ext4 -q -F -m 0 "$stage/workspace.ext4"
+CGO_ENABLED=0 go build -trimpath -o "$stage/hatchery-runner" ./cmd/hatchery-runner
+go build -trimpath -o "$stage/hatchery" .
+
+getent group hatchery-vm >/dev/null || sudo groupadd --system hatchery-vm
+getent passwd hatchery-vmm >/dev/null || sudo useradd --system --user-group \
+  --no-create-home --shell /usr/sbin/nologin hatchery-vmm
+sudo install -d -m 0755 /usr/local/libexec/hatchery
+sudo install -d -m 0700 /var/lib/hatchery-firecracker
+sudo install -m 0755 "$stage/release-v1.18.0-x86_64/firecracker-v1.18.0-x86_64" /usr/local/libexec/hatchery/firecracker
+sudo install -m 0755 "$stage/release-v1.18.0-x86_64/jailer-v1.18.0-x86_64" /usr/local/libexec/hatchery/jailer
+sudo install -m 0755 "$stage/hatchery-runner" /usr/local/libexec/hatchery/hatchery-runner
+sudo install -m 0444 "$stage/vmlinux-6.18.62" /var/lib/hatchery-firecracker/vmlinux.next
+sudo cp --sparse=always "$stage/rootfs.ext4" /var/lib/hatchery-firecracker/rootfs.next
+sudo cp --sparse=always "$stage/workspace.ext4" /var/lib/hatchery-firecracker/workspace.next
+sudo chmod 0444 /var/lib/hatchery-firecracker/{rootfs.next,workspace.next}
+sudo mv -T /var/lib/hatchery-firecracker/vmlinux.next /var/lib/hatchery-firecracker/vmlinux
+sudo mv -T /var/lib/hatchery-firecracker/rootfs.next /var/lib/hatchery-firecracker/rootfs.ext4
+sudo mv -T /var/lib/hatchery-firecracker/workspace.next /var/lib/hatchery-firecracker/workspace.ext4
+sudo install -m 0755 "$stage/hatchery" /opt/hatchery/hatchery.next
+sudo mv -T /opt/hatchery/hatchery.next /opt/hatchery/hatchery
+sudo install -m 0644 deploy/hatchery{,-runner}.service deploy/hatchery-runner.socket /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/hatchery{,-runner}.service /etc/systemd/system/hatchery-runner.socket
+sudo systemctl daemon-reload
+sudo systemctl enable --now hatchery-runner.socket
+sudo systemctl restart hatchery-runner.service hatchery.service
+```
+
+## Run a workspace job
+
+Create a tar or gzip-compressed tar archive of the working tree, with the files at the archive root. Stage it on homedesktop with a unique name. The worker resolves that name in the runner's inbox.
+
+```bash
+tar -czf issue-42.tar.gz -C /path/to/project .
+sudo install -m 0600 issue-42.tar.gz /var/lib/hatchery-firecracker/inbox/
+```
+
+In the Hatchet dashboard, trigger `sandbox-job` with the bundle name and the shell command to run in the workspace. Omitting the bundle starts with an empty workspace.
+
+```json
+{
+  "bundle": "issue-42.tar.gz",
+  "command": "set -eu; go test ./...; go build ./..."
+}
+```
+
+The Hatchet run ID is the sandbox job ID. To continue from its files, trigger another `sandbox-job` with `resume_from` set to that ID in place of `bundle`. The new VM uses a copy of the saved disk. To rerun a command from scratch, trigger a new Hatchet run. Reattaching to the same run ID returns the existing job.
+
+On homedesktop, retrieve artifacts by run ID. Log downloads work while the job is running. The compressed workspace archive becomes available after the command exits, when it fits within the archive limit. If the process was interrupted or the archive exceeds its cap, use the saved workspace disk through `resume_from`.
+
+```bash
+job='replace-with-hatchet-run-id'
+sudo curl --fail --silent --show-error --unix-socket /run/hatchery-runner.sock \
+  "http://runner/jobs/$job"
+sudo curl --fail --silent --show-error --unix-socket /run/hatchery-runner.sock \
+  "http://runner/jobs/$job/artifacts/stdout.log" -o - > stdout.log
+sudo curl --fail --silent --show-error --unix-socket /run/hatchery-runner.sock \
+  "http://runner/jobs/$job/artifacts/workspace.tar.gz" -o - > workspace.tar.gz
+```
+
+Cancel the run from the Hatchet dashboard to stop an active job. The runner also exposes `POST /jobs/<id>/cancel` on the local socket for direct submissions.
+
+## Verify
+
+Run a known program through the runner from homedesktop to check image boot, compilation, and result transport.
+
+```bash
+sudo curl --fail --silent --show-error --max-time 35 \
+  --unix-socket /run/hatchery-runner.sock --data-binary @- http://runner/run <<'GO'
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	fmt.Println("Hello from Firecracker!")
+	fmt.Fprintln(os.Stderr, "guest stderr")
+}
+GO
+```
+
+Expect `stage: "run"`, `exit_status: 0`, and both output strings. With the Hatchet CLI configured for the existing `default` profile on homedesktop, trigger the normal workflow and the timeout fixture.
+
+```bash
+cd /opt/hatchery/src
+export PATH="$HOME/.local/bin:$PATH"
+hatchet trigger manual --profile default --workflow software-factory --json input.json -o json
+hatchet trigger manual --profile default --workflow software-factory --json deploy/timeout-input.json -o json
+```
+
+If the copied `default` profile relies on a keyring unavailable on homedesktop, the following session uses its connection settings and the server's existing root-only credential. Exiting the session removes the temporary profile.
+
+```bash
+sudo bash -s -- "$(command -v hatchet)" "$HOME/.hatchet/profiles.yaml" <<'ROOT'
+set -euo pipefail
+umask 077
+install -d -m 0700 /root/.hatchet
+profile=$(mktemp /root/.hatchet/hatchery-verification.XXXXXXXX.yaml)
+trap 'rm -f -- "$profile"' EXIT
+awk '
+    /^[[:space:]]+default:[[:space:]]*$/ {
+        print
+        if ((getline token < "/etc/hatchery/hatchet-token") != 1) exit 1
+        print "        token: " token
+        next
+    }
+    !/^[[:space:]]*token:/ { print }
+' "$2" >"$profile"
+export HATCHET_CLI_PROFILE_FILE_NAME="${profile##*/}" HATCHET_CLI_TELEMETRY_ENABLED=false
+for input in input.json deploy/timeout-input.json; do
+  "$1" trigger manual --profile default --workflow software-factory --json "$input" -o json
+done
+ROOT
+```
+
+Use each printed run ID with `hatchet runs get <run-id> --profile default -o json` or open the run in the Hatchet dashboard. The successful `build-and-run` task shows `Hello from the software factory!` and exit status 0. The timeout fixture uses a separate 30-second deadline and runs a program that logs a marker before sleeping for two minutes. Its `build-and-run` task should fail with `microVM exceeded its 30s time limit` and its artifact directory should contain the marker in `stdout.log`.
+
+On an idle runner, the journal shows the same VM ID in the start and removal messages for each run. The timeout job summary shows `timed_out=true`. The directory check prints nothing and the cgroup contains only the runner.
+
+```bash
+sudo journalctl -u hatchery-runner.service -n 30 --no-pager
+sudo find /var/lib/hatchery-firecracker/jails/firecracker -mindepth 1 -maxdepth 1 -print
+sudo systemd-cgls --unit hatchery-runner.service
+```

@@ -1,0 +1,30 @@
+[Unit]
+Description=Hatchery Firecracker runner
+Requires=hatchery-runner.socket
+After=hatchery-runner.socket
+
+[Service]
+ExecStart=/usr/local/libexec/hatchery/hatchery-runner
+ExecStopPost=/usr/bin/rm -rf -- /var/lib/hatchery-firecracker/jails/firecracker
+Restart=on-failure
+StateDirectory=hatchery-firecracker
+StateDirectoryMode=0700
+UMask=0022
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/etc/hatchery -/opt/hatchery
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_MKNOD CAP_KILL CAP_FOWNER
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rwm
+DeviceAllow=/dev/net/tun m
+DeviceAllow=/dev/userfaultfd m
+CPUQuota=200%
+MemoryMax=5G
+MemorySwapMax=0
+TasksMax=128
+KillMode=control-group
+TimeoutStopSec=5s

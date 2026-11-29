@@ -1,0 +1,11 @@
+[Unit]
+Description=Hatchery Firecracker runner socket
+
+[Socket]
+ListenStream=/run/hatchery-runner.sock
+SocketMode=0660
+SocketGroup=hatchery-vm
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

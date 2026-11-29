@@ -1,0 +1,115 @@
+# Hatchery architecture
+
+Hatchery is the execution layer of a software factory. Hatchet schedules work and makes runs visible. The Hatchery runner starts an offline Firecracker microVM, runs the job, and keeps its logs and workspace on the server. The control plane, worker, runner, and VMs all run on `homedesktop`. Operators use the [Hatchet dashboard](https://homedesktop.tailde98db.ts.net:8450/) over Tailscale.
+
+![Hatchery deployment and recovery paths](docs/hatchery-architecture.png)
+
+The PNG above contains the editable Excalidraw scene. The live canvas also has a snapshot named `hatchery-architecture`. [Open Excalidraw](https://homedesktop.tailde98db.ts.net:8448/)
+
+## Components
+
+| Component | Responsibility |
+| --- | --- |
+| Hatchet control plane | The Coolify-managed dashboard/API and engine schedule work and record task status, outputs, logs, and traces. The worker connects to the API at `127.0.0.1:8091` and to gRPC at `127.0.0.1:8092`. |
+| Hatchery worker | The systemd service `hatchery.service` registers both workflows. Its dynamic user reaches the runner through the `hatchery-vm` group and gets its Hatchet token from a systemd credential. |
+| Sandbox runner | The socket-activated systemd service `hatchery-runner.service` serves HTTP over `/run/hatchery-runner.sock`. It owns admission, job state, Firecracker lifecycle, artifact storage, cancellation, and cleanup. |
+| Firecracker guest | The jailer starts Firecracker as `hatchery-vmm` with KVM. The guest boots a read-only Linux image with Go and BusyBox. A Go supervisor runs build tools and shell commands under guest UID 1000. |
+
+## Workflow entry points
+
+| Workflow | Input and execution |
+| --- | --- |
+| `sandbox-job` | Runs a shell `command` in `/work/workspace`. Start with an empty workspace, import a staged `.tar` or `.tar.gz` named by `bundle`, or use `resume_from` to clone a saved workspace disk. Stage any additional dependencies with the workspace or provide them in the guest image. |
+| `software-factory` | Smoke test with three steps. `generate` creates a small Go program from the input message, `verify` checks and formats the source, and `build-and-run` compiles and runs it in a microVM. [Example input](input.json) · [Timeout fixture](deploy/timeout-input.json) |
+
+## Job lifecycle
+
+```mermaid
+sequenceDiagram
+    participant H as Hatchet
+    participant W as Hatchery worker
+    participant R as Local runner
+    participant D as Host disk
+    participant G as Firecracker guest
+
+    H->>W: Assign task with workflow run ID
+    W->>R: PUT /jobs/{run-id}
+    R->>D: Save job record
+    R-->>W: Return job status
+    R->>G: Boot with root, input, result, and workspace disks
+    par Background execution
+        loop While the command runs
+            G-->>R: Publish heartbeat and committed log bytes
+            R->>D: Save incremental stdout and stderr
+        end
+        G-->>R: Commit exit status and workspace archive when available
+        R->>D: Save any export and remaining log bytes
+        R->>G: Stop and reap the VM
+        R->>D: Remove the jail and commit final job status
+    and Status tracking
+        loop Until job finishes
+            W->>R: GET /jobs/{run-id}
+            R-->>W: State and captured byte counts
+        end
+    end
+    W-->>H: Report outcome, previews, and artifact location
+```
+
+The Hatchet workflow run ID is also the sandbox job ID. Submitting the same ID and request again reads the existing job. The runner rejects a changed request for that ID. The VM belongs to a background job in the runner, so a dropped HTTP connection or worker restart leaves it running. When Hatchet assigns the task again, the worker reattaches using the same ID.
+
+The runner admits one VM across both workflows. Hatchet limits concurrency within each sandbox task, and the worker waits and retries when the local slot is occupied.
+
+## VM boundary and saved files
+
+The guest has no network device or host directory mounts. The runner and guest exchange data through virtual block devices. The Hatchet credential is supplied to the worker by systemd and stays outside the VM. Host-side artifact collection reads bounded regions of the result disk as bytes. The guest mounts and modifies the workspace filesystem inside the VM. [Firecracker configuration](cmd/hatchery-runner/vm.json) · [Disk protocol](internal/microvm/protocol.go)
+
+| Disk | Access | Contents |
+| --- | --- | --- |
+| Root image | Read-only | Guest supervisor, BusyBox, and Go toolchain. |
+| Input disk | Read-only | Command or verified Go source and the optional workspace bundle. |
+| Result disk | Writable by the guest supervisor | Heartbeat, committed log byte counts, exit metadata, and the compressed workspace archive when available. |
+| Workspace disk | Read/write | Files in `/work/workspace` and tool caches. The guest syncs this disk about every 10 seconds and at completion. |
+
+The runner stores job records and artifacts on `homedesktop`.
+
+```text
+/var/lib/hatchery-firecracker/
+├── inbox/                    staged workspace bundles
+├── jails/firecracker/        temporary per-VM files
+└── jobs/<run-id>/
+    ├── job.json              job state and final result
+    ├── stdout.log            captured stdout bytes
+    ├── stderr.log            captured stderr bytes
+    ├── workspace.ext4        saved workspace disk
+    └── workspace.tar.gz      compressed export when available
+```
+
+Hatchet displays the job ID, outcome, exit status when available, byte counts, short text previews, and artifact location. The original log bytes and workspace files can be retrieved on `homedesktop`. See the [artifact retrieval and deployment guide](deploy/firecracker.md).
+
+## Limits and recovery
+
+| Setting | Current default |
+| --- | --- |
+| VM capacity | One VM, 2 vCPUs, 4 GiB RAM, and a 2 GiB workspace disk |
+| Runner service | 2 CPUs, 5 GiB RAM, and zero swap |
+| Runner deadline | 24 hours from admission, including setup, execution, and export. The smoke timeout fixture uses 30 seconds. |
+| Hatchet sandbox task deadlines | 48 hours to schedule and 48 hours 5 minutes to execute, including any wait for the local VM slot |
+| Guest heartbeat | Sent every 2 seconds. The runner stops the VM after 60 seconds without a new heartbeat. |
+| Transfer and logs | 256 MiB input bundle, 128 MiB compressed workspace export, first 8 MiB per log stream, and a 4 KiB preview per stream |
+| Artifact retention | Stored until an operator removes them. Admission requires at least 12 GiB of free space. |
+
+The heartbeat measures whether the guest supervisor is responsive, including when a command is quiet. The runtime deadline bounds how long a responsive VM can hold the slot.
+
+| Event | Outcome |
+| --- | --- |
+| Command exits | The runner collects the result and any archive, reaps the VM, and removes the jail. A nonzero exit fails the Hatchet task. |
+| Cancellation, deadline, or heartbeat loss | The runner stops the VM and retains the logs and workspace data already saved. A running Hatchet worker forwards cancellation to the runner. |
+| Hatchet worker restarts | The VM keeps running. A reassigned worker reattaches to the same job. |
+| Runner or host restarts | The live process ends. On startup the runner marks the job interrupted. A new `sandbox-job` can use `resume_from` to continue from the saved files in a fresh VM. |
+
+## Implementation and evidence
+
+- The [worker entry point](main.go) registers the workflows and OpenTelemetry middleware. The [runner client](sandbox.go) submits jobs, polls status, and reports them to Hatchet.
+- The [runner job store](cmd/hatchery-runner/jobs.go) handles admission, idempotency, recovery, and artifact requests. The [VM lifecycle](cmd/hatchery-runner/vm.go) prepares disks, starts Firecracker, collects results, and cleans up.
+- The [guest supervisor](cmd/hatchery-guest/main.go) mounts the workspace and runs commands. Its [output collector](cmd/hatchery-guest/output.go) publishes heartbeats and committed log data.
+- A 96-second job survived a worker restart and produced a 2 MiB log and an edited workspace. A recovery job returned a saved workspace and an 8 MiB binary log, with a text marker in the dashboard. [Worker restart test](https://homedesktop.tailde98db.ts.net:8450/tenants/707d0855-80ab-4e1f-a156-f1c4546cbf52/runs/b3c70dfd-90a0-49fe-9741-a61b9b66fd87) · [Workspace recovery test](https://homedesktop.tailde98db.ts.net:8450/tenants/707d0855-80ab-4e1f-a156-f1c4546cbf52/runs/db01952f-c8fa-4d52-b998-1211ea34630b)

@@ -1,0 +1,20 @@
+[Unit]
+Description=Hatchery software factory worker
+Wants=docker.service
+Requires=hatchery-runner.socket
+After=docker.service hatchery-runner.socket
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=hatchery-vm
+WorkingDirectory=/opt/hatchery
+LoadCredential=hatchet-token:/etc/hatchery/hatchet-token
+Environment=HATCHET_CLIENT_SERVER_URL=http://127.0.0.1:8091
+Environment=HATCHET_CLIENT_HOST_PORT=127.0.0.1:8092
+Environment=HATCHET_CLIENT_TLS_STRATEGY=none
+ExecStart=/bin/sh -ec 'HATCHET_CLIENT_TOKEN=$$(cat "$${CREDENTIALS_DIRECTORY}/hatchet-token"); export HATCHET_CLIENT_TOKEN; exec /opt/hatchery/hatchery'
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

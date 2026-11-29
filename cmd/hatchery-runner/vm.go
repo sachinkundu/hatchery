@@ -1,0 +1,312 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"hatchery/internal/microvm"
+)
+
+//go:embed vm.json
+var vmConfig []byte
+
+func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request microvm.Request, bundle string) (err error) {
+	runDir, err := os.MkdirTemp(jailDir, "run-")
+	if err != nil {
+		return err
+	}
+	id := filepath.Base(runDir)
+	defer func() {
+		if cleanupErr := os.RemoveAll(runDir); cleanupErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove microVM %s: %w", id, cleanupErr))
+			return
+		}
+		log.Printf("removed microVM %s for job %s", id, result.ID)
+	}()
+
+	root := filepath.Join(runDir, "root")
+	disk, err := s.prepareJail(ctx, result.ArtifactDir, root, request, bundle)
+	if err != nil {
+		return fmt.Errorf("prepare microVM: %w", err)
+	}
+	defer disk.Close()
+	logs, err := openLogs(result.ArtifactDir, disk)
+	if err != nil {
+		return err
+	}
+	defer logs.close()
+
+	vmCtx, kill := context.WithCancel(ctx)
+	defer kill()
+	// In foreground mode the jailer execs Firecracker in the same process.
+	cmd := exec.CommandContext(vmCtx, libexec+"/jailer",
+		"--id", id, "--exec-file", libexec+"/firecracker",
+		"--uid", strconv.Itoa(s.vmmUID), "--gid", strconv.Itoa(s.vmmGID), "--chroot-base-dir", jailBase,
+		"--", "--no-api", "--config-file", "vm.json")
+	cmd.Env = []string{}
+	var diagnostics diagnosticOutput
+	cmd.Stdout, cmd.Stderr = &diagnostics, &diagnostics
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start jailed Firecracker: %w", err)
+	}
+	exited := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(exited)
+	}()
+	defer func() {
+		kill()
+		<-exited
+		_, logErr := logs.collect()
+		result.OutputTruncated = logs.progress.Truncated
+		err = errors.Join(err, logErr)
+	}()
+	log.Printf("started microVM %s for job %s (pid=%d)", id, result.ID, cmd.Process.Pid)
+
+	poll := time.NewTicker(500 * time.Millisecond)
+	defer poll.Stop()
+	lastHeartbeat := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil // The job record will describe the deadline or cancellation.
+		case <-exited:
+			finished, err := readGuestResult(disk, result)
+			if !finished && err == nil && ctx.Err() == nil {
+				err = fmt.Errorf("Firecracker exited before the guest finished (%v): %s", waitErr, diagnostics.String())
+			}
+			return err
+		case <-poll.C:
+			pulse, err := logs.collect()
+			if err != nil {
+				return err
+			}
+			if pulse {
+				lastHeartbeat = time.Now()
+			}
+			if finished, err := readGuestResult(disk, result); finished || err != nil {
+				return err
+			}
+			if time.Since(lastHeartbeat) > microvm.HeartbeatGrace {
+				return fmt.Errorf("no guest heartbeat for %s", microvm.HeartbeatGrace)
+			}
+		}
+	}
+}
+
+func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, request microvm.Request, bundle string) (*os.File, error) {
+	if err := os.Mkdir(root, 0700); err != nil {
+		return nil, err
+	}
+	for _, asset := range []string{"vmlinux", "rootfs.ext4"} {
+		if err := os.Link(filepath.Join(stateDir, asset), filepath.Join(root, asset)); err != nil {
+			return nil, err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "vm.json"), vmConfig, 0644); err != nil {
+		return nil, err
+	}
+	if err := writeInputDisk(filepath.Join(root, "source.img"), request, bundle); err != nil {
+		return nil, err
+	}
+
+	template := filepath.Join(stateDir, "workspace.ext4")
+	if request.ResumeFrom != "" {
+		template = filepath.Join(jobsDir, request.ResumeFrom, "workspace.ext4")
+	}
+	workspace := filepath.Join(artifacts, "workspace.ext4")
+	tmp := workspace + ".partial"
+	defer os.Remove(tmp)
+	copy := exec.CommandContext(ctx, "/usr/bin/cp", "--reflink=auto", "--sparse=always", "--", template, tmp)
+	if out, err := copy.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("copy workspace disk: %w: %s", err, out)
+	}
+	if err := os.Chmod(tmp, 0600); err != nil {
+		return nil, err
+	}
+	if err := os.Chown(tmp, s.vmmUID, s.vmmGID); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmp, workspace); err != nil {
+		return nil, err
+	}
+	if err := os.Link(workspace, filepath.Join(root, "workspace.ext4")); err != nil {
+		return nil, err
+	}
+
+	resultDisk, err := createDisk(filepath.Join(root, "result.img"), microvm.ResultDiskSize, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := resultDisk.Chown(s.vmmUID, s.vmmGID); err != nil {
+		resultDisk.Close()
+		return nil, err
+	}
+	return resultDisk, nil
+}
+
+func writeInputDisk(path string, request microvm.Request, bundle string) error {
+	input := microvm.GuestInput{Request: request}
+	var source *os.File
+	if bundle != "" {
+		var err error
+		source, err = os.Open(bundle)
+		if err != nil {
+			return err
+		}
+		defer source.Close()
+		info, err := source.Stat()
+		if err != nil {
+			return err
+		}
+		input.BundleBytes = info.Size()
+		if input.BundleBytes <= 0 || input.BundleBytes > microvm.MaxBundleBytes || !info.Mode().IsRegular() {
+			return errors.New("workspace bundle changed after it was submitted")
+		}
+	}
+	size := int64(microvm.InputOffset) + (input.BundleBytes+511)/512*512
+	disk, err := createDisk(path, size, 0644)
+	if err != nil {
+		return err
+	}
+	defer disk.Close()
+	payload, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	if len(payload) > microvm.MaxRequestBytes {
+		return errors.New("guest input metadata exceeds capacity")
+	}
+	if source != nil {
+		if _, err := io.CopyN(io.NewOffsetWriter(disk, microvm.InputOffset), source, input.BundleBytes); err != nil {
+			return err
+		}
+	}
+	return microvm.WriteFrame(disk, payload)
+}
+
+func createDisk(path string, size int64, mode os.FileMode) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Truncate(size); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func readGuestResult(disk *os.File, result *microvm.Result) (bool, error) {
+	payload, err := microvm.ReadFrame(disk, microvm.MaxResultBytes)
+	if errors.Is(err, microvm.ErrNoFrame) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var guest microvm.GuestResult
+	if err := json.Unmarshal(payload, &guest); err != nil {
+		return false, fmt.Errorf("decode guest result: %w", err)
+	}
+	result.Stage, result.ExitStatus, result.Error = guest.Stage, guest.ExitStatus, guest.Error
+	result.ArchiveError = guest.ArchiveError
+	if guest.ArchiveBytes < 0 || guest.ArchiveBytes > microvm.MaxArchiveBytes {
+		return true, errors.New("guest archive size exceeds capacity")
+	}
+	if guest.ArchiveBytes > 0 {
+		err := saveArchive(result.ArtifactDir, io.NewSectionReader(disk, microvm.ArchiveOffset, guest.ArchiveBytes))
+		if err != nil {
+			return true, fmt.Errorf("save workspace archive: %w", err)
+		}
+	}
+	return true, nil
+}
+
+func saveArchive(dir string, src io.Reader) error {
+	tmp, err := os.CreateTemp(dir, ".archive-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, copyErr := io.Copy(tmp, src)
+	if err := errors.Join(copyErr, tmp.Sync(), tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(dir, "workspace.tar.gz"))
+}
+
+type capturedLogs struct {
+	disk, stdout, stderr *os.File
+	progress             microvm.Progress
+}
+
+func openLogs(dir string, disk *os.File) (*capturedLogs, error) {
+	out, err := os.OpenFile(filepath.Join(dir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	in, err := os.OpenFile(filepath.Join(dir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		out.Close()
+		return nil, err
+	}
+	return &capturedLogs{disk: disk, stdout: out, stderr: in}, nil
+}
+
+func (l *capturedLogs) close() {
+	l.stdout.Close()
+	l.stderr.Close()
+}
+
+func (l *capturedLogs) collect() (bool, error) {
+	p, err := microvm.ReadProgress(l.disk)
+	if err != nil {
+		return false, err
+	}
+	if p.Sequence <= l.progress.Sequence {
+		return false, nil
+	}
+	if p.Stdout < l.progress.Stdout || p.Stderr < l.progress.Stderr {
+		return false, errors.New("guest log counters moved backwards")
+	}
+	if err := l.copy(l.stdout, microvm.StdoutOffset, l.progress.Stdout, p.Stdout); err != nil {
+		return false, err
+	}
+	l.progress.Stdout = p.Stdout
+	if err := l.copy(l.stderr, microvm.StderrOffset, l.progress.Stderr, p.Stderr); err != nil {
+		return false, err
+	}
+	l.progress = p
+	return true, nil
+}
+
+func (l *capturedLogs) copy(dst *os.File, offset int64, start, end uint64) error {
+	if start == end {
+		return nil
+	}
+	_, err := io.CopyN(io.NewOffsetWriter(dst, int64(start)), io.NewSectionReader(l.disk, offset+int64(start), int64(end-start)), int64(end-start))
+	return errors.Join(err, dst.Sync())
+}
+
+type diagnosticOutput struct{ bytes.Buffer }
+
+func (d *diagnosticOutput) Write(p []byte) (int, error) {
+	d.Buffer.Write(p[:min(len(p), 2048-d.Len())])
+	return len(p), nil
+}
