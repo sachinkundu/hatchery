@@ -14,6 +14,10 @@ import (
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 	hatchetotel "github.com/hatchet-dev/hatchet/sdks/go/opentelemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 type factoryInput struct {
@@ -40,7 +44,23 @@ func runWorker(ctx context.Context) error {
 		return fmt.Errorf("create Hatchet client: %w", err)
 	}
 
-	instrumentor, err := hatchetotel.NewInstrumentor()
+	var traceOptions []hatchetotel.InstrumentorOption
+	if endpoint := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"); endpoint != "" {
+		exporter, err := otlptracegrpc.New(ctx, otlptracegrpc.WithEndpointURL(endpoint))
+		if err != nil {
+			return fmt.Errorf("create external OpenTelemetry exporter: %w", err)
+		}
+		provider := sdktrace.NewTracerProvider(
+			sdktrace.WithResource(resource.NewSchemaless(
+				attribute.String("service.name", "hatchery"),
+				attribute.String("deployment.environment.name", "homedesktop"),
+			)),
+			sdktrace.WithBatcher(exporter),
+		)
+		traceOptions = append(traceOptions, hatchetotel.WithTracerProvider(provider))
+	}
+
+	instrumentor, err := hatchetotel.NewInstrumentor(traceOptions...)
 	if err != nil {
 		return fmt.Errorf("create Hatchet OpenTelemetry instrumentor: %w", err)
 	}
