@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"go/format"
 	"log"
 	"os"
 	"os/signal"
@@ -19,15 +18,6 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
-
-type factoryInput struct {
-	Message        string `json:"message"`
-	TimeoutFixture bool   `json:"timeout_fixture,omitempty"`
-}
-
-type artifact struct {
-	Source string `json:"source"`
-}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -80,38 +70,6 @@ func runWorker(ctx context.Context) error {
 		}
 	}()
 
-	workflow := client.NewWorkflow("software-factory")
-	generate := workflow.NewTask("generate", func(ctx hatchet.Context, input factoryInput) (artifact, error) {
-		ctx.Log("Generating Go source")
-		source := fmt.Sprintf(`package main
-import "fmt"
-func main() {
-	fmt.Println(%q)
-}
-`, input.Message)
-		if input.TimeoutFixture {
-			source = microvm.FixtureSource
-		}
-		ctx.Log("Generated Go source")
-		return artifact{Source: source}, nil
-	})
-	verify := workflow.NewTask("verify", func(ctx hatchet.Context, _ factoryInput) (artifact, error) {
-		ctx.Log("Checking generated Go syntax")
-		var generated artifact
-		if err := ctx.ParentOutput(generate, &generated); err != nil {
-			ctx.Log("Could not read generated Go source")
-			return artifact{}, fmt.Errorf("read generate output: %w", err)
-		}
-
-		source, err := format.Source([]byte(generated.Source))
-		if err != nil {
-			ctx.Log("Generated Go source failed the syntax check")
-			return artifact{}, fmt.Errorf("check generated Go syntax: %w", err)
-		}
-		ctx.Log("Verified and formatted generated Go source")
-		return artifact{Source: string(source)}, nil
-	}, hatchet.WithParents(generate))
-
 	sandbox := newSandboxClient()
 	maxRuns := int32(1)
 	strategy := hatchet.GroupRoundRobin
@@ -120,18 +78,6 @@ func main() {
 		MaxRuns:       &maxRuns,
 		LimitStrategy: &strategy,
 	})
-	workflow.NewTask("build-and-run", func(ctx hatchet.Context, input factoryInput) (microvm.Result, error) {
-		var verified artifact
-		if err := ctx.ParentOutput(verify, &verified); err != nil {
-			return microvm.Result{}, fmt.Errorf("read verify output: %w", err)
-		}
-		return executeSandbox(ctx, sandbox, microvm.Request{
-			Source:  verified.Source,
-			Fixture: input.TimeoutFixture,
-		})
-	}, hatchet.WithParents(verify), hatchet.WithExecutionTimeout(sandboxTaskLimit),
-		hatchet.WithScheduleTimeout(sandboxScheduleLimit), hatchet.WithMaxReassignmentsAllowed(3), sandboxConcurrency,
-	)
 
 	workspace := client.NewStandaloneTask("sandbox-job", func(ctx hatchet.Context, input workspaceInput) (microvm.Result, error) {
 		req := microvm.Request{
@@ -154,7 +100,7 @@ func main() {
 	)
 
 	devFlow := registerDevFlow(client)
-	worker, err := client.NewWorker("software-factory-worker", hatchet.WithWorkflows(workflow, workspace, devFlow))
+	worker, err := client.NewWorker("software-factory-worker", hatchet.WithWorkflows(workspace, devFlow))
 	if err != nil {
 		return fmt.Errorf("create Hatchet worker: %w", err)
 	}

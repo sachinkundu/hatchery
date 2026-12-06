@@ -40,15 +40,6 @@ const (
 	defaultCommandLimit = 1 * time.Hour
 )
 
-type iosFactoryInput struct {
-	Message string `json:"message,omitempty"`
-}
-
-type iosPackageArtifact struct {
-	Message string `json:"message"`
-	Source  string `json:"source"`
-}
-
 type iosJobInput struct {
 	Command    string `json:"command"`
 	WorkingDir string `json:"working_dir,omitempty"`
@@ -187,43 +178,6 @@ func runWorker(ctx context.Context) error {
 		LimitStrategy: &strategy,
 	})
 
-	smoke := client.NewWorkflow("ios-software-factory")
-	generate := smoke.NewTask("generate", func(ctx hatchet.Context, input iosFactoryInput) (iosPackageArtifact, error) {
-		msg := strings.TrimSpace(input.Message)
-		if msg == "" {
-			msg = "Hello from the macOS iOS software factory!"
-		}
-		ctx.Log("Generating SwiftUI iOS package source")
-		source := fmt.Sprintf(`import SwiftUI
-
-public struct FactoryBannerView: View {
-    public let message: String = %q
-
-    public init() {}
-
-    public var body: some View {
-        Text(message)
-            .font(.headline)
-            .padding()
-    }
-}
-`, msg)
-		ctx.Log("Generated SwiftUI iOS source")
-		return iosPackageArtifact{Message: msg, Source: source}, nil
-	}, hatchet.WithScheduleTimeout(iosScheduleTimeout))
-
-	smoke.NewTask("xcode-build", func(ctx hatchet.Context, _ iosFactoryInput) (iosJobResult, error) {
-		var pkg iosPackageArtifact
-		if err := ctx.ParentOutput(generate, &pkg); err != nil {
-			return iosJobResult{}, fmt.Errorf("read generate output: %w", err)
-		}
-		return runIOSSmokeBuild(ctx, pkg)
-	}, hatchet.WithParents(generate),
-		hatchet.WithScheduleTimeout(iosScheduleTimeout),
-		hatchet.WithExecutionTimeout(iosExecutionTimeout),
-		iosConcurrency,
-	)
-
 	sandbox := client.NewStandaloneTask("ios-sandbox-job", func(ctx hatchet.Context, input iosJobInput) (iosJobResult, error) {
 		if strings.TrimSpace(input.Command) == "" {
 			return iosJobResult{}, errors.New("command is required")
@@ -234,7 +188,7 @@ public struct FactoryBannerView: View {
 		iosConcurrency,
 	)
 
-	worker, err := client.NewWorker(workerName, hatchet.WithWorkflows(smoke, sandbox))
+	worker, err := client.NewWorker(workerName, hatchet.WithWorkflows(sandbox))
 	if err != nil {
 		return fmt.Errorf("create Hatchet worker: %w", err)
 	}
@@ -265,48 +219,6 @@ func detectXcodeVersion() string {
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	return strings.Join(lines, " / ")
-}
-
-func runIOSSmokeBuild(ctx hatchet.Context, pkg iosPackageArtifact) (iosJobResult, error) {
-	base, err := jobsBaseDir()
-	if err != nil {
-		return iosJobResult{}, err
-	}
-	jobID := ctx.WorkflowRunId()
-	jobDir := filepath.Join(base, jobID)
-	srcDir := filepath.Join(jobDir, "workspace", "HelloIOS")
-	if err := os.MkdirAll(filepath.Join(srcDir, "Sources", "HelloIOS"), 0750); err != nil {
-		return iosJobResult{}, err
-	}
-
-	packageSwift := `// swift-tools-version: 5.9
-import PackageDescription
-
-let package = Package(
-    name: "HelloIOS",
-    platforms: [.iOS(.v17)],
-    products: [
-        .library(name: "HelloIOS", targets: ["HelloIOS"])
-    ],
-    targets: [
-        .target(name: "HelloIOS")
-    ]
-)
-`
-	if err := os.WriteFile(filepath.Join(srcDir, "Package.swift"), []byte(packageSwift), 0600); err != nil {
-		return iosJobResult{}, err
-	}
-	if err := os.WriteFile(filepath.Join(srcDir, "Sources", "HelloIOS", "FactoryBannerView.swift"), []byte(pkg.Source), 0600); err != nil {
-		return iosJobResult{}, err
-	}
-
-	derivedData := filepath.Join(jobDir, "DerivedData")
-	cmd := fmt.Sprintf(
-		"xcodebuild build -scheme HelloIOS -destination 'generic/platform=iOS Simulator' -derivedDataPath %q CODE_SIGNING_ALLOWED=NO",
-		derivedData,
-	)
-	ctx.Log(fmt.Sprintf("Building HelloIOS for iOS Simulator in %s", srcDir))
-	return executeMacCommand(ctx, jobID, jobDir, srcDir, "xcode-build", cmd)
 }
 
 func runIOSCommand(ctx hatchet.Context, input iosJobInput) (iosJobResult, error) {

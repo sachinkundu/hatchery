@@ -22,7 +22,6 @@ The PNG above contains the editable Excalidraw scene. The live canvas also has a
 | --- | --- |
 | `dev-flow` | 7-node software development workflow (`intake` → `plan-and-review` → `open-pr` → `implement-and-review` → `ci-and-fix` → `pr-review` → `conclude`) using durable tasks for bounded review/CI loops and Linear human gates. [Design doc](docs/dev-flow.md) · [Example input](deploy/dev-flow-input.json) |
 | `sandbox-job` | Runs a shell `command` in `/work/workspace`. Start with an empty workspace, import a staged `.tar` or `.tar.gz` named by `bundle`, or use `resume_from` to clone a saved workspace disk. Stage any additional dependencies with the workspace or provide them in the guest image. |
-| `software-factory` | Smoke test with three steps. `generate` creates a small Go program from the input message, `verify` checks and formats the source, and `build-and-run` compiles and runs it in a microVM. [Example input](input.json) · [Timeout fixture](deploy/timeout-input.json) |
 
 ## Job lifecycle
 

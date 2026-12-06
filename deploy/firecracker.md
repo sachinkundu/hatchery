@@ -1,6 +1,6 @@
 # Hatchery Firecracker setup on homedesktop
 
-`sandbox-job` runs a command in a fresh workspace or a copy of a saved workspace. `software-factory` remains the Go smoke workflow. The worker uses its systemd dynamic user and the `hatchery-vm` group to reach the runner over `/run/hatchery-runner.sock`. Firecracker runs under its own `hatchery-vmm` account through the jailer. The guests boot a read-only image with Go, BusyBox, `git`, `agy` CLI, and the host CA bundle, and attach to a NAT-isolated TAP interface (`hatchery-tap0`) for controlled outbound internet access. [Firecracker host guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) · [Jailer reference](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
+`sandbox-job` runs a command in a fresh workspace or a copy of a saved workspace. The worker uses its systemd dynamic user and the `hatchery-vm` group to reach the runner over `/run/hatchery-runner.sock`. Firecracker runs under its own `hatchery-vmm` account through the jailer. The guests boot a read-only image with Go, BusyBox, `git`, `agy` CLI, and the host CA bundle, and attach to a NAT-isolated TAP interface (`hatchery-tap0`) for controlled outbound internet access. [Firecracker host guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) · [Jailer reference](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
 
 ## Server defaults
 
@@ -152,41 +152,13 @@ func main() {
 GO
 ```
 
-Expect `stage: "run"`, `exit_status: 0`, and both output strings. With the Hatchet CLI configured for the existing `default` profile on homedesktop, trigger the normal workflow and the timeout fixture.
+Expect `stage: "run"`, `exit_status: 0`, and both output strings. With the Hatchet CLI configured for the existing `default` profile on homedesktop, trigger `dev-flow` with `deploy/dev-flow-input.json` or `sandbox-job` with a shell command:
 
 ```bash
 cd /opt/hatchery/src
 export PATH="$HOME/.local/bin:$PATH"
-hatchet trigger manual --profile default --workflow software-factory --json input.json -o json
-hatchet trigger manual --profile default --workflow software-factory --json deploy/timeout-input.json -o json
+hatchet trigger manual --profile default --workflow dev-flow --json deploy/dev-flow-input.json -o json
 ```
-
-If the copied `default` profile relies on a keyring unavailable on homedesktop, the following session uses its connection settings and the server's existing root-only credential. Exiting the session removes the temporary profile.
-
-```bash
-sudo bash -s -- "$(command -v hatchet)" "$HOME/.hatchet/profiles.yaml" <<'ROOT'
-set -euo pipefail
-umask 077
-install -d -m 0700 /root/.hatchet
-profile=$(mktemp /root/.hatchet/hatchery-verification.XXXXXXXX.yaml)
-trap 'rm -f -- "$profile"' EXIT
-awk '
-    /^[[:space:]]+default:[[:space:]]*$/ {
-        print
-        if ((getline token < "/etc/hatchery/hatchet-token") != 1) exit 1
-        print "        token: " token
-        next
-    }
-    !/^[[:space:]]*token:/ { print }
-' "$2" >"$profile"
-export HATCHET_CLI_PROFILE_FILE_NAME="${profile##*/}" HATCHET_CLI_TELEMETRY_ENABLED=false
-for input in input.json deploy/timeout-input.json; do
-  "$1" trigger manual --profile default --workflow software-factory --json "$input" -o json
-done
-ROOT
-```
-
-Use each printed run ID with `hatchet runs get <run-id> --profile default -o json` or open the run in the Hatchet dashboard. The successful `build-and-run` task shows `Hello from the software factory!` and exit status 0. The timeout fixture uses a separate 30-second deadline and runs a program that logs a marker before sleeping for two minutes. Its `build-and-run` task should fail with `microVM exceeded its 30s time limit` and its artifact directory should contain the marker in `stdout.log`.
 
 On an idle runner, the journal shows the same VM ID in the start and removal messages for each run. The timeout job summary shows `timed_out=true`. The directory check prints nothing and the cgroup contains only the runner.
 

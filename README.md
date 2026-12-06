@@ -23,10 +23,10 @@ See [architecture.md](architecture.md) for the full design, disk IPC protocol, r
 
 | Binary / Path | Target OS | Role |
 | --- | --- | --- |
-| `.` (`main.go`, `sandbox.go`, `devflow.go`) | Linux | Hatchet worker (`software-factory-worker`) that registers `software-factory`, `sandbox-job`, and `dev-flow`, and talks to the local runner over `/run/hatchery-runner.sock`. |
+| `.` (`main.go`, `sandbox.go`, `devflow.go`) | Linux | Hatchet worker (`software-factory-worker`) that registers `dev-flow` and `sandbox-job`, and talks to the local runner over `/run/hatchery-runner.sock`. |
 | `cmd/hatchery-runner` | Linux | Hardened, socket-activated systemd service that owns VM admission, Firecracker `jailer` lifecycle, incremental log collection, artifact storage, cancellation, and startup recovery. |
 | `cmd/hatchery-guest` | Linux (VM) | Static Go binary compiled as `/init` (PID 1) inside a minimal read-only ext4 rootfs (BusyBox, Go, `git`, `agy` CLI, CA bundle). Configures `eth0`, mounts `/work` and RAM-only `/run` `tmpfs` for ephemeral secrets, runs commands as UID `1000`, redacts secrets from logs, publishes heartbeats/logs over raw virtio block devices, and exports workspace archives. |
-| `cmd/hatchery-macos` | macOS | Persistent `launchd` Hatchet worker (`software-factory-worker-ios`) that registers `ios-software-factory` and `ios-sandbox-job` for Xcode and iOS Simulator workloads. |
+| `cmd/hatchery-macos` | macOS | Persistent `launchd` Hatchet worker (`software-factory-worker-ios`) that registers `ios-sandbox-job` for Xcode and iOS Simulator workloads. |
 | `internal/microvm` | Shared | Block-device framing, progress/heartbeat records, request validation, and size/timeout constants shared between worker, runner, and guest. |
 
 ## Workflows
@@ -34,9 +34,7 @@ See [architecture.md](architecture.md) for the full design, disk IPC protocol, r
 | Workflow | Worker | Description |
 | --- | --- | --- |
 | `dev-flow` | `software-factory-worker` | 7-node Linear/Forgejo software development workflow (`intake` → `plan-and-review` → `open-pr` → `implement-and-review` → `ci-and-fix` → `pr-review` → `conclude`) with durable agent loops and human gates. See [`docs/dev-flow.md`](docs/dev-flow.md) and [`deploy/dev-flow-input.json`](deploy/dev-flow-input.json). |
-| `software-factory` | `software-factory-worker` | 3-step Go smoke pipeline (`generate` → `verify` → `build-and-run`) executed in a Firecracker microVM. Example input: [`input.json`](input.json); 30s timeout test: [`deploy/timeout-input.json`](deploy/timeout-input.json). |
-| `sandbox-job` | `software-factory-worker` | Runs an arbitrary shell `command` in `/work/workspace` inside an offline Firecracker microVM. Supports starting empty, unpacking a staged `.tar`/`.tar.gz` `bundle`, or cloning a prior run's saved `workspace.ext4` via `resume_from`. |
-| `ios-software-factory` | `software-factory-worker-ios` | 2-step iOS smoke pipeline (`generate` → `xcode-build`) that generates a SwiftUI package and builds it for `generic/platform=iOS Simulator` with `xcodebuild`. |
+| `sandbox-job` | `software-factory-worker` | Runs an arbitrary shell `command` in `/work/workspace` inside a Firecracker microVM. Supports starting empty, unpacking a staged `.tar`/`.tar.gz` `bundle`, or cloning a prior run's saved `workspace.ext4` via `resume_from`. |
 | `ios-sandbox-job` | `software-factory-worker-ios` | Runs shell commands (`xcodebuild`, `swift test`, `xcrun simctl`, etc.) on macOS in a per-run workspace or a local `working_dir` under `$HOME`, saving bounded logs and artifacts locally. |
 
 ## Isolation & Block-Device IPC (Linux)
