@@ -60,11 +60,30 @@ func waitForgePREvent(ctx hatchet.DurableContext, repo string, prNumber int) (fo
 	return evt, nil
 }
 
+const ciWebhookSafetyInterval = 20 * time.Second
+
 func waitForgeCIEvent(ctx hatchet.DurableContext, repo, sha string) (forge.CIWebhookEvent, error) {
 	expr := fmt.Sprintf("input.repo == '%s' && input.sha == '%s' && input.state != 'pending'", repo, sha)
-	var evt forge.CIWebhookEvent
-	if err := waitForgeEvent(ctx, forge.CIStatusEventKey, expr, &evt); err != nil {
+	ctx.Log(fmt.Sprintf("[wait:%s] waiting for Hatchet event (%s) with %s safety recheck", forge.CIStatusEventKey, expr, ciWebhookSafetyInterval))
+	if waiter, ok := ctx.(forgeEventWaiter); ok {
+		var evt forge.CIWebhookEvent
+		if err := waiter.WaitForForgeEvent(forge.CIStatusEventKey, expr, &evt); err != nil {
+			return forge.CIWebhookEvent{}, err
+		}
+		return evt, nil
+	}
+	res, err := ctx.WaitFor(hatchet.OrCondition(
+		hatchet.UserEventCondition(forge.CIStatusEventKey, expr),
+		hatchet.SleepCondition(ciWebhookSafetyInterval),
+	))
+	if err != nil {
 		return forge.CIWebhookEvent{}, err
+	}
+	var evt forge.CIWebhookEvent
+	for _, key := range res.Keys() {
+		if unmarshalErr := res.Unmarshal(key, &evt); unmarshalErr == nil && evt.State != "" {
+			return evt, nil
+		}
 	}
 	return evt, nil
 }

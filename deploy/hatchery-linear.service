@@ -15,7 +15,7 @@ LoadCredential=projects.json:/etc/hatchery/projects.json
 Environment=HATCHET_CLIENT_SERVER_URL=http://127.0.0.1:8091
 Environment=HATCHET_CLIENT_HOST_PORT=127.0.0.1:8092
 Environment=HATCHET_CLIENT_TLS_STRATEGY=none
-Environment=HATCHERY_LINEAR_LISTEN=127.0.0.1:8100
+Environment=HATCHERY_LINEAR_LISTEN=0.0.0.0:8100
 Environment=HATCHERY_TRIGGER_STATES=Ready,Todo
 ExecStart=/bin/sh -ec 'HATCHET_CLIENT_TOKEN=$$(cat "$${CREDENTIALS_DIRECTORY}/hatchet-token"); HATCHERY_PROJECTS_FILE="$${CREDENTIALS_DIRECTORY}/projects.json"; export HATCHET_CLIENT_TOKEN HATCHERY_PROJECTS_FILE; exec /opt/hatchery/hatchery-linear'
 Restart=always
