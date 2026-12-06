@@ -29,6 +29,9 @@ func (b *logBuffer) Write(p []byte) (int, error) {
 func (b *logBuffer) flush(w io.WriterAt, offset int64, previous uint64) (uint64, bool, error) {
 	b.Lock()
 	defer b.Unlock()
+	if previous > microvm.MaxLogBytes {
+		return 0, false, fmt.Errorf("log offset %d exceeds limit", previous)
+	}
 	if uint64(len(b.data)) > previous {
 		_, err := w.WriteAt(b.data[previous:], offset+int64(previous))
 		if err != nil {

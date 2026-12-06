@@ -21,7 +21,7 @@ jobs:
       - name: Code style (gofmt & goimports)
         run: make fmt-check
 
-      - name: Lint & complexity (linux & darwin)
+      - name: Lint, complexity & gosec (linux & darwin)
         run: |
           GOOS=linux golangci-lint run --output.text.path=stdout --output.checkstyle.path=golangci-lint-linux.xml ./...
           GOOS=darwin golangci-lint run --output.text.path=stdout --output.checkstyle.path=golangci-lint-darwin.xml ./...
@@ -79,10 +79,119 @@ jobs:
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: SonarQube analysis
+      - name: Upload quality reports
+        if: success()
+        uses: actions/upload-artifact@v3
+        with:
+          name: quality-reports
+          path: |
+            coverage.out
+            test-report.json
+            golangci-lint-linux.xml
+            golangci-lint-darwin.xml
+
+  security:
+    name: Security scans
+    needs: [quality]
+    runs-on: ubuntu-latest
+    container:
+      image: hatchery-ci:go1.26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Go vulnerability check (govulncheck)
+        id: govuln
+        continue-on-error: true
+        run: govulncheck ./...
+
+      - name: Secret scan (gitleaks)
+        id: gitleaks
+        continue-on-error: true
+        run: gitleaks git --verbose --report-format sarif --report-path gitleaks.sarif .
+
+      - name: Dependency, Dockerfile & secret scan (trivy)
+        id: trivy
+        continue-on-error: true
+        run: |
+          trivy fs --scanners vuln,misconfig,secret --severity HIGH,CRITICAL --format sarif --output trivy.sarif .
+          trivy fs --scanners vuln,misconfig,secret --severity HIGH,CRITICAL --exit-code 1 .
+
+      - name: Upload security SARIF reports
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: security-reports
+          path: |
+            gitleaks.sarif
+            trivy.sarif
+
+      - name: Enforce security checks
+        if: steps.govuln.outcome == 'failure' || steps.gitleaks.outcome == 'failure' || steps.trivy.outcome == 'failure'
+        run: |
+          echo "Security scan failed:"
+          echo "  govulncheck: ${{ steps.govuln.outcome }}"
+          echo "  gitleaks:    ${{ steps.gitleaks.outcome }}"
+          echo "  trivy:       ${{ steps.trivy.outcome }}"
+          exit 1
+
+  sonarqube:
+    name: SonarQube quality gate
+    needs: [quality, security]
+    if: always() && needs.quality.result == 'success'
+    runs-on: ubuntu-latest
+    container:
+      image: hatchery-ci:go1.26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download quality reports
+        uses: actions/download-artifact@v3
+        with:
+          name: quality-reports
+
+      - name: Download security reports
+        uses: actions/download-artifact@v3
+        continue-on-error: true
+        with:
+          name: security-reports
+
+      - name: SonarQube analysis & quality gate
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
+          SARIF_FILES=""
+          for f in trivy.sarif gitleaks.sarif; do
+            if [ -f "$f" ]; then
+              SARIF_FILES="${SARIF_FILES:+${SARIF_FILES},}${f}"
+            fi
+          done
+          EXTRA_ARGS=""
+          if [ -n "$SARIF_FILES" ]; then
+            EXTRA_ARGS="-Dsonar.sarifReportPaths=${SARIF_FILES}"
+          fi
           sonar-scanner \
             -Dsonar.host.url=http://sonarqube:9000 \
-            -Dsonar.scm.revision="${GITHUB_SHA}"
+            -Dsonar.scm.revision="${GITHUB_SHA}" \
+            -Dsonar.qualitygate.wait=true \
+            ${EXTRA_ARGS}
+
+      - name: Print failing Quality Gate & issues for agent fix loop
+        if: failure()
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          echo "=== SonarQube Quality Gate Status ==="
+          curl -sS -u "${SONAR_TOKEN}:" \
+            "http://sonarqube:9000/api/qualitygates/project_status?projectKey=hatchery" \
+            | jq -r '.projectStatus | "Status: \(.status)", (.conditions[] | select(.status != "OK") | "  FAIL \(.metricKey): actual=\(.actualValue) threshold=\(.errorThreshold) (\(.comparator))")'
+          echo ""
+          echo "=== Unresolved SonarQube Issues (top 50) ==="
+          curl -sS -u "${SONAR_TOKEN}:" \
+            "http://sonarqube:9000/api/issues/search?componentKeys=hatchery&resolved=false&ps=50" \
+            | jq -r '.issues[] | "\(.component | sub("^hatchery:"; "")):\(.line // 0) [\(.rule)] (\(.severity)) \(.message)"'

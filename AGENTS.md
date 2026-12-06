@@ -25,3 +25,9 @@ On `homedesktop`, use `systemctl status hatchery.service` to check the worker an
 
 - Tasks write to the Logs tab with `ctx.Log(...)`. The Go worker registers Hatchet's OpenTelemetry middleware with `worker.Use(instrumentor.Middleware())` to emit a span for each task. The exporter uses the worker's local gRPC connection settings. See the [Go context reference](https://docs.hatchet.run/reference/go/context) and [OpenTelemetry guide](https://docs.hatchet.run/v1/opentelemetry).
 - The Coolify Compose definition sets `SERVER_OBSERVABILITY_ENABLED: "true"` on both the engine and dashboard/API. This enables the engine's trace collector and the API's trace endpoint. Confirm the API reports `observabilityEnabled: true` at [instance metadata](https://homedesktop.tailde98db.ts.net:8450/api/v1/meta). See [Hatchet server configuration](https://docs.hatchet.run/self-hosting/configuration-options#opentelemetry-configuration).
+
+## Quality & CI fix loop
+
+- **Fix locally before pushing:** Run `make check` (formatting, `golangci-lint` with complexity + `gosec`, `go vet`, cross-OS build, tests with race detector, and `go mod tidy -diff`) and fix every issue locally. Run `make security` (`govulncheck ./...`) when changing dependencies.
+- **CI backstop:** Pushing triggers Forgejo CI (`.forgejo/workflows/ci.yml`) in three stages: `quality` → `security` (`govulncheck`, `gitleaks`, `trivy`) → `sonarqube` (`-Dsonar.qualitygate.wait=true`).
+- **Watch and iterate:** After pushing, watch the CI run. If any stage or the SonarQube Quality Gate fails, read the failing job's stdout (which lists exact failing gate conditions and `file:line [rule] message` findings), fix them locally, re-run `make check`, and push again until green.

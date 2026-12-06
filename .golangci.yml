@@ -40,6 +40,8 @@ linters:
     - gocognit
     - gocyclo
     - nestif
+    # Security
+    - gosec
   settings:
     errcheck:
       check-type-assertions: true
@@ -88,3 +90,4 @@ linters:
           - gocyclo
           - gocognit
           - errcheck
+          - gosec

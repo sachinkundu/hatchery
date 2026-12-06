@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"time"
 )
@@ -158,7 +159,7 @@ func ReadFrame(r io.ReaderAt, limit int) ([]byte, error) {
 	if size == 0 {
 		return nil, ErrNoFrame
 	}
-	if size > uint32(limit) {
+	if limit < 0 || int64(size) > int64(limit) {
 		return nil, fmt.Errorf("frame too large: %d bytes", size)
 	}
 	payload := make([]byte, size)
@@ -171,6 +172,9 @@ func WriteFrame(w interface {
 	io.WriterAt
 	Sync() error
 }, payload []byte) error {
+	if len(payload) > math.MaxUint32 {
+		return fmt.Errorf("frame too large: %d bytes", len(payload))
+	}
 	var header [4]byte
 	if _, err := w.WriteAt(payload, int64(len(header))); err != nil {
 		return err
@@ -178,7 +182,7 @@ func WriteFrame(w interface {
 	if err := w.Sync(); err != nil {
 		return err
 	}
-	binary.LittleEndian.PutUint32(header[:], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(header[:], uint32(len(payload))) //nolint:gosec // length verified <= math.MaxUint32 above
 	if _, err := w.WriteAt(header[:], 0); err != nil {
 		return err
 	}

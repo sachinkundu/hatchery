@@ -1,0 +1,3 @@
+# Forgejo/GitHub Actions job container images must run as root so bind-mounted
+# workspace files and runner directories remain writable inside the container.
+DS-0002

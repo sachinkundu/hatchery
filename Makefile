@@ -1,17 +1,18 @@
 GOLANGCI_LINT_VERSION := 2.15.0
 
-.PHONY: help fmt fmt-check lint vet build test test-compile tidy-check check
+.PHONY: help fmt fmt-check lint vet build test test-compile tidy-check security check
 
 help:
 	@echo "Available targets:"
 	@echo "  make check        Run all code quality checks (style, lint, complexity, build, tests, go.mod)"
 	@echo "  make fmt          Format Go code and organize imports"
 	@echo "  make fmt-check    Verify Go code formatting and import ordering"
-	@echo "  make lint         Run golangci-lint (lint + complexity) for linux and darwin"
+	@echo "  make lint         Run golangci-lint (lint, complexity, gosec) for linux and darwin"
 	@echo "  make vet          Run go vet for linux and darwin"
 	@echo "  make build        Compile all packages for linux and darwin"
 	@echo "  make test         Run unit tests with race detector and coverage, plus cross-OS test compilation"
 	@echo "  make tidy-check   Verify go.mod and go.sum are tidy"
+	@echo "  make security     Run govulncheck for reachable Go dependency vulnerabilities"
 
 fmt:
 	golangci-lint fmt ./...
@@ -40,5 +41,8 @@ test: test-compile
 
 tidy-check:
 	go mod tidy -diff
+
+security:
+	@if command -v govulncheck >/dev/null 2>&1; then govulncheck ./...; else go run golang.org/x/vuln/cmd/govulncheck@latest ./...; fi
 
 check: fmt-check lint vet build test tidy-check

@@ -97,7 +97,7 @@ func configureHatchetEnv() error {
 		profile = defaultProfile
 	}
 	account := "profiles.yaml:" + strings.ToLower(profile)
-	out, err := exec.Command("/usr/bin/security", "find-generic-password", "-s", "hatchet", "-a", account, "-w").Output()
+	out, err := exec.Command("/usr/bin/security", "find-generic-password", "-s", "hatchet", "-a", account, "-w").Output() //nolint:gosec // fixed /usr/bin/security binary reading configured keychain account
 	if err != nil {
 		return fmt.Errorf("load Hatchet token from macOS Keychain (service=hatchet account=%s): %w", account, err)
 	}
@@ -239,7 +239,7 @@ public struct FactoryBannerView: View {
 		return fmt.Errorf("create Hatchet worker: %w", err)
 	}
 	worker.Use(instrumentor.Middleware())
-	log.Printf("starting %s against %s", workerName, os.Getenv("HATCHET_CLIENT_SERVER_URL"))
+	log.Printf("starting %s against %q", workerName, os.Getenv("HATCHET_CLIENT_SERVER_URL")) //nolint:gosec // quoted server URL from local worker environment
 	if err := worker.StartBlocking(ctx); err != nil {
 		return fmt.Errorf("run Hatchet worker: %w", err)
 	}
@@ -275,7 +275,7 @@ func runIOSSmokeBuild(ctx hatchet.Context, pkg iosPackageArtifact) (iosJobResult
 	jobID := ctx.WorkflowRunId()
 	jobDir := filepath.Join(base, jobID)
 	srcDir := filepath.Join(jobDir, "workspace", "HelloIOS")
-	if err := os.MkdirAll(filepath.Join(srcDir, "Sources", "HelloIOS"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(srcDir, "Sources", "HelloIOS"), 0750); err != nil {
 		return iosJobResult{}, err
 	}
 
@@ -293,10 +293,10 @@ let package = Package(
     ]
 )
 `
-	if err := os.WriteFile(filepath.Join(srcDir, "Package.swift"), []byte(packageSwift), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(srcDir, "Package.swift"), []byte(packageSwift), 0600); err != nil {
 		return iosJobResult{}, err
 	}
-	if err := os.WriteFile(filepath.Join(srcDir, "Sources", "HelloIOS", "FactoryBannerView.swift"), []byte(pkg.Source), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(srcDir, "Sources", "HelloIOS", "FactoryBannerView.swift"), []byte(pkg.Source), 0600); err != nil {
 		return iosJobResult{}, err
 	}
 
@@ -317,7 +317,7 @@ func runIOSCommand(ctx hatchet.Context, input iosJobInput) (iosJobResult, error)
 	jobID := ctx.WorkflowRunId()
 	jobDir := filepath.Join(base, jobID)
 	workDir := filepath.Join(jobDir, "workspace")
-	if err := os.MkdirAll(workDir, 0755); err != nil {
+	if err := os.MkdirAll(workDir, 0750); err != nil {
 		return iosJobResult{}, err
 	}
 	if input.WorkingDir != "" {
@@ -355,13 +355,13 @@ func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, comma
 	runCtx, cancel := context.WithTimeout(ctx, defaultCommandLimit)
 	defer cancel()
 
-	stdoutFile, err := os.OpenFile(filepath.Join(jobDir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	stdoutFile, err := os.OpenFile(filepath.Join(jobDir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600) //nolint:gosec // jobDir is created under jobsBaseDir with validated run ID
 	if err != nil {
 		return iosJobResult{}, err
 	}
 	defer func() { _ = stdoutFile.Close() }()
 
-	stderrFile, err := os.OpenFile(filepath.Join(jobDir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	stderrFile, err := os.OpenFile(filepath.Join(jobDir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600) //nolint:gosec // jobDir is created under jobsBaseDir with validated run ID
 	if err != nil {
 		return iosJobResult{}, err
 	}
@@ -370,7 +370,7 @@ func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, comma
 	outCapture := &boundedLogWriter{file: stdoutFile, limit: maxCapturedLogBytes}
 	errCapture := &boundedLogWriter{file: stderrFile, limit: maxCapturedLogBytes}
 
-	cmd := exec.CommandContext(runCtx, "/bin/zsh", "-lc", command)
+	cmd := exec.CommandContext(runCtx, "/bin/zsh", "-lc", command) //nolint:gosec // macOS worker intentionally executes workflow shell commands
 	cmd.Dir = workDir
 	cmd.Stdout = outCapture
 	cmd.Stderr = errCapture

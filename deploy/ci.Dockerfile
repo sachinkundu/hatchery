@@ -12,12 +12,17 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends jq unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# Install golangci-lint and complexity reporting tools.
+# Install golangci-lint, complexity reporting tools, and Go security scanners.
 RUN curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b /usr/local/bin "${GOLANGCI_LINT_VERSION}" \
     && go install github.com/fzipp/gocyclo/cmd/gocyclo@latest \
     && go install github.com/uudashr/gocognit/cmd/gocognit@latest \
-    && mv /go/bin/gocyclo /go/bin/gocognit /usr/local/bin/ \
+    && go install golang.org/x/vuln/cmd/govulncheck@latest \
+    && go install github.com/zricethezav/gitleaks/v8@latest \
+    && mv /go/bin/gocyclo /go/bin/gocognit /go/bin/govulncheck /go/bin/gitleaks /usr/local/bin/ \
     && rm -rf /go/pkg /root/.cache
+
+# Install Trivy for dependency, Dockerfile, and secret scanning (SARIF output for SonarQube).
+RUN curl -sSfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
 
 # Install SonarQube Scanner CLI (with bundled Linux x64 JRE).
 RUN curl -sSfL "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${SONAR_SCANNER_VERSION}-linux-x64.zip" -o /tmp/sonar.zip \

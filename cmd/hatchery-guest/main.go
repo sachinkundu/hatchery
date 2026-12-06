@@ -127,7 +127,7 @@ func startHeartbeat(logs *guestLogs, workspace *os.File) func() {
 
 func runGoSource(logs *guestLogs, source string) microvm.GuestResult {
 	result := microvm.GuestResult{Stage: "setup"}
-	if err := os.WriteFile(workDir+"/main.go", []byte(source), 0644); err != nil {
+	if err := os.WriteFile(workDir+"/main.go", []byte(source), 0644); err != nil { //nolint:gosec // written by PID 1 and read by unprivileged guestUser (uid 1000)
 		result.Error = err.Error()
 		return result
 	}
@@ -205,7 +205,7 @@ func readInput(logs *guestLogs) (microvm.GuestInput, error) {
 }
 
 func execute(stdout, stderr io.Writer, stdin io.Reader, executable string, args ...string) (*int, string) {
-	cmd := exec.Command(executable, args...)
+	cmd := exec.Command(executable, args...) //nolint:gosec // guest init intentionally executes requested sandbox commands inside the microVM
 	cmd.Dir = workDir
 	cmd.Env = []string{
 		"PATH=/go/bin:/bin", "GOROOT=/go", "HOME=" + toolDir, "TMPDIR=" + toolDir, "GOCACHE=" + toolDir + "/cache",

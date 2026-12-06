@@ -31,6 +31,8 @@ type jobRecord struct {
 
 type jobServer struct {
 	vmmUID, vmmGID int
+	runVMFn        func(ctx context.Context, result *microvm.Result, request microvm.Request, bundle string) error
+	checkSpaceFn   func() error
 
 	mu       sync.Mutex
 	activeID string
@@ -104,12 +106,12 @@ func (s *jobServer) start(id string, request microvm.Request) (microvm.Result, e
 		return microvm.Result{}, errBusy
 	}
 
-	bundle, err := validateStartResources(request)
+	bundle, err := s.validateStartResources(request)
 	if err != nil {
 		return microvm.Result{}, err
 	}
 
-	if err := os.Mkdir(dir, 0700); err != nil {
+	if err := os.Mkdir(dir, 0700); err != nil { //nolint:gosec // dir is jobsDir + validated JobID (no path separators)
 		return microvm.Result{}, err
 	}
 	record = jobRecord{
@@ -119,7 +121,7 @@ func (s *jobServer) start(id string, request microvm.Request) (microvm.Result, e
 		RequestHash: hash,
 	}
 	if err := writeRecord(dir, record); err != nil {
-		_ = os.RemoveAll(dir)
+		_ = os.RemoveAll(dir) //nolint:gosec // dir is jobsDir + validated JobID
 		return microvm.Result{}, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -128,8 +130,12 @@ func (s *jobServer) start(id string, request microvm.Request) (microvm.Result, e
 	return record.Result, nil
 }
 
-func validateStartResources(request microvm.Request) (string, error) {
-	if err := checkFreeSpace(); err != nil {
+func (s *jobServer) validateStartResources(request microvm.Request) (string, error) {
+	spaceCheck := checkFreeSpace
+	if s.checkSpaceFn != nil {
+		spaceCheck = s.checkSpaceFn
+	}
+	if err := spaceCheck(); err != nil {
 		return "", err
 	}
 	bundle, err := bundlePath(request.Bundle)
@@ -165,7 +171,7 @@ func checkFreeSpace() error {
 	if err := unix.Statfs(jobsDir, &stat); err != nil {
 		return err
 	}
-	if stat.Bavail*uint64(stat.Bsize) < minimumFreeBytes {
+	if stat.Bsize <= 0 || stat.Bavail*uint64(stat.Bsize) < minimumFreeBytes {
 		return errDiskSpace
 	}
 	return nil
@@ -179,7 +185,11 @@ func (s *jobServer) run(ctx context.Context, cancel context.CancelFunc, record j
 	}
 	vmCtx, stop := context.WithTimeout(ctx, limit)
 	defer stop()
-	if err := s.runVM(vmCtx, &record.Result, request, bundle); err != nil {
+	runVM := s.runVM
+	if s.runVMFn != nil {
+		runVM = s.runVMFn
+	}
+	if err := runVM(vmCtx, &record.Result, request, bundle); err != nil {
 		log.Printf("job %s: %v", record.ID, err)
 		record.Error = errors.Join(textError(record.Error), err).Error()
 	}
@@ -284,7 +294,7 @@ func (s *jobServer) artifact(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	f, err := os.Open(filepath.Join(jobsDir, id, name))
+	f, err := os.Open(filepath.Join(jobsDir, id, name)) //nolint:gosec // id is ValidJobID-checked and name is switch-whitelisted above
 	if handleLookupError(w, err) {
 		return
 	}
@@ -365,7 +375,7 @@ func (s *jobServer) recover() error {
 
 func readRecord(dir string) (jobRecord, error) {
 	var record jobRecord
-	payload, err := os.ReadFile(filepath.Join(dir, "job.json"))
+	payload, err := os.ReadFile(filepath.Join(dir, "job.json")) //nolint:gosec // dir is jobsDir + validated JobID
 	if err != nil {
 		return record, err
 	}
@@ -377,15 +387,15 @@ func writeRecord(dir string, record jobRecord) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.Remove(file.Name()) }()
+	defer func() { _ = os.Remove(file.Name()) }() //nolint:gosec // temp file created in jobsDir + validated JobID
 	writeErr := json.NewEncoder(file).Encode(record)
 	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(file.Name(), filepath.Join(dir, "job.json")); err != nil {
+	if err := os.Rename(file.Name(), filepath.Join(dir, "job.json")); err != nil { //nolint:gosec // dir is jobsDir + validated JobID
 		return err
 	}
-	d, err := os.Open(dir)
+	d, err := os.Open(dir) //nolint:gosec // dir is jobsDir + validated JobID
 	if err != nil {
 		return err
 	}
@@ -406,7 +416,7 @@ func describeArtifacts(result microvm.Result) microvm.Result {
 }
 
 func tail(path string) (string, int64) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // path is ArtifactDir + fixed log filename
 	if err != nil {
 		return "", 0
 	}

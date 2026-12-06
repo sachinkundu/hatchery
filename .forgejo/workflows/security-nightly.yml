@@ -1,0 +1,47 @@
+name: Nightly Security Scan
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  deps-and-fs:
+    name: Nightly govulncheck & Trivy
+    runs-on: ubuntu-latest
+    container:
+      image: hatchery-ci:go1.26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Go vulnerability check (govulncheck)
+        run: govulncheck ./...
+
+      - name: Full Trivy scan (vuln, misconfig, secret)
+        run: trivy fs --scanners vuln,misconfig,secret --severity MEDIUM,HIGH,CRITICAL --exit-code 1 .
+
+  semgrep:
+    name: Nightly Semgrep SAST
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep:latest
+    steps:
+      - name: Checkout repository
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git -c "http.extraHeader=Authorization: Bearer ${GITHUB_TOKEN}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME:-main}" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" .
+
+      - name: Semgrep scan (Go, security-audit, Dockerfile)
+        run: |
+          semgrep scan \
+            --config p/golang \
+            --config p/security-audit \
+            --config p/dockerfile \
+            --error \
+            .

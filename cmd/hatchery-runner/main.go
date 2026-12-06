@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const (
+var (
 	stateDir = "/var/lib/hatchery-firecracker"
 	jailBase = stateDir + "/jails"
 	jailDir  = jailBase + "/firecracker"

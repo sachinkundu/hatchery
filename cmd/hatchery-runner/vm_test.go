@@ -1,0 +1,225 @@
+//go:build linux
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"hatchery/internal/microvm"
+)
+
+func TestWriteInputDisk(t *testing.T) {
+	dir := t.TempDir()
+
+	// Without bundle.
+	diskPath := filepath.Join(dir, "source-nobundle.img")
+	req := microvm.Request{Command: "echo hi"}
+	if err := writeInputDisk(diskPath, req, ""); err != nil {
+		t.Fatalf("writeInputDisk without bundle: %v", err)
+	}
+	f, err := os.Open(diskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	frame, err := microvm.ReadFrame(f, microvm.MaxRequestBytes)
+	if err != nil {
+		t.Fatalf("ReadFrame: %v", err)
+	}
+	var got microvm.GuestInput
+	if err := json.Unmarshal(frame, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Command != "echo hi" || got.BundleBytes != 0 {
+		t.Fatalf("got input = %+v", got)
+	}
+
+	// With bundle.
+	bundleFile := filepath.Join(dir, "bundle.tar.gz")
+	bundleData := []byte("fake-tar-gz-payload")
+	if err := os.WriteFile(bundleFile, bundleData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	diskWithBundle := filepath.Join(dir, "source-bundle.img")
+	if err := writeInputDisk(diskWithBundle, microvm.Request{Command: "ls", Bundle: "bundle.tar.gz"}, bundleFile); err != nil {
+		t.Fatalf("writeInputDisk with bundle: %v", err)
+	}
+	fb, err := os.Open(diskWithBundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fb.Close()
+	info, err := fb.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size()%512 != 0 {
+		t.Fatalf("disk size %d is not 512-byte sector aligned", info.Size())
+	}
+	buf := make([]byte, len(bundleData))
+	if _, err := fb.ReadAt(buf, microvm.InputOffset); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, bundleData) {
+		t.Fatalf("bundle bytes = %q, want %q", buf, bundleData)
+	}
+}
+
+func TestReadGuestResultAndArchive(t *testing.T) {
+	dir := t.TempDir()
+	disk, err := createDisk(filepath.Join(dir, "result.img"), microvm.ArchiveOffset+4096, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+
+	// Empty disk -> ErrNoFrame -> (false, nil).
+	var res microvm.Result
+	res.ArtifactDir = dir
+	finished, err := readGuestResult(disk, &res)
+	if finished || err != nil {
+		t.Fatalf("empty disk: finished=%v err=%v, want (false, nil)", finished, err)
+	}
+
+	// Write archive bytes + guest result frame.
+	archiveData := []byte("mock-gzip-archive")
+	if _, err := disk.WriteAt(archiveData, microvm.ArchiveOffset); err != nil {
+		t.Fatal(err)
+	}
+	exitCode := 0
+	payload, _ := json.Marshal(microvm.GuestResult{
+		Stage:        "run",
+		ExitStatus:   &exitCode,
+		ArchiveBytes: int64(len(archiveData)),
+	})
+	if err := microvm.WriteFrame(disk, payload); err != nil {
+		t.Fatal(err)
+	}
+
+	finished, err = readGuestResult(disk, &res)
+	if !finished || err != nil {
+		t.Fatalf("valid result: finished=%v err=%v", finished, err)
+	}
+	if res.Stage != "run" || res.ExitStatus == nil || *res.ExitStatus != 0 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	saved, err := os.ReadFile(filepath.Join(dir, "workspace.tar.gz"))
+	if err != nil || !bytes.Equal(saved, archiveData) {
+		t.Fatalf("saved archive = (%q, %v), want %q", saved, err, archiveData)
+	}
+
+	// Oversized archive rejected.
+	badPayload, _ := json.Marshal(microvm.GuestResult{
+		Stage:        "run",
+		ArchiveBytes: microvm.MaxArchiveBytes + 1,
+	})
+	if err := microvm.WriteFrame(disk, badPayload); err != nil {
+		t.Fatal(err)
+	}
+	if finished, err := readGuestResult(disk, &res); !finished || err == nil {
+		t.Fatalf("oversized archive: finished=%v err=%v, want (true, error)", finished, err)
+	}
+}
+
+func TestCapturedLogsCollect(t *testing.T) {
+	dir := t.TempDir()
+	disk, err := createDisk(filepath.Join(dir, "result.img"), microvm.StderrOffset+4096, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+
+	logs, err := openLogs(dir, disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.close()
+
+	// No progress yet -> (false, nil).
+	if pulse, err := logs.collect(); pulse || err != nil {
+		t.Fatalf("initial collect: pulse=%v err=%v", pulse, err)
+	}
+
+	// Write stdout + stderr and advance progress.
+	_, _ = disk.WriteAt([]byte("out1"), microvm.StdoutOffset)
+	_, _ = disk.WriteAt([]byte("err1"), microvm.StderrOffset)
+	if err := microvm.WriteProgress(disk, microvm.Progress{Sequence: 1, Stdout: 4, Stderr: 4, Truncated: true}); err != nil {
+		t.Fatal(err)
+	}
+	pulse, err := logs.collect()
+	if !pulse || err != nil {
+		t.Fatalf("collect 1: pulse=%v err=%v", pulse, err)
+	}
+	if !logs.progress.Truncated {
+		t.Fatal("expected Truncated=true")
+	}
+
+	// Same sequence -> no-op.
+	if pulse, err := logs.collect(); pulse || err != nil {
+		t.Fatalf("collect same seq: pulse=%v err=%v", pulse, err)
+	}
+
+	// Counters moving backwards -> error.
+	if err := microvm.WriteProgress(disk, microvm.Progress{Sequence: 2, Stdout: 2, Stderr: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := logs.collect(); err == nil || !strings.Contains(err.Error(), "moved backwards") {
+		t.Fatalf("backwards counters err = %v", err)
+	}
+
+	// Verify captured files.
+	gotOut, _ := os.ReadFile(filepath.Join(dir, "stdout.log"))
+	gotErr, _ := os.ReadFile(filepath.Join(dir, "stderr.log"))
+	if string(gotOut) != "out1" || string(gotErr) != "err1" {
+		t.Fatalf("captured logs = (%q, %q), want (out1, err1)", gotOut, gotErr)
+	}
+}
+
+func TestWaitForVMAndDiagnosticOutput(t *testing.T) {
+	dir := t.TempDir()
+	disk, err := createDisk(filepath.Join(dir, "result.img"), microvm.StderrOffset+4096, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	logs, err := openLogs(dir, disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logs.close()
+
+	// Exited before guest finished -> returns error containing diagnostics.
+	exited := make(chan struct{})
+	close(exited)
+	waitErr := errors.New("exit status 1")
+	var diag diagnosticOutput
+	_, _ = diag.Write([]byte("kvm failure"))
+	var res microvm.Result
+	err = waitForVM(context.Background(), disk, &res, logs, exited, &waitErr, &diag)
+	if err == nil || !strings.Contains(err.Error(), "kvm failure") {
+		t.Fatalf("premature exit err = %v, want diagnostics", err)
+	}
+
+	// Cancelled context returns nil (caller records cancellation).
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	neverExited := make(chan struct{})
+	if err := waitForVM(ctx, disk, &res, logs, neverExited, &waitErr, &diag); err != nil {
+		t.Fatalf("cancelled waitForVM err = %v, want nil", err)
+	}
+
+	// diagnosticOutput caps at 2048 bytes while returning full length.
+	var capped diagnosticOutput
+	big := bytes.Repeat([]byte("x"), 3000)
+	n, err := capped.Write(big)
+	if err != nil || n != 3000 || capped.Len() != 2048 {
+		t.Fatalf("diagnosticOutput: n=%d err=%v len=%d", n, err, capped.Len())
+	}
+}

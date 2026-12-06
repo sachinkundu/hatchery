@@ -52,7 +52,7 @@ func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request m
 	vmCtx, kill := context.WithCancel(ctx)
 	defer kill()
 	// In foreground mode the jailer execs Firecracker in the same process.
-	cmd := exec.CommandContext(vmCtx, libexec+"/jailer",
+	cmd := exec.CommandContext(vmCtx, libexec+"/jailer", //nolint:gosec // runner launches Firecracker jailer with controlled binary and validated run ID
 		"--id", id, "--exec-file", libexec+"/firecracker",
 		"--uid", strconv.Itoa(s.vmmUID), "--gid", strconv.Itoa(s.vmmGID), "--chroot-base-dir", jailBase,
 		"--", "--no-api", "--config-file", "vm.json")
@@ -130,7 +130,7 @@ func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, req
 			return nil, err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(root, "vm.json"), vmConfig, 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "vm.json"), vmConfig, 0644); err != nil { //nolint:gosec // readable by jailed vmmUID inside chroot
 		return nil, err
 	}
 	if err := writeInputDisk(filepath.Join(root, "source.img"), request, bundle); err != nil {
@@ -144,7 +144,7 @@ func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, req
 	workspace := filepath.Join(artifacts, "workspace.ext4")
 	tmp := workspace + ".partial"
 	defer func() { _ = os.Remove(tmp) }()
-	copy := exec.CommandContext(ctx, "/usr/bin/cp", "--reflink=auto", "--sparse=always", "--", template, tmp)
+	copy := exec.CommandContext(ctx, "/usr/bin/cp", "--reflink=auto", "--sparse=always", "--", template, tmp) //nolint:gosec // fixed /usr/bin/cp with runner-controlled paths and -- separator
 	if out, err := copy.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("copy workspace disk: %w: %s", err, out)
 	}
@@ -177,7 +177,7 @@ func writeInputDisk(path string, request microvm.Request, bundle string) error {
 	var source *os.File
 	if bundle != "" {
 		var err error
-		source, err = os.Open(bundle)
+		source, err = os.Open(bundle) //nolint:gosec // bundle path validated by bundlePath under inboxDir
 		if err != nil {
 			return err
 		}
@@ -213,7 +213,7 @@ func writeInputDisk(path string, request microvm.Request, bundle string) error {
 }
 
 func createDisk(path string, size int64, mode os.FileMode) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, mode)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, mode) //nolint:gosec // path is runner-controlled disk image under jail root
 	if err != nil {
 		return nil, err
 	}
@@ -269,11 +269,11 @@ type capturedLogs struct {
 }
 
 func openLogs(dir string, disk *os.File) (*capturedLogs, error) {
-	out, err := os.OpenFile(filepath.Join(dir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	out, err := os.OpenFile(filepath.Join(dir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600) //nolint:gosec // dir is jobsDir + validated JobID
 	if err != nil {
 		return nil, err
 	}
-	in, err := os.OpenFile(filepath.Join(dir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	in, err := os.OpenFile(filepath.Join(dir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600) //nolint:gosec // dir is jobsDir + validated JobID
 	if err != nil {
 		_ = out.Close()
 		return nil, err
@@ -312,7 +312,12 @@ func (l *capturedLogs) copy(dst *os.File, offset int64, start, end uint64) error
 	if start == end {
 		return nil
 	}
-	_, err := io.CopyN(io.NewOffsetWriter(dst, int64(start)), io.NewSectionReader(l.disk, offset+int64(start), int64(end-start)), int64(end-start))
+	if end > microvm.MaxLogBytes || start > end {
+		return fmt.Errorf("guest log range [%d, %d) exceeds limit", start, end)
+	}
+	length := int64(end - start)
+	off := int64(start) //nolint:gosec // start <= MaxLogBytes verified above
+	_, err := io.CopyN(io.NewOffsetWriter(dst, off), io.NewSectionReader(l.disk, offset+off, length), length)
 	return errors.Join(err, dst.Sync())
 }
 
