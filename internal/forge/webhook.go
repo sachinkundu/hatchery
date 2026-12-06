@@ -18,7 +18,9 @@ const (
 	// HubSignature256Header is the GitHub-compatible sha256= signature header.
 	HubSignature256Header = "X-Hub-Signature-256"
 
-	// ForgejoEventHeader is the event type header sent by Forgejo webhooks.
+	// ForgejoEventTypeHeader is the specific event type header sent by Forgejo webhooks.
+	ForgejoEventTypeHeader = "X-Forgejo-Event-Type"
+	// ForgejoEventHeader is the event header sent by Forgejo webhooks.
 	ForgejoEventHeader = "X-Forgejo-Event"
 	// GiteaEventHeader is the legacy Gitea event type header alias.
 	GiteaEventHeader = "X-Gitea-Event"
@@ -122,6 +124,16 @@ type forgejoWebhookEnvelope struct {
 		Status     string `json:"status"`
 		Conclusion string `json:"conclusion"`
 	} `json:"workflow_job"`
+	Run *struct {
+		CommitSHA string `json:"commit_sha"`
+		HeadSHA   string `json:"head_sha"`
+		Status    string `json:"status"`
+	} `json:"run"`
+	ActionRun *struct {
+		CommitSHA string `json:"commit_sha"`
+		HeadSHA   string `json:"head_sha"`
+		Status    string `json:"status"`
+	} `json:"action_run"`
 }
 
 // ClassifyForgejoWebhook parses and classifies a Forgejo webhook payload for a tracked repo.
@@ -154,14 +166,13 @@ func ClassifyForgejoWebhook(eventType string, body []byte, botUsername string) (
 	switch event {
 	case "status":
 		return classifyStatusWebhook(repo, env), nil
-	case "workflow_run", "workflow_job", "action_run_job":
-		return classifyWorkflowWebhook(repo, env), nil
-	case "pull_request_approved":
-		return classifyPRReviewWebhook(repo, env, sender, isBot, "approved"), nil
-	case "pull_request_rejected":
-		return classifyPRReviewWebhook(repo, env, sender, isBot, "request_changes"), nil
-	case "pull_request_comment", "pull_request_review_comment":
-		return classifyPRReviewWebhook(repo, env, sender, isBot, "comment"), nil
+	case "workflow_run", "workflow_job", "action_run_job", "action_run",
+		"action_run_success", "action_run_recover", "action_run_failure", "action_run_cancelled":
+		return classifyWorkflowWebhook(repo, env, actionRunFallbackState(event)), nil
+	case "pull_request_approved", "pull_request_review_approved",
+		"pull_request_rejected", "pull_request_review_rejected",
+		"pull_request_comment", "pull_request_review_comment":
+		return classifyPRReviewWebhook(repo, env, sender, isBot, prReviewActionForEvent(event)), nil
 	case "issue_comment":
 		return classifyIssueCommentWebhook(repo, env, sender, isBot), nil
 	case "pull_request":
@@ -171,6 +182,28 @@ func ClassifyForgejoWebhook(eventType string, body []byte, botUsername string) (
 			Kind:   WebhookActionIgnore,
 			Reason: fmt.Sprintf("unhandled forgejo event %q", event),
 		}, nil
+	}
+}
+
+func actionRunFallbackState(event string) string {
+	switch event {
+	case "action_run_success", "action_run_recover":
+		return string(CIStateSuccess)
+	case "action_run_failure", "action_run_cancelled":
+		return string(CIStateFailure)
+	default:
+		return ""
+	}
+}
+
+func prReviewActionForEvent(event string) string {
+	switch event {
+	case "pull_request_approved", "pull_request_review_approved":
+		return "approved"
+	case "pull_request_rejected", "pull_request_review_rejected":
+		return "request_changes"
+	default:
+		return "comment"
 	}
 }
 
@@ -194,16 +227,32 @@ func classifyStatusWebhook(repo string, env forgejoWebhookEnvelope) ClassifiedWe
 	}
 }
 
-func classifyWorkflowWebhook(repo string, env forgejoWebhookEnvelope) ClassifiedWebhook {
+func classifyWorkflowWebhook(repo string, env forgejoWebhookEnvelope, fallbackState string) ClassifiedWebhook {
 	var sha, rawState string
-	if env.WorkflowRun != nil {
+	switch {
+	case env.WorkflowRun != nil:
 		sha = firstNonEmpty(env.WorkflowRun.HeadSHA, env.WorkflowRun.CommitSHA)
 		rawState = firstNonEmpty(env.WorkflowRun.Conclusion, env.WorkflowRun.Status)
-	} else if env.WorkflowJob != nil {
+	case env.WorkflowJob != nil:
 		sha = env.WorkflowJob.HeadSHA
 		rawState = firstNonEmpty(env.WorkflowJob.Conclusion, env.WorkflowJob.Status)
+	case env.Run != nil:
+		sha = firstNonEmpty(env.Run.CommitSHA, env.Run.HeadSHA)
+		rawState = env.Run.Status
+	case env.ActionRun != nil:
+		sha = firstNonEmpty(env.ActionRun.CommitSHA, env.ActionRun.HeadSHA)
+		rawState = env.ActionRun.Status
+	default:
+		sha = strings.TrimSpace(env.SHA)
+		rawState = env.State
+	}
+	if sha == "" && env.Commit != nil {
+		sha = strings.TrimSpace(env.Commit.ID)
 	}
 	state := normalizeCIWebhookState(rawState)
+	if state == "" {
+		state = fallbackState
+	}
 	if sha == "" || state == "" {
 		return ClassifiedWebhook{Kind: WebhookActionIgnore, Reason: "workflow webhook missing sha or terminal state"}
 	}

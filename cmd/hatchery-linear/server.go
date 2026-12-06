@@ -117,7 +117,7 @@ func (b *bridge) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	eventType := firstHeader(r, forge.ForgejoEventHeader, forge.GiteaEventHeader, forge.GitHubEventHeader)
+	eventType := firstHeader(r, forge.ForgejoEventTypeHeader, forge.ForgejoEventHeader, forge.GiteaEventHeader, forge.GitHubEventHeader)
 	classified, err := forge.ClassifyForgejoWebhook(eventType, body, botUser)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, webhookResponse{Status: "error", Reason: err.Error()})
