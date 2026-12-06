@@ -1,0 +1,5 @@
+# Build & quality report artifacts
+coverage.out
+test-report.json
+golangci-lint-*.xml
+.scannerwork/

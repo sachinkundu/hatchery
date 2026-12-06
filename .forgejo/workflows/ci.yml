@@ -10,29 +10,21 @@ jobs:
   quality:
     name: Code quality & tests
     runs-on: ubuntu-latest
-    env:
-      GOLANGCI_LINT_VERSION: v2.15.0
+    container:
+      image: hatchery-ci:go1.26
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Install golangci-lint
-        run: |
-          BIN_DIR="$(go env GOPATH)/bin"
-          curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b "${BIN_DIR}" "${GOLANGCI_LINT_VERSION}"
-          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+          fetch-depth: 0
 
       - name: Code style (gofmt & goimports)
         run: make fmt-check
 
       - name: Lint & complexity (linux & darwin)
-        run: make lint
+        run: |
+          GOOS=linux golangci-lint run --output.text.path=stdout --output.checkstyle.path=golangci-lint-linux.xml ./...
+          GOOS=darwin golangci-lint run --output.text.path=stdout --output.checkstyle.path=golangci-lint-darwin.xml ./...
 
       - name: Go vet (linux & darwin)
         run: make vet
@@ -41,7 +33,56 @@ jobs:
         run: make build
 
       - name: Tests (race, coverage & cross-OS compile)
-        run: make test
+        run: |
+          make test-compile
+          set -o pipefail
+          go test -race -coverprofile=coverage.out -json ./... | tee test-report.json | jq -r 'select(.Action == "pass" or .Action == "fail" or .Action == "skip") | select(.Test != null) | "[\(.Action | ascii_upcase)] \(.Package)/\(.Test) (\(.Elapsed // 0)s)"'
 
       - name: Module tidiness
         run: make tidy-check
+
+      - name: Publish quality summary
+        if: always()
+        run: |
+          {
+            echo "## Hatchery Code Quality Summary"
+            echo ""
+            echo "**SonarQube Dashboard:** https://homedesktop.tailde98db.ts.net:8461/dashboard?id=hatchery"
+            echo ""
+            if [ -f test-report.json ]; then
+              PASSED=$(jq -s '[.[] | select(.Action == "pass" and .Test != null)] | length' test-report.json)
+              FAILED=$(jq -s '[.[] | select(.Action == "fail" and .Test != null)] | length' test-report.json)
+              SKIPPED=$(jq -s '[.[] | select(.Action == "skip" and .Test != null)] | length' test-report.json)
+              TOTAL=$((PASSED + FAILED + SKIPPED))
+              TOTAL_COV=$(go tool cover -func=coverage.out | awk '/^total:/ {print $3}')
+              echo "### Tests & Coverage"
+              echo ""
+              echo "| Metric | Value |"
+              echo "| :--- | :--- |"
+              echo "| Total tests | ${TOTAL} |"
+              echo "| Passed | ${PASSED} |"
+              echo "| Failed | ${FAILED} |"
+              echo "| Skipped | ${SKIPPED} |"
+              echo "| Statement coverage (Linux host) | ${TOTAL_COV} |"
+              echo ""
+            fi
+            echo "### Top Cyclomatic Complexity (\`gocyclo\`)"
+            echo ""
+            echo '```text'
+            gocyclo -top 10 .
+            echo '```'
+            echo ""
+            echo "### Top Cognitive Complexity (\`gocognit\`)"
+            echo ""
+            echo '```text'
+            gocognit -top 10 .
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: SonarQube analysis
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          sonar-scanner \
+            -Dsonar.host.url=http://sonarqube:9000 \
+            -Dsonar.scm.revision="${GITHUB_SHA}"
