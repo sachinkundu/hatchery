@@ -12,6 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: hatchery-ci:go1.26
+      options: --network=host
     steps:
       - name: Checkout
         uses: actions/checkout@v4
