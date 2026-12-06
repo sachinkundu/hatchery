@@ -15,6 +15,7 @@ import (
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
+	"hatchery/internal/executil"
 	"hatchery/internal/microvm"
 )
 
@@ -75,10 +76,10 @@ func newRedirectClient(t *testing.T, srv *httptest.Server) *http.Client {
 
 func TestHatchetPreview(t *testing.T) {
 	const text = "build finished\n"
-	if got := hatchetPreview(text); got != text {
+	if got := executil.HatchetPreview(text); got != text {
 		t.Fatalf("text preview = %q, want %q", got, text)
 	}
-	payload, err := json.Marshal(hatchetPreview("prefix\x00suffix"))
+	payload, err := json.Marshal(executil.HatchetPreview("prefix\x00suffix"))
 	if err != nil {
 		t.Fatal(err)
 	}

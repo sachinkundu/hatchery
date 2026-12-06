@@ -3,13 +3,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -20,11 +18,10 @@ import (
 	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
-	hatchetotel "github.com/hatchet-dev/hatchet/sdks/go/opentelemetry"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
-	"go.opentelemetry.io/otel/sdk/resource"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
+	"hatchery/internal/executil"
+	"hatchery/internal/microvm"
+	"hatchery/internal/otel"
 )
 
 const (
@@ -35,31 +32,8 @@ const (
 	defaultProfile      = "default"
 	iosScheduleTimeout  = 48 * time.Hour
 	iosExecutionTimeout = 2 * time.Hour
-	maxCapturedLogBytes = 8 << 20
-	previewBytes        = 4096
 	defaultCommandLimit = 1 * time.Hour
 )
-
-type iosJobInput struct {
-	Command    string `json:"command"`
-	WorkingDir string `json:"working_dir,omitempty"`
-}
-
-type iosJobResult struct {
-	JobID           string    `json:"job_id"`
-	State           string    `json:"state"`
-	Stage           string    `json:"stage"`
-	Stdout          string    `json:"stdout"`
-	Stderr          string    `json:"stderr"`
-	StdoutBytes     int64     `json:"stdout_bytes"`
-	StderrBytes     int64     `json:"stderr_bytes"`
-	ExitStatus      *int      `json:"exit_status"`
-	OutputTruncated bool      `json:"output_truncated"`
-	Error           string    `json:"error,omitempty"`
-	ArtifactDir     string    `json:"artifact_dir"`
-	XcodeVersion    string    `json:"xcode_version,omitempty"`
-	FinishedAt      time.Time `json:"finished_at"`
-}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -124,30 +98,6 @@ func decodeKeychainToken(raw string) (string, error) {
 	return token, nil
 }
 
-func newInstrumentor(ctx context.Context) (*hatchetotel.Instrumentor, error) {
-	var traceOptions []hatchetotel.InstrumentorOption
-	if endpoint := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"); endpoint != "" {
-		exporter, err := otlptracegrpc.New(ctx, otlptracegrpc.WithEndpointURL(endpoint))
-		if err != nil {
-			return nil, fmt.Errorf("create external OpenTelemetry exporter: %w", err)
-		}
-		provider := sdktrace.NewTracerProvider(
-			sdktrace.WithResource(resource.NewSchemaless(
-				attribute.String("service.name", "hatchery-ios"),
-				attribute.String("deployment.environment.name", "mac"),
-			)),
-			sdktrace.WithBatcher(exporter),
-		)
-		traceOptions = append(traceOptions, hatchetotel.WithTracerProvider(provider))
-	}
-
-	instrumentor, err := hatchetotel.NewInstrumentor(traceOptions...)
-	if err != nil {
-		return nil, fmt.Errorf("create Hatchet OpenTelemetry instrumentor: %w", err)
-	}
-	return instrumentor, nil
-}
-
 func runWorker(ctx context.Context) error {
 	if err := configureHatchetEnv(); err != nil {
 		return err
@@ -158,7 +108,7 @@ func runWorker(ctx context.Context) error {
 		return fmt.Errorf("create Hatchet client: %w", err)
 	}
 
-	instrumentor, err := newInstrumentor(ctx)
+	instrumentor, err := otel.NewInstrumentor(ctx, "hatchery-ios", "mac")
 	if err != nil {
 		return err
 	}
@@ -178,9 +128,9 @@ func runWorker(ctx context.Context) error {
 		LimitStrategy: &strategy,
 	})
 
-	sandbox := client.NewStandaloneTask("ios-sandbox-job", func(ctx hatchet.Context, input iosJobInput) (iosJobResult, error) {
+	sandbox := client.NewStandaloneTask("ios-sandbox-job", func(ctx hatchet.Context, input microvm.StepInput) (microvm.Result, error) {
 		if strings.TrimSpace(input.Command) == "" {
-			return iosJobResult{}, errors.New("command is required")
+			return microvm.Result{}, errors.New("command is required")
 		}
 		return runIOSCommand(ctx, input)
 	}, hatchet.WithScheduleTimeout(iosScheduleTimeout),
@@ -221,21 +171,21 @@ func detectXcodeVersion() string {
 	return strings.Join(lines, " / ")
 }
 
-func runIOSCommand(ctx hatchet.Context, input iosJobInput) (iosJobResult, error) {
+func runIOSCommand(ctx hatchet.Context, input microvm.StepInput) (microvm.Result, error) {
 	base, err := jobsBaseDir()
 	if err != nil {
-		return iosJobResult{}, err
+		return microvm.Result{}, err
 	}
 	jobID := ctx.WorkflowRunId()
 	jobDir := filepath.Join(base, jobID)
 	workDir := filepath.Join(jobDir, "workspace")
 	if err := os.MkdirAll(workDir, 0750); err != nil {
-		return iosJobResult{}, err
+		return microvm.Result{}, err
 	}
 	if input.WorkingDir != "" {
 		resolved, err := validateWorkingDir(input.WorkingDir)
 		if err != nil {
-			return iosJobResult{}, err
+			return microvm.Result{}, err
 		}
 		workDir = resolved
 	}
@@ -263,24 +213,25 @@ func validateWorkingDir(dir string) (string, error) {
 	return clean, nil
 }
 
-func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, command string) (iosJobResult, error) {
+func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, command string) (microvm.Result, error) {
+	createdAt := time.Now().UTC()
 	runCtx, cancel := context.WithTimeout(ctx, defaultCommandLimit)
 	defer cancel()
 
 	stdoutFile, err := os.OpenFile(filepath.Join(jobDir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600) //nolint:gosec // jobDir is created under jobsBaseDir with validated run ID
 	if err != nil {
-		return iosJobResult{}, err
+		return microvm.Result{}, err
 	}
 	defer func() { _ = stdoutFile.Close() }()
 
 	stderrFile, err := os.OpenFile(filepath.Join(jobDir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600) //nolint:gosec // jobDir is created under jobsBaseDir with validated run ID
 	if err != nil {
-		return iosJobResult{}, err
+		return microvm.Result{}, err
 	}
 	defer func() { _ = stderrFile.Close() }()
 
-	outCapture := &boundedLogWriter{file: stdoutFile, limit: maxCapturedLogBytes}
-	errCapture := &boundedLogWriter{file: stderrFile, limit: maxCapturedLogBytes}
+	outCapture := executil.NewBoundedLogWriter(stdoutFile, microvm.MaxLogBytes, microvm.PreviewBytes, nil)
+	errCapture := executil.NewBoundedLogWriter(stderrFile, microvm.MaxLogBytes, microvm.PreviewBytes, nil)
 
 	cmd := exec.CommandContext(runCtx, "/bin/zsh", "-lc", command) //nolint:gosec // macOS worker intentionally executes workflow shell commands
 	cmd.Dir = workDir
@@ -296,19 +247,22 @@ func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, comma
 	cmd.WaitDelay = 5 * time.Second
 
 	runErr := cmd.Run()
+	finishedAt := time.Now().UTC()
 
-	result := iosJobResult{
-		JobID:           jobID,
+	result := microvm.Result{
+		ID:              jobID,
 		State:           "completed",
 		Stage:           stage,
-		Stdout:          hatchetPreview(outCapture.preview()),
-		Stderr:          hatchetPreview(errCapture.preview()),
-		StdoutBytes:     outCapture.written,
-		StderrBytes:     errCapture.written,
-		OutputTruncated: outCapture.truncated || errCapture.truncated,
+		Stdout:          executil.HatchetPreview(outCapture.Preview()),
+		Stderr:          executil.HatchetPreview(errCapture.Preview()),
+		StdoutBytes:     outCapture.Written(),
+		StderrBytes:     errCapture.Written(),
+		OutputTruncated: outCapture.Truncated() || errCapture.Truncated(),
 		ArtifactDir:     jobDir,
+		Workspace:       workDir,
 		XcodeVersion:    detectXcodeVersion(),
-		FinishedAt:      time.Now().UTC(),
+		CreatedAt:       createdAt,
+		FinishedAt:      &finishedAt,
 	}
 
 	applyRunError(runCtx, runErr, &result)
@@ -326,7 +280,7 @@ func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, comma
 	return result, nil
 }
 
-func applyRunError(runCtx context.Context, runErr error, result *iosJobResult) {
+func applyRunError(runCtx context.Context, runErr error, result *microvm.Result) {
 	if runErr == nil {
 		code := 0
 		result.ExitStatus = &code
@@ -341,6 +295,7 @@ func applyRunError(runCtx context.Context, runErr error, result *iosJobResult) {
 		result.Error = fmt.Sprintf("command exited with status %d", code)
 	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 		result.State = "failed"
+		result.TimedOut = true
 		result.Error = fmt.Sprintf("command exceeded %s time limit", defaultCommandLimit)
 	case errors.Is(runCtx.Err(), context.Canceled):
 		result.State = "cancelled"
@@ -350,51 +305,3 @@ func applyRunError(runCtx context.Context, runErr error, result *iosJobResult) {
 		result.Error = runErr.Error()
 	}
 }
-
-type boundedLogWriter struct {
-	file      *os.File
-	limit     int64
-	written   int64
-	truncated bool
-	tailBuf   bytes.Buffer
-}
-
-func (w *boundedLogWriter) Write(p []byte) (int, error) {
-	if w.written < w.limit {
-		keep := min(int64(len(p)), w.limit-w.written)
-		if _, err := w.file.Write(p[:keep]); err != nil {
-			return 0, err
-		}
-		w.written += keep
-		if keep < int64(len(p)) {
-			w.truncated = true
-		}
-	} else {
-		w.truncated = true
-	}
-
-	// Keep the last previewBytes for Hatchet dashboard previews.
-	if len(p) >= previewBytes {
-		w.tailBuf.Reset()
-		w.tailBuf.Write(p[len(p)-previewBytes:])
-	} else {
-		if overflow := w.tailBuf.Len() + len(p) - previewBytes; overflow > 0 {
-			w.tailBuf.Next(overflow)
-		}
-		w.tailBuf.Write(p)
-	}
-	return len(p), nil
-}
-
-func (w *boundedLogWriter) preview() string {
-	return w.tailBuf.String()
-}
-
-func hatchetPreview(output string) string {
-	if strings.ContainsRune(output, 0) {
-		return "[Binary output in the saved log]"
-	}
-	return output
-}
-
-var _ io.Writer = (*boundedLogWriter)(nil)

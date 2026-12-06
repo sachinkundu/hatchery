@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"hatchery/internal/executil"
 	"hatchery/internal/microvm"
 )
 
@@ -27,14 +28,6 @@ var allowedSecretKeys = []string{
 	"GIT_COMMITTER_NAME",
 	"GIT_COMMITTER_EMAIL",
 }
-
-//nolint:gosec // shell helper reads tokens from runtime env; contains no hardcoded secret
-const gitAskPassScript = `#!/bin/sh
-case "$1" in
-  *Username*|*username*) printf '%s\n' "${FORGEJO_USER:-x-access-token}" ;;
-  *) printf '%s\n' "${FORGEJO_TOKEN:-}" ;;
-esac
-`
 
 func mountRuntimeTmpfs() error {
 	return mountRuntimeTmpfsWith(syscall.Mount, os.Mkdir, os.Lchown)
@@ -102,9 +95,9 @@ func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, erro
 		env = append(env, "HOME="+homeDir)
 	}
 	if input.Secrets["FORGEJO_TOKEN"] != "" {
-		askPass := filepath.Join(baseDir, "git-askpass")
-		if err := os.WriteFile(askPass, []byte(gitAskPassScript), 0700); err != nil { //nolint:gosec // executable script in tmpfs runtimeDir
-			return nil, fmt.Errorf("write git-askpass helper: %w", err)
+		askPass, err := executil.WriteGitAskPass(baseDir)
+		if err != nil {
+			return nil, err
 		}
 		if err := chownGuest(askPass); err != nil {
 			return nil, fmt.Errorf("chown git-askpass helper: %w", err)

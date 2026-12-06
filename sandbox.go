@@ -14,6 +14,7 @@ import (
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
+	"hatchery/internal/executil"
 	"hatchery/internal/microvm"
 )
 
@@ -23,15 +24,7 @@ const (
 	sandboxPollInterval  = 2 * time.Second
 )
 
-type workspaceInput struct {
-	Command     string   `json:"command"`
-	Bundle      string   `json:"bundle,omitempty"`
-	ResumeFrom  string   `json:"resume_from,omitempty"`
-	Stage       string   `json:"stage,omitempty"`
-	Cycle       int      `json:"cycle,omitempty"`
-	Model       string   `json:"model,omitempty"`
-	Credentials []string `json:"credentials,omitempty"`
-}
+type workspaceInput = microvm.StepInput
 
 func newSandboxClient() *http.Client {
 	return &http.Client{
@@ -245,8 +238,8 @@ func sandboxRequest(ctx context.Context, client *http.Client, method, url string
 }
 
 func reportSandboxResult(ctx hatchet.Context, result microvm.Result) (microvm.Result, error) {
-	result.Stdout = hatchetPreview(result.Stdout)
-	result.Stderr = hatchetPreview(result.Stderr)
+	result.Stdout = executil.HatchetPreview(result.Stdout)
+	result.Stderr = executil.HatchetPreview(result.Stderr)
 	if result.Stdout != "" {
 		ctx.Log("Guest stdout (preview)\n" + result.Stdout)
 	}
@@ -271,12 +264,4 @@ func reportSandboxResult(ctx hatchet.Context, result microvm.Result) (microvm.Re
 	}
 	ctx.Log(result.Error)
 	return result, fmt.Errorf("%s. Artifacts at %s", result.Error, result.ArtifactDir)
-}
-
-func hatchetPreview(output string) string {
-	// PostgreSQL JSONB rejects NUL even when it is escaped in JSON.
-	if strings.ContainsRune(output, 0) {
-		return "[Binary output in the saved log]"
-	}
-	return output
 }

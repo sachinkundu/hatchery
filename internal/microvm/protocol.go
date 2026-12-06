@@ -80,6 +80,19 @@ type Request struct {
 	Fixture     bool     `json:"timeout_fixture,omitempty"`
 }
 
+// StepInput is the Hatchet task input schema shared by sandbox-job (Firecracker)
+// and ios-sandbox-job (macOS).
+type StepInput struct {
+	Command     string   `json:"command"`
+	Bundle      string   `json:"bundle,omitempty"`
+	ResumeFrom  string   `json:"resume_from,omitempty"`
+	Stage       string   `json:"stage,omitempty"`
+	Cycle       int      `json:"cycle,omitempty"`
+	Model       string   `json:"model,omitempty"`
+	Credentials []string `json:"credentials,omitempty"`
+	WorkingDir  string   `json:"working_dir,omitempty"`
+}
+
 func (r Request) Validate() error {
 	if (r.Source == "") == (r.Command == "") {
 		return errors.New("provide exactly one of source or command")
@@ -176,6 +189,7 @@ type Result struct {
 	Workspace       string     `json:"workspace,omitempty"`
 	Archive         string     `json:"archive,omitempty"`
 	ArchiveError    string     `json:"archive_error,omitempty"`
+	XcodeVersion    string     `json:"xcode_version,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 }
