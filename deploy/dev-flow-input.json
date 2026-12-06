@@ -1,0 +1,20 @@
+{
+  "issue_id": "HATCH-1",
+  "title": "Hello world dev-flow smoke test",
+  "repo": "hatchery/demo",
+  "max_plan_cycles": 3,
+  "max_impl_cycles": 3,
+  "max_ci_cycles": 3,
+  "wait_for_human": false,
+  "simulate_plan_revisions": 1,
+  "simulate_impl_revisions": 1,
+  "simulate_ci_failures": 1,
+  "models": {
+    "planner": "gemini-pro",
+    "plan_reviewer": "gemini-pro",
+    "implementer": "gemini-pro",
+    "code_reviewer": "gemini-pro",
+    "ci_fixer": "gemini-pro",
+    "concluder": "gemini-pro"
+  }
+}

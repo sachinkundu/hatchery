@@ -143,7 +143,8 @@ func main() {
 		hatchet.WithMaxReassignmentsAllowed(3), sandboxConcurrency,
 	)
 
-	worker, err := client.NewWorker("software-factory-worker", hatchet.WithWorkflows(workflow, workspace))
+	devFlow := registerDevFlow(client)
+	worker, err := client.NewWorker("software-factory-worker", hatchet.WithWorkflows(workflow, workspace, devFlow))
 	if err != nil {
 		return fmt.Errorf("create Hatchet worker: %w", err)
 	}

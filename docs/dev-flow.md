@@ -1,0 +1,35 @@
+# Hatchery `dev-flow` Software Development Workflow
+
+`dev-flow` is a single Hatchet workflow (`client.NewWorkflow("dev-flow")`) representing Hatchery's standard software development method. Each major phase is a linear DAG node, with bounded agent review/CI loops and durable human gates running inside `NewDurableTask` nodes.
+
+## Workflow DAG
+
+```mermaid
+flowchart LR
+    A["intake"] --> B["plan-and-review"]
+    B --> C["open-pr"]
+    C --> D["implement-and-review"]
+    D --> E["ci-and-fix"]
+    E --> F["pr-review"]
+    F --> G["conclude"]
+```
+
+- **Linear control plane:** Moving a Linear issue to **Ready** triggers `dev-flow` (via a Tailscale Funnel webhook bridge on `homedesktop`). The workflow moves the issue across **Planning → Plan Review → In Progress → CI & Fixing → PR Review → Concluding → Done** (or **Needs Human** on escalation).
+- **Human gates:** Humans only review **Plan**, **PR**, and the **final report** on Linear (via durable `ctx.WaitForEvent("linear:human:response", ...)`).
+- **Agent loops (all adjustable, default 3 cycles):**
+  - `plan-and-review`: Planner agent ↔ Plan Reviewer agent until agreement or cap, then human Plan Gate.
+  - `implement-and-review`: Implementer agent ↔ Code Reviewer agent until agreement or cap.
+  - `ci-and-fix`: Forgejo CI observer ↔ CI Fixer agent until green or cap (escalates to **Needs Human** after 3 consecutive failures).
+- **Agent-owned compound step (`conclude`):** Updates project skills, hooks, `AGENTS.md`, and rules directly on `main` (no human PR) and posts the final report to Linear.
+- **Sandbox runtime (target):** Each agent step runs inside a networked Hatchery Firecracker microVM invoking the `agy` CLI with OAuth credentials and configurable per-role model selection.
+
+## Current Status (Hello-World Scaffold)
+
+The full 7-node DAG, state handoff (`devFlowState`), configurable cycle loops, and durable `WaitForEvent` human gates are implemented in [`devflow.go`](../devflow.go) with hello-world stubs. Example payload: [`deploy/dev-flow-input.json`](../deploy/dev-flow-input.json).
+
+### Implementation Roadmap
+
+1. **Networked Firecracker sandbox + `agy` guest image:** TAP/NAT outbound internet, `agy` + `git` in rootfs, per-step runner job IDs, and runtime OAuth/Forgejo secret injection.
+2. **Linear webhook bridge & API client:** Tailscale Funnel endpoint on `homedesktop` verifying `Linear-Signature` and emitting Hatchet events, plus live Linear state transitions and comments.
+3. **Forgejo integration:** Branch/draft PR creation, ready-for-review toggle, and Forgejo Actions CI polling + failure log extraction.
+4. **Wire `dev-flow` nodes:** Replace hello-world stubs in `devflow.go` with live sandboxed `agy`, Linear, and Forgejo calls.

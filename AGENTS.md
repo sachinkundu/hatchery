@@ -1,6 +1,6 @@
 # Hatchery
 
-Hatchery is a Go project for building a software factory on Hatchet. The `software-factory` smoke workflow generates a small Go program, verifies its syntax, and runs it through Firecracker. `input.json` contains its example payload. The `sandbox-job` workflow runs a shell command in an isolated workspace, saves its logs and files on the server, and returns the result and artifact location to Hatchet.
+Hatchery is a Go project for building a software factory on Hatchet. The `dev-flow` workflow defines the 7-node Linear/Forgejo software development pipeline (`docs/dev-flow.md`, example payload in `deploy/dev-flow-input.json`). The `software-factory` smoke workflow generates a small Go program, verifies its syntax, and runs it through Firecracker. `input.json` contains its example payload. The `sandbox-job` workflow runs a shell command in an isolated workspace, saves its logs and files on the server, and returns the result and artifact location to Hatchet.
 
 ## Execution host
 
