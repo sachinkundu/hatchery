@@ -23,7 +23,7 @@ See [architecture.md](architecture.md) for the full design, disk IPC protocol, r
 
 | Binary / Path | Target OS | Role |
 | --- | --- | --- |
-| `.` (`main.go`, `sandbox.go`, `devflow.go`) | Linux | Hatchet worker (`software-factory-worker`) that registers `dev-flow` and `sandbox-job`, and talks to the local runner over `/run/hatchery-runner.sock`. |
+| `.` (`main.go`, `sandbox.go`, `devflow.go`, `devflow_agy.go`) | Linux | Hatchet worker (`software-factory-worker`) that registers `dev-flow` and `sandbox-job`, invokes sandboxed `agy` CLI steps with durable OAuth escalation, updates Linear/Forgejo, and talks to the local runner over `/run/hatchery-runner.sock`. |
 | `cmd/hatchery-runner` | Linux | Hardened, socket-activated systemd service that owns VM admission, Firecracker `jailer` lifecycle, incremental log collection, artifact storage, cancellation, and startup recovery. |
 | `cmd/hatchery-guest` | Linux (VM) | Static Go binary compiled as `/init` (PID 1) inside a minimal read-only ext4 rootfs (BusyBox, Go, `git`, `agy` CLI, CA bundle). Configures `eth0`, mounts `/work` and RAM-only `/run` `tmpfs` for ephemeral secrets, runs commands as UID `1000`, redacts secrets from logs, publishes heartbeats/logs over raw virtio block devices, and exports workspace archives. |
 | `cmd/hatchery-macos` | macOS | Persistent `launchd` Hatchet worker (`software-factory-worker-ios`) that registers `ios-sandbox-job` for Xcode and iOS Simulator workloads. |

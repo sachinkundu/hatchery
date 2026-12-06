@@ -20,7 +20,7 @@ Hatchery is a Go project for building a software factory on Hatchet. The `dev-fl
 
 Open the [Hatchet dashboard](https://homedesktop.tailde98db.ts.net:8450/) over Tailscale. Open **Workflows**, select `dev-flow`, choose **Trigger Workflow**, and use the payload in `deploy/dev-flow-input.json`. Open the new run to see the task outputs, **Traces**, and **Logs**.
 
-On `homedesktop`, use `systemctl status hatchery.service hatchery-linear.service` to check the services and `sudo journalctl -u hatchery.service` / `sudo journalctl -u hatchery-linear.service` to read logs. Moving an issue in the configured Linear project (`hatchery-test`) to `Todo` triggers `dev-flow` automatically; human gate comments (`/approve`, `/revise`, `/resume`, `/abort`) wake paused durable tasks.
+On `homedesktop`, use `systemctl status hatchery.service hatchery-linear.service` to check the services and `sudo journalctl -u hatchery.service` / `sudo journalctl -u hatchery-linear.service` to read logs. Moving an issue in the configured Linear project (`hatchery-test`) to `Todo` triggers `dev-flow` automatically; at **Plan Review**, leaving normal comments and moving the issue back to `Planning` revises the plan, moving to `In Progress` approves it, and moving to `Canceled` aborts (slash commands `/approve`, `/revise`, `/resume`, `/abort` also work for gates and `Needs Human` escalations).
 
 ## Observability
 
