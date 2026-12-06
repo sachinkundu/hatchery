@@ -18,7 +18,10 @@ const (
 	credFileGeminiAPIKey  = "gemini-api-key"
 	credFileForgejoToken  = "forgejo-token"
 	credFileForgejoUser   = "forgejo-user"
+	credFileGitHubToken   = "github-token"
+	credFileGitHubUser    = "github-user"
 	defaultForgejoUser    = "x-access-token"
+	defaultGitHubUser     = "x-access-token"
 )
 
 var errCredential = errors.New("requested sandbox credential is not configured")
@@ -79,6 +82,22 @@ func loadCredentialProfile(dir, name string, dst map[string]string) error {
 		dst["GIT_COMMITTER_NAME"] = "Hatchery"
 		dst["GIT_COMMITTER_EMAIL"] = user + "@local"
 		return nil
+	case microvm.CredentialGitHub:
+		token, err := readRequiredCredential(dir, credFileGitHubToken)
+		if err != nil {
+			return err
+		}
+		dst["GIT_TOKEN"] = token
+		user := defaultGitHubUser
+		if customUser, ok := readOptionalCredential(dir, credFileGitHubUser); ok {
+			user = customUser
+		}
+		dst["GIT_USER"] = user
+		dst["GIT_AUTHOR_NAME"] = "Hatchery"
+		dst["GIT_AUTHOR_EMAIL"] = user + "@users.noreply.github.com"
+		dst["GIT_COMMITTER_NAME"] = "Hatchery"
+		dst["GIT_COMMITTER_EMAIL"] = user + "@users.noreply.github.com"
+		return nil
 	default:
 		return fmt.Errorf("%w: unknown profile %q", errCredential, name)
 	}
@@ -114,8 +133,8 @@ func secretValuesForRedaction(secrets map[string]string) []string {
 	if len(secrets) == 0 {
 		return nil
 	}
-	sensitive := make(map[string]string, 3)
-	for _, key := range []string{"AGY_OAUTH_TOKEN", "GEMINI_API_KEY", "FORGEJO_TOKEN"} {
+	sensitive := make(map[string]string, 4)
+	for _, key := range []string{"AGY_OAUTH_TOKEN", "GEMINI_API_KEY", "FORGEJO_TOKEN", "GIT_TOKEN"} {
 		if v := secrets[key]; v != "" {
 			sensitive[key] = v
 		}

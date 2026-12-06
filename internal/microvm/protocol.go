@@ -42,13 +42,14 @@ var (
 const (
 	CredentialAgy     = "agy"
 	CredentialForgejo = "forgejo"
+	CredentialGitHub  = "github"
 )
 
 func ValidJobID(id string) bool { return jobIDPattern.MatchString(id) }
 
 // ValidCredential reports whether name is a supported runtime credential profile.
 func ValidCredential(name string) bool {
-	return name == CredentialAgy || name == CredentialForgejo
+	return name == CredentialAgy || name == CredentialForgejo || name == CredentialGitHub
 }
 
 // StepJobID constructs a per-step sandbox job ID of the form

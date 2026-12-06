@@ -140,6 +140,13 @@ type devFlowState struct {
 	Trace              []string `json:"trace,omitempty"`
 }
 
+func (s devFlowState) gitCredential() string {
+	if strings.EqualFold(strings.TrimSpace(s.GitProvider), "github") {
+		return microvm.CredentialGitHub
+	}
+	return microvm.CredentialForgejo
+}
+
 func (s devFlowState) usesMacOSCodeRunner() bool {
 	return strings.EqualFold(strings.TrimSpace(s.CodeRunner), "macos")
 }
@@ -305,7 +312,7 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 	cmd := buildCloneCommand(cloneURL, state.BaseBranch, state.Branch, in.GitAuthorName, in.GitAuthorEmail)
 	res, err := rt.sandbox.RunStep(ctx, "intake", 1, microvm.Request{
 		Command:     cmd,
-		Credentials: []string{microvm.CredentialForgejo},
+		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
 		return devFlowState{}, fmt.Errorf("intake: clone repo %s: %w", state.Repo, err)
@@ -430,7 +437,7 @@ func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt 
 	pushRes, err := rt.sandbox.RunStep(ctx, "open-pr", 1, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.WorkspaceJobID,
-		Credentials: []string{microvm.CredentialForgejo},
+		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
 		return state, fmt.Errorf("open-pr: push branch %s: %w", state.Branch, err)
@@ -487,7 +494,7 @@ func handleImplementAndReview(ctx hatchet.DurableContext, raw devFlowInput, pare
 	pushRes, err := codeRT.sandbox.RunStep(ctx, "push-pr", 1, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.codeWorkspaceID(),
-		Credentials: []string{microvm.CredentialForgejo},
+		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
 		return state, fmt.Errorf("implement-and-review: push commits to %s: %w", state.Branch, err)
@@ -511,7 +518,7 @@ func ensureCodeWorkspace(ctx hatchet.Context, codeRT devFlowRuntime, in devFlowI
 	checkoutCmd := buildCodeCheckoutCommand(remote, state.Branch, in.GitAuthorName, in.GitAuthorEmail, state.SetupCommand)
 	res, err := codeRT.sandbox.RunStep(ctx, "macos-checkout", 1, microvm.Request{
 		Command:     checkoutCmd,
-		Credentials: []string{microvm.CredentialForgejo},
+		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
 		return fmt.Errorf("implement-and-review: macos checkout %s: %w", state.Branch, err)
@@ -810,7 +817,7 @@ func runCIFixStep(
 	pushRes, err := rt.sandbox.RunStep(ctx, "push-ci-fix", state.CICycles, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.codeWorkspaceID(),
-		Credentials: []string{microvm.CredentialForgejo},
+		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
 		return fmt.Errorf("ci-and-fix: push fix cycle %d to %s: %w", state.CICycles, state.Branch, err)
@@ -944,7 +951,7 @@ func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	checkoutRes, err := rt.sandbox.RunStep(ctx, "conclude-checkout", 1, microvm.Request{
 		Command:     buildConcludeCheckoutCommand(state.BaseBranch),
 		ResumeFrom:  state.WorkspaceJobID,
-		Credentials: []string{microvm.CredentialForgejo},
+		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
 		return state, fmt.Errorf("conclude: checkout %s: %w", state.BaseBranch, err)
@@ -968,7 +975,7 @@ func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	pushRes, err := rt.sandbox.RunStep(ctx, "conclude-push", 1, microvm.Request{
 		Command:     buildConcludePushCommand(state.BaseBranch, state.IssueID),
 		ResumeFrom:  state.WorkspaceJobID,
-		Credentials: []string{microvm.CredentialForgejo},
+		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
 		return state, fmt.Errorf("conclude: push compound updates to %s: %w", state.BaseBranch, err)

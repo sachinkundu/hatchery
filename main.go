@@ -112,26 +112,37 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client) (devFlowRun
 
 	forgejoToken := loadOptionalSecret("FORGEJO_TOKEN", "forgejo-token")
 	forgejoURLOverride := strings.TrimSpace(os.Getenv("HATCHERY_FORGEJO_URL"))
+	githubToken := loadOptionalSecret("GITHUB_TOKEN", "github-token")
+	githubURLOverride := strings.TrimSpace(os.Getenv("HATCHERY_GITHUB_API_URL"))
 	rt.forge = func(gitProvider, gitRemote string) (forge.Provider, error) {
-		provider := strings.ToLower(strings.TrimSpace(gitProvider))
-		if provider != "" && provider != "forgejo" {
+		switch strings.ToLower(strings.TrimSpace(gitProvider)) {
+		case "", "forgejo":
+			if forgejoToken == "" {
+				return nil, fmt.Errorf("forgejo token is not configured (FORGEJO_TOKEN or credential forgejo-token)")
+			}
+			baseURL := forgejoURLOverride
+			if baseURL == "" {
+				var urlErr error
+				baseURL, urlErr = forgeBaseURLFromRemote(gitRemote)
+				if urlErr != nil {
+					return nil, urlErr
+				}
+			}
+			return forge.NewForgejoClient(forge.ForgejoConfig{
+				BaseURL: baseURL,
+				Token:   forgejoToken,
+			})
+		case "github":
+			if githubToken == "" {
+				return nil, fmt.Errorf("github token is not configured (GITHUB_TOKEN or credential github-token)")
+			}
+			return forge.NewGitHubClient(forge.GitHubConfig{
+				BaseURL: githubURLOverride,
+				Token:   githubToken,
+			})
+		default:
 			return nil, fmt.Errorf("unsupported git provider %q", gitProvider)
 		}
-		if forgejoToken == "" {
-			return nil, fmt.Errorf("forgejo token is not configured (FORGEJO_TOKEN or credential forgejo-token)")
-		}
-		baseURL := forgejoURLOverride
-		if baseURL == "" {
-			var urlErr error
-			baseURL, urlErr = forgeBaseURLFromRemote(gitRemote)
-			if urlErr != nil {
-				return nil, urlErr
-			}
-		}
-		return forge.NewForgejoClient(forge.ForgejoConfig{
-			BaseURL: baseURL,
-			Token:   forgejoToken,
-		})
 	}
 	return rt, nil
 }

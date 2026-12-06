@@ -20,6 +20,9 @@ const (
 	forgejoBotKeychainService = "hatchery-forgejo"
 	forgejoBotKeychainAccount = "hatchery-bot"
 	forgejoFallbackService    = "forgejo"
+	githubBotKeychainService  = "hatchery-github"
+	githubBotKeychainAccount  = "x-access-token"
+	githubFallbackService     = "github"
 )
 
 // readKeychainSecret is overridable in unit tests.
@@ -90,6 +93,20 @@ func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir string) ([]stri
 			env = setEnvVar(env, "GIT_TOKEN", token)
 			env = setEnvVar(env, "GIT_ASKPASS", askPass)
 			env = setEnvVar(env, "GIT_TERMINAL_PROMPT", "0")
+		case microvm.CredentialGitHub:
+			user, token, err := loadGitHubCredential()
+			if err != nil {
+				return nil, nil, err
+			}
+			askPass, err := executil.WriteGitAskPass(runtimeDir)
+			if err != nil {
+				return nil, nil, err
+			}
+			secrets["GIT_TOKEN"] = token
+			env = setEnvVar(env, "GIT_USER", user)
+			env = setEnvVar(env, "GIT_TOKEN", token)
+			env = setEnvVar(env, "GIT_ASKPASS", askPass)
+			env = setEnvVar(env, "GIT_TERMINAL_PROMPT", "0")
 		}
 	}
 
@@ -116,6 +133,25 @@ func loadForgejoCredential() (string, string, error) {
 	}
 	return "", "", fmt.Errorf("forgejo credential not found in macOS Keychain (tried service=%s account=%s and service=%s)",
 		forgejoBotKeychainService, forgejoBotKeychainAccount, forgejoFallbackService)
+}
+
+func loadGitHubCredential() (string, string, error) {
+	if token := strings.TrimSpace(os.Getenv("HATCHERY_GITHUB_TOKEN")); token != "" {
+		user := strings.TrimSpace(os.Getenv("HATCHERY_GITHUB_USER"))
+		if user == "" {
+			user = githubBotKeychainAccount
+		}
+		return user, token, nil
+	}
+	if token, err := readKeychainSecret(githubBotKeychainService, githubBotKeychainAccount); err == nil && token != "" {
+		return githubBotKeychainAccount, token, nil
+	}
+	user := strings.TrimSpace(os.Getenv("USER"))
+	if token, err := readKeychainSecret(githubFallbackService, user); err == nil && token != "" {
+		return githubBotKeychainAccount, token, nil
+	}
+	return "", "", fmt.Errorf("github credential not found in macOS Keychain (tried service=%s account=%s and service=%s)",
+		githubBotKeychainService, githubBotKeychainAccount, githubFallbackService)
 }
 
 func validateDeveloperDir(dir string) (string, error) {

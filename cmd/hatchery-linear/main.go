@@ -61,16 +61,17 @@ func main() {
 }
 
 type bridgeConfig struct {
-	webhookSecret      string
-	forgeWebhookSecret string
-	clientID           string
-	clientSecret       string
-	listenAddr         string
-	triggerStates      []string
-	projectNames       []string
-	projects           map[string]linear.ProjectConfig
-	teamKeys           []string
-	defaultRepo        string
+	webhookSecret       string
+	forgeWebhookSecret  string
+	githubWebhookSecret string
+	clientID            string
+	clientSecret        string
+	listenAddr          string
+	triggerStates       []string
+	projectNames        []string
+	projects            map[string]linear.ProjectConfig
+	teamKeys            []string
+	defaultRepo         string
 }
 
 func loadBridgeConfig() (bridgeConfig, error) {
@@ -107,17 +108,19 @@ func loadBridgeConfig() (bridgeConfig, error) {
 		listenAddr = defaultListenAddr
 	}
 	forgeWebhookSecret, _ := loadSecret("FORGEJO_WEBHOOK_SECRET", "forgejo-webhook-secret")
+	githubWebhookSecret, _ := loadSecret("GITHUB_WEBHOOK_SECRET", "github-webhook-secret")
 	return bridgeConfig{
-		webhookSecret:      webhookSecret,
-		forgeWebhookSecret: forgeWebhookSecret,
-		clientID:           clientID,
-		clientSecret:       clientSecret,
-		listenAddr:         listenAddr,
-		triggerStates:      triggerStates,
-		projectNames:       projectNames,
-		projects:           projects,
-		teamKeys:           splitCSV(os.Getenv("HATCHERY_LINEAR_TEAMS")),
-		defaultRepo:        strings.TrimSpace(os.Getenv("HATCHERY_DEFAULT_REPO")),
+		webhookSecret:       webhookSecret,
+		forgeWebhookSecret:  forgeWebhookSecret,
+		githubWebhookSecret: githubWebhookSecret,
+		clientID:            clientID,
+		clientSecret:        clientSecret,
+		listenAddr:          listenAddr,
+		triggerStates:       triggerStates,
+		projectNames:        projectNames,
+		projects:            projects,
+		teamKeys:            splitCSV(os.Getenv("HATCHERY_LINEAR_TEAMS")),
+		defaultRepo:         strings.TrimSpace(os.Getenv("HATCHERY_DEFAULT_REPO")),
 	}, nil
 }
 
@@ -153,8 +156,9 @@ func run(ctx context.Context) error {
 	}
 
 	b := &bridge{
-		webhookSecret:      []byte(cfg.webhookSecret),
-		forgeWebhookSecret: []byte(cfg.forgeWebhookSecret),
+		webhookSecret:       []byte(cfg.webhookSecret),
+		forgeWebhookSecret:  []byte(cfg.forgeWebhookSecret),
+		githubWebhookSecret: []byte(cfg.githubWebhookSecret),
 		router: linear.RouterConfig{
 			AppActorID:    actor.ID,
 			TriggerStates: cfg.triggerStates,

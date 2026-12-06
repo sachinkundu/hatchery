@@ -23,6 +23,8 @@ var allowedSecretKeys = []string{
 	"GEMINI_API_KEY",
 	"FORGEJO_TOKEN",
 	"FORGEJO_USER",
+	"GIT_TOKEN",
+	"GIT_USER",
 	"GIT_AUTHOR_NAME",
 	"GIT_AUTHOR_EMAIL",
 	"GIT_COMMITTER_NAME",
@@ -94,7 +96,7 @@ func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, erro
 		}
 		env = append(env, "HOME="+homeDir)
 	}
-	if input.Secrets["FORGEJO_TOKEN"] != "" {
+	if input.Secrets["FORGEJO_TOKEN"] != "" || input.Secrets["GIT_TOKEN"] != "" {
 		askPass, err := executil.WriteGitAskPass(baseDir)
 		if err != nil {
 			return nil, err

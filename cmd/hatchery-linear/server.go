@@ -33,13 +33,14 @@ type issueFetcher interface {
 }
 
 type bridge struct {
-	webhookSecret      []byte
-	forgeWebhookSecret []byte
-	router             linear.RouterConfig
-	issues             issueFetcher
-	dispatcher         hatchetDispatcher
-	now                func() time.Time
-	replayWindow       time.Duration
+	webhookSecret       []byte
+	forgeWebhookSecret  []byte
+	githubWebhookSecret []byte
+	router              linear.RouterConfig
+	issues              issueFetcher
+	dispatcher          hatchetDispatcher
+	now                 func() time.Time
+	replayWindow        time.Duration
 }
 
 type webhookResponse struct {
@@ -54,6 +55,7 @@ func (b *bridge) handler() http.Handler {
 	mux.HandleFunc("GET /healthz", b.handleHealth)
 	mux.HandleFunc("POST /webhooks/linear", b.handleLinearWebhook)
 	mux.HandleFunc("POST /webhooks/forgejo", b.handleForgejoWebhook)
+	mux.HandleFunc("POST /webhooks/github", b.handleGitHubWebhook)
 	return mux
 }
 
@@ -119,6 +121,35 @@ func (b *bridge) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 
 	eventType := firstHeader(r, forge.ForgejoEventTypeHeader, forge.ForgejoEventHeader, forge.GiteaEventHeader, forge.GitHubEventHeader)
 	classified, err := forge.ClassifyForgejoWebhook(eventType, body, botUser)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, webhookResponse{Status: "error", Reason: err.Error()})
+		return
+	}
+
+	b.dispatchForge(r.Context(), w, classified)
+}
+
+func (b *bridge) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
+	body, err := readLimitedBody(w, r)
+	if err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, webhookResponse{Status: "error", Reason: "payload too large"})
+		return
+	}
+
+	sig := r.Header.Get(forge.HubSignature256Header)
+	if !forge.VerifyWebhookSignature(body, sig, b.githubWebhookSecret) {
+		writeJSON(w, http.StatusUnauthorized, webhookResponse{Status: "error", Reason: "invalid signature"})
+		return
+	}
+
+	repo, botUser, tracked := b.resolveForgeRepo(body)
+	if !tracked {
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: fmt.Sprintf("untracked repository %q", repo)})
+		return
+	}
+
+	eventType := r.Header.Get(forge.GitHubEventHeader)
+	classified, err := forge.ClassifyGitHubWebhook(eventType, body, botUser)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, webhookResponse{Status: "error", Reason: err.Error()})
 		return

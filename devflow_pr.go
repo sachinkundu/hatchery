@@ -378,7 +378,7 @@ func handlePRFeedbackRound(
 	pushRes, err := rt.sandbox.RunStep(ctx, "push-pr-feedback", round, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.codeWorkspaceID(),
-		Credentials: []string{microvm.CredentialForgejo},
+		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
 		return fmt.Errorf("pr-review: push feedback round %d commits: %w", round, err)

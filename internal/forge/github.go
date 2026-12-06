@@ -1,0 +1,565 @@
+package forge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+const (
+	defaultGitHubBaseURL = "https://api.github.com"
+	githubAPIVersion     = "2022-11-28"
+	maxGitHubLogBytes    = 1 << 20
+)
+
+// GitHubConfig configures a GitHub API v3 + GraphQL client.
+type GitHubConfig struct {
+	BaseURL    string
+	Token      string
+	HTTPClient *http.Client
+}
+
+// GitHubClient implements Provider against the GitHub REST and GraphQL APIs.
+type GitHubClient struct {
+	baseURL    string
+	token      string
+	httpClient *http.Client
+}
+
+// NewGitHubClient validates cfg and returns a GitHub Provider client.
+func NewGitHubClient(cfg GitHubConfig) (*GitHubClient, error) {
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if baseURL == "" {
+		baseURL = defaultGitHubBaseURL
+	}
+	token := strings.TrimSpace(cfg.Token)
+	if token == "" {
+		return nil, errors.New("forge: github token is required")
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	return &GitHubClient{
+		baseURL:    baseURL,
+		token:      token,
+		httpClient: client,
+	}, nil
+}
+
+type githubPRPayload struct {
+	NodeID  string `json:"node_id"`
+	Number  int    `json:"number"`
+	Title   string `json:"title"`
+	HTMLURL string `json:"html_url"`
+	Draft   bool   `json:"draft"`
+	State   string `json:"state"`
+	Merged  bool   `json:"merged"`
+	Head    struct {
+		Ref string `json:"ref"`
+		SHA string `json:"sha"`
+	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
+}
+
+func (p githubPRPayload) toPullRequest() PullRequest {
+	return PullRequest{
+		Number:  p.Number,
+		Title:   p.Title,
+		HTMLURL: p.HTMLURL,
+		Head:    p.Head.Ref,
+		HeadSHA: p.Head.SHA,
+		Base:    p.Base.Ref,
+		Draft:   p.Draft,
+		State:   p.State,
+		Merged:  p.Merged,
+	}
+}
+
+func (c *GitHubClient) CreateDraftPR(ctx context.Context, input CreatePRInput) (PullRequest, error) {
+	owner, name, err := splitRepo(input.Repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	body := map[string]any{
+		"title": input.Title,
+		"head":  input.Head,
+		"base":  input.Base,
+		"body":  input.Body,
+		"draft": input.Draft,
+	}
+	var out githubPRPayload
+	if err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/pulls", owner, name), body, &out); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: github create PR: %w", err)
+	}
+	return out.toPullRequest(), nil
+}
+
+func (c *GitHubClient) GetPR(ctx context.Context, repo string, number int) (PullRequest, error) {
+	pr, err := c.getPRPayload(ctx, repo, number)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	return pr.toPullRequest(), nil
+}
+
+func (c *GitHubClient) getPRPayload(ctx context.Context, repo string, number int) (githubPRPayload, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return githubPRPayload{}, err
+	}
+	var out githubPRPayload
+	if err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, name, number), nil, &out); err != nil {
+		return githubPRPayload{}, fmt.Errorf("forge: github get PR #%d: %w", number, err)
+	}
+	return out, nil
+}
+
+func (c *GitHubClient) MarkPRReady(ctx context.Context, repo string, number int) (PullRequest, error) {
+	pr, err := c.getPRPayload(ctx, repo, number)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	if !pr.Draft {
+		return pr.toPullRequest(), nil
+	}
+	if strings.TrimSpace(pr.NodeID) == "" {
+		return PullRequest{}, fmt.Errorf("forge: github PR #%d missing node_id for markPullRequestReadyForReview", number)
+	}
+	gql := map[string]any{
+		"query": `mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft } } }`,
+		"variables": map[string]string{
+			"id": pr.NodeID,
+		},
+	}
+	var resp struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/graphql", gql, &resp); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: github mark PR #%d ready: %w", number, err)
+	}
+	if len(resp.Errors) > 0 {
+		return PullRequest{}, fmt.Errorf("forge: github mark PR #%d ready: %s", number, resp.Errors[0].Message)
+	}
+	return c.GetPR(ctx, repo, number)
+}
+
+func (c *GitHubClient) ListPRReviews(ctx context.Context, repo string, number int) ([]PRReview, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	var rawReviews []struct {
+		ID          int64     `json:"id"`
+		State       string    `json:"state"`
+		Body        string    `json:"body"`
+		CommitID    string    `json:"commit_id"`
+		SubmittedAt time.Time `json:"submitted_at"`
+		HTMLURL     string    `json:"html_url"`
+		User        *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews?per_page=100", owner, name, number), nil, &rawReviews); err != nil {
+		return nil, fmt.Errorf("forge: github list PR #%d reviews: %w", number, err)
+	}
+
+	inlineByReview, err := c.listPRInlineComments(ctx, owner, name, number)
+	if err != nil {
+		return nil, err
+	}
+
+	reviews := make([]PRReview, 0, len(rawReviews))
+	for _, r := range rawReviews {
+		var author string
+		if r.User != nil {
+			author = r.User.Login
+		}
+		reviews = append(reviews, PRReview{
+			ID:          r.ID,
+			Author:      author,
+			State:       normalizeGitHubReviewState(r.State),
+			Body:        r.Body,
+			CommitID:    r.CommitID,
+			SubmittedAt: r.SubmittedAt,
+			Dismissed:   strings.EqualFold(r.State, "DISMISSED"),
+			Comments:    inlineByReview[r.ID],
+			HTMLURL:     r.HTMLURL,
+		})
+	}
+	return reviews, nil
+}
+
+func (c *GitHubClient) listPRInlineComments(ctx context.Context, owner, name string, number int) (map[int64][]PRReviewComment, error) {
+	var rawComments []struct {
+		ID                  int64     `json:"id"`
+		PullRequestReviewID int64     `json:"pull_request_review_id"`
+		Path                string    `json:"path"`
+		Line                uint64    `json:"line"`
+		OriginalLine        uint64    `json:"original_line"`
+		DiffHunk            string    `json:"diff_hunk"`
+		Body                string    `json:"body"`
+		CreatedAt           time.Time `json:"created_at"`
+		UpdatedAt           time.Time `json:"updated_at"`
+		HTMLURL             string    `json:"html_url"`
+		User                *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=100", owner, name, number), nil, &rawComments); err != nil {
+		return nil, fmt.Errorf("forge: github list PR #%d inline comments: %w", number, err)
+	}
+	grouped := make(map[int64][]PRReviewComment)
+	for _, cm := range rawComments {
+		var author string
+		if cm.User != nil {
+			author = cm.User.Login
+		}
+		grouped[cm.PullRequestReviewID] = append(grouped[cm.PullRequestReviewID], PRReviewComment{
+			ID:           cm.ID,
+			ReviewID:     cm.PullRequestReviewID,
+			Author:       author,
+			Path:         cm.Path,
+			Line:         cm.Line,
+			OriginalLine: cm.OriginalLine,
+			DiffHunk:     cm.DiffHunk,
+			Body:         cm.Body,
+			CreatedAt:    cm.CreatedAt,
+			UpdatedAt:    cm.UpdatedAt,
+			HTMLURL:      cm.HTMLURL,
+		})
+	}
+	return grouped, nil
+}
+
+func normalizeGitHubReviewState(raw string) ReviewState {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "APPROVED":
+		return ReviewStateApproved
+	case "CHANGES_REQUESTED":
+		return ReviewStateRequestChanges
+	case "COMMENTED":
+		return ReviewStateComment
+	case "DISMISSED":
+		return ReviewStateDismissed
+	case "PENDING":
+		return ReviewStatePending
+	default:
+		return ReviewState(strings.ToUpper(strings.TrimSpace(raw)))
+	}
+}
+
+func (c *GitHubClient) ListPRComments(ctx context.Context, repo string, number int) ([]PRComment, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	var raw []struct {
+		ID        int64     `json:"id"`
+		Body      string    `json:"body"`
+		CreatedAt time.Time `json:"created_at"`
+		UpdatedAt time.Time `json:"updated_at"`
+		HTMLURL   string    `json:"html_url"`
+		User      *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=100", owner, name, number), nil, &raw); err != nil {
+		return nil, fmt.Errorf("forge: github list PR #%d comments: %w", number, err)
+	}
+	comments := make([]PRComment, 0, len(raw))
+	for _, cm := range raw {
+		var author string
+		if cm.User != nil {
+			author = cm.User.Login
+		}
+		comments = append(comments, PRComment{
+			ID:        cm.ID,
+			Author:    author,
+			Body:      cm.Body,
+			CreatedAt: cm.CreatedAt,
+			UpdatedAt: cm.UpdatedAt,
+			HTMLURL:   cm.HTMLURL,
+		})
+	}
+	return comments, nil
+}
+
+func (c *GitHubClient) CreatePRComment(ctx context.Context, repo string, number int, body string) (PRComment, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return PRComment{}, err
+	}
+	var out struct {
+		ID        int64     `json:"id"`
+		Body      string    `json:"body"`
+		CreatedAt time.Time `json:"created_at"`
+		UpdatedAt time.Time `json:"updated_at"`
+		HTMLURL   string    `json:"html_url"`
+		User      *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	payload := map[string]string{"body": body}
+	if err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, name, number), payload, &out); err != nil {
+		return PRComment{}, fmt.Errorf("forge: github create PR #%d comment: %w", number, err)
+	}
+	var author string
+	if out.User != nil {
+		author = out.User.Login
+	}
+	return PRComment{
+		ID:        out.ID,
+		Author:    author,
+		Body:      out.Body,
+		CreatedAt: out.CreatedAt,
+		UpdatedAt: out.UpdatedAt,
+		HTMLURL:   out.HTMLURL,
+	}, nil
+}
+
+func (c *GitHubClient) GetCIStatus(ctx context.Context, repo, sha string) (CIStatus, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return CIStatus{}, err
+	}
+	ref := url.PathEscape(strings.TrimSpace(sha))
+	var checks struct {
+		CheckRuns []struct {
+			ID         int64  `json:"id"`
+			Name       string `json:"name"`
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+			HTMLURL    string `json:"html_url"`
+			Output     struct {
+				Title string `json:"title"`
+			} `json:"output"`
+		} `json:"check_runs"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=100", owner, name, ref), nil, &checks); err != nil {
+		return CIStatus{}, fmt.Errorf("forge: github list check runs for %s: %w", sha, err)
+	}
+
+	jobs := make([]CheckJob, 0, len(checks.CheckRuns))
+	hasFailure := false
+	hasPending := false
+	for _, cr := range checks.CheckRuns {
+		jobs = append(jobs, CheckJob{
+			ID:          cr.ID,
+			Name:        cr.Name,
+			Status:      cr.Status,
+			Conclusion:  cr.Conclusion,
+			HTMLURL:     cr.HTMLURL,
+			Description: cr.Output.Title,
+		})
+		switch {
+		case !strings.EqualFold(cr.Status, "completed"):
+			hasPending = true
+		case isGitHubFailureConclusion(cr.Conclusion):
+			hasFailure = true
+		}
+	}
+
+	if len(jobs) == 0 {
+		return c.getCombinedCommitStatus(ctx, owner, name, sha)
+	}
+	state := CIStateSuccess
+	summary := fmt.Sprintf("%d GitHub check run(s) passed", len(jobs))
+	if hasFailure {
+		state = CIStateFailure
+		summary = "one or more GitHub check runs failed"
+	} else if hasPending {
+		state = CIStatePending
+		summary = "GitHub check runs still in progress"
+	}
+	return CIStatus{SHA: sha, State: state, Jobs: jobs, Summary: summary}, nil
+}
+
+func (c *GitHubClient) getCombinedCommitStatus(ctx context.Context, owner, name, sha string) (CIStatus, error) {
+	ref := url.PathEscape(strings.TrimSpace(sha))
+	var combined struct {
+		State    string `json:"state"`
+		Statuses []struct {
+			ID          int64  `json:"id"`
+			Context     string `json:"context"`
+			State       string `json:"state"`
+			Description string `json:"description"`
+			TargetURL   string `json:"target_url"`
+		} `json:"statuses"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s/status", owner, name, ref), nil, &combined); err != nil {
+		return CIStatus{}, fmt.Errorf("forge: github commit status for %s: %w", sha, err)
+	}
+	jobs := make([]CheckJob, 0, len(combined.Statuses))
+	for _, st := range combined.Statuses {
+		jobs = append(jobs, CheckJob{
+			ID:          st.ID,
+			Name:        st.Context,
+			Status:      st.State,
+			Conclusion:  st.State,
+			HTMLURL:     st.TargetURL,
+			Description: st.Description,
+		})
+	}
+	if len(jobs) == 0 {
+		return CIStatus{SHA: sha, State: CIStatePending, Summary: "waiting for GitHub checks to start"}, nil
+	}
+	return CIStatus{
+		SHA:     sha,
+		State:   mapGitHubCommitState(combined.State),
+		Jobs:    jobs,
+		Summary: fmt.Sprintf("GitHub combined commit status: %s", combined.State),
+	}, nil
+}
+
+func mapGitHubCommitState(raw string) CIState {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "success":
+		return CIStateSuccess
+	case "failure":
+		return CIStateFailure
+	case "error":
+		return CIStateError
+	default:
+		return CIStatePending
+	}
+}
+
+func isGitHubFailureConclusion(conclusion string) bool {
+	switch strings.ToLower(strings.TrimSpace(conclusion)) {
+	case "failure", "timed_out", "cancelled", "action_required", "startup_failure":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *GitHubClient) WaitForCI(ctx context.Context, repo, sha string, opts WaitCIOptions) (CIStatus, error) {
+	pollInterval := opts.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = 10 * time.Second
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		status, err := c.GetCIStatus(ctx, repo, sha)
+		if err != nil {
+			return status, err
+		}
+		if status.State != CIStatePending {
+			return status, nil
+		}
+		if time.Now().After(deadline) {
+			return status, fmt.Errorf("forge: timed out waiting for GitHub CI on %s", sha)
+		}
+		select {
+		case <-ctx.Done():
+			return status, ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
+}
+
+func (c *GitHubClient) GetFailingJobLogs(ctx context.Context, repo, sha string) (string, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return "", err
+	}
+	status, err := c.GetCIStatus(ctx, repo, sha)
+	if err != nil {
+		return "", err
+	}
+	var sections []string
+	for _, job := range status.Jobs {
+		if !isGitHubFailureConclusion(job.Conclusion) || job.ID == 0 {
+			continue
+		}
+		body, logErr := c.doRaw(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/actions/jobs/%d/logs", owner, name, job.ID))
+		if logErr != nil {
+			sections = append(sections, fmt.Sprintf("=== %s (job %d) ===\n(unable to fetch logs: %v)", job.Name, job.ID, logErr))
+			continue
+		}
+		sections = append(sections, fmt.Sprintf("=== %s (job %d) ===\n%s", job.Name, job.ID, strings.TrimSpace(body)))
+	}
+	return strings.Join(sections, "\n\n"), nil
+}
+
+func (c *GitHubClient) doJSON(ctx context.Context, method, path string, reqBody any, dst any) error {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		encoded, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubLogBytes))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if dst == nil || len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func (c *GitHubClient) doRaw(ctx context.Context, method, path string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubLogBytes))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return string(raw), nil
+}
+
+var _ Provider = (*GitHubClient)(nil)
