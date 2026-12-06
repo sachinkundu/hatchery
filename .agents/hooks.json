@@ -1,0 +1,11 @@
+{
+  "architecture-drift-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./hooks/check-arch-drift.sh",
+        "timeout": 10
+      }
+    ]
+  }
+}
