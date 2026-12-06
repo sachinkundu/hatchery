@@ -362,6 +362,24 @@ func TestBundlePathAndErrorResponses(t *testing.T) {
 		t.Fatalf("valid bundle = (%q, %v)", p, err)
 	}
 
+	// validateStartResources covers disk space error, missing bundle, and missing/wrong-size ResumeFrom.
+	srvErrSpace := &jobServer{checkSpaceFn: func() error { return errDiskSpace }}
+	if _, err := srvErrSpace.validateStartResources(microvm.Request{Command: "echo ok"}); !errors.Is(err, errDiskSpace) {
+		t.Fatalf("disk space err = %v, want errDiskSpace", err)
+	}
+	srvOKSpace := &jobServer{checkSpaceFn: func() error { return nil }}
+	if _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", Bundle: "missing.tar.gz"}); !errors.Is(err, errWorkspace) {
+		t.Fatalf("missing bundle err = %v, want errWorkspace", err)
+	}
+	if _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", ResumeFrom: testJobID1}); !errors.Is(err, errWorkspace) {
+		t.Fatalf("missing resume workspace err = %v, want errWorkspace", err)
+	}
+	if _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", Bundle: "good.tar.gz"}); err != nil {
+		t.Fatalf("valid start resources err = %v", err)
+	}
+	// Default checkFreeSpace runs against temp jobsDir without panicking.
+	_ = checkFreeSpace()
+
 	// writeStartError status code mapping.
 	cases := []struct {
 		err  error

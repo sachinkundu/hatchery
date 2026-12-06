@@ -70,6 +70,11 @@ func TestWriteInputDisk(t *testing.T) {
 	if !bytes.Equal(buf, bundleData) {
 		t.Fatalf("bundle bytes = %q, want %q", buf, bundleData)
 	}
+
+	// Missing bundle returns error.
+	if err := writeInputDisk(filepath.Join(dir, "source-missing.img"), microvm.Request{Command: "ls"}, filepath.Join(dir, "nope.tar.gz")); err == nil {
+		t.Fatal("expected error for missing bundle file")
+	}
 }
 
 func TestReadGuestResultAndArchive(t *testing.T) {
@@ -179,6 +184,11 @@ func TestCapturedLogsCollect(t *testing.T) {
 	gotErr, _ := os.ReadFile(filepath.Join(dir, "stderr.log"))
 	if string(gotOut) != "out1" || string(gotErr) != "err1" {
 		t.Fatalf("captured logs = (%q, %q), want (out1, err1)", gotOut, gotErr)
+	}
+
+	// Out-of-bounds copy range rejected.
+	if err := logs.copy(logs.stdout, microvm.StdoutOffset, 0, microvm.MaxLogBytes+1); err == nil {
+		t.Fatal("expected error when copy range exceeds MaxLogBytes")
 	}
 }
 
