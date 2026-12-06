@@ -40,7 +40,7 @@ func mountRuntimeTmpfsWith(
 	mkdirFn func(name string, perm os.FileMode) error,
 	chownFn func(name string, uid, gid int) error,
 ) error {
-	if err := mountFn("tmpfs", runtimeMount, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0755,size=16m"); err != nil {
+	if err := mountFn("tmpfs", runtimeMount, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0755,size=128m"); err != nil {
 		return fmt.Errorf("mount runtime tmpfs: %w", err)
 	}
 	if err := mkdirFn(runtimeDir, 0700); err != nil {
@@ -65,19 +65,49 @@ func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, erro
 			env = append(env, key+"="+value)
 		}
 	}
+	if token := input.Secrets["AGY_OAUTH_TOKEN"]; token != "" {
+		homeDir, err := writeAgyOAuthToken(baseDir, token)
+		if err != nil {
+			return nil, err
+		}
+		env = append(env, "HOME="+homeDir)
+	}
 	if input.Secrets["FORGEJO_TOKEN"] != "" {
 		askPass := filepath.Join(baseDir, "git-askpass")
 		if err := os.WriteFile(askPass, []byte(gitAskPassScript), 0700); err != nil { //nolint:gosec // executable script in tmpfs runtimeDir
 			return nil, fmt.Errorf("write git-askpass helper: %w", err)
 		}
-		if os.Geteuid() == 0 {
-			if err := os.Lchown(askPass, guestUser, guestUser); err != nil {
-				return nil, fmt.Errorf("chown git-askpass helper: %w", err)
-			}
+		if err := chownGuest(askPass); err != nil {
+			return nil, fmt.Errorf("chown git-askpass helper: %w", err)
 		}
 		env = append(env, "GIT_ASKPASS="+askPass, "GIT_TERMINAL_PROMPT=0")
 	}
 	return env, nil
+}
+
+func writeAgyOAuthToken(baseDir, token string) (string, error) {
+	homeDir := filepath.Join(baseDir, "home")
+	cliDir := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(cliDir, 0700); err != nil {
+		return "", fmt.Errorf("create agy config dir: %w", err)
+	}
+	tokenPath := filepath.Join(cliDir, "antigravity-oauth-token")
+	if err := os.WriteFile(tokenPath, []byte(token), 0600); err != nil {
+		return "", fmt.Errorf("write agy oauth token: %w", err)
+	}
+	for _, p := range []string{homeDir, filepath.Join(homeDir, ".gemini"), cliDir, tokenPath} {
+		if err := chownGuest(p); err != nil {
+			return "", fmt.Errorf("chown agy path: %w", err)
+		}
+	}
+	return homeDir, nil
+}
+
+func chownGuest(path string) error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	return os.Lchown(path, guestUser, guestUser)
 }
 
 func redactValuesForGuest(secrets map[string]string) []string {

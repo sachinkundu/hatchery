@@ -36,6 +36,7 @@ func TestPrepareRuntimeEnvAndGitAskPass(t *testing.T) {
 		"HATCHERY_MODEL=gemini-4-neon-high",
 		"AGY_MODEL=gemini-4-neon-high",
 		"AGY_OAUTH_TOKEN=oauth-secret-xyz",
+		"HOME=" + filepath.Join(dir, "home"),
 		"FORGEJO_TOKEN=forgejo-pat-xyz",
 		"FORGEJO_USER=hatchery-bot",
 		"GIT_TERMINAL_PROMPT=0",
@@ -47,6 +48,16 @@ func TestPrepareRuntimeEnvAndGitAskPass(t *testing.T) {
 	}
 	if strings.Contains(joined, "UNEXPECTED_KEY") {
 		t.Fatalf("env must not include non-allowlisted key:\n%s", joined)
+	}
+
+	// Verify agy OAuth token was written to tmpfs home with 0600 perms.
+	tokenPath := filepath.Join(dir, "home", ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	tokenBytes, err := os.ReadFile(tokenPath)
+	if err != nil || string(tokenBytes) != "oauth-secret-xyz" {
+		t.Fatalf("agy token file = (%q, %v), want oauth-secret-xyz", tokenBytes, err)
+	}
+	if info, err := os.Stat(tokenPath); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("agy token file perm = %v (err=%v), want 0600", info, err)
 	}
 
 	// Execute git-askpass to confirm username and password prompts work.
@@ -82,9 +93,16 @@ func TestPrepareRuntimeEnvAndGitAskPass(t *testing.T) {
 		t.Fatalf("redactValuesForGuest(nil) = %v, want nil", got)
 	}
 
-	// Non-existent baseDir fails when writing git-askpass.
-	if _, err := prepareRuntimeEnv(filepath.Join(dir, "missing", "subdir"), input); err == nil {
-		t.Fatal("expected error for missing baseDir when writing git-askpass")
+	// Passing a regular file as baseDir fails when writing agy/git-askpass helpers.
+	notADir := filepath.Join(dir, "blocker")
+	if err := os.WriteFile(notADir, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareRuntimeEnv(notADir, input); err == nil {
+		t.Fatal("expected error for non-directory baseDir when writing agy token")
+	}
+	if _, err := prepareRuntimeEnv(notADir, microvm.GuestInput{Secrets: map[string]string{"FORGEJO_TOKEN": "tok"}}); err == nil {
+		t.Fatal("expected error for non-directory baseDir when writing git-askpass")
 	}
 }
 

@@ -299,4 +299,16 @@ func TestRedaction(t *testing.T) {
 	if got := RedactValues(nil); got != nil {
 		t.Fatalf("RedactValues(nil) = %v, want nil", got)
 	}
+
+	oauthJSON := `{"auth_method":"oauth","token":{"access_token":"ya29.inner-access","refresh_token":"1//inner-refresh"}}`
+	jsonVals := RedactValues(map[string]string{"AGY_OAUTH_TOKEN": oauthJSON})
+	redacted := RedactString("a=ya29.inner-access r=1//inner-refresh", jsonVals)
+	if redacted != "a=[REDACTED] r=[REDACTED]" {
+		t.Fatalf("nested JSON redaction = %q, want %q", redacted, "a=[REDACTED] r=[REDACTED]")
+	}
+	// Malformed JSON is ignored safely while still redacting the raw string.
+	badJSONVals := RedactValues(map[string]string{"AGY_OAUTH_TOKEN": "{not-json"})
+	if len(badJSONVals) != 1 || badJSONVals[0] != "{not-json" {
+		t.Fatalf("badJSONVals = %#v, want [\"{not-json\"]", badJSONVals)
+	}
 }

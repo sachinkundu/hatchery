@@ -107,7 +107,13 @@ The Hatchet run ID is the sandbox job ID by default. Multi-step workflows (or `s
 
 `hatchery-runner.service` loads root-only host credentials via systemd `LoadCredential=`:
 
-- `/etc/hatchery/agy-oauth-token` (`0600`, root-only) — injected as `AGY_OAUTH_TOKEN` when `"credentials": ["agy"]` is requested.
+- `/etc/hatchery/agy-oauth-token` (`0600`, root-only) — injected as `AGY_OAUTH_TOKEN` and materialized in RAM-only `tmpfs` at `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` (`0600`) when `"credentials": ["agy"]` is requested. To seed it from an authenticated macOS Antigravity session (decoding the `go-keyring-base64:` Keychain prefix without printing the token):
+
+```bash
+python3 -c 'import subprocess, base64, sys; v = subprocess.check_output(["security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"], text=True).strip(); sys.stdout.buffer.write(base64.b64decode(v.removeprefix("go-keyring-base64:")))' \
+  | ssh homedesktop 'sudo bash -c "umask 077; cat > /etc/hatchery/agy-oauth-token && chmod 0600 /etc/hatchery/agy-oauth-token && systemctl restart hatchery-runner.service"'
+```
+
 - `/etc/hatchery/forgejo-token` (`0600`, root-only) — injected as `FORGEJO_TOKEN` with an ephemeral `tmpfs` `GIT_ASKPASS` helper (`/run/hatchery/git-askpass`) when `"credentials": ["forgejo"]` is requested.
 
 Secrets are written only to the per-VM `0600` `source.img` (deleted on VM exit), never baked into `rootfs.ext4`, never written to `/work` (`workspace.ext4` / `workspace.tar.gz`), never stored in `job.json`, and redacted (`[REDACTED]`) from guest logs and error strings. Pass `"model": "<model-id>"` in a sandbox request to expose `HATCHERY_MODEL` and `AGY_MODEL` for that step.
