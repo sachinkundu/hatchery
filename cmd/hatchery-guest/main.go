@@ -208,14 +208,18 @@ func readInput(logs *guestLogs) (microvm.GuestInput, error) {
 	return input, nil
 }
 
-func execute(stdout, stderr io.Writer, stdin io.Reader, executable string, args ...string) (*int, string) {
-	cmd := exec.Command(executable, args...) //nolint:gosec // guest init intentionally executes requested sandbox commands inside the microVM
-	cmd.Dir = workDir
-	cmd.Env = []string{
+func guestEnv() []string {
+	return []string{
 		"PATH=/go/bin:/bin", "GOROOT=/go", "HOME=" + toolDir, "TMPDIR=" + toolDir, "GOCACHE=" + toolDir + "/cache",
 		"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
 		"CGO_ENABLED=0", "GOENV=off", "GOTOOLCHAIN=local", "GOMAXPROCS=2",
 	}
+}
+
+func execute(stdout, stderr io.Writer, stdin io.Reader, executable string, args ...string) (*int, string) {
+	cmd := exec.Command(executable, args...) //nolint:gosec // guest init intentionally executes requested sandbox commands inside the microVM
+	cmd.Dir = workDir
+	cmd.Env = guestEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: guestUser, Gid: guestUser}}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	cmd.WaitDelay = 2 * time.Second

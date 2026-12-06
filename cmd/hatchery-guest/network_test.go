@@ -61,3 +61,18 @@ func TestConfigureNetworkWithError(t *testing.T) {
 		t.Fatalf("empty-output error = %v, want exit status 2", errEmpty)
 	}
 }
+
+func TestDefaultRunNetCmdAndGuestEnv(t *testing.T) {
+	out, err := runNetCmd("sh", "-c", "echo ok")
+	if err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("runNetCmd = (%q, %v), want (ok, nil)", out, err)
+	}
+
+	env := strings.Join(guestEnv(), "\n")
+	if !strings.Contains(env, "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt") {
+		t.Fatalf("guestEnv missing SSL_CERT_FILE: %s", env)
+	}
+	if strings.Contains(env, "GOPROXY=off") {
+		t.Fatalf("guestEnv should allow Go module proxy: %s", env)
+	}
+}
