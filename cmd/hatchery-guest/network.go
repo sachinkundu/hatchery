@@ -16,10 +16,12 @@ const (
 
 type netCommandRunner func(name string, args ...string) ([]byte, error)
 
+var runNetCmd netCommandRunner = func(name string, args ...string) ([]byte, error) {
+	return exec.Command(name, args...).CombinedOutput() //nolint:gosec // PID 1 configures static guest networking via /bin/busybox ip
+}
+
 func configureNetwork() error {
-	return configureNetworkWith(func(name string, args ...string) ([]byte, error) {
-		return exec.Command(name, args...).CombinedOutput() //nolint:gosec // PID 1 configures static guest networking via /bin/busybox ip
-	})
+	return configureNetworkWith(runNetCmd)
 }
 
 func configureNetworkWith(run netCommandRunner) error {

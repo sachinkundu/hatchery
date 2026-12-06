@@ -28,6 +28,13 @@ func TestConfigureNetworkWith(t *testing.T) {
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("calls = %v, want %v", calls, want)
 	}
+
+	orig := runNetCmd
+	t.Cleanup(func() { runNetCmd = orig })
+	runNetCmd = func(_ string, _ ...string) ([]byte, error) { return nil, nil }
+	if err := configureNetwork(); err != nil {
+		t.Fatalf("configureNetwork: %v", err)
+	}
 }
 
 func TestConfigureNetworkWithError(t *testing.T) {
