@@ -29,5 +29,5 @@ On `homedesktop`, use `systemctl status hatchery.service` to check the worker an
 ## Quality & CI fix loop
 
 - **Fix locally before pushing:** Run `make check` (formatting, `golangci-lint` with complexity + `gosec`, `go vet`, cross-OS build, tests with race detector, and `go mod tidy -diff`) and fix every issue locally. Run `make security` (`govulncheck ./...`) when changing dependencies.
-- **CI backstop:** Pushing triggers Forgejo CI (`.forgejo/workflows/ci.yml`) in three stages: `quality` → `security` (`govulncheck`, `gitleaks`, `trivy`) → `sonarqube` (`-Dsonar.qualitygate.wait=true`).
+- **CI backstop:** Pushing triggers Forgejo CI (`.forgejo/workflows/ci.yml`) in two stages: `quality` (fmt, lint + `gosec`, vet, build, tests, SonarQube Quality Gate with `-Dsonar.qualitygate.wait=true`) → `security` (`govulncheck`, `gitleaks`, `trivy`).
 - **Watch and iterate:** After pushing, watch the CI run. If any stage or the SonarQube Quality Gate fails, read the failing job's stdout (which lists exact failing gate conditions and `file:line [rule] message` findings), fix them locally, re-run `make check`, and push again until green.
