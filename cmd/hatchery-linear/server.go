@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"hatchery/internal/linear"
@@ -106,6 +107,14 @@ func (b *bridge) classify(ctx context.Context, event linear.WebhookEvent) (linea
 	}
 }
 
+type teamStateLister interface {
+	ListTeamStates(ctx context.Context, teamID string) ([]linear.WorkflowState, error)
+}
+
+type issueCommentLister interface {
+	ListIssueComments(ctx context.Context, issueIDOrIdentifier string) ([]linear.Comment, error)
+}
+
 func (b *bridge) classifyIssue(ctx context.Context, event linear.WebhookEvent) (linear.ClassifiedAction, error) {
 	var issue linear.WebhookIssueData
 	if err := json.Unmarshal(event.Data, &issue); err != nil {
@@ -118,7 +127,53 @@ func (b *bridge) classifyIssue(ctx context.Context, event linear.WebhookEvent) (
 		}
 		issue = mergeIssueData(issue, full)
 	}
-	return linear.ClassifyIssueEvent(event, issue, b.router), nil
+
+	prevStateName, feedback, err := b.resolvePlanGateContext(ctx, event, issue)
+	if err != nil {
+		return linear.ClassifiedAction{}, err
+	}
+	return linear.ClassifyIssueEventWithContext(event, issue, b.router, prevStateName, feedback), nil
+}
+
+func (b *bridge) resolvePlanGateContext(ctx context.Context, event linear.WebhookEvent, issue linear.WebhookIssueData) (string, string, error) {
+	if event.Action != "update" || linear.IsSelfAuthored(event, b.router.AppActorID) {
+		return "", "", nil
+	}
+	prevStateID, _ := event.UpdatedFrom["stateId"].(string)
+	if strings.TrimSpace(prevStateID) == "" || issue.Team == nil || issue.Team.ID == "" {
+		return "", "", nil
+	}
+	stateLister, ok := b.issues.(teamStateLister)
+	if !ok {
+		return "", "", nil
+	}
+	states, err := stateLister.ListTeamStates(ctx, issue.Team.ID)
+	if err != nil {
+		return "", "", fmt.Errorf("list team states for %s: %w", issue.Team.ID, err)
+	}
+	var prevStateName string
+	for _, st := range states {
+		if st.ID == prevStateID {
+			prevStateName = st.Name
+			break
+		}
+	}
+	if !strings.EqualFold(strings.TrimSpace(prevStateName), "Plan Review") {
+		return prevStateName, "", nil
+	}
+	if issue.State == nil || !strings.EqualFold(strings.TrimSpace(issue.State.Name), "Planning") {
+		return prevStateName, "", nil
+	}
+	commentLister, ok := b.issues.(issueCommentLister)
+	if !ok {
+		return prevStateName, "", nil
+	}
+	comments, err := commentLister.ListIssueComments(ctx, issue.ID)
+	if err != nil {
+		return "", "", fmt.Errorf("list comments for %s: %w", issue.ID, err)
+	}
+	feedback := linear.CollectFeedbackSinceLastBotComment(comments, b.router.AppActorID)
+	return prevStateName, feedback, nil
 }
 
 func (b *bridge) classifyComment(ctx context.Context, event linear.WebhookEvent) (linear.ClassifiedAction, error) {

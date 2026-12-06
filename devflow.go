@@ -506,7 +506,7 @@ func formatPlanReviewComment(state devFlowState, lastVerdict reviewVerdict) stri
 	if lastVerdict.Summary != "" {
 		fmt.Fprintf(&b, "\n### Plan Reviewer (%s)\n\n%s\n", lastVerdict.Verdict, lastVerdict.Summary)
 	}
-	b.WriteString("\n---\nReply `/approve` to open the draft PR and start implementation, `/revise <feedback>` to iterate, or `/abort` to cancel.")
+	b.WriteString("\n---\nLeave any feedback comments and move this issue back to **Planning** to revise, move to **In Progress** to approve and open the draft PR, or move to **Canceled** to abort. (Slash commands `/approve`, `/revise <feedback>`, `/abort` also work.)")
 	return b.String()
 }
 

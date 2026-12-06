@@ -398,3 +398,72 @@ func TestBridge_AdditionalBranches(t *testing.T) {
 		t.Fatalf("unexpected default cfg: %+v", cfg)
 	}
 }
+
+type fakeRichIssueFetcher struct {
+	fakeIssueFetcher
+	states   []linear.WorkflowState
+	comments []linear.Comment
+}
+
+func (f *fakeRichIssueFetcher) ListTeamStates(_ context.Context, _ string) ([]linear.WorkflowState, error) {
+	return f.states, f.err
+}
+
+func (f *fakeRichIssueFetcher) ListIssueComments(_ context.Context, _ string) ([]linear.Comment, error) {
+	return f.comments, f.err
+}
+
+func TestBridge_PlanReviewBoardDragToPlanningAndInProgress(t *testing.T) {
+	secret := []byte("test-secret")
+	now := time.Date(2026, 12, 6, 12, 30, 0, 0, time.UTC)
+	disp := &fakeDispatcher{}
+	fetcher := &fakeRichIssueFetcher{
+		states: []linear.WorkflowState{
+			{ID: "st-plan-review", Name: "Plan Review", Type: "started"},
+			{ID: "st-planning", Name: "Planning", Type: "started"},
+			{ID: "st-in-progress", Name: "In Progress", Type: "started"},
+		},
+		comments: []linear.Comment{
+			{ID: "c1", Body: "## Implementation Plan", CreatedAt: "2026-12-06T12:00:00Z", BotActor: &linear.Actor{ID: "app-1", Name: "Hatchery"}},
+			{ID: "c2", Body: "Please also handle zero values", CreatedAt: "2026-12-06T12:05:00Z", User: &linear.Actor{ID: "u1", Name: "Sachin"}},
+		},
+	}
+
+	b := &bridge{
+		webhookSecret: secret,
+		router: linear.RouterConfig{
+			AppActorID:   "app-1",
+			ProjectNames: []string{"hatchery-test"},
+		},
+		issues:     fetcher,
+		dispatcher: disp,
+		now:        func() time.Time { return now },
+	}
+	h := b.handler()
+
+	// Drag Plan Review -> Planning: emits plan/revise with human comment feedback.
+	revisePayload := `{"action":"update","type":"Issue","webhookTimestamp":1796560200000,"actor":{"id":"u1","type":"user","name":"Sachin"},"updatedFrom":{"stateId":"st-plan-review"},"data":{"id":"iss-1","identifier":"SAC-303","title":"Add Multiply","state":{"id":"st-planning","name":"Planning"},"team":{"id":"t1","key":"SAC"},"project":{"id":"p1","name":"hatchery-test"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewBufferString(revisePayload))
+	req.Header.Set(linear.SignatureHeader, sign([]byte(revisePayload), secret))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("revise drag status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(disp.pushed) != 1 || disp.pushed[0].Gate != "plan" || disp.pushed[0].Action != "revise" || disp.pushed[0].Feedback != "Please also handle zero values" {
+		t.Fatalf("unexpected pushed revise event: %+v", disp.pushed)
+	}
+
+	// Drag Plan Review -> In Progress: emits plan/approve.
+	approvePayload := `{"action":"update","type":"Issue","webhookTimestamp":1796560200000,"actor":{"id":"u1","type":"user","name":"Sachin"},"updatedFrom":{"stateId":"st-plan-review"},"data":{"id":"iss-1","identifier":"SAC-303","title":"Add Multiply","state":{"id":"st-in-progress","name":"In Progress"},"team":{"id":"t1","key":"SAC"},"project":{"id":"p1","name":"hatchery-test"}}}`
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewBufferString(approvePayload))
+	req.Header.Set(linear.SignatureHeader, sign([]byte(approvePayload), secret))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve drag status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(disp.pushed) != 2 || disp.pushed[1].Gate != "plan" || disp.pushed[1].Action != "approve" {
+		t.Fatalf("unexpected pushed approve event: %+v", disp.pushed)
+	}
+}

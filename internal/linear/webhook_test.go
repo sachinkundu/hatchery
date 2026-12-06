@@ -189,3 +189,57 @@ func TestClassifyCommentEventAndParseHumanCommand(t *testing.T) {
 		t.Fatal("expected error for missing type/action")
 	}
 }
+
+func TestClassifyIssueEventWithContext_PlanReviewBoardDrags(t *testing.T) {
+	cfg := RouterConfig{
+		AppActorID:   "app-1",
+		ProjectNames: []string{"hatchery-test"},
+	}
+	baseEvent := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       &WebhookActor{ID: "human-1", Name: "Sachin", Type: "user"},
+		UpdatedFrom: map[string]any{"stateId": "st-plan-review"},
+	}
+	makeIssue := func(stateName string) WebhookIssueData {
+		return WebhookIssueData{
+			ID:         "iss-1",
+			Identifier: "SAC-303",
+			Title:      "Add Multiply",
+			State:      &WorkflowState{ID: "st-new", Name: stateName},
+			Project:    &Project{ID: "p-1", Name: "hatchery-test"},
+		}
+	}
+
+	// Plan Review -> Planning = revise with human feedback.
+	rev := ClassifyIssueEventWithContext(baseEvent, makeIssue("Planning"), cfg, "Plan Review", "Add overflow note")
+	if rev.Kind != ActionHumanResponse || rev.HumanResponse == nil || rev.HumanResponse.Gate != "plan" || rev.HumanResponse.Action != "revise" || rev.HumanResponse.Feedback != "Add overflow note" {
+		t.Fatalf("revise transition = %+v", rev)
+	}
+
+	// Plan Review -> In Progress = approve.
+	app := ClassifyIssueEventWithContext(baseEvent, makeIssue("In Progress"), cfg, "Plan Review", "")
+	if app.Kind != ActionHumanResponse || app.HumanResponse == nil || app.HumanResponse.Gate != "plan" || app.HumanResponse.Action != "approve" {
+		t.Fatalf("approve transition = %+v", app)
+	}
+
+	// Plan Review -> Canceled = abort.
+	ab := ClassifyIssueEventWithContext(baseEvent, makeIssue("Canceled"), cfg, "Plan Review", "")
+	if ab.Kind != ActionHumanResponse || ab.HumanResponse == nil || ab.HumanResponse.Gate != "plan" || ab.HumanResponse.Action != "abort" {
+		t.Fatalf("abort transition = %+v", ab)
+	}
+}
+
+func TestCollectFeedbackSinceLastBotComment(t *testing.T) {
+	comments := []Comment{
+		{ID: "c1", Body: "Early human note", CreatedAt: "2026-12-06T12:00:00Z", User: &Actor{ID: "u1"}},
+		{ID: "c2", Body: "Plan v1", CreatedAt: "2026-12-06T12:01:00Z", BotActor: &Actor{ID: "app-1"}},
+		{ID: "c4", Body: "Second feedback point", CreatedAt: "2026-12-06T12:04:00Z", User: &Actor{ID: "u1"}},
+		{ID: "c3", Body: "First feedback point", CreatedAt: "2026-12-06T12:03:00Z", User: &Actor{ID: "u1"}},
+	}
+	got := CollectFeedbackSinceLastBotComment(comments, "app-1")
+	want := "First feedback point\n\nSecond feedback point"
+	if got != want {
+		t.Fatalf("feedback = %q, want %q", got, want)
+	}
+}

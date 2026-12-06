@@ -63,6 +63,8 @@ type Comment struct {
 	Body      string `json:"body"`
 	URL       string `json:"url"`
 	CreatedAt string `json:"createdAt"`
+	User      *Actor `json:"user,omitempty"`
+	BotActor  *Actor `json:"botActor,omitempty"`
 }
 
 // CommentInput configures commentCreate, including optional actor=app persona attribution.
@@ -260,6 +262,43 @@ func (c *Client) UpdateIssueState(ctx context.Context, issueIDOrIdentifier, stat
 		return fmt.Errorf("linear: issueUpdate returned success=false for %s", issue.Identifier)
 	}
 	return nil
+}
+
+// ListIssueComments returns comments on an issue (by UUID or identifier).
+func (c *Client) ListIssueComments(ctx context.Context, issueIDOrIdentifier string) ([]Comment, error) {
+	issueIDOrIdentifier = strings.TrimSpace(issueIDOrIdentifier)
+	if issueIDOrIdentifier == "" {
+		return nil, errors.New("linear: issue id is required")
+	}
+
+	const query = `query IssueComments($id: String!) {
+		issue(id: $id) {
+			comments(first: 100) {
+				nodes {
+					id
+					body
+					url
+					createdAt
+					user { id name }
+					botActor { id name }
+				}
+			}
+		}
+	}`
+	var resp struct {
+		Issue *struct {
+			Comments struct {
+				Nodes []Comment `json:"nodes"`
+			} `json:"comments"`
+		} `json:"issue"`
+	}
+	if err := c.doGraphQL(ctx, query, map[string]any{"id": issueIDOrIdentifier}, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Issue == nil {
+		return nil, fmt.Errorf("linear: issue %q not found", issueIDOrIdentifier)
+	}
+	return resp.Issue.Comments.Nodes, nil
 }
 
 // CreateComment posts a comment on an issue. When authenticated with an actor=app OAuth token,

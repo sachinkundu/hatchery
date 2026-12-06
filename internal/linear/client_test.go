@@ -206,3 +206,27 @@ func TestClient_ErrorCases(t *testing.T) {
 		t.Fatal("expected error for empty comment input")
 	}
 }
+
+func TestClientListIssueComments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"issue":{"comments":{"nodes":[{"id":"c1","body":"Plan text","createdAt":"2026-12-06T12:00:00Z","botActor":{"id":"app-1","name":"Hatchery"}},{"id":"c2","body":"Please add edge cases","createdAt":"2026-12-06T12:05:00Z","user":{"id":"u1","name":"Sachin"}}]}}}}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		Endpoint:    srv.URL,
+		TokenSource: StaticTokenSource{AccessToken: "tok"},
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	comments, err := client.ListIssueComments(context.Background(), "SAC-303")
+	if err != nil {
+		t.Fatalf("ListIssueComments: %v", err)
+	}
+	if len(comments) != 2 || comments[0].BotActor == nil || comments[1].User == nil || comments[1].Body != "Please add edge cases" {
+		t.Fatalf("unexpected comments: %+v", comments)
+	}
+}

@@ -172,6 +172,13 @@ func IsSelfAuthored(event WebhookEvent, appActorID string) bool {
 
 // ClassifyIssueEvent decides whether an Issue webhook should trigger dev-flow.
 func ClassifyIssueEvent(event WebhookEvent, issue WebhookIssueData, cfg RouterConfig) ClassifiedAction {
+	return ClassifyIssueEventWithContext(event, issue, cfg, "", "")
+}
+
+// ClassifyIssueEventWithContext classifies an Issue webhook, additionally recognizing
+// human board-drag transitions out of "Plan Review" (when prevStateName is resolved)
+// as linear:human:response plan gate decisions.
+func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, cfg RouterConfig, prevStateName, feedback string) ClassifiedAction {
 	if IsSelfAuthored(event, cfg.AppActorID) {
 		return ClassifiedAction{Kind: ActionIgnore, Reason: "self-authored event"}
 	}
@@ -191,6 +198,17 @@ func ClassifyIssueEvent(event WebhookEvent, issue WebhookIssueData, cfg RouterCo
 	if issue.State != nil {
 		stateName = issue.State.Name
 	}
+	issueID := issue.Identifier
+	if issueID == "" {
+		issueID = issue.ID
+	}
+
+	if event.Action == "update" {
+		if planAction, ok := classifyPlanGateTransition(prevStateName, stateName, issueID, feedback); ok {
+			return planAction
+		}
+	}
+
 	projCfg, hasProjCfg := ProjectConfig{}, false
 	if issue.Project != nil {
 		projCfg, hasProjCfg = lookupProjectConfig(cfg.Projects, issue.Project.Name)
@@ -204,10 +222,6 @@ func ClassifyIssueEvent(event WebhookEvent, issue WebhookIssueData, cfg RouterCo
 		return ClassifiedAction{Kind: ActionIgnore, Reason: fmt.Sprintf("state %q is not a trigger state", stateName)}
 	}
 
-	issueID := issue.Identifier
-	if issueID == "" {
-		issueID = issue.ID
-	}
 	trigger := &TriggerPayload{
 		IssueID:      issueID,
 		Title:        issue.Title,
@@ -230,6 +244,70 @@ func ClassifyIssueEvent(event WebhookEvent, issue WebhookIssueData, cfg RouterCo
 		Reason:  fmt.Sprintf("issue %s entered trigger state %q", issueID, stateName),
 		Trigger: trigger,
 	}
+}
+
+func classifyPlanGateTransition(prevStateName, newStateName, issueID, feedback string) (ClassifiedAction, bool) {
+	if !strings.EqualFold(strings.TrimSpace(prevStateName), "Plan Review") {
+		return ClassifiedAction{}, false
+	}
+	var action string
+	switch strings.ToLower(strings.TrimSpace(newStateName)) {
+	case "planning":
+		action = "revise"
+	case "in progress":
+		action = "approve"
+	case "canceled", "cancelled":
+		action = "abort"
+	default:
+		return ClassifiedAction{}, false
+	}
+	return ClassifiedAction{
+		Kind:   ActionHumanResponse,
+		Reason: fmt.Sprintf("human moved %s from Plan Review to %s (%s)", issueID, newStateName, action),
+		HumanResponse: &HumanResponsePayload{
+			IssueID:  issueID,
+			Gate:     "plan",
+			Action:   action,
+			Feedback: strings.TrimSpace(feedback),
+		},
+	}, true
+}
+
+// CollectFeedbackSinceLastBotComment returns all human-authored comments posted
+// after the most recent Hatchery/bot comment, ordered chronologically.
+func CollectFeedbackSinceLastBotComment(comments []Comment, appActorID string) string {
+	if len(comments) == 0 {
+		return ""
+	}
+	ordered := slices.Clone(comments)
+	slices.SortStableFunc(ordered, func(a, b Comment) int {
+		return strings.Compare(a.CreatedAt, b.CreatedAt)
+	})
+
+	lastBotIdx := -1
+	for i, c := range ordered {
+		if isBotComment(c, appActorID) {
+			lastBotIdx = i
+		}
+	}
+
+	var parts []string
+	for _, c := range ordered[lastBotIdx+1:] {
+		if isBotComment(c, appActorID) {
+			continue
+		}
+		if body := strings.TrimSpace(c.Body); body != "" {
+			parts = append(parts, body)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func isBotComment(c Comment, appActorID string) bool {
+	if c.BotActor != nil {
+		return true
+	}
+	return appActorID != "" && c.User != nil && c.User.ID == appActorID
 }
 
 // ClassifyCommentEvent decides whether a Comment webhook should emit linear:human:response.
