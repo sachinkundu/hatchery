@@ -1,0 +1,9 @@
+title = "Hatchery gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Shell variable expansion for SONAR_TOKEN in CI curl commands (not a literal secret)"
+paths = ['^\.forgejo/workflows/ci\.yml$']
+regexes = ['\$\{SONAR_TOKEN\}:']

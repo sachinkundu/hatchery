@@ -94,12 +94,12 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
           echo "=== SonarQube Quality Gate Status ==="
-          curl -sS -u "${SONAR_TOKEN}:" \
+          curl -sS -H "Authorization: Bearer ${SONAR_TOKEN}" \
             "http://sonarqube:9000/api/qualitygates/project_status?projectKey=hatchery" \
             | jq -r '.projectStatus | "Status: \(.status)", (.conditions[] | select(.status != "OK") | "  FAIL \(.metricKey): actual=\(.actualValue) threshold=\(.errorThreshold) (\(.comparator))")'
           echo ""
           echo "=== Unresolved SonarQube Issues (top 50) ==="
-          curl -sS -u "${SONAR_TOKEN}:" \
+          curl -sS -H "Authorization: Bearer ${SONAR_TOKEN}" \
             "http://sonarqube:9000/api/issues/search?componentKeys=hatchery&resolved=false&ps=50" \
             | jq -r '.issues[] | "\(.component | sub("^hatchery:"; "")):\(.line // 0) [\(.rule)] (\(.severity)) \(.message)"'
 
