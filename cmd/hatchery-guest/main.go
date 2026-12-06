@@ -76,6 +76,10 @@ func run(logs *guestLogs) (*os.File, microvm.GuestResult) {
 		result.Error = err.Error()
 		return nil, result
 	}
+	if err := configureNetwork(); err != nil {
+		result.Error = err.Error()
+		return workspace, result
+	}
 
 	stopHeartbeat := startHeartbeat(logs, workspace)
 	defer stopHeartbeat()
@@ -209,7 +213,8 @@ func execute(stdout, stderr io.Writer, stdin io.Reader, executable string, args 
 	cmd.Dir = workDir
 	cmd.Env = []string{
 		"PATH=/go/bin:/bin", "GOROOT=/go", "HOME=" + toolDir, "TMPDIR=" + toolDir, "GOCACHE=" + toolDir + "/cache",
-		"CGO_ENABLED=0", "GOENV=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off", "GOMAXPROCS=2",
+		"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+		"CGO_ENABLED=0", "GOENV=off", "GOTOOLCHAIN=local", "GOMAXPROCS=2",
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: guestUser, Gid: guestUser}}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr

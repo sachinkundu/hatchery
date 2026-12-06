@@ -1,7 +1,7 @@
 [Unit]
 Description=Hatchery Firecracker runner
-Requires=hatchery-runner.socket
-After=hatchery-runner.socket
+Requires=hatchery-runner.socket hatchery-net.service
+After=hatchery-runner.socket hatchery-net.service
 
 [Service]
 ExecStart=/usr/local/libexec/hatchery/hatchery-runner
@@ -13,14 +13,13 @@ UMask=0022
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-PrivateNetwork=yes
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_INET
 InaccessiblePaths=-/etc/hatchery -/opt/hatchery
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_MKNOD CAP_KILL CAP_FOWNER
 NoNewPrivileges=yes
 DevicePolicy=closed
 DeviceAllow=/dev/kvm rwm
-DeviceAllow=/dev/net/tun m
+DeviceAllow=/dev/net/tun rwm
 DeviceAllow=/dev/userfaultfd m
 CPUQuota=200%
 MemoryMax=5G

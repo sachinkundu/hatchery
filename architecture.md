@@ -1,6 +1,6 @@
 # Hatchery architecture
 
-Hatchery is the execution layer of a software factory. Hatchet schedules work and makes runs visible. The Hatchery runner starts an offline Firecracker microVM, runs the job, and keeps its logs and workspace on the server. The control plane, worker, runner, and VMs all run on `homedesktop`. Operators use the [Hatchet dashboard](https://homedesktop.tailde98db.ts.net:8450/) over Tailscale.
+Hatchery is the execution layer of a software factory. Hatchet schedules work and makes runs visible. The Hatchery runner starts a Firecracker microVM with controlled outbound internet networking (TAP/NAT), runs the job, and keeps its logs and workspace on the server. The control plane, worker, runner, and VMs all run on `homedesktop`. Operators use the [Hatchet dashboard](https://homedesktop.tailde98db.ts.net:8450/) over Tailscale.
 
 ![Hatchery deployment and recovery paths](docs/hatchery-architecture.png)
 
@@ -13,7 +13,8 @@ The PNG above contains the editable Excalidraw scene. The live canvas also has a
 | Hatchet control plane | The Coolify-managed dashboard/API and engine schedule work and record task status, outputs, logs, and traces. The worker connects to the API at `127.0.0.1:8091` and to gRPC at `127.0.0.1:8092`. |
 | Hatchery worker | The systemd service `hatchery.service` registers both workflows. Its dynamic user reaches the runner through the `hatchery-vm` group and gets its Hatchet token from a systemd credential. |
 | Sandbox runner | The socket-activated systemd service `hatchery-runner.service` serves HTTP over `/run/hatchery-runner.sock`. It owns admission, job state, Firecracker lifecycle, artifact storage, cancellation, and cleanup. |
-| Firecracker guest | The jailer starts Firecracker as `hatchery-vmm` with KVM. The guest boots a read-only Linux image with Go and BusyBox. A Go supervisor runs build tools and shell commands under guest UID 1000. |
+| Firecracker guest | The jailer starts Firecracker as `hatchery-vmm` with KVM and a virtio-net device on `hatchery-tap0`. The guest boots a read-only Linux image with Go, BusyBox, and CA certificates. A Go supervisor configures `eth0` (`10.200.0.2/30`), mounts the workspace, and runs commands under guest UID 1000. |
+| Sandbox networking | `hatchery-net.service` manages `hatchery-tap0` (`10.200.0.1/30`), IPv4 NAT/masquerade out the host uplink, and `iptables`/`ip6tables` isolation rules blocking host ports (except DNS on `10.200.0.1:53` via `systemd-resolved`) and all RFC1918, Docker, Tailscale, and link-local subnets. |
 
 ## Workflow entry points
 
@@ -62,7 +63,7 @@ The runner admits one VM across both workflows. Hatchet limits concurrency withi
 
 ## VM boundary and saved files
 
-The guest has no network device or host directory mounts. The runner and guest exchange data through virtual block devices. The Hatchet credential is supplied to the worker by systemd and stays outside the VM. Host-side artifact collection reads bounded regions of the result disk as bytes. The guest mounts and modifies the workspace filesystem inside the VM. [Firecracker configuration](cmd/hatchery-runner/vm.json) · [Disk protocol](internal/microvm/protocol.go)
+The guest has no host directory mounts and receives a single virtio-net interface (`eth0`, `10.200.0.2/30`) attached to the host TAP device `hatchery-tap0` (`10.200.0.1/30`). Host `iptables`/`ip6tables` rules (`deploy/hatchery-net.sh`) masquerade outbound public internet traffic while dropping all inbound connections, all host `INPUT` traffic except DNS to `10.200.0.1:53` (`systemd-resolved`), and all forwarded traffic to private, LAN, Docker, Tailscale, and link-local ranges. The runner and guest exchange job inputs, logs, and artifacts through virtual block devices. The Hatchet credential is supplied to the worker by systemd and stays outside the VM. Host-side artifact collection reads bounded regions of the result disk as bytes. The guest mounts and modifies the workspace filesystem inside the VM. [Firecracker configuration](cmd/hatchery-runner/vm.json) · [Host network setup](deploy/hatchery-net.sh) · [Disk protocol](internal/microvm/protocol.go)
 
 | Disk | Access | Contents |
 | --- | --- | --- |

@@ -1,6 +1,6 @@
 # Hatchery Firecracker setup on homedesktop
 
-`sandbox-job` runs a command in a fresh workspace or a copy of a saved workspace. `software-factory` remains the Go smoke workflow. The worker uses its systemd dynamic user and the `hatchery-vm` group to reach the runner over `/run/hatchery-runner.sock`. Firecracker runs under its own `hatchery-vmm` account through the jailer. The guests boot a read-only image with Go and BusyBox and receive no network device. Supply any additional dependencies in the workspace or guest image. [Firecracker host guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) · [Jailer reference](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
+`sandbox-job` runs a command in a fresh workspace or a copy of a saved workspace. `software-factory` remains the Go smoke workflow. The worker uses its systemd dynamic user and the `hatchery-vm` group to reach the runner over `/run/hatchery-runner.sock`. Firecracker runs under its own `hatchery-vmm` account through the jailer. The guests boot a read-only image with Go, BusyBox, and the host CA bundle, and attach to a NAT-isolated TAP interface (`hatchery-tap0`) for controlled outbound internet access. [Firecracker host guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) · [Jailer reference](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
 
 ## Server defaults
 
@@ -8,6 +8,7 @@
 | --- | --- |
 | Concurrent VMs | 1 |
 | Guest resources | 2 vCPUs, 4 GiB RAM, 2 GiB workspace disk |
+| Guest networking | `eth0` (`10.200.0.2/30`) via `hatchery-tap0` (`10.200.0.1/30`), NAT masquerade outbound, DNS via `10.200.0.1:53`, host/LAN/Docker/Tailscale blocked |
 | Runner service resources | 2 CPUs, 5 GiB RAM, zero swap |
 | VM lifetime | 24 hours including setup, boot, execution, and export |
 | Guest heartbeat | Every 2 seconds, with a 60-second watchdog |
@@ -58,6 +59,10 @@ sudo install -d -m 0700 /var/lib/hatchery-firecracker
 sudo install -m 0755 "$stage/release-v1.18.0-x86_64/firecracker-v1.18.0-x86_64" /usr/local/libexec/hatchery/firecracker
 sudo install -m 0755 "$stage/release-v1.18.0-x86_64/jailer-v1.18.0-x86_64" /usr/local/libexec/hatchery/jailer
 sudo install -m 0755 "$stage/hatchery-runner" /usr/local/libexec/hatchery/hatchery-runner
+sudo install -m 0755 deploy/hatchery-net.sh /usr/local/libexec/hatchery/hatchery-net.sh
+sudo install -d -m 0755 /etc/systemd/resolved.conf.d
+sudo install -m 0644 deploy/hatchery-dns.conf /etc/systemd/resolved.conf.d/hatchery-dns.conf
+sudo systemctl restart systemd-resolved
 sudo install -m 0444 "$stage/vmlinux-6.18.62" /var/lib/hatchery-firecracker/vmlinux.next
 sudo cp --sparse=always "$stage/rootfs.ext4" /var/lib/hatchery-firecracker/rootfs.next
 sudo cp --sparse=always "$stage/workspace.ext4" /var/lib/hatchery-firecracker/workspace.next
@@ -67,10 +72,10 @@ sudo mv -T /var/lib/hatchery-firecracker/rootfs.next /var/lib/hatchery-firecrack
 sudo mv -T /var/lib/hatchery-firecracker/workspace.next /var/lib/hatchery-firecracker/workspace.ext4
 sudo install -m 0755 "$stage/hatchery" /opt/hatchery/hatchery.next
 sudo mv -T /opt/hatchery/hatchery.next /opt/hatchery/hatchery
-sudo install -m 0644 deploy/hatchery{,-runner}.service deploy/hatchery-runner.socket /etc/systemd/system/
-sudo systemd-analyze verify /etc/systemd/system/hatchery{,-runner}.service /etc/systemd/system/hatchery-runner.socket
+sudo install -m 0644 deploy/hatchery{,-net,-runner}.service deploy/hatchery-runner.socket /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/hatchery{,-net,-runner}.service /etc/systemd/system/hatchery-runner.socket
 sudo systemctl daemon-reload
-sudo systemctl enable --now hatchery-runner.socket
+sudo systemctl enable --now hatchery-net.service hatchery-runner.socket
 sudo systemctl restart hatchery-runner.service hatchery.service
 ```
 
@@ -172,3 +177,17 @@ sudo journalctl -u hatchery-runner.service -n 30 --no-pager
 sudo find /var/lib/hatchery-firecracker/jails/firecracker -mindepth 1 -maxdepth 1 -print
 sudo systemd-cgls --unit hatchery-runner.service
 ```
+
+### Verify outbound HTTPS and host isolation
+
+Submit a `sandbox-job` (or direct `PUT /jobs/<id>` to `/run/hatchery-runner.sock`) that makes an HTTPS request to a public endpoint and confirms host/LAN ports are unreachable:
+
+```bash
+job=$(cat /proc/sys/kernel/random/uuid)
+sudo curl --fail --silent --show-error --unix-socket /run/hatchery-runner.sock \
+  -X PUT -H 'Content-Type: application/json' \
+  -d '{"command":"set -e; cat > main.go <<\"EOF\"\npackage main\nimport (\"fmt\"; \"io\"; \"net/http\"; \"os\"; \"time\")\nfunc main() {\n\tresp, err := (&http.Client{Timeout: 10 * time.Second}).Get(\"https://api.github.com/zen\")\n\tif err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }\n\tdefer resp.Body.Close()\n\tb, _ := io.ReadAll(resp.Body)\n\tfmt.Printf(\"status=%d body=%s\\n\", resp.StatusCode, b)\n}\nEOF\ngo run main.go && ! nc -w 2 10.200.0.1 22 </dev/null && ! nc -w 2 192.168.50.1 80 </dev/null"}' \
+  "http://runner/jobs/$job"
+```
+
+Expect `exit_status: 0` with a line of text from `https://api.github.com/zen` in `stdout.log`, confirming DNS resolution, TLS verification against `/etc/ssl/certs/ca-certificates.crt`, outbound NAT, and host/LAN isolation.

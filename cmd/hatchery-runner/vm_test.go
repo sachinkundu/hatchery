@@ -233,3 +233,23 @@ func TestWaitForVMAndDiagnosticOutput(t *testing.T) {
 		t.Fatalf("diagnosticOutput: n=%d err=%v len=%d", n, err, capped.Len())
 	}
 }
+
+func TestVMConfigNetworkInterface(t *testing.T) {
+	var cfg struct {
+		NetworkInterfaces []struct {
+			IfaceID     string `json:"iface_id"`
+			GuestMAC    string `json:"guest_mac"`
+			HostDevName string `json:"host_dev_name"`
+		} `json:"network-interfaces"`
+	}
+	if err := json.Unmarshal(vmConfig, &cfg); err != nil {
+		t.Fatalf("unmarshal vm.json: %v", err)
+	}
+	if len(cfg.NetworkInterfaces) != 1 {
+		t.Fatalf("network-interfaces count = %d, want 1", len(cfg.NetworkInterfaces))
+	}
+	nic := cfg.NetworkInterfaces[0]
+	if nic.IfaceID != "eth0" || nic.GuestMAC != "02:fc:00:00:00:01" || nic.HostDevName != "hatchery-tap0" {
+		t.Fatalf("unexpected network interface: %+v", nic)
+	}
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Hatchery Firecracker TAP networking and NAT isolation
+After=network-online.target systemd-resolved.service docker.service ufw.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/hatchery/hatchery-net.sh up
+ExecStop=/usr/local/libexec/hatchery/hatchery-net.sh down
+
+[Install]
+WantedBy=multi-user.target
