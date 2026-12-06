@@ -1,0 +1,86 @@
+//go:build linux
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"hatchery/internal/microvm"
+)
+
+const (
+	runtimeMount = "/run"
+	runtimeDir   = "/run/hatchery"
+)
+
+var allowedSecretKeys = []string{
+	"AGY_OAUTH_TOKEN",
+	"GEMINI_API_KEY",
+	"FORGEJO_TOKEN",
+	"FORGEJO_USER",
+}
+
+//nolint:gosec // shell helper reads tokens from runtime env; contains no hardcoded secret
+const gitAskPassScript = `#!/bin/sh
+case "$1" in
+  *Username*|*username*) printf '%s\n' "${FORGEJO_USER:-x-access-token}" ;;
+  *) printf '%s\n' "${FORGEJO_TOKEN:-}" ;;
+esac
+`
+
+func mountRuntimeTmpfs() error {
+	if err := syscall.Mount("tmpfs", runtimeMount, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0755,size=16m"); err != nil {
+		return fmt.Errorf("mount runtime tmpfs: %w", err)
+	}
+	if err := os.Mkdir(runtimeDir, 0700); err != nil {
+		return fmt.Errorf("create runtime dir: %w", err)
+	}
+	if err := os.Lchown(runtimeDir, guestUser, guestUser); err != nil {
+		return fmt.Errorf("chown runtime dir: %w", err)
+	}
+	return nil
+}
+
+// prepareRuntimeEnv builds ephemeral per-step environment variables (model
+// selection and injected secrets) and writes any helper scripts (such as
+// git-askpass) into baseDir on tmpfs so secrets never touch /work.
+func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, error) {
+	var env []string
+	if input.Model != "" {
+		env = append(env, "HATCHERY_MODEL="+input.Model, "AGY_MODEL="+input.Model)
+	}
+	for _, key := range allowedSecretKeys {
+		if value := input.Secrets[key]; value != "" {
+			env = append(env, key+"="+value)
+		}
+	}
+	if input.Secrets["FORGEJO_TOKEN"] != "" {
+		askPass := filepath.Join(baseDir, "git-askpass")
+		if err := os.WriteFile(askPass, []byte(gitAskPassScript), 0700); err != nil { //nolint:gosec // executable script in tmpfs runtimeDir
+			return nil, fmt.Errorf("write git-askpass helper: %w", err)
+		}
+		if os.Geteuid() == 0 {
+			if err := os.Lchown(askPass, guestUser, guestUser); err != nil {
+				return nil, fmt.Errorf("chown git-askpass helper: %w", err)
+			}
+		}
+		env = append(env, "GIT_ASKPASS="+askPass, "GIT_TERMINAL_PROMPT=0")
+	}
+	return env, nil
+}
+
+func redactValuesForGuest(secrets map[string]string) []string {
+	if len(secrets) == 0 {
+		return nil
+	}
+	sensitive := make(map[string]string, 3)
+	for _, key := range []string{"AGY_OAUTH_TOKEN", "GEMINI_API_KEY", "FORGEJO_TOKEN"} {
+		if v := secrets[key]; v != "" {
+			sensitive[key] = v
+		}
+	}
+	return microvm.RedactValues(sensitive)
+}

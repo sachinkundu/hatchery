@@ -1,6 +1,6 @@
 # Hatchery Firecracker setup on homedesktop
 
-`sandbox-job` runs a command in a fresh workspace or a copy of a saved workspace. `software-factory` remains the Go smoke workflow. The worker uses its systemd dynamic user and the `hatchery-vm` group to reach the runner over `/run/hatchery-runner.sock`. Firecracker runs under its own `hatchery-vmm` account through the jailer. The guests boot a read-only image with Go, BusyBox, and the host CA bundle, and attach to a NAT-isolated TAP interface (`hatchery-tap0`) for controlled outbound internet access. [Firecracker host guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) · [Jailer reference](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
+`sandbox-job` runs a command in a fresh workspace or a copy of a saved workspace. `software-factory` remains the Go smoke workflow. The worker uses its systemd dynamic user and the `hatchery-vm` group to reach the runner over `/run/hatchery-runner.sock`. Firecracker runs under its own `hatchery-vmm` account through the jailer. The guests boot a read-only image with Go, BusyBox, `git`, `agy` CLI, and the host CA bundle, and attach to a NAT-isolated TAP interface (`hatchery-tap0`) for controlled outbound internet access. [Firecracker host guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) · [Jailer reference](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
 
 ## Server defaults
 
@@ -72,6 +72,10 @@ sudo mv -T /var/lib/hatchery-firecracker/rootfs.next /var/lib/hatchery-firecrack
 sudo mv -T /var/lib/hatchery-firecracker/workspace.next /var/lib/hatchery-firecracker/workspace.ext4
 sudo install -m 0755 "$stage/hatchery" /opt/hatchery/hatchery.next
 sudo mv -T /opt/hatchery/hatchery.next /opt/hatchery/hatchery
+sudo install -d -m 0700 /etc/hatchery
+for cred in agy-oauth-token forgejo-token; do
+  sudo test -f "/etc/hatchery/$cred" || sudo install -m 0600 /dev/null "/etc/hatchery/$cred"
+done
 sudo install -m 0644 deploy/hatchery{,-net,-runner}.service deploy/hatchery-runner.socket /etc/systemd/system/
 sudo systemd-analyze verify /etc/systemd/system/hatchery{,-net,-runner}.service /etc/systemd/system/hatchery-runner.socket
 sudo systemctl daemon-reload
@@ -97,7 +101,16 @@ In the Hatchet dashboard, trigger `sandbox-job` with the bundle name and the she
 }
 ```
 
-The Hatchet run ID is the sandbox job ID. To continue from its files, trigger another `sandbox-job` with `resume_from` set to that ID in place of `bundle`. The new VM uses a copy of the saved disk. To rerun a command from scratch, trigger a new Hatchet run. Reattaching to the same run ID returns the existing job.
+The Hatchet run ID is the sandbox job ID by default. Multi-step workflows (or `sandbox-job` with `stage` and `cycle`) use per-step IDs of the form `<workflow-run-id>-<stage>-<cycle>`, chaining workspaces across steps via `resume_from`. The new VM uses a copy of the saved disk. To rerun a command from scratch, trigger a new Hatchet run. Reattaching to the same job ID returns the existing job.
+
+### Runtime credentials and model selection
+
+`hatchery-runner.service` loads root-only host credentials via systemd `LoadCredential=`:
+
+- `/etc/hatchery/agy-oauth-token` (`0600`, root-only) — injected as `AGY_OAUTH_TOKEN` when `"credentials": ["agy"]` is requested.
+- `/etc/hatchery/forgejo-token` (`0600`, root-only) — injected as `FORGEJO_TOKEN` with an ephemeral `tmpfs` `GIT_ASKPASS` helper (`/run/hatchery/git-askpass`) when `"credentials": ["forgejo"]` is requested.
+
+Secrets are written only to the per-VM `0600` `source.img` (deleted on VM exit), never baked into `rootfs.ext4`, never written to `/work` (`workspace.ext4` / `workspace.tar.gz`), never stored in `job.json`, and redacted (`[REDACTED]`) from guest logs and error strings. Pass `"model": "<model-id>"` in a sandbox request to expose `HATCHERY_MODEL` and `AGY_MODEL` for that step.
 
 On homedesktop, retrieve artifacts by run ID. Log downloads work while the job is running. The compressed workspace archive becomes available after the command exits, when it fits within the archive limit. If the process was interrupted or the archive exceeds its cap, use the saved workspace disk through `resume_from`.
 

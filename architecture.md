@@ -13,7 +13,7 @@ The PNG above contains the editable Excalidraw scene. The live canvas also has a
 | Hatchet control plane | The Coolify-managed dashboard/API and engine schedule work and record task status, outputs, logs, and traces. The worker connects to the API at `127.0.0.1:8091` and to gRPC at `127.0.0.1:8092`. |
 | Hatchery worker | The systemd service `hatchery.service` registers both workflows. Its dynamic user reaches the runner through the `hatchery-vm` group and gets its Hatchet token from a systemd credential. |
 | Sandbox runner | The socket-activated systemd service `hatchery-runner.service` serves HTTP over `/run/hatchery-runner.sock`. It owns admission, job state, Firecracker lifecycle, artifact storage, cancellation, and cleanup. |
-| Firecracker guest | The jailer starts Firecracker as `hatchery-vmm` with KVM and a virtio-net device on `hatchery-tap0`. The guest boots a read-only Linux image with Go, BusyBox, and CA certificates. A Go supervisor configures `eth0` (`10.200.0.2/30`), mounts the workspace, and runs commands under guest UID 1000. |
+| Firecracker guest | The jailer starts Firecracker as `hatchery-vmm` with KVM and a virtio-net device on `hatchery-tap0`. The guest boots a read-only Linux image with Go, BusyBox, `git`, `agy` CLI, and CA certificates. A Go supervisor configures `eth0` (`10.200.0.2/30`), mounts `/work` and an ephemeral `tmpfs` at `/run`, injects requested runtime secrets and model env vars, redacts secret values from logs, and runs commands under guest UID 1000. |
 | Sandbox networking | `hatchery-net.service` manages `hatchery-tap0` (`10.200.0.1/30`), IPv4 NAT/masquerade out the host uplink, and `iptables`/`ip6tables` isolation rules blocking host ports (except DNS on `10.200.0.1:53` via `systemd-resolved`) and all RFC1918, Docker, Tailscale, and link-local subnets. |
 
 ## Workflow entry points
@@ -57,7 +57,7 @@ sequenceDiagram
     W-->>H: Report outcome, previews, and artifact location
 ```
 
-The Hatchet workflow run ID is also the sandbox job ID. Submitting the same ID and request again reads the existing job. The runner rejects a changed request for that ID. The VM belongs to a background job in the runner, so a dropped HTTP connection or worker restart leaves it running. When Hatchet assigns the task again, the worker reattaches using the same ID.
+The Hatchet workflow run ID is the default sandbox job ID; multi-step workflows use per-step IDs (`<workflow-run-id>-<stage>-<cycle>`) and chain workspaces across steps via `resume_from`. Submitting the same ID and request again reads the existing job. The runner rejects a changed request for that ID. The VM belongs to a background job in the runner, so a dropped HTTP connection or worker restart leaves it running. When Hatchet assigns the task again, the worker reattaches using the same ID.
 
 The runner admits one VM across both workflows. Hatchet limits concurrency within each sandbox task, and the worker waits and retries when the local slot is occupied.
 
@@ -67,8 +67,8 @@ The guest has no host directory mounts and receives a single virtio-net interfac
 
 | Disk | Access | Contents |
 | --- | --- | --- |
-| Root image | Read-only | Guest supervisor, BusyBox, and Go toolchain. |
-| Input disk | Read-only | Command or verified Go source and the optional workspace bundle. |
+| Root image | Read-only | Guest supervisor, BusyBox, `git`, `agy` CLI, CA bundle, and Go toolchain. |
+| Input disk | Read-only (`0600`) | Command or verified Go source, optional model/runtime secrets (deleted on VM exit), and optional workspace bundle. |
 | Result disk | Writable by the guest supervisor | Heartbeat, committed log byte counts, exit metadata, and the compressed workspace archive when available. |
 | Workspace disk | Read/write | Files in `/work/workspace` and tool caches. The guest syncs this disk about every 10 seconds and at completion. |
 

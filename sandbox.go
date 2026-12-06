@@ -24,9 +24,13 @@ const (
 )
 
 type workspaceInput struct {
-	Command    string `json:"command"`
-	Bundle     string `json:"bundle,omitempty"`
-	ResumeFrom string `json:"resume_from,omitempty"`
+	Command     string   `json:"command"`
+	Bundle      string   `json:"bundle,omitempty"`
+	ResumeFrom  string   `json:"resume_from,omitempty"`
+	Stage       string   `json:"stage,omitempty"`
+	Cycle       int      `json:"cycle,omitempty"`
+	Model       string   `json:"model,omitempty"`
+	Credentials []string `json:"credentials,omitempty"`
 }
 
 func newSandboxClient() *http.Client {
@@ -42,6 +46,18 @@ func newSandboxClient() *http.Client {
 }
 
 func executeSandbox(ctx hatchet.Context, client *http.Client, request microvm.Request) (microvm.Result, error) {
+	return executeSandboxWithID(ctx, client, ctx.WorkflowRunId(), request)
+}
+
+func executeSandboxStep(ctx hatchet.Context, client *http.Client, stage string, cycle int, request microvm.Request) (microvm.Result, error) {
+	id, err := microvm.StepJobID(ctx.WorkflowRunId(), stage, cycle)
+	if err != nil {
+		return microvm.Result{}, err
+	}
+	return executeSandboxWithID(ctx, client, id, request)
+}
+
+func executeSandboxWithID(ctx hatchet.Context, client *http.Client, id string, request microvm.Request) (microvm.Result, error) {
 	var result microvm.Result
 	if err := request.Validate(); err != nil {
 		return result, err
@@ -50,7 +66,6 @@ func executeSandbox(ctx hatchet.Context, client *http.Client, request microvm.Re
 	if err != nil {
 		return result, err
 	}
-	id := ctx.WorkflowRunId()
 	url := "http://runner/jobs/" + id
 	defer cancelSandboxIfNeeded(ctx, client, url)
 

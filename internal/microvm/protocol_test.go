@@ -15,7 +15,13 @@ func TestValidJobID(t *testing.T) {
 	}{
 		{"550e8400-e29b-41d4-a716-446655440000", true},
 		{"00000000-0000-0000-0000-000000000000", true},
+		{"550e8400-e29b-41d4-a716-446655440000-intake-1", true},
+		{"550e8400-e29b-41d4-a716-446655440000-plan-review-2", true},
+		{"550e8400-e29b-41d4-a716-446655440000-ci-fix-12", true},
 		{"550E8400-E29B-41D4-A716-446655440000", false},
+		{"550e8400-e29b-41d4-a716-446655440000-UPPER-1", false},
+		{"550e8400-e29b-41d4-a716-446655440000-intake", false},
+		{"550e8400-e29b-41d4-a716-446655440000-intake-01234", false},
 		{"not-a-uuid", false},
 		{"../550e8400-e29b-41d4-a716-446655440000", false},
 		{"", false},
@@ -24,6 +30,41 @@ func TestValidJobID(t *testing.T) {
 		if got := ValidJobID(tc.id); got != tc.want {
 			t.Errorf("ValidJobID(%q) = %v, want %v", tc.id, got, tc.want)
 		}
+	}
+}
+
+func TestStepJobID(t *testing.T) {
+	const runID = "550e8400-e29b-41d4-a716-446655440000"
+	got, err := StepJobID(runID, "plan-review", 2)
+	if err != nil {
+		t.Fatalf("StepJobID valid: %v", err)
+	}
+	want := runID + "-plan-review-2"
+	if got != want {
+		t.Fatalf("StepJobID = %q, want %q", got, want)
+	}
+
+	invalid := []struct {
+		name  string
+		runID string
+		stage string
+		cycle int
+	}{
+		{"bad uuid", "not-a-uuid", "intake", 1},
+		{"step id as run id", runID + "-intake-1", "plan", 1},
+		{"empty stage", runID, "", 1},
+		{"uppercase stage", runID, "Plan", 1},
+		{"path traversal stage", runID, "../evil", 1},
+		{"zero cycle", runID, "intake", 0},
+		{"negative cycle", runID, "intake", -1},
+		{"cycle too large", runID, "intake", 10000},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := StepJobID(tc.runID, tc.stage, tc.cycle); err == nil {
+				t.Fatalf("StepJobID(%q, %q, %d) succeeded, want error", tc.runID, tc.stage, tc.cycle)
+			}
+		})
 	}
 }
 
@@ -55,6 +96,15 @@ func TestRequestValidate(t *testing.T) {
 			req:  Request{Command: "ls", ResumeFrom: validUUID},
 		},
 		{
+			name: "command with step job resume_from, model, and credentials",
+			req: Request{
+				Command:     "agy -p hi",
+				ResumeFrom:  validUUID + "-intake-1",
+				Model:       "gemini-4-neon-medium",
+				Credentials: []string{CredentialAgy, CredentialForgejo},
+			},
+		},
+		{
 			name: "timeout fixture with built-in source",
 			req:  Request{Source: FixtureSource, Fixture: true},
 		},
@@ -76,6 +126,31 @@ func TestRequestValidate(t *testing.T) {
 		{
 			name:    "source with resume_from",
 			req:     Request{Source: "package main", ResumeFrom: validUUID},
+			wantErr: true,
+		},
+		{
+			name:    "source with model",
+			req:     Request{Source: "package main", Model: "gemini-pro"},
+			wantErr: true,
+		},
+		{
+			name:    "source with credentials",
+			req:     Request{Source: "package main", Credentials: []string{CredentialAgy}},
+			wantErr: true,
+		},
+		{
+			name:    "invalid model characters",
+			req:     Request{Command: "echo hi", Model: "gemini; rm -rf /"},
+			wantErr: true,
+		},
+		{
+			name:    "unknown credential",
+			req:     Request{Command: "echo hi", Credentials: []string{"aws"}},
+			wantErr: true,
+		},
+		{
+			name:    "duplicate credential",
+			req:     Request{Command: "echo hi", Credentials: []string{CredentialAgy, CredentialAgy}},
 			wantErr: true,
 		},
 		{
@@ -195,5 +270,32 @@ func TestReadWriteFrame(t *testing.T) {
 	}
 	if _, err := ReadFrame(f, 1024); err == nil {
 		t.Fatal("ReadFrame accepted oversized header")
+	}
+}
+
+func TestRedaction(t *testing.T) {
+	values := RedactValues(map[string]string{
+		"SHORT":  "abc",
+		"TOKEN":  "secret-token",
+		"LONGER": "secret-token-extended",
+		"DUP":    "secret-token",
+	})
+	if len(values) != 2 || values[0] != "secret-token-extended" || values[1] != "secret-token" {
+		t.Fatalf("RedactValues = %#v, want longest-first deduplicated secrets", values)
+	}
+
+	in := "using secret-token-extended and secret-token and abc"
+	want := "using [REDACTED] and [REDACTED] and abc"
+	if got := RedactString(in, values); got != want {
+		t.Fatalf("RedactString = %q, want %q", got, want)
+	}
+	if got := string(RedactBytes([]byte(in), values)); got != want {
+		t.Fatalf("RedactBytes = %q, want %q", got, want)
+	}
+	if got := RedactBytes(nil, values); got != nil {
+		t.Fatalf("RedactBytes(nil) = %v, want nil", got)
+	}
+	if got := RedactValues(nil); got != nil {
+		t.Fatalf("RedactValues(nil) = %v, want nil", got)
 	}
 }

@@ -14,15 +14,17 @@ import (
 type logBuffer struct {
 	sync.Mutex
 	data      []byte
+	redact    []string
 	truncated bool
 }
 
 func (b *logBuffer) Write(p []byte) (int, error) {
 	b.Lock()
 	defer b.Unlock()
-	keep := min(len(p), microvm.MaxLogBytes-len(b.data))
-	b.data = append(b.data, p[:keep]...)
-	b.truncated = b.truncated || len(p) > keep
+	clean := microvm.RedactBytes(p, b.redact)
+	keep := min(len(clean), microvm.MaxLogBytes-len(b.data))
+	b.data = append(b.data, clean[:keep]...)
+	b.truncated = b.truncated || len(clean) > keep
 	return len(p), nil
 }
 
@@ -45,6 +47,15 @@ type guestLogs struct {
 	disk           *os.File
 	stdout, stderr logBuffer
 	progress       microvm.Progress
+}
+
+func (l *guestLogs) setRedaction(secrets []string) {
+	l.stdout.Lock()
+	l.stdout.redact = secrets
+	l.stdout.Unlock()
+	l.stderr.Lock()
+	l.stderr.redact = secrets
+	l.stderr.Unlock()
 }
 
 func (l *guestLogs) flush() error {

@@ -23,7 +23,7 @@ import (
 //go:embed vm.json
 var vmConfig []byte
 
-func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request microvm.Request, bundle string) (err error) {
+func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request microvm.Request, bundle string, secrets map[string]string) (err error) {
 	runDir, err := os.MkdirTemp(jailDir, "run-")
 	if err != nil {
 		return err
@@ -38,12 +38,13 @@ func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request m
 	}()
 
 	root := filepath.Join(runDir, "root")
-	disk, err := s.prepareJail(ctx, result.ArtifactDir, root, request, bundle)
+	disk, err := s.prepareJail(ctx, result.ArtifactDir, root, request, bundle, secrets)
 	if err != nil {
 		return fmt.Errorf("prepare microVM: %w", err)
 	}
 	defer func() { _ = disk.Close() }()
-	logs, err := openLogs(result.ArtifactDir, disk)
+	redact := secretValuesForRedaction(secrets)
+	logs, err := openLogs(result.ArtifactDir, disk, redact)
 	if err != nil {
 		return err
 	}
@@ -98,7 +99,7 @@ func waitForVM(
 		case <-ctx.Done():
 			return nil // The job record will describe the deadline or cancellation.
 		case <-exited:
-			finished, err := readGuestResult(disk, result)
+			finished, err := readGuestResult(disk, result, logs.redact)
 			if !finished && err == nil && ctx.Err() == nil {
 				err = fmt.Errorf("firecracker exited before the guest finished (%w): %s", *waitErr, diagnostics.String())
 			}
@@ -111,7 +112,7 @@ func waitForVM(
 			if pulse {
 				lastHeartbeat = time.Now()
 			}
-			if finished, err := readGuestResult(disk, result); finished || err != nil {
+			if finished, err := readGuestResult(disk, result, logs.redact); finished || err != nil {
 				return err
 			}
 			if time.Since(lastHeartbeat) > microvm.HeartbeatGrace {
@@ -121,7 +122,7 @@ func waitForVM(
 	}
 }
 
-func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, request microvm.Request, bundle string) (*os.File, error) {
+func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, request microvm.Request, bundle string, secrets map[string]string) (*os.File, error) {
 	if err := os.Mkdir(root, 0700); err != nil {
 		return nil, err
 	}
@@ -133,7 +134,11 @@ func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, req
 	if err := os.WriteFile(filepath.Join(root, "vm.json"), vmConfig, 0644); err != nil { //nolint:gosec // readable by jailed vmmUID inside chroot
 		return nil, err
 	}
-	if err := writeInputDisk(filepath.Join(root, "source.img"), request, bundle); err != nil {
+	sourcePath := filepath.Join(root, "source.img")
+	if err := writeInputDisk(sourcePath, request, bundle, secrets); err != nil {
+		return nil, err
+	}
+	if err := os.Chown(sourcePath, s.vmmUID, s.vmmGID); err != nil {
 		return nil, err
 	}
 
@@ -161,7 +166,7 @@ func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, req
 		return nil, err
 	}
 
-	resultDisk, err := createDisk(filepath.Join(root, "result.img"), microvm.ResultDiskSize, 0600)
+	resultDisk, err := createDisk(filepath.Join(root, "result.img"), microvm.ResultDiskSize)
 	if err != nil {
 		return nil, err
 	}
@@ -172,8 +177,8 @@ func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, req
 	return resultDisk, nil
 }
 
-func writeInputDisk(path string, request microvm.Request, bundle string) error {
-	input := microvm.GuestInput{Request: request}
+func writeInputDisk(path string, request microvm.Request, bundle string, secrets map[string]string) error {
+	input := microvm.GuestInput{Request: request, Secrets: secrets}
 	var source *os.File
 	if bundle != "" {
 		var err error
@@ -192,7 +197,7 @@ func writeInputDisk(path string, request microvm.Request, bundle string) error {
 		}
 	}
 	size := int64(microvm.InputOffset) + (input.BundleBytes+511)/512*512
-	disk, err := createDisk(path, size, 0644)
+	disk, err := createDisk(path, size)
 	if err != nil {
 		return err
 	}
@@ -212,8 +217,8 @@ func writeInputDisk(path string, request microvm.Request, bundle string) error {
 	return microvm.WriteFrame(disk, payload)
 }
 
-func createDisk(path string, size int64, mode os.FileMode) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, mode) //nolint:gosec // path is runner-controlled disk image under jail root
+func createDisk(path string, size int64) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600) //nolint:gosec // path is runner-controlled disk image under jail root
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +229,7 @@ func createDisk(path string, size int64, mode os.FileMode) (*os.File, error) {
 	return f, nil
 }
 
-func readGuestResult(disk *os.File, result *microvm.Result) (bool, error) {
+func readGuestResult(disk *os.File, result *microvm.Result, redact []string) (bool, error) {
 	payload, err := microvm.ReadFrame(disk, microvm.MaxResultBytes)
 	if errors.Is(err, microvm.ErrNoFrame) {
 		return false, nil
@@ -236,8 +241,9 @@ func readGuestResult(disk *os.File, result *microvm.Result) (bool, error) {
 	if err := json.Unmarshal(payload, &guest); err != nil {
 		return false, fmt.Errorf("decode guest result: %w", err)
 	}
-	result.Stage, result.ExitStatus, result.Error = guest.Stage, guest.ExitStatus, guest.Error
-	result.ArchiveError = guest.ArchiveError
+	result.Stage, result.ExitStatus = guest.Stage, guest.ExitStatus
+	result.Error = microvm.RedactString(guest.Error, redact)
+	result.ArchiveError = microvm.RedactString(guest.ArchiveError, redact)
 	if guest.ArchiveBytes < 0 || guest.ArchiveBytes > microvm.MaxArchiveBytes {
 		return true, errors.New("guest archive size exceeds capacity")
 	}
@@ -266,9 +272,10 @@ func saveArchive(dir string, src io.Reader) error {
 type capturedLogs struct {
 	disk, stdout, stderr *os.File
 	progress             microvm.Progress
+	redact               []string
 }
 
-func openLogs(dir string, disk *os.File) (*capturedLogs, error) {
+func openLogs(dir string, disk *os.File, redact []string) (*capturedLogs, error) {
 	out, err := os.OpenFile(filepath.Join(dir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600) //nolint:gosec // dir is jobsDir + validated JobID
 	if err != nil {
 		return nil, err
@@ -278,7 +285,7 @@ func openLogs(dir string, disk *os.File) (*capturedLogs, error) {
 		_ = out.Close()
 		return nil, err
 	}
-	return &capturedLogs{disk: disk, stdout: out, stderr: in}, nil
+	return &capturedLogs{disk: disk, stdout: out, stderr: in, redact: redact}, nil
 }
 
 func (l *capturedLogs) close() {
@@ -317,7 +324,15 @@ func (l *capturedLogs) copy(dst *os.File, offset int64, start, end uint64) error
 	}
 	length := int64(end - start)
 	off := int64(start) //nolint:gosec // start <= MaxLogBytes verified above
-	_, err := io.CopyN(io.NewOffsetWriter(dst, off), io.NewSectionReader(l.disk, offset+off, length), length)
+	if len(l.redact) == 0 {
+		_, err := io.CopyN(io.NewOffsetWriter(dst, off), io.NewSectionReader(l.disk, offset+off, length), length)
+		return errors.Join(err, dst.Sync())
+	}
+	chunk := make([]byte, length)
+	if _, err := io.ReadFull(io.NewSectionReader(l.disk, offset+off, length), chunk); err != nil {
+		return err
+	}
+	_, err := dst.Write(microvm.RedactBytes(chunk, l.redact))
 	return errors.Join(err, dst.Sync())
 }
 

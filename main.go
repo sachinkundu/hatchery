@@ -134,11 +134,21 @@ func main() {
 	)
 
 	workspace := client.NewStandaloneTask("sandbox-job", func(ctx hatchet.Context, input workspaceInput) (microvm.Result, error) {
-		return executeSandbox(ctx, sandbox, microvm.Request{
-			Command:    input.Command,
-			Bundle:     input.Bundle,
-			ResumeFrom: input.ResumeFrom,
-		})
+		req := microvm.Request{
+			Command:     input.Command,
+			Bundle:      input.Bundle,
+			ResumeFrom:  input.ResumeFrom,
+			Model:       input.Model,
+			Credentials: input.Credentials,
+		}
+		if input.Stage != "" || input.Cycle != 0 {
+			cycle := input.Cycle
+			if cycle == 0 {
+				cycle = 1
+			}
+			return executeSandboxStep(ctx, sandbox, input.Stage, cycle, req)
+		}
+		return executeSandbox(ctx, sandbox, req)
 	}, hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit),
 		hatchet.WithMaxReassignmentsAllowed(3), sandboxConcurrency,
 	)

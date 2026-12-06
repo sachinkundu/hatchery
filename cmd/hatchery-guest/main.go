@@ -76,6 +76,10 @@ func run(logs *guestLogs) (*os.File, microvm.GuestResult) {
 		result.Error = err.Error()
 		return nil, result
 	}
+	if err := mountRuntimeTmpfs(); err != nil {
+		result.Error = err.Error()
+		return workspace, result
+	}
 	if err := configureNetwork(); err != nil {
 		result.Error = err.Error()
 		return workspace, result
@@ -89,14 +93,26 @@ func run(logs *guestLogs) (*os.File, microvm.GuestResult) {
 		result.Error = err.Error()
 		return workspace, result
 	}
+	_ = os.Chmod("/dev/vdb", 0600)
+
+	redact := redactValuesForGuest(input.Secrets)
+	logs.setRedaction(redact)
 
 	if input.Source != "" {
 		return workspace, runGoSource(logs, input.Source)
 	}
 
+	extraEnv, err := prepareRuntimeEnv(runtimeDir, input)
+	if err != nil {
+		result.Error = microvm.RedactString(err.Error(), redact)
+		return workspace, result
+	}
+
 	result.Stage = "run"
-	result.ExitStatus, result.Error = execute(&logs.stdout, &logs.stderr, nil, "/bin/sh", "-c", input.Command)
+	result.ExitStatus, result.Error = executeWithEnv(&logs.stdout, &logs.stderr, nil, extraEnv, "/bin/sh", "-c", input.Command)
 	result.ArchiveBytes, result.ArchiveError = archiveWorkspace(logs)
+	result.Error = microvm.RedactString(result.Error, redact)
+	result.ArchiveError = microvm.RedactString(result.ArchiveError, redact)
 	return workspace, result
 }
 
@@ -210,16 +226,23 @@ func readInput(logs *guestLogs) (microvm.GuestInput, error) {
 
 func guestEnv() []string {
 	return []string{
-		"PATH=/go/bin:/bin", "GOROOT=/go", "HOME=" + toolDir, "TMPDIR=" + toolDir, "GOCACHE=" + toolDir + "/cache",
+		"PATH=/go/bin:/usr/bin:/bin", "GOROOT=/go", "HOME=" + toolDir, "TMPDIR=" + toolDir, "GOCACHE=" + toolDir + "/cache",
 		"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+		"GIT_EXEC_PATH=/usr/lib/git-core",
+		"GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt",
+		"GIT_CONFIG_NOSYSTEM=1",
 		"CGO_ENABLED=0", "GOENV=off", "GOTOOLCHAIN=local", "GOMAXPROCS=2",
 	}
 }
 
 func execute(stdout, stderr io.Writer, stdin io.Reader, executable string, args ...string) (*int, string) {
+	return executeWithEnv(stdout, stderr, stdin, nil, executable, args...)
+}
+
+func executeWithEnv(stdout, stderr io.Writer, stdin io.Reader, extraEnv []string, executable string, args ...string) (*int, string) {
 	cmd := exec.Command(executable, args...) //nolint:gosec // guest init intentionally executes requested sandbox commands inside the microVM
 	cmd.Dir = workDir
-	cmd.Env = guestEnv()
+	cmd.Env = append(guestEnv(), extraEnv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: guestUser, Gid: guestUser}}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	cmd.WaitDelay = 2 * time.Second

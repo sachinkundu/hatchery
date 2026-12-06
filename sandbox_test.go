@@ -394,3 +394,66 @@ func TestExecuteSandbox(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteSandboxStep(t *testing.T) {
+	const runID = "550e8400-e29b-41d4-a716-446655440000"
+
+	t.Run("rejects invalid step metadata", func(t *testing.T) {
+		ctx := newFakeHatchetContext(context.Background(), runID)
+		if _, err := executeSandboxStep(ctx, http.DefaultClient, "BAD", 1, microvm.Request{Command: "echo hi"}); err == nil {
+			t.Fatal("expected error for uppercase stage")
+		}
+		if _, err := executeSandboxStep(ctx, http.DefaultClient, "intake", 0, microvm.Request{Command: "echo hi"}); err == nil {
+			t.Fatal("expected error for zero cycle")
+		}
+	})
+
+	t.Run("chains per-step job IDs with ResumeFrom, model, and credentials", func(t *testing.T) {
+		var paths []string
+		var requests []microvm.Request
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			var req microvm.Request
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode request: %v", err)
+			}
+			requests = append(requests, req)
+			jobID := strings.TrimPrefix(r.URL.Path, "/jobs/")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(microvm.Result{ID: jobID, State: "completed", Workspace: "workspace.ext4"})
+		}))
+		defer srv.Close()
+
+		ctx := newFakeHatchetContext(context.Background(), runID)
+		client := newRedirectClient(t, srv)
+
+		step1, err := executeSandboxStep(ctx, client, "intake", 1, microvm.Request{
+			Command:     "git clone https://git.example.com/repo.git .",
+			Credentials: []string{microvm.CredentialForgejo},
+		})
+		if err != nil {
+			t.Fatalf("step 1 error: %v", err)
+		}
+		step2, err := executeSandboxStep(ctx, client, "plan", 1, microvm.Request{
+			Command:     "agy -p 'plan' --model \"$HATCHERY_MODEL\"",
+			ResumeFrom:  step1.ID,
+			Model:       "gemini-4-neon-high",
+			Credentials: []string{microvm.CredentialAgy},
+		})
+		if err != nil {
+			t.Fatalf("step 2 error: %v", err)
+		}
+
+		want1 := "/jobs/" + runID + "-intake-1"
+		want2 := "/jobs/" + runID + "-plan-1"
+		if len(paths) != 2 || paths[0] != want1 || paths[1] != want2 {
+			t.Fatalf("paths = %v, want [%s %s]", paths, want1, want2)
+		}
+		if step2.ID != runID+"-plan-1" {
+			t.Fatalf("step2.ID = %q, want %q", step2.ID, runID+"-plan-1")
+		}
+		if requests[1].ResumeFrom != step1.ID || requests[1].Model != "gemini-4-neon-high" {
+			t.Fatalf("step2 request = %+v", requests[1])
+		}
+	})
+}

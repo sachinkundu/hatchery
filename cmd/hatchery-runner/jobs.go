@@ -31,7 +31,8 @@ type jobRecord struct {
 
 type jobServer struct {
 	vmmUID, vmmGID int
-	runVMFn        func(ctx context.Context, result *microvm.Result, request microvm.Request, bundle string) error
+	credentialsDir string
+	runVMFn        func(ctx context.Context, result *microvm.Result, request microvm.Request, bundle string, secrets map[string]string) error
 	checkSpaceFn   func() error
 
 	mu       sync.Mutex
@@ -106,7 +107,7 @@ func (s *jobServer) start(id string, request microvm.Request) (microvm.Result, e
 		return microvm.Result{}, errBusy
 	}
 
-	bundle, err := s.validateStartResources(request)
+	bundle, secrets, err := s.validateStartResources(request)
 	if err != nil {
 		return microvm.Result{}, err
 	}
@@ -126,29 +127,33 @@ func (s *jobServer) start(id string, request microvm.Request) (microvm.Result, e
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.activeID, s.stop = id, cancel
-	go s.run(ctx, cancel, record, request, bundle)
+	go s.run(ctx, cancel, record, request, bundle, secrets)
 	return record.Result, nil
 }
 
-func (s *jobServer) validateStartResources(request microvm.Request) (string, error) {
+func (s *jobServer) validateStartResources(request microvm.Request) (string, map[string]string, error) {
 	spaceCheck := checkFreeSpace
 	if s.checkSpaceFn != nil {
 		spaceCheck = s.checkSpaceFn
 	}
 	if err := spaceCheck(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	bundle, err := bundlePath(request.Bundle)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if request.ResumeFrom != "" {
 		saved, err := os.Stat(filepath.Join(jobsDir, request.ResumeFrom, "workspace.ext4"))
 		if err != nil || !saved.Mode().IsRegular() || saved.Size() != microvm.WorkspaceBytes {
-			return "", errWorkspace
+			return "", nil, errWorkspace
 		}
 	}
-	return bundle, nil
+	secrets, err := s.loadCredentials(request.Credentials)
+	if err != nil {
+		return "", nil, err
+	}
+	return bundle, secrets, nil
 }
 
 func bundlePath(name string) (string, error) {
@@ -177,7 +182,7 @@ func checkFreeSpace() error {
 	return nil
 }
 
-func (s *jobServer) run(ctx context.Context, cancel context.CancelFunc, record jobRecord, request microvm.Request, bundle string) {
+func (s *jobServer) run(ctx context.Context, cancel context.CancelFunc, record jobRecord, request microvm.Request, bundle string, secrets map[string]string) {
 	defer cancel()
 	limit := microvm.RunLimit
 	if request.Fixture {
@@ -189,9 +194,11 @@ func (s *jobServer) run(ctx context.Context, cancel context.CancelFunc, record j
 	if s.runVMFn != nil {
 		runVM = s.runVMFn
 	}
-	if err := runVM(vmCtx, &record.Result, request, bundle); err != nil {
-		log.Printf("job %s: %v", record.ID, err)
-		record.Error = errors.Join(textError(record.Error), err).Error()
+	if err := runVM(vmCtx, &record.Result, request, bundle, secrets); err != nil {
+		redact := secretValuesForRedaction(secrets)
+		redactedErr := microvm.RedactString(err.Error(), redact)
+		log.Printf("job %s: %s", record.ID, redactedErr)
+		record.Error = errors.Join(textError(record.Error), errors.New(redactedErr)).Error()
 	}
 	switch vmCtx.Err() {
 	case context.DeadlineExceeded:
@@ -452,6 +459,8 @@ func writeStartError(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusInsufficientStorage)
 	case errors.Is(err, errWorkspace):
 		http.Error(w, err.Error(), http.StatusNotFound)
+	case errors.Is(err, errCredential):
+		http.Error(w, err.Error(), http.StatusPreconditionFailed)
 	default:
 		log.Printf("start sandbox job: %v", err)
 		http.Error(w, "could not start sandbox job", http.StatusInternalServerError)

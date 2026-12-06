@@ -32,28 +32,79 @@ const (
 )
 
 var (
-	jobIDPattern  = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+	uuidPattern   = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+	stagePattern  = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+	jobIDPattern  = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:-[a-z][a-z0-9-]{0,31}-[0-9]{1,4})?$`)
 	bundlePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}\.tar(\.gz)?$`)
+	modelPattern  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
+)
+
+const (
+	CredentialAgy     = "agy"
+	CredentialForgejo = "forgejo"
 )
 
 func ValidJobID(id string) bool { return jobIDPattern.MatchString(id) }
 
+// ValidCredential reports whether name is a supported runtime credential profile.
+func ValidCredential(name string) bool {
+	return name == CredentialAgy || name == CredentialForgejo
+}
+
+// StepJobID constructs a per-step sandbox job ID of the form
+// "<workflow-run-id>-<stage>-<cycle>" for multi-step workflows.
+func StepJobID(workflowRunID, stage string, cycle int) (string, error) {
+	if !uuidPattern.MatchString(workflowRunID) {
+		return "", errors.New("workflow run ID must be a lowercase UUID")
+	}
+	if !stagePattern.MatchString(stage) {
+		return "", errors.New("stage must be a lowercase slug")
+	}
+	if cycle < 1 || cycle > 9999 {
+		return "", errors.New("cycle must be between 1 and 9999")
+	}
+	id := fmt.Sprintf("%s-%s-%d", workflowRunID, stage, cycle)
+	if !ValidJobID(id) {
+		return "", errors.New("invalid step job ID")
+	}
+	return id, nil
+}
+
 type Request struct {
-	Source     string `json:"source,omitempty"`
-	Command    string `json:"command,omitempty"`
-	Bundle     string `json:"bundle,omitempty"`
-	ResumeFrom string `json:"resume_from,omitempty"`
-	Fixture    bool   `json:"timeout_fixture,omitempty"`
+	Source      string   `json:"source,omitempty"`
+	Command     string   `json:"command,omitempty"`
+	Bundle      string   `json:"bundle,omitempty"`
+	ResumeFrom  string   `json:"resume_from,omitempty"`
+	Model       string   `json:"model,omitempty"`
+	Credentials []string `json:"credentials,omitempty"`
+	Fixture     bool     `json:"timeout_fixture,omitempty"`
 }
 
 func (r Request) Validate() error {
 	if (r.Source == "") == (r.Command == "") {
 		return errors.New("provide exactly one of source or command")
 	}
-	if r.Source != "" && (r.Bundle != "" || r.ResumeFrom != "") {
+	if r.Source != "" {
+		return r.validateSource()
+	}
+	return r.validateCommand()
+}
+
+func (r Request) validateSource() error {
+	if r.Bundle != "" || r.ResumeFrom != "" {
 		return errors.New("workspace inputs require a command")
 	}
-	if r.Fixture && (r.Source == "" || r.Source != FixtureSource) {
+	if r.Model != "" || len(r.Credentials) > 0 {
+		return errors.New("model and credentials require a command")
+	}
+	if r.Fixture && r.Source != FixtureSource {
+		return errors.New("timeout fixture requires the built-in source")
+	}
+	return nil
+}
+
+func (r Request) validateCommand() error {
+	if r.Fixture {
 		return errors.New("timeout fixture requires the built-in source")
 	}
 	if r.Bundle != "" && !bundlePattern.MatchString(r.Bundle) {
@@ -61,6 +112,23 @@ func (r Request) Validate() error {
 	}
 	if r.ResumeFrom != "" && (r.Bundle != "" || !ValidJobID(r.ResumeFrom)) {
 		return errors.New("resume_from must be a job ID and is exclusive with bundle")
+	}
+	if r.Model != "" && !modelPattern.MatchString(r.Model) {
+		return errors.New("model must be a valid model identifier")
+	}
+	return validateCredentials(r.Credentials)
+}
+
+func validateCredentials(creds []string) error {
+	seen := make(map[string]struct{}, len(creds))
+	for _, cred := range creds {
+		if !ValidCredential(cred) {
+			return fmt.Errorf("unknown credential %q", cred)
+		}
+		if _, dup := seen[cred]; dup {
+			return fmt.Errorf("duplicate credential %q", cred)
+		}
+		seen[cred] = struct{}{}
 	}
 	return nil
 }
@@ -80,7 +148,8 @@ func main() {
 
 type GuestInput struct {
 	Request
-	BundleBytes int64 `json:"bundle_bytes,omitempty"`
+	BundleBytes int64             `json:"bundle_bytes,omitempty"`
+	Secrets     map[string]string `json:"secrets,omitempty"`
 }
 
 type GuestResult struct {

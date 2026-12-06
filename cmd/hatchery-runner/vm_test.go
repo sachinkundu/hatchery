@@ -18,11 +18,19 @@ import (
 func TestWriteInputDisk(t *testing.T) {
 	dir := t.TempDir()
 
-	// Without bundle.
+	// Without bundle, with secrets.
 	diskPath := filepath.Join(dir, "source-nobundle.img")
-	req := microvm.Request{Command: "echo hi"}
-	if err := writeInputDisk(diskPath, req, ""); err != nil {
+	req := microvm.Request{Command: "echo hi", Model: "gemini-4-neon-medium", Credentials: []string{microvm.CredentialAgy}}
+	secrets := map[string]string{"AGY_OAUTH_TOKEN": "super-secret-oauth"}
+	if err := writeInputDisk(diskPath, req, "", secrets); err != nil {
 		t.Fatalf("writeInputDisk without bundle: %v", err)
+	}
+	info0, err := os.Stat(diskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info0.Mode().Perm() != 0600 {
+		t.Fatalf("source.img perm = %04o, want 0600", info0.Mode().Perm())
 	}
 	f, err := os.Open(diskPath)
 	if err != nil {
@@ -37,7 +45,7 @@ func TestWriteInputDisk(t *testing.T) {
 	if err := json.Unmarshal(frame, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Command != "echo hi" || got.BundleBytes != 0 {
+	if got.Command != "echo hi" || got.Model != "gemini-4-neon-medium" || got.BundleBytes != 0 || got.Secrets["AGY_OAUTH_TOKEN"] != "super-secret-oauth" {
 		t.Fatalf("got input = %+v", got)
 	}
 
@@ -48,7 +56,7 @@ func TestWriteInputDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	diskWithBundle := filepath.Join(dir, "source-bundle.img")
-	if err := writeInputDisk(diskWithBundle, microvm.Request{Command: "ls", Bundle: "bundle.tar.gz"}, bundleFile); err != nil {
+	if err := writeInputDisk(diskWithBundle, microvm.Request{Command: "ls", Bundle: "bundle.tar.gz"}, bundleFile, nil); err != nil {
 		t.Fatalf("writeInputDisk with bundle: %v", err)
 	}
 	fb, err := os.Open(diskWithBundle)
@@ -72,14 +80,14 @@ func TestWriteInputDisk(t *testing.T) {
 	}
 
 	// Missing bundle returns error.
-	if err := writeInputDisk(filepath.Join(dir, "source-missing.img"), microvm.Request{Command: "ls"}, filepath.Join(dir, "nope.tar.gz")); err == nil {
+	if err := writeInputDisk(filepath.Join(dir, "source-missing.img"), microvm.Request{Command: "ls"}, filepath.Join(dir, "nope.tar.gz"), nil); err == nil {
 		t.Fatal("expected error for missing bundle file")
 	}
 }
 
 func TestReadGuestResultAndArchive(t *testing.T) {
 	dir := t.TempDir()
-	disk, err := createDisk(filepath.Join(dir, "result.img"), microvm.ArchiveOffset+4096, 0600)
+	disk, err := createDisk(filepath.Join(dir, "result.img"), microvm.ArchiveOffset+4096)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +96,7 @@ func TestReadGuestResultAndArchive(t *testing.T) {
 	// Empty disk -> ErrNoFrame -> (false, nil).
 	var res microvm.Result
 	res.ArtifactDir = dir
-	finished, err := readGuestResult(disk, &res)
+	finished, err := readGuestResult(disk, &res, nil)
 	if finished || err != nil {
 		t.Fatalf("empty disk: finished=%v err=%v, want (false, nil)", finished, err)
 	}
@@ -102,18 +110,22 @@ func TestReadGuestResultAndArchive(t *testing.T) {
 	payload, _ := json.Marshal(microvm.GuestResult{
 		Stage:        "run",
 		ExitStatus:   &exitCode,
+		Error:        "failed with my-secret-token",
 		ArchiveBytes: int64(len(archiveData)),
 	})
 	if err := microvm.WriteFrame(disk, payload); err != nil {
 		t.Fatal(err)
 	}
 
-	finished, err = readGuestResult(disk, &res)
+	finished, err = readGuestResult(disk, &res, []string{"my-secret-token"})
 	if !finished || err != nil {
 		t.Fatalf("valid result: finished=%v err=%v", finished, err)
 	}
 	if res.Stage != "run" || res.ExitStatus == nil || *res.ExitStatus != 0 {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+	if strings.Contains(res.Error, "my-secret-token") || !strings.Contains(res.Error, microvm.RedactedPlaceholder) {
+		t.Fatalf("expected secret to be redacted from res.Error, got %q", res.Error)
 	}
 	saved, err := os.ReadFile(filepath.Join(dir, "workspace.tar.gz"))
 	if err != nil || !bytes.Equal(saved, archiveData) {
@@ -128,20 +140,20 @@ func TestReadGuestResultAndArchive(t *testing.T) {
 	if err := microvm.WriteFrame(disk, badPayload); err != nil {
 		t.Fatal(err)
 	}
-	if finished, err := readGuestResult(disk, &res); !finished || err == nil {
+	if finished, err := readGuestResult(disk, &res, nil); !finished || err == nil {
 		t.Fatalf("oversized archive: finished=%v err=%v, want (true, error)", finished, err)
 	}
 }
 
 func TestCapturedLogsCollect(t *testing.T) {
 	dir := t.TempDir()
-	disk, err := createDisk(filepath.Join(dir, "result.img"), microvm.StderrOffset+4096, 0600)
+	disk, err := createDisk(filepath.Join(dir, "result.img"), microvm.StderrOffset+4096)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer disk.Close()
 
-	logs, err := openLogs(dir, disk)
+	logs, err := openLogs(dir, disk, []string{"top-secret-val"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,10 +164,12 @@ func TestCapturedLogsCollect(t *testing.T) {
 		t.Fatalf("initial collect: pulse=%v err=%v", pulse, err)
 	}
 
-	// Write stdout + stderr and advance progress.
-	_, _ = disk.WriteAt([]byte("out1"), microvm.StdoutOffset)
-	_, _ = disk.WriteAt([]byte("err1"), microvm.StderrOffset)
-	if err := microvm.WriteProgress(disk, microvm.Progress{Sequence: 1, Stdout: 4, Stderr: 4, Truncated: true}); err != nil {
+	// Write stdout + stderr (including a secret) and advance progress.
+	outMsg := []byte("out1 top-secret-val")
+	errMsg := []byte("err1")
+	_, _ = disk.WriteAt(outMsg, microvm.StdoutOffset)
+	_, _ = disk.WriteAt(errMsg, microvm.StderrOffset)
+	if err := microvm.WriteProgress(disk, microvm.Progress{Sequence: 1, Stdout: uint64(len(outMsg)), Stderr: uint64(len(errMsg)), Truncated: true}); err != nil {
 		t.Fatal(err)
 	}
 	pulse, err := logs.collect()
@@ -179,11 +193,11 @@ func TestCapturedLogsCollect(t *testing.T) {
 		t.Fatalf("backwards counters err = %v", err)
 	}
 
-	// Verify captured files.
+	// Verify captured files have the secret redacted.
 	gotOut, _ := os.ReadFile(filepath.Join(dir, "stdout.log"))
 	gotErr, _ := os.ReadFile(filepath.Join(dir, "stderr.log"))
-	if string(gotOut) != "out1" || string(gotErr) != "err1" {
-		t.Fatalf("captured logs = (%q, %q), want (out1, err1)", gotOut, gotErr)
+	if string(gotOut) != "out1 [REDACTED]" || string(gotErr) != "err1" {
+		t.Fatalf("captured logs = (%q, %q), want (out1 [REDACTED], err1)", gotOut, gotErr)
 	}
 
 	// Out-of-bounds copy range rejected.
@@ -194,12 +208,12 @@ func TestCapturedLogsCollect(t *testing.T) {
 
 func TestWaitForVMAndDiagnosticOutput(t *testing.T) {
 	dir := t.TempDir()
-	disk, err := createDisk(filepath.Join(dir, "result.img"), microvm.StderrOffset+4096, 0600)
+	disk, err := createDisk(filepath.Join(dir, "result.img"), microvm.StderrOffset+4096)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer disk.Close()
-	logs, err := openLogs(dir, disk)
+	logs, err := openLogs(dir, disk, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

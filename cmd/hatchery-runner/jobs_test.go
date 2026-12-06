@@ -63,7 +63,7 @@ func TestSubmitValidationAndIdempotency(t *testing.T) {
 	release := make(chan struct{})
 	srv := &jobServer{
 		checkSpaceFn: func() error { return nil },
-		runVMFn: func(ctx context.Context, res *microvm.Result, _ microvm.Request, _ string) error {
+		runVMFn: func(ctx context.Context, res *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
 			close(started)
 			select {
 			case <-release:
@@ -157,7 +157,7 @@ func TestCancelActiveJob(t *testing.T) {
 	started := make(chan struct{})
 	srv := &jobServer{
 		checkSpaceFn: func() error { return nil },
-		runVMFn: func(ctx context.Context, _ *microvm.Result, _ microvm.Request, _ string) error {
+		runVMFn: func(ctx context.Context, _ *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
 			close(started)
 			<-ctx.Done()
 			return nil
@@ -199,7 +199,7 @@ func TestRunStateTransitions(t *testing.T) {
 		dir := filepath.Join(jobsDir, "job-fail")
 		_ = os.MkdirAll(dir, 0700)
 		srv := &jobServer{
-			runVMFn: func(_ context.Context, res *microvm.Result, _ microvm.Request, _ string) error {
+			runVMFn: func(_ context.Context, res *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
 				code := 3
 				res.ExitStatus = &code
 				res.Stage = "run"
@@ -207,7 +207,7 @@ func TestRunStateTransitions(t *testing.T) {
 			},
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		srv.run(ctx, cancel, jobRecord{Result: microvm.Result{ID: "job-fail", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "false"}, "")
+		srv.run(ctx, cancel, jobRecord{Result: microvm.Result{ID: "job-fail", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "false"}, "", nil)
 		rec, err := readRecord(dir)
 		if err != nil || rec.State != "failed" || rec.FinishedAt == nil {
 			t.Fatalf("record = %+v err = %v, want failed with FinishedAt", rec, err)
@@ -218,12 +218,12 @@ func TestRunStateTransitions(t *testing.T) {
 		dir := filepath.Join(jobsDir, "job-err")
 		_ = os.MkdirAll(dir, 0700)
 		srv := &jobServer{
-			runVMFn: func(_ context.Context, _ *microvm.Result, _ microvm.Request, _ string) error {
+			runVMFn: func(_ context.Context, _ *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
 				return errors.New("jailer crashed")
 			},
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		srv.run(ctx, cancel, jobRecord{Result: microvm.Result{ID: "job-err", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "echo hi"}, "")
+		srv.run(ctx, cancel, jobRecord{Result: microvm.Result{ID: "job-err", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "echo hi"}, "", nil)
 		rec, err := readRecord(dir)
 		if err != nil || rec.State != "failed" || !strings.Contains(rec.Error, "jailer crashed") {
 			t.Fatalf("record = %+v err = %v", rec, err)
@@ -234,13 +234,13 @@ func TestRunStateTransitions(t *testing.T) {
 		dir := filepath.Join(jobsDir, "job-timeout")
 		_ = os.MkdirAll(dir, 0700)
 		srv := &jobServer{
-			runVMFn: func(ctx context.Context, _ *microvm.Result, _ microvm.Request, _ string) error {
+			runVMFn: func(ctx context.Context, _ *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
 				<-ctx.Done()
 				return nil
 			},
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		srv.run(ctx, cancel, jobRecord{Result: microvm.Result{ID: "job-timeout", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "sleep 60"}, "")
+		srv.run(ctx, cancel, jobRecord{Result: microvm.Result{ID: "job-timeout", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "sleep 60"}, "", nil)
 		rec, err := readRecord(dir)
 		if err != nil || !rec.TimedOut || rec.State != "failed" {
 			t.Fatalf("record = %+v err = %v, want TimedOut=true and State=failed", rec, err)
@@ -364,17 +364,17 @@ func TestBundlePathAndErrorResponses(t *testing.T) {
 
 	// validateStartResources covers disk space error, missing bundle, and missing/wrong-size ResumeFrom.
 	srvErrSpace := &jobServer{checkSpaceFn: func() error { return errDiskSpace }}
-	if _, err := srvErrSpace.validateStartResources(microvm.Request{Command: "echo ok"}); !errors.Is(err, errDiskSpace) {
+	if _, _, err := srvErrSpace.validateStartResources(microvm.Request{Command: "echo ok"}); !errors.Is(err, errDiskSpace) {
 		t.Fatalf("disk space err = %v, want errDiskSpace", err)
 	}
 	srvOKSpace := &jobServer{checkSpaceFn: func() error { return nil }}
-	if _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", Bundle: "missing.tar.gz"}); !errors.Is(err, errWorkspace) {
+	if _, _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", Bundle: "missing.tar.gz"}); !errors.Is(err, errWorkspace) {
 		t.Fatalf("missing bundle err = %v, want errWorkspace", err)
 	}
-	if _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", ResumeFrom: testJobID1}); !errors.Is(err, errWorkspace) {
+	if _, _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", ResumeFrom: testJobID1}); !errors.Is(err, errWorkspace) {
 		t.Fatalf("missing resume workspace err = %v, want errWorkspace", err)
 	}
-	if _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", Bundle: "good.tar.gz"}); err != nil {
+	if _, _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", Bundle: "good.tar.gz"}); err != nil {
 		t.Fatalf("valid start resources err = %v", err)
 	}
 	// Default checkFreeSpace runs against temp jobsDir without panicking.
@@ -389,6 +389,7 @@ func TestBundlePathAndErrorResponses(t *testing.T) {
 		{errConflict, http.StatusConflict},
 		{errDiskSpace, http.StatusInsufficientStorage},
 		{errWorkspace, http.StatusNotFound},
+		{errCredential, http.StatusPreconditionFailed},
 		{errors.New("boom"), http.StatusInternalServerError},
 	}
 	for _, tc := range cases {
@@ -406,5 +407,60 @@ func TestBundlePathAndErrorResponses(t *testing.T) {
 	got, size := tail(logPath)
 	if size != int64(len(content)) || len(got) != microvm.PreviewBytes {
 		t.Fatalf("tail = (len=%d, size=%d), want (%d, %d)", len(got), size, microvm.PreviewBytes, len(content))
+	}
+}
+
+func TestStepJobIDChainingAndCredentialInjection(t *testing.T) {
+	setupRunnerDirs(t)
+	credDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(credDir, credFileAgyOAuthToken), []byte("oauth-live-secret"), 0600)
+	_ = os.WriteFile(filepath.Join(credDir, credFileForgejoToken), []byte("forgejo-live-secret"), 0600)
+
+	var seenSecrets map[string]string
+	var seenReq microvm.Request
+	srv := &jobServer{
+		credentialsDir: credDir,
+		checkSpaceFn:   func() error { return nil },
+		runVMFn: func(_ context.Context, res *microvm.Result, req microvm.Request, _ string, secrets map[string]string) error {
+			seenReq = req
+			seenSecrets = secrets
+			code := 0
+			res.ExitStatus = &code
+			res.Stage = "run"
+			return nil
+		},
+	}
+	mux := newTestMux(srv)
+
+	step1 := testJobID1 + "-intake-1"
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+step1, strings.NewReader(`{"command":"git clone","model":"gemini-4-neon-medium","credentials":["agy","forgejo"]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("step1 submit status = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rec = httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/"+step1, nil))
+		var res microvm.Result
+		_ = json.NewDecoder(rec.Body).Decode(&res)
+		if res.State == "completed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if seenReq.Model != "gemini-4-neon-medium" || seenSecrets["AGY_OAUTH_TOKEN"] != "oauth-live-secret" || seenSecrets["FORGEJO_TOKEN"] != "forgejo-live-secret" {
+		t.Fatalf("unexpected vm inputs: req=%+v secrets=%+v", seenReq, seenSecrets)
+	}
+
+	// Secrets must never be written to job.json.
+	jobJSON, err := os.ReadFile(filepath.Join(jobsDir, step1, "job.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(jobJSON), "oauth-live-secret") || strings.Contains(string(jobJSON), "forgejo-live-secret") {
+		t.Fatalf("job.json leaked secret: %s", jobJSON)
 	}
 }
