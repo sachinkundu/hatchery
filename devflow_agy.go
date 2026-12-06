@@ -126,20 +126,18 @@ func buildAgyCommand(prompt, mode, jsonSchema string) string {
 	promptB64 := base64.StdEncoding.EncodeToString([]byte(prompt))
 	parts = append(parts, `prompt_file="${TMPDIR:-/work/.hatchery}/hatchery-prompt.txt"`)
 	parts = append(parts, fmt.Sprintf(`printf '%%s' %s | base64 -d > "$prompt_file"`, shellQuote(promptB64)))
-
-	var agyArgs []string
-	agyArgs = append(agyArgs, `agy -p "$(cat "$prompt_file")" --output-format json --dangerously-skip-permissions`)
+	parts = append(parts, `set -- -p "$(cat "$prompt_file")" --output-format json --dangerously-skip-permissions`)
 	if strings.TrimSpace(mode) != "" {
-		agyArgs = append(agyArgs, "--mode "+shellQuote(strings.TrimSpace(mode)))
+		parts = append(parts, fmt.Sprintf(`set -- "$@" --mode %s`, shellQuote(strings.TrimSpace(mode))))
 	}
-	agyArgs = append(agyArgs, `${HATCHERY_MODEL:+--model "$HATCHERY_MODEL"}`)
+	parts = append(parts, `if [ -n "${HATCHERY_MODEL:-}" ]; then set -- "$@" --model "$HATCHERY_MODEL"; fi`)
 	if strings.TrimSpace(jsonSchema) != "" {
 		schemaB64 := base64.StdEncoding.EncodeToString([]byte(jsonSchema))
 		parts = append(parts, `schema_file="${TMPDIR:-/work/.hatchery}/hatchery-schema.json"`)
 		parts = append(parts, fmt.Sprintf(`printf '%%s' %s | base64 -d > "$schema_file"`, shellQuote(schemaB64)))
-		agyArgs = append(agyArgs, `--json-schema "$schema_file"`)
+		parts = append(parts, `set -- "$@" --json-schema "$schema_file"`)
 	}
-	parts = append(parts, strings.Join(agyArgs, " "))
+	parts = append(parts, `agy "$@"`)
 	return strings.Join(parts, "\n")
 }
 
