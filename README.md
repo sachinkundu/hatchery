@@ -39,20 +39,20 @@ See [architecture.md](architecture.md) for the full design, disk IPC protocol, r
 | `sandbox-job` | `software-factory-worker` | Runs an arbitrary shell `command` in `/work/workspace` inside a Firecracker microVM. Supports starting empty, unpacking a staged `.tar`/`.tar.gz` `bundle`, or cloning a prior run's saved `workspace.ext4` via `resume_from`. |
 | `ios-sandbox-job` | `software-factory-worker-ios` | Runs shell commands (`xcodebuild`, `swift test`, `xcrun simctl`, etc.) on macOS in a per-run workspace or a local `working_dir` under `$HOME`, saving bounded logs and artifacts locally. |
 
-## Isolation & Block-Device IPC (Linux)
+## Isolation, Networking & Block-Device IPC (Linux)
 
-Firecracker guests boot with **no network interface** and **no host directory mounts**. Host ↔ guest communication happens strictly over four virtio block devices (configured in [`cmd/hatchery-runner/vm.json`](cmd/hatchery-runner/vm.json)):
+Firecracker guests boot with **no host directory mounts** and a single virtio-net interface (`eth0`, `10.200.0.2/30`) attached to host TAP device `hatchery-tap0`. Host `iptables`/`ip6tables` rules (`deploy/hatchery-net.sh`) allow outbound public internet + DNS (`10.200.0.1:53`) while dropping all inbound connections and all traffic to host ports, RFC1918 LANs, Docker, Tailscale, and link-local subnets. Host ↔ guest job IPC happens strictly over four virtio block devices (configured in [`cmd/hatchery-runner/vm.json`](cmd/hatchery-runner/vm.json)) plus a RAM-only `/run` `tmpfs` for ephemeral secrets:
 
-1. `/dev/vda` (`rootfs.ext4`, read-only): Guest supervisor (`/init`), BusyBox, and Go toolchain.
-2. `/dev/vdb` (`source.img`, read-only): Length-prefixed JSON `GuestInput` and optional workspace tar bundle (up to 256 MiB).
+1. `/dev/vda` (`rootfs.ext4`, read-only): Guest supervisor (`/init`), BusyBox, Go toolchain, `git`, `agy` CLI, and CA certificates.
+2. `/dev/vdb` (`source.img`, read-only, `0600`): Length-prefixed JSON `GuestInput`, optional runtime secrets (deleted on VM exit), and optional workspace tar bundle (up to 256 MiB).
 3. `/dev/vdc` (`result.img`, read/write): Final `GuestResult` frame, 512-byte heartbeat/progress sector, 8 MiB `stdout` and 8 MiB `stderr` buffers, and optional compressed `workspace.tar.gz` export (up to 128 MiB).
 4. `/dev/vdd` (`workspace.ext4`, read/write): 2 GiB ext4 workspace disk (reflink/sparse copy), synced periodically and retained for `resume_from`.
 
 ## Deployment
 
-### Linux host (Hatchet worker + Firecracker runner)
+### Linux host (Hatchet worker + Firecracker runner + Linear webhook bridge)
 
-Follow [`deploy/firecracker.md`](deploy/firecracker.md) to build the guest rootfs (`deploy/build-guest.sh`), install Firecracker/jailer, and enable `hatchery-runner.socket`, `hatchery-runner.service`, and `hatchery.service`.
+Follow [`deploy/firecracker.md`](deploy/firecracker.md) to build the guest rootfs (`deploy/build-guest.sh`), install Firecracker/jailer, configure TAP/NAT (`hatchery-net.service`), and enable `hatchery-runner.socket`, `hatchery-runner.service`, `hatchery.service`, and `hatchery-linear.service` (exposed publicly on `/webhooks/linear` via Tailscale Funnel).
 
 ### macOS host (iOS worker)
 
@@ -70,6 +70,6 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hatchery.ios-worker.
 ## Development & Testing
 
 ```bash
-go test ./...
-go vet ./...
+make check      # fmt-check, golangci-lint (linux+darwin, gosec), vet, build, race tests, tidy-check
+make security   # govulncheck ./...
 ```

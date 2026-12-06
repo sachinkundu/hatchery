@@ -7,19 +7,20 @@ Hatchery is a Go project for building a software factory on Hatchet. The `dev-fl
 **Hatchery runs entirely on the Hatchet server, currently `homedesktop`.** The control plane, worker, and workflow tasks run there and continue while the Mac is offline. For normal use, the Mac only needs a browser and tailnet access to the dashboard.
 
 - Use `ssh homedesktop` for worker builds, deployment, service management, and workflow smoke tests. Keep workers, scheduled triggers, and other runtime services on the Hatchet server.
-- Code runs in fresh, offline Firecracker microVMs. The runner keeps the job alive independently of the worker and saves workspace files on the server. See the [Firecracker setup and workspace guide](deploy/firecracker.md).
+- Code runs in fresh Firecracker microVMs with controlled outbound TAP/NAT networking (`hatchery-net.service`, blocking host/LAN/Docker/Tailscale ranges). The runner keeps the job alive independently of the worker and saves workspace files on the server. See the [Firecracker setup and workspace guide](deploy/firecracker.md).
 
 ## Hatchet deployment
 
 - Coolify manages the Hatchet control plane. The [systemd unit](deploy/hatchery.service) runs the worker at boot and restarts it after a failure. The worker connects to the Hatchet API at `127.0.0.1:8091` and gRPC at `127.0.0.1:8092` on `homedesktop`.
-- On `homedesktop`, the worker binary is `/opt/hatchery/hatchery` and the build source is `/opt/hatchery/src`. Systemd loads the token from the root-only `/etc/hatchery/hatchet-token` file. Use the existing `default` CLI profile for credentials and keep tokens out of project files and command output.
+- On `homedesktop`, binaries live under `/opt/hatchery/` (`hatchery`, `hatchery-linear`) and the build source is `/opt/hatchery/src`. Systemd loads root-only (`0600`) credentials from `/etc/hatchery/` (`hatchet-token`, `agy-oauth-token`, `forgejo-token`, `linear-client-id`, `linear-client-secret`, `linear-webhook-secret`). Keep tokens out of project files and command output.
+- The [Linear webhook bridge](deploy/hatchery-linear.service) listens on `127.0.0.1:8100` behind Tailscale Funnel (`https://homedesktop.tailde98db.ts.net/webhooks/linear`), authenticates as the **Hatchery** OAuth app (`actor=app`), and enforces a fail-closed project allowlist (`HATCHERY_LINEAR_PROJECTS`, currently `hatchery-test`).
 - The [Hatchet service in Coolify](http://100.117.123.66:8000/project/jddx7bgixifplloydbuifuto/environment/x0mmwj0y6kfyx6uyvucbezxi/service/dig08xpijdbzu8sd3psnuncg) has separate `hatchet-engine` and `hatchet` (dashboard/API) containers. See the [Coolify management guide](../coolify-mgt/guides/coolify.md) for deployment access.
 
 ## Run the workflow
 
 Open the [Hatchet dashboard](https://homedesktop.tailde98db.ts.net:8450/) over Tailscale. Open **Workflows**, select `dev-flow`, choose **Trigger Workflow**, and use the payload in `deploy/dev-flow-input.json`. Open the new run to see the task outputs, **Traces**, and **Logs**.
 
-On `homedesktop`, use `systemctl status hatchery.service` to check the worker and `sudo journalctl -u hatchery.service` to read service logs.
+On `homedesktop`, use `systemctl status hatchery.service hatchery-linear.service` to check the services and `sudo journalctl -u hatchery.service` / `sudo journalctl -u hatchery-linear.service` to read logs. Moving an issue in the configured Linear project (`hatchery-test`) to `Todo` triggers `dev-flow` automatically; human gate comments (`/approve`, `/revise`, `/resume`, `/abort`) wake paused durable tasks.
 
 ## Observability
 

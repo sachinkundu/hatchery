@@ -24,6 +24,20 @@ flowchart LR
 - **Agent-owned compound step (`conclude`):** Updates project skills, hooks, `AGENTS.md`, and rules directly on `main` (no human PR) and posts the final report to Linear.
 - **Sandbox runtime (target):** Each agent step runs inside a networked Hatchery Firecracker microVM invoking the `agy` CLI with OAuth credentials and configurable per-role model selection.
 
+## Linear Webhook Bridge & Human Gate Commands
+
+`cmd/hatchery-linear` (`deploy/hatchery-linear.service`) exposes `POST /webhooks/linear` via **Tailscale Funnel** (`https://homedesktop.tailde98db.ts.net/webhooks/linear`):
+
+- **Bot identity:** Authenticates as the **Hatchery** Linear OAuth Application (`actor=app`, `client_credentials` 30-day tokens) so comments and state transitions appear from **Hatchery** (or per-stage `<Role> (via Hatchery)` personas via `createAsUser`), and self-authored webhooks are ignored by actor ID.
+- **Fail-closed project scope:** `HATCHERY_LINEAR_PROJECTS` must be explicitly configured (currently `hatchery-test` during rollout); webhooks for any other project are ignored.
+- **Triggering:** Moving a tracked issue into `HATCHERY_TRIGGER_STATES` (default `Ready,Todo`) triggers `dev-flow` with `wait_for_human: true`.
+- **Human gate comments:** Commenting on the issue with a command on the first non-empty line emits `linear:human:response`:
+  - `/approve [plan|pr|ci|auth] [notes]` (aliases: `approve`, `lgtm`)
+  - `/revise [plan|pr] <feedback>` (aliases: `revise`, `/changes`)
+  - `/resume [auth|ci] [notes]` (aliases: `/retry`, `resume`, `retry`)
+  - `/abort [ci|plan|pr|auth] [reason]` (aliases: `abort`, `/cancel`)
+  - When the gate name is omitted, it is inferred from the issue's current Linear state (`Plan Review` → `plan`, `PR Review`/`Human Review` → `pr`, `Needs Human` → `auth` if comment mentions auth/oauth/token else `ci-escalation`).
+
 ## Current Status (Hello-World Scaffold)
 
 The full 7-node DAG, state handoff (`devFlowState`), configurable cycle loops, and durable `WaitForEvent` human gates are implemented in [`devflow.go`](../devflow.go) with hello-world stubs. Example payload: [`deploy/dev-flow-input.json`](../deploy/dev-flow-input.json).
