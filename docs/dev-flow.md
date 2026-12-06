@@ -15,7 +15,8 @@ flowchart LR
 ```
 
 - **Linear control plane:** Moving a Linear issue to **Ready** triggers `dev-flow` (via a Tailscale Funnel webhook bridge on `homedesktop`). The workflow moves the issue across **Planning → Plan Review → In Progress → CI & Fixing → PR Review → Concluding → Done** (or **Needs Human** on escalation).
-- **Human gates:** Humans only review **Plan**, **PR**, and the **final report** on Linear (via durable `ctx.WaitForEvent("linear:human:response", ...)`).
+- **Human gates:** Humans review **Plan**, **PR**, **CI escalation** (after 3 consecutive CI failures), and **Auth escalation** (`gate == 'auth'`) on Linear via durable `ctx.WaitForEvent("linear:human:response", ...)`.
+- **Expired OAuth handling:** If any sandboxed `agy` step fails due to missing/expired OAuth credentials (HTTP `412` from the runner or `agy` returning `"authentication failed or timed out"`), the durable task moves the Linear issue to **Needs Human**, posts a comment with the one-command refresh (`./deploy/sync-agy-oauth.sh`), waits durably on `linear:human:response` (`gate == 'auth'`), and retries the step from the last saved `resume_from` workspace once the human refreshes the token and replies.
 - **Agent loops (all adjustable, default 3 cycles):**
   - `plan-and-review`: Planner agent ↔ Plan Reviewer agent until agreement or cap, then human Plan Gate.
   - `implement-and-review`: Implementer agent ↔ Code Reviewer agent until agreement or cap.
@@ -29,7 +30,7 @@ The full 7-node DAG, state handoff (`devFlowState`), configurable cycle loops, a
 
 ### Implementation Roadmap
 
-1. **Networked Firecracker sandbox + `agy` guest image:** TAP/NAT outbound internet, `agy` + `git` in rootfs, per-step runner job IDs, and runtime OAuth/Forgejo secret injection.
+1. **Networked Firecracker sandbox + `agy` guest image (Done — SAC-295, SAC-296):** TAP/NAT outbound internet, `agy` + `git` in rootfs, per-step runner job IDs (`<workflow-run-id>-<stage>-<cycle>`) with `resume_from` chaining, per-step model selection, runtime OAuth/Forgejo secret injection (`tmpfs` + log redaction), and `deploy/sync-agy-oauth.sh` rotation helper.
 2. **Linear webhook bridge & API client:** Tailscale Funnel endpoint on `homedesktop` verifying `Linear-Signature` and emitting Hatchet events, plus live Linear state transitions and comments.
 3. **Forgejo integration:** Branch/draft PR creation, ready-for-review toggle, and Forgejo Actions CI polling + failure log extraction.
-4. **Wire `dev-flow` nodes:** Replace hello-world stubs in `devflow.go` with live sandboxed `agy`, Linear, and Forgejo calls.
+4. **Wire `dev-flow` nodes:** Replace hello-world stubs in `devflow.go` with live sandboxed `agy`, Linear (including durable `auth` expiry escalation to **Needs Human**), and Forgejo calls.

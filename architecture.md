@@ -69,6 +69,7 @@ The guest has no host directory mounts and receives a single virtio-net interfac
 | --- | --- | --- |
 | Root image | Read-only | Guest supervisor, BusyBox, `git`, `agy` CLI, CA bundle, and Go toolchain. |
 | Input disk | Read-only (`0600`) | Command or verified Go source, optional model/runtime secrets (deleted on VM exit), and optional workspace bundle. |
+| Runtime `tmpfs` (`/run`) | RAM-only (`128 MiB`) | Ephemeral per-VM `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` (`0600`) and `/run/hatchery/git-askpass` (`0700`); vanishes on VM power-off and never touches `/work`. |
 | Result disk | Writable by the guest supervisor | Heartbeat, committed log byte counts, exit metadata, and the compressed workspace archive when available. |
 | Workspace disk | Read/write | Files in `/work/workspace` and tool caches. The guest syncs this disk about every 10 seconds and at completion. |
 
@@ -87,6 +88,15 @@ The runner stores job records and artifacts on `homedesktop`.
 ```
 
 Hatchet displays the job ID, outcome, exit status when available, byte counts, short text previews, and artifact location. The original log bytes and workspace files can be retrieved on `homedesktop`. See the [artifact retrieval and deployment guide](deploy/firecracker.md).
+
+## Runtime secrets, OAuth rotation, and expiry escalation
+
+Secrets never pass through Hatchet payloads, `job.json`, `rootfs.ext4`, `/work` (`workspace.ext4` / `workspace.tar.gz`), or logs:
+
+- **Host credential store:** `hatchery-runner.service` loads root-only (`0600`) files via systemd `LoadCredential=`: `/etc/hatchery/agy-oauth-token` (raw Google OAuth JSON bundle) and `/etc/hatchery/forgejo-token`.
+- **Guest materialization & redaction:** When a request specifies `"credentials": ["agy"]` or `["forgejo"]`, the runner embeds the requested values in the ephemeral `0600` `source.img` (deleted on VM exit). Inside the guest, PID 1 locks down `/dev/vdb` (`0600`), writes `antigravity-oauth-token` (`0600`) and `git-askpass` (`0700`) exclusively on RAM-only `tmpfs` (`/run/hatchery`), and redacts full secret values plus nested JSON fields (`access_token`, `refresh_token`, `id_token`) to `[REDACTED]` in guest logs and errors (with defense-in-depth redaction in the runner).
+- **Key rotation / re-sync:** Run [`deploy/sync-agy-oauth.sh`](deploy/sync-agy-oauth.sh) from an authenticated macOS workstation to re-extract the `gemini`/`antigravity` OAuth bundle from Apple Keychain (stripping the `go-keyring-base64:` prefix), validate its JSON without printing secrets, install it atomically as `/etc/hatchery/agy-oauth-token` on `homedesktop`, and restart `hatchery-runner.service`.
+- **Expired OAuth handling:** If a credential file is missing/empty, the runner fails fast with HTTP `412 Precondition Failed`. If the OAuth refresh token has expired or been revoked, `agy -p ... --output-format json` exits non-zero with `"status": "ERROR"` and `"error": "authentication failed or timed out"`. In `dev-flow`, durable agent tasks detect auth failures, move the Linear issue to **Needs Human**, post a comment instructing the operator to run `./deploy/sync-agy-oauth.sh`, pause durably on `linear:human:response` (`gate == 'auth'`), and retry the step from the last saved `resume_from` workspace once acknowledged.
 
 ## Limits and recovery
 
@@ -108,6 +118,7 @@ The heartbeat measures whether the guest supervisor is responsive, including whe
 | Cancellation, deadline, or heartbeat loss | The runner stops the VM and retains the logs and workspace data already saved. A running Hatchet worker forwards cancellation to the runner. |
 | Hatchet worker restarts | The VM keeps running. A reassigned worker reattaches to the same job. |
 | Runner or host restarts | The live process ends. On startup the runner marks the job interrupted. A new `sandbox-job` can use `resume_from` to continue from the saved files in a fresh VM. |
+| Missing or expired OAuth token | Missing/empty host credentials return HTTP `412`. Expired OAuth tokens cause `agy` to exit with `"authentication failed or timed out"`. `dev-flow` moves the Linear issue to **Needs Human**, prompts the operator to run `deploy/sync-agy-oauth.sh`, waits durably on `gate == 'auth'`, and retries from the saved `resume_from` workspace. |
 
 ## Implementation and evidence
 

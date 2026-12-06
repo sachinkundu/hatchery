@@ -12,7 +12,7 @@ Hatchery is the execution layer of a self-hosted **software factory** built on [
 
 Hatchet handles workflow scheduling, retries, concurrency limits, logs, and OpenTelemetry traces, while Hatchery runs workloads across dedicated workers:
 
-- **Linux / Firecracker worker (`software-factory-worker`):** Runs general-purpose builds and shell commands inside fresh, offline Firecracker microVMs on a Linux host, with incremental log capture, workspace persistence, and crash recovery.
+- **Linux / Firecracker worker (`software-factory-worker`):** Runs general-purpose builds, `git`, and `agy` CLI steps inside fresh Firecracker microVMs on a Linux host with controlled TAP/NAT outbound internet, per-step workspace chaining, runtime systemd credential injection (`tmpfs` + log redaction), incremental log capture, and crash recovery.
 - **macOS / Xcode worker (`software-factory-worker-ios`):** Runs iOS/Swift builds, `xcodebuild` tests, and headless iOS Simulator tasks on a Mac connected to the same Hatchet control plane over Tailscale.
 
 ![Hatchery architecture](docs/hatchery-architecture.png)
@@ -25,7 +25,7 @@ See [architecture.md](architecture.md) for the full design, disk IPC protocol, r
 | --- | --- | --- |
 | `.` (`main.go`, `sandbox.go`, `devflow.go`) | Linux | Hatchet worker (`software-factory-worker`) that registers `software-factory`, `sandbox-job`, and `dev-flow`, and talks to the local runner over `/run/hatchery-runner.sock`. |
 | `cmd/hatchery-runner` | Linux | Hardened, socket-activated systemd service that owns VM admission, Firecracker `jailer` lifecycle, incremental log collection, artifact storage, cancellation, and startup recovery. |
-| `cmd/hatchery-guest` | Linux (VM) | Static Go binary compiled as `/init` (PID 1) inside a minimal read-only ext4 rootfs (BusyBox + Go). Mounts `/work`, runs commands as UID `1000`, publishes heartbeats/logs over raw virtio block devices, and exports workspace archives. |
+| `cmd/hatchery-guest` | Linux (VM) | Static Go binary compiled as `/init` (PID 1) inside a minimal read-only ext4 rootfs (BusyBox, Go, `git`, `agy` CLI, CA bundle). Configures `eth0`, mounts `/work` and RAM-only `/run` `tmpfs` for ephemeral secrets, runs commands as UID `1000`, redacts secrets from logs, publishes heartbeats/logs over raw virtio block devices, and exports workspace archives. |
 | `cmd/hatchery-macos` | macOS | Persistent `launchd` Hatchet worker (`software-factory-worker-ios`) that registers `ios-software-factory` and `ios-sandbox-job` for Xcode and iOS Simulator workloads. |
 | `internal/microvm` | Shared | Block-device framing, progress/heartbeat records, request validation, and size/timeout constants shared between worker, runner, and guest. |
 
