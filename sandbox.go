@@ -171,6 +171,53 @@ func isRetryableStatus(code int) bool {
 		code == http.StatusGatewayTimeout
 }
 
+type sandboxHTTPError struct {
+	StatusCode int
+	Status     string
+	Message    string
+}
+
+func (e *sandboxHTTPError) Error() string {
+	return fmt.Sprintf("sandbox runner (%s): %s", e.Status, e.Message)
+}
+
+func isSandboxPreconditionFailed(err error) bool {
+	var httpErr *sandboxHTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusPreconditionFailed
+}
+
+func fetchSandboxLog(ctx context.Context, client *http.Client, jobID, name string, maxBytes int64) (string, error) {
+	if client == nil || strings.TrimSpace(jobID) == "" {
+		return "", errors.New("sandbox client and job ID are required")
+	}
+	if maxBytes <= 0 {
+		maxBytes = microvm.MaxLogBytes
+	}
+	url := fmt.Sprintf("http://runner/jobs/%s/artifacts/%s", jobID, name)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch sandbox %s: %w", name, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		message, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", &sandboxHTTPError{
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			Message:    strings.TrimSpace(string(message)),
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if err != nil {
+		return "", fmt.Errorf("read sandbox %s: %w", name, err)
+	}
+	return string(data), nil
+}
+
 func sandboxRequest(ctx context.Context, client *http.Client, method, url string, payload []byte) (microvm.Result, int, error) {
 	var result microvm.Result
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(payload))
@@ -185,7 +232,11 @@ func sandboxRequest(ctx context.Context, client *http.Client, method, url string
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 512))
-		return result, response.StatusCode, fmt.Errorf("sandbox runner (%s): %s", response.Status, strings.TrimSpace(string(message)))
+		return result, response.StatusCode, &sandboxHTTPError{
+			StatusCode: response.StatusCode,
+			Status:     response.Status,
+			Message:    strings.TrimSpace(string(message)),
+		}
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 128<<10)).Decode(&result); err != nil {
 		return result, 0, fmt.Errorf("read sandbox status: %w", err)

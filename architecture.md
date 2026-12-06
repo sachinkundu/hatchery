@@ -114,7 +114,7 @@ Hatchery keeps agent actions visually and cryptographically separated from human
 Secrets never pass through Hatchet payloads, `job.json`, `rootfs.ext4`, `/work` (`workspace.ext4` / `workspace.tar.gz`), or logs:
 
 - **Host credential store:** Root-only (`0600`) files in `/etc/hatchery/` are loaded via systemd `LoadCredential=`:
-  - `hatchery.service`: `hatchet-token`
+  - `hatchery.service`: `hatchet-token`, `linear-client-id`, `linear-client-secret`, and `forgejo-token`
   - `hatchery-runner.service`: `agy-oauth-token` (raw Google OAuth JSON bundle), `forgejo-token` (`hatchery-bot` PAT), and `forgejo-user` (`hatchery-bot`)
   - `hatchery-linear.service`: `hatchet-token`, `linear-client-id`, `linear-client-secret`, and `linear-webhook-secret`
 - **Guest materialization & redaction:** When a request specifies `"credentials": ["agy"]` or `["forgejo"]`, the runner embeds the requested values in the ephemeral `0600` `source.img` (deleted on VM exit). Inside the guest, PID 1 locks down `/dev/vdb` (`0600`), writes `antigravity-oauth-token` (`0600`) and `git-askpass` (`0700`) exclusively on RAM-only `tmpfs` (`/run/hatchery`), and redacts full secret values plus nested JSON fields (`access_token`, `refresh_token`, `id_token`) to `[REDACTED]` in guest logs and errors (with defense-in-depth redaction in the runner).

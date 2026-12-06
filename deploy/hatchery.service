@@ -9,6 +9,9 @@ DynamicUser=yes
 SupplementaryGroups=hatchery-vm
 WorkingDirectory=/opt/hatchery
 LoadCredential=hatchet-token:/etc/hatchery/hatchet-token
+LoadCredential=linear-client-id:/etc/hatchery/linear-client-id
+LoadCredential=linear-client-secret:/etc/hatchery/linear-client-secret
+LoadCredential=forgejo-token:/etc/hatchery/forgejo-token
 Environment=HATCHET_CLIENT_SERVER_URL=http://127.0.0.1:8091
 Environment=HATCHET_CLIENT_HOST_PORT=127.0.0.1:8092
 Environment=HATCHET_CLIENT_TLS_STRATEGY=none

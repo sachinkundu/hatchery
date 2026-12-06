@@ -457,3 +457,39 @@ func TestExecuteSandboxStep(t *testing.T) {
 		}
 	})
 }
+
+func TestSandboxPreconditionFailedAndFetchLog(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jobs/job-412":
+			http.Error(w, "requested sandbox credential is not configured: agy-oauth-token", http.StatusPreconditionFailed)
+		case "/jobs/job-log/artifacts/stdout.log":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("full stdout log payload"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := newRedirectClient(t, srv)
+	_, code, err := sandboxRequest(context.Background(), client, http.MethodPut, "http://runner/jobs/job-412", []byte(`{}`))
+	if code != http.StatusPreconditionFailed || !isSandboxPreconditionFailed(err) {
+		t.Fatalf("got code=%d err=%v, want 412 precondition failed", code, err)
+	}
+	if isSandboxPreconditionFailed(errors.New("other error")) {
+		t.Fatal("non-HTTP error reported as precondition failed")
+	}
+
+	logBody, err := fetchSandboxLog(context.Background(), client, "job-log", "stdout.log", 1024)
+	if err != nil {
+		t.Fatalf("fetchSandboxLog error: %v", err)
+	}
+	if logBody != "full stdout log payload" {
+		t.Fatalf("logBody = %q, want full stdout log payload", logBody)
+	}
+
+	if _, err := fetchSandboxLog(context.Background(), client, "missing", "stdout.log", 1024); err == nil {
+		t.Fatal("expected error for missing log artifact")
+	}
+}

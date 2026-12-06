@@ -38,13 +38,14 @@ flowchart LR
   - `/abort [ci|plan|pr|auth] [reason]` (aliases: `abort`, `/cancel`)
   - When the gate name is omitted, it is inferred from the issue's current Linear state (`Plan Review` → `plan`, `PR Review`/`Human Review` → `pr`, `Needs Human` → `auth` if comment mentions auth/oauth/token else `ci-escalation`).
 
-## Current Status (Hello-World Scaffold)
+## Current Status
 
-The full 7-node DAG, state handoff (`devFlowState`), configurable cycle loops, and durable `WaitForEvent` human gates are implemented in [`devflow.go`](../devflow.go) with hello-world stubs. Example payload: [`deploy/dev-flow-input.json`](../deploy/dev-flow-input.json).
+The full 7-node DAG, state handoff (`devFlowState`), configurable cycle loops, and durable `WaitForEvent` human gates are implemented in [`devflow.go`](../devflow.go) and [`devflow_agy.go`](../devflow_agy.go). The first four nodes (`intake`, `plan-and-review`, `open-pr`, and `implement-and-review`) run live against Firecracker `agy` sandboxes, Linear, and Forgejo (with durable `auth` expiry escalation); `ci-and-fix`, `pr-review`, and `conclude` remain stubbed for SAC-300. Example payload: [`deploy/dev-flow-input.json`](../deploy/dev-flow-input.json).
 
 ### Implementation Roadmap
 
 1. **Networked Firecracker sandbox + `agy` guest image (Done — SAC-295, SAC-296):** TAP/NAT outbound internet, `agy` + `git` in rootfs, per-step runner job IDs (`<workflow-run-id>-<stage>-<cycle>`) with `resume_from` chaining, per-step model selection, runtime OAuth/Forgejo secret injection (`tmpfs` + log redaction), and `deploy/sync-agy-oauth.sh` rotation helper.
 2. **Linear webhook bridge & API client (Done — SAC-297):** `internal/linear` (`client_credentials` `actor=app` OAuth client with per-stage `createAsUser` comment personas, state transitions, HMAC-SHA256 verification) and `cmd/hatchery-linear` (`deploy/hatchery-linear.service`) exposed via Tailscale Funnel on `homedesktop`.
 3. **Forgejo integration & project registry (Done — SAC-298):** Host-agnostic `internal/forge` `Provider` interface + Forgejo client (draft PRs, ready toggle, Actions runs/jobs CI polling, failing stdout log extraction), declarative `/etc/hatchery/projects.json` mapping Linear projects to Git remotes, scoped TAP allowlist (`10.200.0.1:8098`), and `devpts` + `bash` in guest rootfs for `agy` PTY tool execution.
-4. **Wire `dev-flow` nodes:** Replace hello-world stubs in `devflow.go` with live sandboxed `agy`, Linear (including durable `auth` expiry escalation to **Needs Human**), and Forgejo calls.
+4. **Wire `dev-flow` first half (Done — SAC-299):** Wired `intake`, `plan-and-review`, `open-pr`, and `implement-and-review` to sandboxed `agy` CLI steps, structured JSON verdicts, durable `auth` expiry escalation to **Needs Human**, Linear state/comment updates, and Forgejo draft PR creation.
+5. **Wire `dev-flow` second half (Next — SAC-300):** Wire `ci-and-fix`, `pr-review`, and `conclude` (compound) nodes.

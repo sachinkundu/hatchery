@@ -10,11 +10,11 @@
   "simulate_impl_revisions": 1,
   "simulate_ci_failures": 1,
   "models": {
-    "planner": "gemini-pro",
-    "plan_reviewer": "gemini-pro",
-    "implementer": "gemini-pro",
-    "code_reviewer": "gemini-pro",
-    "ci_fixer": "gemini-pro",
-    "concluder": "gemini-pro"
+    "planner": "gemini-4-neon-medium",
+    "plan_reviewer": "gemini-4-neon-medium",
+    "implementer": "gemini-4-neon-medium",
+    "code_reviewer": "gemini-4-neon-medium",
+    "ci_fixer": "gemini-4-neon-medium",
+    "concluder": "gemini-4-neon-medium"
   }
 }
