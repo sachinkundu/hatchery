@@ -59,17 +59,22 @@ func TestLoadCredentials(t *testing.T) {
 		}
 	})
 
-	t.Run("forgejo defaults user when forgejo-user missing", func(t *testing.T) {
+	t.Run("forgejo defaults user when forgejo-user missing or blank", func(t *testing.T) {
 		dir := t.TempDir()
 		_ = os.WriteFile(filepath.Join(dir, credFileForgejoToken), []byte("forgejo-pat-only"), 0600)
+		_ = os.WriteFile(filepath.Join(dir, credFileForgejoUser), []byte("   \n"), 0600)
 
-		srv := &jobServer{credentialsDir: dir}
+		t.Setenv("CREDENTIALS_DIRECTORY", dir)
+		srv := &jobServer{}
 		secrets, err := srv.loadCredentials([]string{microvm.CredentialForgejo})
 		if err != nil {
 			t.Fatalf("loadCredentials: %v", err)
 		}
 		if secrets["FORGEJO_USER"] != defaultForgejoUser {
 			t.Fatalf("FORGEJO_USER = %q, want %q", secrets["FORGEJO_USER"], defaultForgejoUser)
+		}
+		if got := secretValuesForRedaction(nil); got != nil {
+			t.Fatalf("secretValuesForRedaction(nil) = %v, want nil", got)
 		}
 	})
 

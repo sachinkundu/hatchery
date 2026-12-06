@@ -32,13 +32,21 @@ esac
 `
 
 func mountRuntimeTmpfs() error {
-	if err := syscall.Mount("tmpfs", runtimeMount, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0755,size=16m"); err != nil {
+	return mountRuntimeTmpfsWith(syscall.Mount, os.Mkdir, os.Lchown)
+}
+
+func mountRuntimeTmpfsWith(
+	mountFn func(source, target, fstype string, flags uintptr, data string) error,
+	mkdirFn func(name string, perm os.FileMode) error,
+	chownFn func(name string, uid, gid int) error,
+) error {
+	if err := mountFn("tmpfs", runtimeMount, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "mode=0755,size=16m"); err != nil {
 		return fmt.Errorf("mount runtime tmpfs: %w", err)
 	}
-	if err := os.Mkdir(runtimeDir, 0700); err != nil {
+	if err := mkdirFn(runtimeDir, 0700); err != nil {
 		return fmt.Errorf("create runtime dir: %w", err)
 	}
-	if err := os.Lchown(runtimeDir, guestUser, guestUser); err != nil {
+	if err := chownFn(runtimeDir, guestUser, guestUser); err != nil {
 		return fmt.Errorf("chown runtime dir: %w", err)
 	}
 	return nil

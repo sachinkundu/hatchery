@@ -286,10 +286,11 @@ func TestRedaction(t *testing.T) {
 
 	in := "using secret-token-extended and secret-token and abc"
 	want := "using [REDACTED] and [REDACTED] and abc"
-	if got := RedactString(in, values); got != want {
+	withShort := append([]string{"ab"}, values...)
+	if got := RedactString(in, withShort); got != want {
 		t.Fatalf("RedactString = %q, want %q", got, want)
 	}
-	if got := string(RedactBytes([]byte(in), values)); got != want {
+	if got := string(RedactBytes([]byte(in), withShort)); got != want {
 		t.Fatalf("RedactBytes = %q, want %q", got, want)
 	}
 	if got := RedactBytes(nil, values); got != nil {

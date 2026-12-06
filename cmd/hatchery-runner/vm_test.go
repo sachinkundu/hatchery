@@ -204,6 +204,21 @@ func TestCapturedLogsCollect(t *testing.T) {
 	if err := logs.copy(logs.stdout, microvm.StdoutOffset, 0, microvm.MaxLogBytes+1); err == nil {
 		t.Fatal("expected error when copy range exceeds MaxLogBytes")
 	}
+
+	// Fast-path copy without redaction.
+	plainDir := t.TempDir()
+	plainLogs, err := openLogs(plainDir, disk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plainLogs.close()
+	if err := plainLogs.copy(plainLogs.stdout, microvm.StdoutOffset, 0, uint64(len(outMsg))); err != nil {
+		t.Fatalf("plain copy: %v", err)
+	}
+	plainOut, _ := os.ReadFile(filepath.Join(plainDir, "stdout.log"))
+	if string(plainOut) != string(outMsg) {
+		t.Fatalf("plainOut = %q, want %q", plainOut, outMsg)
+	}
 }
 
 func TestWaitForVMAndDiagnosticOutput(t *testing.T) {

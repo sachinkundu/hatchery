@@ -78,6 +78,14 @@ func TestPrepareRuntimeEnvAndGitAskPass(t *testing.T) {
 	if len(redact) != 2 {
 		t.Fatalf("redactValuesForGuest len = %d (%v), want 2", len(redact), redact)
 	}
+	if got := redactValuesForGuest(nil); got != nil {
+		t.Fatalf("redactValuesForGuest(nil) = %v, want nil", got)
+	}
+
+	// Non-existent baseDir fails when writing git-askpass.
+	if _, err := prepareRuntimeEnv(filepath.Join(dir, "missing", "subdir"), input); err == nil {
+		t.Fatal("expected error for missing baseDir when writing git-askpass")
+	}
 }
 
 func TestGuestLogsRedaction(t *testing.T) {
@@ -105,5 +113,24 @@ func TestGuestLogsRedaction(t *testing.T) {
 	}
 	if string(out) != "token=[REDACTED] ok\n" {
 		t.Fatalf("redacted stdout = %q, want %q", out, "token=[REDACTED] ok\n")
+	}
+}
+
+func TestMountRuntimeTmpfsWith(t *testing.T) {
+	okMount := func(_, _, _ string, _ uintptr, _ string) error { return nil }
+	okMkdir := func(_ string, _ os.FileMode) error { return nil }
+	okChown := func(_ string, _, _ int) error { return nil }
+
+	if err := mountRuntimeTmpfsWith(okMount, okMkdir, okChown); err != nil {
+		t.Fatalf("happy path error: %v", err)
+	}
+	if err := mountRuntimeTmpfsWith(func(_, _, _ string, _ uintptr, _ string) error { return os.ErrPermission }, okMkdir, okChown); err == nil {
+		t.Fatal("expected mount error")
+	}
+	if err := mountRuntimeTmpfsWith(okMount, func(_ string, _ os.FileMode) error { return os.ErrExist }, okChown); err == nil {
+		t.Fatal("expected mkdir error")
+	}
+	if err := mountRuntimeTmpfsWith(okMount, okMkdir, func(_ string, _, _ int) error { return os.ErrPermission }); err == nil {
+		t.Fatal("expected chown error")
 	}
 }
