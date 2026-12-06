@@ -1,0 +1,409 @@
+package linear
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	// SignatureHeader is the HTTP header carrying Linear's HMAC-SHA256 webhook signature.
+	SignatureHeader = "Linear-Signature"
+	// DefaultWebhookReplayWindow rejects webhook timestamps older/newer than this skew.
+	DefaultWebhookReplayWindow = 5 * time.Minute
+)
+
+// WebhookActor describes who triggered a Linear webhook event.
+type WebhookActor struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// WebhookEvent is the top-level Linear webhook payload.
+type WebhookEvent struct {
+	Action           string          `json:"action"`
+	Type             string          `json:"type"`
+	WebhookTimestamp int64           `json:"webhookTimestamp"`
+	Actor            *WebhookActor   `json:"actor,omitempty"`
+	Data             json.RawMessage `json:"data"`
+	UpdatedFrom      map[string]any  `json:"updatedFrom,omitempty"`
+}
+
+// WebhookIssueData captures the fields of a Linear Issue webhook payload.
+type WebhookIssueData struct {
+	ID         string         `json:"id"`
+	Identifier string         `json:"identifier"`
+	Title      string         `json:"title"`
+	StateID    string         `json:"stateId"`
+	State      *WorkflowState `json:"state,omitempty"`
+	Team       *Team          `json:"team,omitempty"`
+	Project    *Project       `json:"project,omitempty"`
+}
+
+// WebhookCommentData captures the fields of a Linear Comment webhook payload.
+type WebhookCommentData struct {
+	ID      string            `json:"id"`
+	Body    string            `json:"body"`
+	IssueID string            `json:"issueId"`
+	UserID  string            `json:"userId"`
+	Issue   *WebhookIssueData `json:"issue,omitempty"`
+}
+
+// ActionKind identifies what the webhook bridge should do in Hatchet.
+type ActionKind string
+
+const (
+	ActionIgnore        ActionKind = "ignore"
+	ActionTriggerFlow   ActionKind = "trigger_dev_flow"
+	ActionHumanResponse ActionKind = "human_response"
+)
+
+// TriggerPayload is the input sent to Hatchet when triggering dev-flow.
+type TriggerPayload struct {
+	IssueID      string `json:"issue_id"`
+	Title        string `json:"title"`
+	Repo         string `json:"repo,omitempty"`
+	WaitForHuman bool   `json:"wait_for_human"`
+}
+
+// HumanResponsePayload is the payload pushed to Hatchet on linear:human:response.
+type HumanResponsePayload struct {
+	IssueID  string `json:"issue_id"`
+	Gate     string `json:"gate"`
+	Action   string `json:"action"`
+	Feedback string `json:"feedback,omitempty"`
+}
+
+// ClassifiedAction is the routing result for a verified Linear webhook.
+type ClassifiedAction struct {
+	Kind          ActionKind
+	Reason        string
+	Trigger       *TriggerPayload
+	HumanResponse *HumanResponsePayload
+}
+
+// RouterConfig controls which Linear events trigger dev-flow or human gate events.
+type RouterConfig struct {
+	AppActorID    string
+	TriggerStates []string
+	ProjectNames  []string
+	TeamKeys      []string
+	DefaultRepo   string
+}
+
+// VerifySignature checks Linear's hex-encoded HMAC-SHA256 signature in constant time.
+func VerifySignature(body []byte, signatureHeader string, secret []byte) bool {
+	if len(secret) == 0 {
+		return false
+	}
+	sigHex := strings.TrimSpace(signatureHeader)
+	if sigHex == "" {
+		return false
+	}
+	received, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write(body)
+	expected := mac.Sum(nil)
+	return hmac.Equal(received, expected)
+}
+
+// VerifyTimestamp rejects stale or far-future webhook timestamps when webhookTimestamp is set.
+func VerifyTimestamp(webhookTimestampMs int64, now time.Time, window time.Duration) error {
+	if webhookTimestampMs == 0 {
+		return nil
+	}
+	if window <= 0 {
+		window = DefaultWebhookReplayWindow
+	}
+	eventTime := time.UnixMilli(webhookTimestampMs)
+	diff := now.Sub(eventTime)
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > window {
+		return fmt.Errorf("linear: webhook timestamp outside allowed %s window", window)
+	}
+	return nil
+}
+
+// ParseWebhook decodes a raw Linear webhook JSON body.
+func ParseWebhook(body []byte) (WebhookEvent, error) {
+	var event WebhookEvent
+	if err := json.Unmarshal(body, &event); err != nil {
+		return WebhookEvent{}, fmt.Errorf("linear: decode webhook payload: %w", err)
+	}
+	if strings.TrimSpace(event.Type) == "" || strings.TrimSpace(event.Action) == "" {
+		return WebhookEvent{}, errors.New("linear: webhook missing type or action")
+	}
+	return event, nil
+}
+
+// IsSelfAuthored reports whether the webhook was triggered by the Hatchery OAuth app itself.
+func IsSelfAuthored(event WebhookEvent, appActorID string) bool {
+	if event.Actor != nil {
+		if strings.EqualFold(event.Actor.Type, "application") {
+			return true
+		}
+		if appActorID != "" && event.Actor.ID == appActorID {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifyIssueEvent decides whether an Issue webhook should trigger dev-flow.
+func ClassifyIssueEvent(event WebhookEvent, issue WebhookIssueData, cfg RouterConfig) ClassifiedAction {
+	if IsSelfAuthored(event, cfg.AppActorID) {
+		return ClassifiedAction{Kind: ActionIgnore, Reason: "self-authored event"}
+	}
+	if !matchesScope(issue, cfg) {
+		return ClassifiedAction{Kind: ActionIgnore, Reason: "outside tracked project/team scope"}
+	}
+
+	if event.Action == "update" {
+		if _, stateChanged := event.UpdatedFrom["stateId"]; !stateChanged {
+			return ClassifiedAction{Kind: ActionIgnore, Reason: "issue update did not change state"}
+		}
+	} else if event.Action != "create" {
+		return ClassifiedAction{Kind: ActionIgnore, Reason: "unsupported issue action"}
+	}
+
+	stateName := ""
+	if issue.State != nil {
+		stateName = issue.State.Name
+	}
+	if !matchesTriggerState(stateName, cfg.TriggerStates) {
+		return ClassifiedAction{Kind: ActionIgnore, Reason: fmt.Sprintf("state %q is not a trigger state", stateName)}
+	}
+
+	issueID := issue.Identifier
+	if issueID == "" {
+		issueID = issue.ID
+	}
+	return ClassifiedAction{
+		Kind:   ActionTriggerFlow,
+		Reason: fmt.Sprintf("issue %s entered trigger state %q", issueID, stateName),
+		Trigger: &TriggerPayload{
+			IssueID:      issueID,
+			Title:        issue.Title,
+			Repo:         cfg.DefaultRepo,
+			WaitForHuman: true,
+		},
+	}
+}
+
+// ClassifyCommentEvent decides whether a Comment webhook should emit linear:human:response.
+func ClassifyCommentEvent(event WebhookEvent, comment WebhookCommentData, issue Issue, cfg RouterConfig) ClassifiedAction {
+	if event.Action != "create" {
+		return ClassifiedAction{Kind: ActionIgnore, Reason: "ignoring non-create comment event"}
+	}
+	if IsSelfAuthored(event, cfg.AppActorID) || (cfg.AppActorID != "" && comment.UserID == cfg.AppActorID) {
+		return ClassifiedAction{Kind: ActionIgnore, Reason: "self-authored comment"}
+	}
+
+	issueScope := WebhookIssueData{
+		ID:         issue.ID,
+		Identifier: issue.Identifier,
+		Title:      issue.Title,
+		State:      &issue.State,
+		Team:       &issue.Team,
+		Project:    issue.Project,
+	}
+	if !matchesScope(issueScope, cfg) {
+		return ClassifiedAction{Kind: ActionIgnore, Reason: "outside tracked project/team scope"}
+	}
+
+	cmd, ok := ParseHumanCommand(comment.Body, issue.State.Name)
+	if !ok {
+		return ClassifiedAction{Kind: ActionIgnore, Reason: "comment does not contain a gate command"}
+	}
+
+	issueID := issue.Identifier
+	if issueID == "" {
+		issueID = comment.IssueID
+	}
+	return ClassifiedAction{
+		Kind:   ActionHumanResponse,
+		Reason: fmt.Sprintf("human %s on %s gate for %s", cmd.Action, cmd.Gate, issueID),
+		HumanResponse: &HumanResponsePayload{
+			IssueID:  issueID,
+			Gate:     cmd.Gate,
+			Action:   cmd.Action,
+			Feedback: cmd.Feedback,
+		},
+	}
+}
+
+// HumanCommand is a parsed human gate directive from a Linear comment.
+type HumanCommand struct {
+	Gate     string
+	Action   string
+	Feedback string
+}
+
+// ParseHumanCommand extracts a dev-flow gate decision from a Linear comment body.
+// Supported prefixes on the first non-empty line:
+//   - /approve [plan|pr|ci|auth] [notes]
+//   - /revise [plan|pr] <feedback>
+//   - /resume [auth|ci] [notes] (alias: /retry)
+//   - /abort [ci|plan|pr|auth] [reason]
+func ParseHumanCommand(body, currentIssueState string) (HumanCommand, bool) {
+	firstLine, rest := splitFirstNonEmptyLine(body)
+	if firstLine == "" {
+		return HumanCommand{}, false
+	}
+
+	fields := strings.Fields(firstLine)
+	if len(fields) == 0 {
+		return HumanCommand{}, false
+	}
+
+	action, ok := parseCommandVerb(fields[0])
+	if !ok {
+		return HumanCommand{}, false
+	}
+
+	idx := 1
+	gate := ""
+	if idx < len(fields) {
+		if explicit, ok := normalizeGateName(fields[idx]); ok {
+			gate = explicit
+			idx++
+		}
+	}
+
+	inlineFeedback := strings.Join(fields[idx:], " ")
+	feedback := joinFeedback(inlineFeedback, rest)
+	if gate == "" {
+		gate = inferGate(currentIssueState, action, feedback)
+	}
+	if gate == "" {
+		return HumanCommand{}, false
+	}
+
+	return HumanCommand{
+		Gate:     gate,
+		Action:   action,
+		Feedback: feedback,
+	}, true
+}
+
+func splitFirstNonEmptyLine(body string) (string, string) {
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" {
+			remaining := strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
+			return trimmed, remaining
+		}
+	}
+	return "", ""
+}
+
+func parseCommandVerb(token string) (string, bool) {
+	switch strings.ToLower(strings.TrimSuffix(token, ":")) {
+	case "/approve", "approve", "lgtm":
+		return "approve", true
+	case "/revise", "revise", "/changes":
+		return "revise", true
+	case "/resume", "/retry", "resume", "retry":
+		return "resume", true
+	case "/abort", "abort", "/cancel":
+		return "abort", true
+	default:
+		return "", false
+	}
+}
+
+func normalizeGateName(token string) (string, bool) {
+	switch strings.ToLower(strings.TrimSuffix(token, ":")) {
+	case "plan":
+		return "plan", true
+	case "pr", "review":
+		return "pr", true
+	case "ci", "ci-escalation":
+		return "ci-escalation", true
+	case "auth", "oauth":
+		return "auth", true
+	default:
+		return "", false
+	}
+}
+
+func inferGate(stateName, action, feedback string) string {
+	switch strings.ToLower(strings.TrimSpace(stateName)) {
+	case "plan review":
+		return "plan"
+	case "pr review", "human review":
+		return "pr"
+	case "needs human":
+		lower := strings.ToLower(feedback)
+		if strings.Contains(lower, "auth") || strings.Contains(lower, "oauth") || strings.Contains(lower, "token") {
+			return "auth"
+		}
+		return "ci-escalation"
+	}
+	if action == "resume" {
+		return "ci-escalation"
+	}
+	return ""
+}
+
+func joinFeedback(inline, rest string) string {
+	switch {
+	case inline != "" && rest != "":
+		return inline + "\n" + rest
+	case inline != "":
+		return inline
+	default:
+		return rest
+	}
+}
+
+func matchesTriggerState(stateName string, triggerStates []string) bool {
+	if strings.TrimSpace(stateName) == "" {
+		return false
+	}
+	if len(triggerStates) == 0 {
+		triggerStates = []string{"Ready", "Todo"}
+	}
+	return slices.ContainsFunc(triggerStates, func(s string) bool {
+		return strings.EqualFold(strings.TrimSpace(s), stateName)
+	})
+}
+
+func matchesScope(issue WebhookIssueData, cfg RouterConfig) bool {
+	if len(cfg.TeamKeys) > 0 {
+		teamKey := ""
+		if issue.Team != nil {
+			teamKey = issue.Team.Key
+		}
+		if !slices.ContainsFunc(cfg.TeamKeys, func(k string) bool {
+			return strings.EqualFold(strings.TrimSpace(k), teamKey)
+		}) {
+			return false
+		}
+	}
+	if len(cfg.ProjectNames) > 0 {
+		projName := ""
+		if issue.Project != nil {
+			projName = issue.Project.Name
+		}
+		if !slices.ContainsFunc(cfg.ProjectNames, func(p string) bool {
+			return strings.EqualFold(strings.TrimSpace(p), projName)
+		}) {
+			return false
+		}
+	}
+	return true
+}

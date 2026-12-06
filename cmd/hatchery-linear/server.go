@@ -1,0 +1,234 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"time"
+
+	"hatchery/internal/linear"
+)
+
+const (
+	devFlowWorkflowName = "dev-flow"
+	humanEventKey       = "linear:human:response"
+	maxWebhookBodyBytes = 1 << 20 // 1 MiB
+)
+
+type hatchetDispatcher interface {
+	TriggerDevFlow(ctx context.Context, payload linear.TriggerPayload) (string, error)
+	PushHumanResponse(ctx context.Context, payload linear.HumanResponsePayload) error
+}
+
+type issueFetcher interface {
+	GetIssue(ctx context.Context, idOrIdentifier string) (linear.Issue, error)
+}
+
+type bridge struct {
+	webhookSecret []byte
+	router        linear.RouterConfig
+	issues        issueFetcher
+	dispatcher    hatchetDispatcher
+	now           func() time.Time
+	replayWindow  time.Duration
+}
+
+type webhookResponse struct {
+	Status string `json:"status"`
+	Action string `json:"action,omitempty"`
+	RunID  string `json:"run_id,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func (b *bridge) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", b.handleHealth)
+	mux.HandleFunc("POST /webhooks/linear", b.handleLinearWebhook)
+	return mux
+}
+
+func (b *bridge) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, webhookResponse{Status: "ok"})
+}
+
+func (b *bridge) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
+	body, err := readLimitedBody(w, r)
+	if err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, webhookResponse{Status: "error", Reason: "payload too large"})
+		return
+	}
+
+	if !linear.VerifySignature(body, r.Header.Get(linear.SignatureHeader), b.webhookSecret) {
+		writeJSON(w, http.StatusUnauthorized, webhookResponse{Status: "error", Reason: "invalid signature"})
+		return
+	}
+
+	event, err := linear.ParseWebhook(body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, webhookResponse{Status: "error", Reason: err.Error()})
+		return
+	}
+
+	nowFn := b.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if err := linear.VerifyTimestamp(event.WebhookTimestamp, nowFn(), b.replayWindow); err != nil {
+		writeJSON(w, http.StatusUnauthorized, webhookResponse{Status: "error", Reason: err.Error()})
+		return
+	}
+
+	action, err := b.classify(r.Context(), event)
+	if err != nil {
+		log.Printf("linear webhook classify error (type=%s action=%s): %v", event.Type, event.Action, err)
+		writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: err.Error()})
+		return
+	}
+
+	b.dispatch(r.Context(), w, action)
+}
+
+func (b *bridge) classify(ctx context.Context, event linear.WebhookEvent) (linear.ClassifiedAction, error) {
+	switch event.Type {
+	case "Issue":
+		return b.classifyIssue(ctx, event)
+	case "Comment":
+		return b.classifyComment(ctx, event)
+	default:
+		return linear.ClassifiedAction{
+			Kind:   linear.ActionIgnore,
+			Reason: fmt.Sprintf("unhandled webhook type %q", event.Type),
+		}, nil
+	}
+}
+
+func (b *bridge) classifyIssue(ctx context.Context, event linear.WebhookEvent) (linear.ClassifiedAction, error) {
+	var issue linear.WebhookIssueData
+	if err := json.Unmarshal(event.Data, &issue); err != nil {
+		return linear.ClassifiedAction{}, fmt.Errorf("decode issue webhook data: %w", err)
+	}
+	if b.issues != nil && issue.ID != "" && (issue.State == nil || issue.Team == nil || (len(b.router.ProjectNames) > 0 && issue.Project == nil)) {
+		full, err := b.issues.GetIssue(ctx, issue.ID)
+		if err != nil {
+			return linear.ClassifiedAction{}, fmt.Errorf("fetch issue %s: %w", issue.ID, err)
+		}
+		issue = mergeIssueData(issue, full)
+	}
+	return linear.ClassifyIssueEvent(event, issue, b.router), nil
+}
+
+func (b *bridge) classifyComment(ctx context.Context, event linear.WebhookEvent) (linear.ClassifiedAction, error) {
+	var comment linear.WebhookCommentData
+	if err := json.Unmarshal(event.Data, &comment); err != nil {
+		return linear.ClassifiedAction{}, fmt.Errorf("decode comment webhook data: %w", err)
+	}
+
+	var issue linear.Issue
+	if b.issues != nil && comment.IssueID != "" {
+		full, err := b.issues.GetIssue(ctx, comment.IssueID)
+		if err != nil {
+			return linear.ClassifiedAction{}, fmt.Errorf("fetch comment issue %s: %w", comment.IssueID, err)
+		}
+		issue = full
+	} else if comment.Issue != nil {
+		issue = issueFromWebhookData(*comment.Issue)
+	}
+	return linear.ClassifyCommentEvent(event, comment, issue, b.router), nil
+}
+
+func (b *bridge) dispatch(ctx context.Context, w http.ResponseWriter, action linear.ClassifiedAction) {
+	switch action.Kind {
+	case linear.ActionIgnore:
+		writeJSON(w, http.StatusOK, webhookResponse{
+			Status: "ignored",
+			Reason: action.Reason,
+		})
+	case linear.ActionTriggerFlow:
+		runID, err := b.dispatcher.TriggerDevFlow(ctx, *action.Trigger)
+		if err != nil {
+			log.Printf("hatchet trigger dev-flow failed for %s: %v", action.Trigger.IssueID, err)
+			writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: "failed to trigger dev-flow"})
+			return
+		}
+		log.Printf("triggered dev-flow run=%s issue=%s (%s)", runID, action.Trigger.IssueID, action.Reason)
+		writeJSON(w, http.StatusOK, webhookResponse{
+			Status: "ok",
+			Action: string(action.Kind),
+			RunID:  runID,
+			Reason: action.Reason,
+		})
+	case linear.ActionHumanResponse:
+		if err := b.dispatcher.PushHumanResponse(ctx, *action.HumanResponse); err != nil {
+			log.Printf("hatchet push %s failed for %s: %v", humanEventKey, action.HumanResponse.IssueID, err)
+			writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: "failed to push human response"})
+			return
+		}
+		log.Printf("pushed %s issue=%s gate=%s action=%s", humanEventKey, action.HumanResponse.IssueID, action.HumanResponse.Gate, action.HumanResponse.Action)
+		writeJSON(w, http.StatusOK, webhookResponse{
+			Status: "ok",
+			Action: string(action.Kind),
+			Reason: action.Reason,
+		})
+	default:
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: "unknown action"})
+	}
+}
+
+func mergeIssueData(raw linear.WebhookIssueData, full linear.Issue) linear.WebhookIssueData {
+	if raw.Identifier == "" {
+		raw.Identifier = full.Identifier
+	}
+	if raw.Title == "" {
+		raw.Title = full.Title
+	}
+	if raw.State == nil {
+		st := full.State
+		raw.State = &st
+	}
+	if raw.Team == nil {
+		tm := full.Team
+		raw.Team = &tm
+	}
+	if raw.Project == nil {
+		raw.Project = full.Project
+	}
+	return raw
+}
+
+func issueFromWebhookData(data linear.WebhookIssueData) linear.Issue {
+	out := linear.Issue{
+		ID:         data.ID,
+		Identifier: data.Identifier,
+		Title:      data.Title,
+		Project:    data.Project,
+	}
+	if data.State != nil {
+		out.State = *data.State
+	}
+	if data.Team != nil {
+		out.Team = *data.Team
+	}
+	return out
+}
+
+func readLimitedBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBodyBytes)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) == 0 {
+		return nil, errors.New("empty body")
+	}
+	return body, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload webhookResponse) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

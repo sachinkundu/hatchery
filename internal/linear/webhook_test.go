@@ -1,0 +1,184 @@
+package linear
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"testing"
+	"time"
+)
+
+func signBody(body, secret []byte) string {
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write(body)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestVerifySignature(t *testing.T) {
+	body := []byte(`{"action":"update","type":"Issue"}`)
+	secret := []byte("whsec_test")
+	sig := signBody(body, secret)
+
+	if !VerifySignature(body, sig, secret) {
+		t.Fatal("expected valid signature to pass")
+	}
+	if VerifySignature(body, sig, []byte("wrong")) {
+		t.Fatal("expected wrong secret to fail")
+	}
+	if VerifySignature(body, "not-hex!", secret) {
+		t.Fatal("expected malformed hex signature to fail")
+	}
+	if VerifySignature(body, "", secret) {
+		t.Fatal("expected empty signature to fail")
+	}
+	if VerifySignature(body, sig, nil) {
+		t.Fatal("expected empty secret to fail")
+	}
+}
+
+func TestVerifyTimestamp(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	if err := VerifyTimestamp(0, now, DefaultWebhookReplayWindow); err != nil {
+		t.Fatalf("zero timestamp should be ignored, got %v", err)
+	}
+	if err := VerifyTimestamp(now.Add(-2*time.Minute).UnixMilli(), now, DefaultWebhookReplayWindow); err != nil {
+		t.Fatalf("recent timestamp failed: %v", err)
+	}
+	if err := VerifyTimestamp(now.Add(-10*time.Minute).UnixMilli(), now, DefaultWebhookReplayWindow); err == nil {
+		t.Fatal("expected stale timestamp to fail")
+	}
+	if err := VerifyTimestamp(now.Add(10*time.Minute).UnixMilli(), now, DefaultWebhookReplayWindow); err == nil {
+		t.Fatal("expected far-future timestamp to fail")
+	}
+}
+
+func TestClassifyIssueEvent(t *testing.T) {
+	cfg := RouterConfig{
+		AppActorID:    "app-1",
+		TriggerStates: []string{"Ready", "Todo"},
+		ProjectNames:  []string{"hatchery"},
+		TeamKeys:      []string{"SAC"},
+		DefaultRepo:   "sachin/hatchery",
+	}
+
+	issue := WebhookIssueData{
+		ID:         "uuid-1",
+		Identifier: "SAC-299",
+		Title:      "Wire dev-flow",
+		State:      &WorkflowState{ID: "st-todo", Name: "Todo"},
+		Team:       &Team{ID: "t1", Key: "SAC"},
+		Project:    &Project{ID: "p1", Name: "hatchery"},
+	}
+
+	// Self-authored event is ignored.
+	selfEv := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       &WebhookActor{ID: "app-1", Type: "application"},
+		UpdatedFrom: map[string]any{"stateId": "st-backlog"},
+	}
+	if res := ClassifyIssueEvent(selfEv, issue, cfg); res.Kind != ActionIgnore {
+		t.Fatalf("self event kind = %s, want ignore", res.Kind)
+	}
+
+	// Update without stateId change is ignored.
+	noStateEv := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       &WebhookActor{ID: "human-1", Type: "user"},
+		UpdatedFrom: map[string]any{"title": "Old title"},
+	}
+	if res := ClassifyIssueEvent(noStateEv, issue, cfg); res.Kind != ActionIgnore {
+		t.Fatalf("non-state update kind = %s, want ignore", res.Kind)
+	}
+
+	// Human moving issue to Todo triggers dev-flow.
+	triggerEv := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       &WebhookActor{ID: "human-1", Type: "user"},
+		UpdatedFrom: map[string]any{"stateId": "st-backlog"},
+	}
+	res := ClassifyIssueEvent(triggerEv, issue, cfg)
+	if res.Kind != ActionTriggerFlow || res.Trigger == nil {
+		t.Fatalf("got %+v, want ActionTriggerFlow", res)
+	}
+	if res.Trigger.IssueID != "SAC-299" || res.Trigger.Repo != "sachin/hatchery" || !res.Trigger.WaitForHuman {
+		t.Fatalf("unexpected trigger payload: %+v", res.Trigger)
+	}
+
+	// Out-of-scope project is ignored.
+	otherIssue := issue
+	otherIssue.Project = &Project{ID: "p2", Name: "other"}
+	if res := ClassifyIssueEvent(triggerEv, otherIssue, cfg); res.Kind != ActionIgnore {
+		t.Fatalf("out-of-scope project kind = %s, want ignore", res.Kind)
+	}
+}
+
+func TestClassifyCommentEventAndParseHumanCommand(t *testing.T) {
+	cfg := RouterConfig{
+		AppActorID:   "app-1",
+		ProjectNames: []string{"hatchery"},
+		TeamKeys:     []string{"SAC"},
+	}
+	issue := Issue{
+		ID:         "uuid-1",
+		Identifier: "SAC-299",
+		Title:      "Wire dev-flow",
+		State:      WorkflowState{ID: "st-plan", Name: "Plan Review"},
+		Team:       Team{ID: "t1", Key: "SAC"},
+		Project:    &Project{ID: "p1", Name: "hatchery"},
+	}
+
+	ev := WebhookEvent{
+		Action: "create",
+		Type:   "Comment",
+		Actor:  &WebhookActor{ID: "human-1", Type: "user"},
+	}
+
+	// Self-authored comment ignored.
+	selfComment := WebhookCommentData{ID: "c1", Body: "/approve", IssueID: "uuid-1", UserID: "app-1"}
+	if res := ClassifyCommentEvent(ev, selfComment, issue, cfg); res.Kind != ActionIgnore {
+		t.Fatalf("self comment kind = %s, want ignore", res.Kind)
+	}
+
+	// Human /approve in Plan Review -> plan gate approve.
+	approveComment := WebhookCommentData{ID: "c2", Body: "/approve looks great", IssueID: "uuid-1", UserID: "human-1"}
+	res := ClassifyCommentEvent(ev, approveComment, issue, cfg)
+	if res.Kind != ActionHumanResponse || res.HumanResponse == nil {
+		t.Fatalf("got %+v, want ActionHumanResponse", res)
+	}
+	if res.HumanResponse.Gate != "plan" || res.HumanResponse.Action != "approve" || res.HumanResponse.Feedback != "looks great" {
+		t.Fatalf("unexpected human response: %+v", res.HumanResponse)
+	}
+
+	// Explicit gate and multiline feedback.
+	cmd, ok := ParseHumanCommand("/revise pr Split the handler\nand add unit tests", "In Progress")
+	if !ok || cmd.Gate != "pr" || cmd.Action != "revise" || cmd.Feedback != "Split the handler\nand add unit tests" {
+		t.Fatalf("unexpected cmd: %+v (ok=%v)", cmd, ok)
+	}
+
+	// Auth escalation inference in Needs Human.
+	cmd, ok = ParseHumanCommand("/resume refreshed oauth token", "Needs Human")
+	if !ok || cmd.Gate != "auth" || cmd.Action != "resume" {
+		t.Fatalf("unexpected auth cmd: %+v (ok=%v)", cmd, ok)
+	}
+
+	// Non-command comment ignored.
+	if _, ok := ParseHumanCommand("Just a normal discussion note", "Plan Review"); ok {
+		t.Fatal("expected normal comment to be ignored")
+	}
+
+	// Abort + CI gate + ParseWebhook validation.
+	cmd, ok = ParseHumanCommand("/abort ci stopping this run", "In Progress")
+	if !ok || cmd.Gate != "ci-escalation" || cmd.Action != "abort" || cmd.Feedback != "stopping this run" {
+		t.Fatalf("unexpected abort cmd: %+v (ok=%v)", cmd, ok)
+	}
+	cmd, ok = ParseHumanCommand("/resume", "Needs Human")
+	if !ok || cmd.Gate != "ci-escalation" || cmd.Action != "resume" {
+		t.Fatalf("unexpected resume cmd: %+v (ok=%v)", cmd, ok)
+	}
+	if _, err := ParseWebhook([]byte(`{}`)); err == nil {
+		t.Fatal("expected error for missing type/action")
+	}
+}

@@ -1,0 +1,386 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"hatchery/internal/linear"
+)
+
+type fakeDispatcher struct {
+	triggered []linear.TriggerPayload
+	pushed    []linear.HumanResponsePayload
+	runID     string
+	err       error
+}
+
+func (f *fakeDispatcher) TriggerDevFlow(_ context.Context, payload linear.TriggerPayload) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	f.triggered = append(f.triggered, payload)
+	return f.runID, nil
+}
+
+func (f *fakeDispatcher) PushHumanResponse(_ context.Context, payload linear.HumanResponsePayload) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.pushed = append(f.pushed, payload)
+	return nil
+}
+
+type fakeIssueFetcher struct {
+	issue linear.Issue
+	err   error
+}
+
+func (f *fakeIssueFetcher) GetIssue(_ context.Context, _ string) (linear.Issue, error) {
+	if f.err != nil {
+		return linear.Issue{}, f.err
+	}
+	return f.issue, nil
+}
+
+func sign(body, secret []byte) string {
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write(body)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestBridge_HealthAndAuth(t *testing.T) {
+	b := &bridge{
+		webhookSecret: []byte("secret"),
+		dispatcher:    &fakeDispatcher{},
+	}
+	h := b.handler()
+
+	// Health check.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", http.NoBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, want 200", rec.Code)
+	}
+
+	// Bad signature rejected.
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewBufferString(`{"action":"update","type":"Issue"}`))
+	req.Header.Set(linear.SignatureHeader, "deadbeef")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad sig status = %d, want 401", rec.Code)
+	}
+
+	// Stale timestamp rejected.
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	b.now = func() time.Time { return now }
+	body := []byte(`{"action":"update","type":"Issue","webhookTimestamp":1000,"data":{}}`)
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(body))
+	req.Header.Set(linear.SignatureHeader, sign(body, b.webhookSecret))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("stale timestamp status = %d, want 401", rec.Code)
+	}
+}
+
+func TestBridge_TriggersDevFlowOnIssueMove(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	disp := &fakeDispatcher{runID: "run-123"}
+	fetcher := &fakeIssueFetcher{
+		issue: linear.Issue{
+			ID:         "uuid-1",
+			Identifier: "SAC-299",
+			Title:      "Wire dev-flow",
+			State:      linear.WorkflowState{ID: "st-todo", Name: "Todo"},
+			Team:       linear.Team{ID: "t1", Key: "SAC"},
+			Project:    &linear.Project{ID: "p1", Name: "hatchery"},
+		},
+	}
+	b := &bridge{
+		webhookSecret: []byte("secret"),
+		router: linear.RouterConfig{
+			AppActorID:    "app-1",
+			TriggerStates: []string{"Ready", "Todo"},
+			ProjectNames:  []string{"hatchery"},
+			DefaultRepo:   "sachin/hatchery",
+		},
+		issues:     fetcher,
+		dispatcher: disp,
+		now:        func() time.Time { return now },
+	}
+
+	payload := map[string]any{
+		"action":           "update",
+		"type":             "Issue",
+		"webhookTimestamp": now.UnixMilli(),
+		"actor":            map[string]any{"id": "human-1", "type": "user"},
+		"updatedFrom":      map[string]any{"stateId": "st-backlog"},
+		"data": map[string]any{
+			"id":         "uuid-1",
+			"identifier": "SAC-299",
+			"title":      "Wire dev-flow",
+			"state":      map[string]any{"id": "st-todo", "name": "Todo"},
+		},
+	}
+	body, _ := json.Marshal(payload)
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(body))
+	req.Header.Set(linear.SignatureHeader, sign(body, b.webhookSecret))
+	rec := httptest.NewRecorder()
+	b.handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if len(disp.triggered) != 1 || disp.triggered[0].IssueID != "SAC-299" {
+		t.Fatalf("triggered = %+v, want SAC-299", disp.triggered)
+	}
+}
+
+func TestBridge_PushesHumanGateEventOnComment(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	disp := &fakeDispatcher{}
+	fetcher := &fakeIssueFetcher{
+		issue: linear.Issue{
+			ID:         "uuid-1",
+			Identifier: "SAC-299",
+			State:      linear.WorkflowState{ID: "st-pr", Name: "PR Review"},
+			Team:       linear.Team{ID: "t1", Key: "SAC"},
+			Project:    &linear.Project{ID: "p1", Name: "hatchery"},
+		},
+	}
+	b := &bridge{
+		webhookSecret: []byte("secret"),
+		router: linear.RouterConfig{
+			AppActorID:   "app-1",
+			ProjectNames: []string{"hatchery"},
+		},
+		issues:     fetcher,
+		dispatcher: disp,
+		now:        func() time.Time { return now },
+	}
+
+	payload := map[string]any{
+		"action":           "create",
+		"type":             "Comment",
+		"webhookTimestamp": now.UnixMilli(),
+		"actor":            map[string]any{"id": "human-1", "type": "user"},
+		"data": map[string]any{
+			"id":      "c-1",
+			"issueId": "uuid-1",
+			"userId":  "human-1",
+			"body":    "/approve ship it",
+		},
+	}
+	body, _ := json.Marshal(payload)
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(body))
+	req.Header.Set(linear.SignatureHeader, sign(body, b.webhookSecret))
+	rec := httptest.NewRecorder()
+	b.handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if len(disp.pushed) != 1 || disp.pushed[0].Gate != "pr" || disp.pushed[0].Action != "approve" {
+		t.Fatalf("pushed = %+v, want pr/approve", disp.pushed)
+	}
+}
+
+func TestBridge_DispatchErrorsReturn502(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	b := &bridge{
+		webhookSecret: []byte("secret"),
+		router:        linear.RouterConfig{TriggerStates: []string{"Todo"}},
+		dispatcher:    &fakeDispatcher{err: errors.New("hatchet down")},
+		now:           func() time.Time { return now },
+	}
+	payload := map[string]any{
+		"action":           "create",
+		"type":             "Issue",
+		"webhookTimestamp": now.UnixMilli(),
+		"data": map[string]any{
+			"id":         "uuid-1",
+			"identifier": "SAC-300",
+			"title":      "Test",
+			"state":      map[string]any{"id": "st-todo", "name": "Todo"},
+		},
+	}
+	body, _ := json.Marshal(payload)
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(body))
+	req.Header.Set(linear.SignatureHeader, sign(body, b.webhookSecret))
+	rec := httptest.NewRecorder()
+	b.handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rec.Code)
+	}
+}
+
+func TestHelpers_LoadSecretAndSplitCSV(t *testing.T) {
+	dir := t.TempDir()
+	credFile := filepath.Join(dir, "linear-client-id")
+	if err := os.WriteFile(credFile, []byte("cid-from-file\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", dir)
+	t.Setenv("TEST_LINEAR_CRED", "")
+
+	got, err := loadSecret("TEST_LINEAR_CRED", "linear-client-id")
+	if err != nil || got != "cid-from-file" {
+		t.Fatalf("loadSecret(file) = (%q, %v), want cid-from-file", got, err)
+	}
+
+	t.Setenv("TEST_LINEAR_CRED", "cid-from-env")
+	got, err = loadSecret("TEST_LINEAR_CRED", "linear-client-id")
+	if err != nil || got != "cid-from-env" {
+		t.Fatalf("loadSecret(env) = (%q, %v), want cid-from-env", got, err)
+	}
+
+	parts := splitCSV(" Ready, Todo , , ")
+	if len(parts) != 2 || parts[0] != "Ready" || parts[1] != "Todo" {
+		t.Fatalf("splitCSV = %v, want [Ready Todo]", parts)
+	}
+}
+
+func TestBridge_AdditionalBranches(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	secret := []byte("secret")
+
+	// Empty body -> 413/400 error path.
+	b := &bridge{webhookSecret: secret, dispatcher: &fakeDispatcher{}, now: func() time.Time { return now }}
+	h := b.handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhooks/linear", http.NoBody))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("empty body status = %d, want 413", rec.Code)
+	}
+
+	// Malformed JSON -> 400.
+	badJSON := []byte(`{not json}`)
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(badJSON))
+	req.Header.Set(linear.SignatureHeader, sign(badJSON, secret))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad json status = %d, want 400", rec.Code)
+	}
+
+	// Unhandled type -> 200 ignored.
+	otherType := []byte(`{"action":"create","type":"Project","data":{}}`)
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(otherType))
+	req.Header.Set(linear.SignatureHeader, sign(otherType, secret))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("other type status = %d, want 200", rec.Code)
+	}
+
+	// Comment with embedded issue (no issueFetcher) + PushHumanResponse failure -> 502.
+	bErr := &bridge{
+		webhookSecret: secret,
+		dispatcher:    &fakeDispatcher{err: errors.New("push failed")},
+		now:           func() time.Time { return now },
+	}
+	commentBody, _ := json.Marshal(map[string]any{
+		"action":           "create",
+		"type":             "Comment",
+		"webhookTimestamp": now.UnixMilli(),
+		"data": map[string]any{
+			"id":      "c-2",
+			"issueId": "uuid-2",
+			"userId":  "human-1",
+			"body":    "/approve",
+			"issue": map[string]any{
+				"id":         "uuid-2",
+				"identifier": "SAC-301",
+				"title":      "Smoke test",
+				"state":      map[string]any{"id": "st-1", "name": "Plan Review"},
+				"team":       map[string]any{"id": "t-1", "key": "SAC"},
+			},
+		},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(commentBody))
+	req.Header.Set(linear.SignatureHeader, sign(commentBody, secret))
+	rec = httptest.NewRecorder()
+	bErr.handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("push failure status = %d, want 502", rec.Code)
+	}
+
+	// Issue fetch failure -> 502.
+	bFetchErr := &bridge{
+		webhookSecret: secret,
+		router:        linear.RouterConfig{ProjectNames: []string{"hatchery"}},
+		issues:        &fakeIssueFetcher{err: errors.New("linear api down")},
+		dispatcher:    &fakeDispatcher{},
+		now:           func() time.Time { return now },
+	}
+	issueBody, _ := json.Marshal(map[string]any{
+		"action":           "create",
+		"type":             "Issue",
+		"webhookTimestamp": now.UnixMilli(),
+		"data":             map[string]any{"id": "uuid-3"},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(issueBody))
+	req.Header.Set(linear.SignatureHeader, sign(issueBody, secret))
+	rec = httptest.NewRecorder()
+	bFetchErr.handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("issue fetch error status = %d, want 502", rec.Code)
+	}
+
+	// Comment fetch failure -> 502.
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(commentBody))
+	req.Header.Set(linear.SignatureHeader, sign(commentBody, secret))
+	rec = httptest.NewRecorder()
+	bFetchErr.handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("comment fetch error status = %d, want 502", rec.Code)
+	}
+
+	// Missing secret error.
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("MISSING_SECRET_ENV", "")
+	if _, err := loadSecret("MISSING_SECRET_ENV", "nope"); err == nil {
+		t.Fatal("expected error for missing secret")
+	}
+
+	// loadBridgeConfig validation + defaults.
+	t.Setenv("LINEAR_WEBHOOK_SECRET", "")
+	t.Setenv("LINEAR_CLIENT_ID", "")
+	t.Setenv("LINEAR_CLIENT_SECRET", "")
+	if _, err := loadBridgeConfig(); err == nil {
+		t.Fatal("expected error when webhook secret missing")
+	}
+	t.Setenv("LINEAR_WEBHOOK_SECRET", "whsec")
+	if _, err := loadBridgeConfig(); err == nil {
+		t.Fatal("expected error when client id missing")
+	}
+	t.Setenv("LINEAR_CLIENT_ID", "cid")
+	if _, err := loadBridgeConfig(); err == nil {
+		t.Fatal("expected error when client secret missing")
+	}
+	t.Setenv("LINEAR_CLIENT_SECRET", "csec")
+	t.Setenv("HATCHERY_TRIGGER_STATES", "")
+	t.Setenv("HATCHERY_LINEAR_LISTEN", "")
+	cfg, err := loadBridgeConfig()
+	if err != nil {
+		t.Fatalf("loadBridgeConfig: %v", err)
+	}
+	if cfg.listenAddr != defaultListenAddr || len(cfg.triggerStates) != 2 {
+		t.Fatalf("unexpected default cfg: %+v", cfg)
+	}
+}

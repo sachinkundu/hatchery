@@ -31,6 +31,6 @@ The full 7-node DAG, state handoff (`devFlowState`), configurable cycle loops, a
 ### Implementation Roadmap
 
 1. **Networked Firecracker sandbox + `agy` guest image (Done — SAC-295, SAC-296):** TAP/NAT outbound internet, `agy` + `git` in rootfs, per-step runner job IDs (`<workflow-run-id>-<stage>-<cycle>`) with `resume_from` chaining, per-step model selection, runtime OAuth/Forgejo secret injection (`tmpfs` + log redaction), and `deploy/sync-agy-oauth.sh` rotation helper.
-2. **Linear webhook bridge & API client:** Tailscale Funnel endpoint on `homedesktop` verifying `Linear-Signature` and emitting Hatchet events, plus live Linear state transitions and comments.
+2. **Linear webhook bridge & API client (Done — SAC-297):** `internal/linear` (`client_credentials` `actor=app` OAuth client with per-stage `createAsUser` comment personas, state transitions, HMAC-SHA256 verification) and `cmd/hatchery-linear` (`deploy/hatchery-linear.service`) exposed via Tailscale Funnel on `homedesktop`.
 3. **Forgejo integration:** Branch/draft PR creation, ready-for-review toggle, and Forgejo Actions CI polling + failure log extraction.
 4. **Wire `dev-flow` nodes:** Replace hello-world stubs in `devflow.go` with live sandboxed `agy`, Linear (including durable `auth` expiry escalation to **Needs Human**), and Forgejo calls.
