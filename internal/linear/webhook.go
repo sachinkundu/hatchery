@@ -383,6 +383,9 @@ func matchesTriggerState(stateName string, triggerStates []string) bool {
 }
 
 func matchesScope(issue WebhookIssueData, cfg RouterConfig) bool {
+	if len(cfg.ProjectNames) == 0 {
+		return false
+	}
 	if len(cfg.TeamKeys) > 0 {
 		teamKey := ""
 		if issue.Team != nil {
@@ -394,16 +397,11 @@ func matchesScope(issue WebhookIssueData, cfg RouterConfig) bool {
 			return false
 		}
 	}
-	if len(cfg.ProjectNames) > 0 {
-		projName := ""
-		if issue.Project != nil {
-			projName = issue.Project.Name
-		}
-		if !slices.ContainsFunc(cfg.ProjectNames, func(p string) bool {
-			return strings.EqualFold(strings.TrimSpace(p), projName)
-		}) {
-			return false
-		}
+	projName := ""
+	if issue.Project != nil {
+		projName = issue.Project.Name
 	}
-	return true
+	return slices.ContainsFunc(cfg.ProjectNames, func(p string) bool {
+		return strings.EqualFold(strings.TrimSpace(p), projName)
+	})
 }

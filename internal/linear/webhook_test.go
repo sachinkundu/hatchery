@@ -113,6 +113,13 @@ func TestClassifyIssueEvent(t *testing.T) {
 	if res := ClassifyIssueEvent(triggerEv, otherIssue, cfg); res.Kind != ActionIgnore {
 		t.Fatalf("out-of-scope project kind = %s, want ignore", res.Kind)
 	}
+
+	// Empty ProjectNames fails closed (ignores all events).
+	emptyScopeCfg := cfg
+	emptyScopeCfg.ProjectNames = nil
+	if res := ClassifyIssueEvent(triggerEv, issue, emptyScopeCfg); res.Kind != ActionIgnore {
+		t.Fatalf("empty ProjectNames kind = %s, want ignore", res.Kind)
+	}
 }
 
 func TestClassifyCommentEventAndParseHumanCommand(t *testing.T) {

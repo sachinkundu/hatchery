@@ -203,7 +203,7 @@ func TestBridge_DispatchErrorsReturn502(t *testing.T) {
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	b := &bridge{
 		webhookSecret: []byte("secret"),
-		router:        linear.RouterConfig{TriggerStates: []string{"Todo"}},
+		router:        linear.RouterConfig{TriggerStates: []string{"Todo"}, ProjectNames: []string{"hatchery-test"}},
 		dispatcher:    &fakeDispatcher{err: errors.New("hatchet down")},
 		now:           func() time.Time { return now },
 	}
@@ -216,6 +216,7 @@ func TestBridge_DispatchErrorsReturn502(t *testing.T) {
 			"identifier": "SAC-300",
 			"title":      "Test",
 			"state":      map[string]any{"id": "st-todo", "name": "Todo"},
+			"project":    map[string]any{"id": "p-test", "name": "hatchery-test"},
 		},
 	}
 	body, _ := json.Marshal(payload)
@@ -291,6 +292,7 @@ func TestBridge_AdditionalBranches(t *testing.T) {
 	// Comment with embedded issue (no issueFetcher) + PushHumanResponse failure -> 502.
 	bErr := &bridge{
 		webhookSecret: secret,
+		router:        linear.RouterConfig{ProjectNames: []string{"hatchery-test"}},
 		dispatcher:    &fakeDispatcher{err: errors.New("push failed")},
 		now:           func() time.Time { return now },
 	}
@@ -309,6 +311,7 @@ func TestBridge_AdditionalBranches(t *testing.T) {
 				"title":      "Smoke test",
 				"state":      map[string]any{"id": "st-1", "name": "Plan Review"},
 				"team":       map[string]any{"id": "t-1", "key": "SAC"},
+				"project":    map[string]any{"id": "p-test", "name": "hatchery-test"},
 			},
 		},
 	})
@@ -374,13 +377,18 @@ func TestBridge_AdditionalBranches(t *testing.T) {
 		t.Fatal("expected error when client secret missing")
 	}
 	t.Setenv("LINEAR_CLIENT_SECRET", "csec")
+	t.Setenv("HATCHERY_LINEAR_PROJECTS", "")
+	if _, err := loadBridgeConfig(); err == nil {
+		t.Fatal("expected error when HATCHERY_LINEAR_PROJECTS is empty")
+	}
+	t.Setenv("HATCHERY_LINEAR_PROJECTS", "hatchery-test")
 	t.Setenv("HATCHERY_TRIGGER_STATES", "")
 	t.Setenv("HATCHERY_LINEAR_LISTEN", "")
 	cfg, err := loadBridgeConfig()
 	if err != nil {
 		t.Fatalf("loadBridgeConfig: %v", err)
 	}
-	if cfg.listenAddr != defaultListenAddr || len(cfg.triggerStates) != 2 {
+	if cfg.listenAddr != defaultListenAddr || len(cfg.triggerStates) != 2 || len(cfg.projectNames) != 1 || cfg.projectNames[0] != "hatchery-test" {
 		t.Fatalf("unexpected default cfg: %+v", cfg)
 	}
 }

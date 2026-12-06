@@ -75,6 +75,10 @@ func loadBridgeConfig() (bridgeConfig, error) {
 	if err != nil {
 		return bridgeConfig{}, fmt.Errorf("load linear oauth client secret: %w", err)
 	}
+	projectNames := splitCSV(os.Getenv("HATCHERY_LINEAR_PROJECTS"))
+	if len(projectNames) == 0 {
+		return bridgeConfig{}, errors.New("HATCHERY_LINEAR_PROJECTS must specify at least one tracked Linear project")
+	}
 	triggerStates := splitCSV(os.Getenv("HATCHERY_TRIGGER_STATES"))
 	if len(triggerStates) == 0 {
 		triggerStates = []string{"Ready", "Todo"}
@@ -89,7 +93,7 @@ func loadBridgeConfig() (bridgeConfig, error) {
 		clientSecret:  clientSecret,
 		listenAddr:    listenAddr,
 		triggerStates: triggerStates,
-		projectNames:  splitCSV(os.Getenv("HATCHERY_LINEAR_PROJECTS")),
+		projectNames:  projectNames,
 		teamKeys:      splitCSV(os.Getenv("HATCHERY_LINEAR_TEAMS")),
 		defaultRepo:   strings.TrimSpace(os.Getenv("HATCHERY_DEFAULT_REPO")),
 	}, nil
