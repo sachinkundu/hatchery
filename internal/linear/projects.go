@@ -8,17 +8,46 @@ import (
 	"strings"
 )
 
+// GitAuthConfig describes how Hatchery authenticates as a native bot on a Git host.
+type GitAuthConfig struct {
+	Type           string `json:"type"`                      // e.g. "bot_token", "github_app", "project_token"
+	Credential     string `json:"credential,omitempty"`      // systemd credential filename
+	BotUsername    string `json:"bot_username,omitempty"`    // e.g. "hatchery-bot" or "hatchery[bot]"
+	AppID          string `json:"app_id,omitempty"`          // GitHub App ID
+	InstallationID string `json:"installation_id,omitempty"` // GitHub App Installation ID
+}
+
+// GitAuthorConfig defines the Git commit author/committer identity injected into sandboxes.
+type GitAuthorConfig struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
+// GitHostConfig configures a reusable Git host connection and its native bot identity.
+type GitHostConfig struct {
+	Provider  string          `json:"provider"`         // e.g. "forgejo", "github", "gitlab"
+	URL       string          `json:"url"`              // Operator/API base URL
+	VMURL     string          `json:"vm_url,omitempty"` // Optional scoped URL reachable from Firecracker VMs
+	Auth      GitAuthConfig   `json:"auth,omitzero"`
+	GitAuthor GitAuthorConfig `json:"git_author,omitzero"`
+}
+
 // ProjectConfig maps a Linear project to a Git-host-agnostic repository target and workflow settings.
 type ProjectConfig struct {
+	Host          string            `json:"host,omitempty"`
 	GitProvider   string            `json:"git_provider,omitempty"`
-	GitRemote     string            `json:"git_remote"`
+	GitRemote     string            `json:"git_remote,omitempty"`
+	VMGitRemote   string            `json:"vm_git_remote,omitempty"`
 	Repo          string            `json:"repo"`
 	BaseBranch    string            `json:"base_branch,omitempty"`
 	TriggerStates []string          `json:"trigger_states,omitempty"`
 	Models        map[string]string `json:"models,omitempty"`
+	BotUsername   string            `json:"bot_username,omitempty"`
+	GitAuthor     GitAuthorConfig   `json:"git_author,omitzero"`
 }
 
 type projectRegistryFile struct {
+	Hosts    map[string]GitHostConfig `json:"hosts,omitempty"`
 	Projects map[string]ProjectConfig `json:"projects"`
 }
 
@@ -31,7 +60,7 @@ func LoadProjectRegistry(path string) (map[string]ProjectConfig, error) {
 	return ParseProjectRegistry(raw)
 }
 
-// ParseProjectRegistry parses and validates JSON project registry bytes.
+// ParseProjectRegistry parses and validates JSON project registry bytes, resolving host references.
 func ParseProjectRegistry(raw []byte) (map[string]ProjectConfig, error) {
 	var file projectRegistryFile
 	if err := json.Unmarshal(raw, &file); err != nil {
@@ -47,22 +76,63 @@ func ParseProjectRegistry(raw []byte) (map[string]ProjectConfig, error) {
 		if trimmedName == "" {
 			return nil, errors.New("linear: project registry contains empty project name")
 		}
-		cfg.GitProvider = strings.TrimSpace(cfg.GitProvider)
-		cfg.GitRemote = strings.TrimSpace(cfg.GitRemote)
-		cfg.Repo = strings.TrimSpace(cfg.Repo)
-		cfg.BaseBranch = strings.TrimSpace(cfg.BaseBranch)
-		if cfg.Repo == "" {
-			return nil, fmt.Errorf("linear: project %q missing repo", trimmedName)
+		resolved, err := resolveProjectConfig(trimmedName, cfg, file.Hosts)
+		if err != nil {
+			return nil, err
 		}
-		if cfg.GitRemote == "" {
-			return nil, fmt.Errorf("linear: project %q missing git_remote", trimmedName)
-		}
-		if cfg.BaseBranch == "" {
-			cfg.BaseBranch = "main"
-		}
-		out[trimmedName] = cfg
+		out[trimmedName] = resolved
 	}
 	return out, nil
+}
+
+func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHostConfig) (ProjectConfig, error) {
+	cfg.Host = strings.TrimSpace(cfg.Host)
+	cfg.GitProvider = strings.TrimSpace(cfg.GitProvider)
+	cfg.GitRemote = strings.TrimSpace(cfg.GitRemote)
+	cfg.VMGitRemote = strings.TrimSpace(cfg.VMGitRemote)
+	cfg.Repo = strings.Trim(strings.TrimSpace(cfg.Repo), "/")
+	cfg.BaseBranch = strings.TrimSpace(cfg.BaseBranch)
+
+	if cfg.Repo == "" {
+		return ProjectConfig{}, fmt.Errorf("linear: project %q missing repo", name)
+	}
+
+	if cfg.Host != "" {
+		hostCfg, ok := hosts[cfg.Host]
+		if !ok {
+			return ProjectConfig{}, fmt.Errorf("linear: project %q references unknown host %q", name, cfg.Host)
+		}
+		applyHostDefaults(&cfg, hostCfg)
+	}
+
+	if cfg.GitRemote == "" {
+		return ProjectConfig{}, fmt.Errorf("linear: project %q missing git_remote (or host with url)", name)
+	}
+	if cfg.BaseBranch == "" {
+		cfg.BaseBranch = "main"
+	}
+	return cfg, nil
+}
+
+func applyHostDefaults(cfg *ProjectConfig, host GitHostConfig) {
+	if cfg.GitProvider == "" {
+		cfg.GitProvider = strings.TrimSpace(host.Provider)
+	}
+	if cfg.GitRemote == "" && strings.TrimSpace(host.URL) != "" {
+		cfg.GitRemote = strings.TrimRight(strings.TrimSpace(host.URL), "/") + "/" + cfg.Repo + ".git"
+	}
+	if cfg.VMGitRemote == "" && strings.TrimSpace(host.VMURL) != "" {
+		cfg.VMGitRemote = strings.TrimRight(strings.TrimSpace(host.VMURL), "/") + "/" + cfg.Repo + ".git"
+	}
+	if cfg.BotUsername == "" {
+		cfg.BotUsername = strings.TrimSpace(host.Auth.BotUsername)
+	}
+	if cfg.GitAuthor.Name == "" {
+		cfg.GitAuthor.Name = strings.TrimSpace(host.GitAuthor.Name)
+	}
+	if cfg.GitAuthor.Email == "" {
+		cfg.GitAuthor.Email = strings.TrimSpace(host.GitAuthor.Email)
+	}
 }
 
 func lookupProjectConfig(projects map[string]ProjectConfig, name string) (ProjectConfig, bool) {

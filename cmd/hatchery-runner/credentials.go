@@ -74,6 +74,10 @@ func loadCredentialProfile(dir, name string, dst map[string]string) error {
 			user = customUser
 		}
 		dst["FORGEJO_USER"] = user
+		dst["GIT_AUTHOR_NAME"] = "Hatchery"
+		dst["GIT_AUTHOR_EMAIL"] = user + "@local"
+		dst["GIT_COMMITTER_NAME"] = "Hatchery"
+		dst["GIT_COMMITTER_EMAIL"] = user + "@local"
 		return nil
 	default:
 		return fmt.Errorf("%w: unknown profile %q", errCredential, name)

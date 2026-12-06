@@ -11,6 +11,7 @@ StateDirectory=hatchery-firecracker
 StateDirectoryMode=0700
 LoadCredential=agy-oauth-token:/etc/hatchery/agy-oauth-token
 LoadCredential=forgejo-token:/etc/hatchery/forgejo-token
+LoadCredential=forgejo-user:/etc/hatchery/forgejo-user
 UMask=0022
 ProtectSystem=strict
 ProtectHome=yes

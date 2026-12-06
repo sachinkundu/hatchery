@@ -29,7 +29,7 @@ flowchart LR
 `cmd/hatchery-linear` (`deploy/hatchery-linear.service`) exposes `POST /webhooks/linear` via **Tailscale Funnel** (`https://homedesktop.tailde98db.ts.net/webhooks/linear`):
 
 - **Bot identity:** Authenticates as the **Hatchery** Linear OAuth Application (`actor=app`, `client_credentials` 30-day tokens) so comments and state transitions appear from **Hatchery** (or per-stage `<Role> (via Hatchery)` personas via `createAsUser`), and self-authored webhooks are ignored by actor ID.
-- **Fail-closed project scope:** `HATCHERY_LINEAR_PROJECTS` must be explicitly configured (currently `hatchery-test` during rollout); webhooks for any other project are ignored.
+- **Fail-closed project registry (`hosts` + `projects`):** `/etc/hatchery/projects.json` (`deploy/projects.example.json`) defines reusable Git host connections (`provider`, `url`, `vm_url`, native bot `auth`, `git_author`) and binds each Linear project to a host + `repo` (currently `hatchery-test` → `local-forgejo` / `sachin/hatchery-test` as `hatchery-bot`); webhooks for any unlisted project are ignored.
 - **Triggering:** Moving a tracked issue into `HATCHERY_TRIGGER_STATES` (default `Ready,Todo`) triggers `dev-flow` with `wait_for_human: true`.
 - **Human gate comments:** Commenting on the issue with a command on the first non-empty line emits `linear:human:response`:
   - `/approve [plan|pr|ci|auth] [notes]` (aliases: `approve`, `lgtm`)

@@ -96,7 +96,17 @@ Linear serves as the human-facing control plane for `dev-flow` via [`cmd/hatcher
 
 - **Public ingress:** Only `/webhooks/linear` is exposed publicly via Tailscale Funnel (`https://homedesktop.tailde98db.ts.net/webhooks/linear` → `http://127.0.0.1:8100/webhooks/linear`). All requests are size-limited (`1 MiB`), verified with constant-time HMAC-SHA256 against `Linear-Signature`, and checked against a 5-minute `webhookTimestamp` replay window.
 - **Dedicated bot identity (`actor=app`):** `internal/linear` authenticates using a Linear OAuth Application (`Hatchery`) with the `client_credentials` grant (auto-renewing 30-day tokens and retrying once on `401`). Comments and state transitions are attributed to **Hatchery** (with optional per-stage `createAsUser` / `displayIconUrl` personas like `Hatchery Planner (via Hatchery)`), never a personal user account.
-- **Loop prevention & project registry:** At startup, the bridge resolves its own Linear actor ID via `viewer` and ignores all application/self-authored webhooks. `/etc/hatchery/projects.json` (example: [`deploy/projects.example.json`](deploy/projects.example.json), loaded via systemd `LoadCredential=projects.json`) maps each tracked Linear project to its Git-host-agnostic target (`git_provider`, `git_remote`, `repo`, `base_branch`, optional `trigger_states` and `models`) and fails closed for any unlisted project.
+- **Loop prevention & two-layer project registry (`hosts` + `projects`):** At startup, the bridge resolves its own Linear actor ID via `viewer` and ignores all application/self-authored webhooks. `/etc/hatchery/projects.json` (example: [`deploy/projects.example.json`](deploy/projects.example.json), loaded via systemd `LoadCredential=projects.json`) separates reusable **Git host connections** (`hosts`: `provider`, `url`, optional `vm_url`, native bot `auth`, and `git_author`) from **Linear project bindings** (`projects`: `host`, `repo`, `base_branch`, optional `trigger_states` and `models`) and fails closed for any unlisted project.
+
+### Cross-platform bot attribution
+
+Hatchery keeps agent actions visually and cryptographically separated from human actions across every connected platform:
+
+| Layer | Linear | Forgejo (`bot_token`) | GitHub (`github_app`, planned) | GitLab (`project_token`, planned) |
+| --- | --- | --- | --- | --- |
+| **Platform actor** (PRs, comments, state moves) | OAuth App (`actor=app`, **Hatchery**) | Dedicated `hatchery-bot` account + PAT + Hatchery avatar | Native GitHub App installation token (`hatchery[bot]`) | Native project/group access token bot |
+| **Git commits** | — | Runner injects `GIT_AUTHOR_*` / `GIT_COMMITTER_*` (`Hatchery <hatchery-bot@local>`) from host config | Same (`hatchery[bot]` noreply email) | Same |
+| **Sub-agent role** | Native `createAsUser` (`Hatchery Planner (via Hatchery)`) | Bot actor + role header (`**[Hatchery · CI Fixer]**`) | Bot actor + role header | Bot actor + role header |
 - **Routing:** Issue moves into `HATCHERY_TRIGGER_STATES` (default `Ready,Todo`) trigger `dev-flow` with `wait_for_human: true`. Human comments starting with `/approve`, `/revise`, `/resume` (`/retry`), or `/abort` (with optional explicit gate `plan|pr|ci|auth`, otherwise inferred from the issue state) emit `linear:human:response` events to wake durable Hatchet tasks.
 
 ## Runtime secrets, OAuth rotation, and expiry escalation
@@ -105,7 +115,7 @@ Secrets never pass through Hatchet payloads, `job.json`, `rootfs.ext4`, `/work` 
 
 - **Host credential store:** Root-only (`0600`) files in `/etc/hatchery/` are loaded via systemd `LoadCredential=`:
   - `hatchery.service`: `hatchet-token`
-  - `hatchery-runner.service`: `agy-oauth-token` (raw Google OAuth JSON bundle) and `forgejo-token`
+  - `hatchery-runner.service`: `agy-oauth-token` (raw Google OAuth JSON bundle), `forgejo-token` (`hatchery-bot` PAT), and `forgejo-user` (`hatchery-bot`)
   - `hatchery-linear.service`: `hatchet-token`, `linear-client-id`, `linear-client-secret`, and `linear-webhook-secret`
 - **Guest materialization & redaction:** When a request specifies `"credentials": ["agy"]` or `["forgejo"]`, the runner embeds the requested values in the ephemeral `0600` `source.img` (deleted on VM exit). Inside the guest, PID 1 locks down `/dev/vdb` (`0600`), writes `antigravity-oauth-token` (`0600`) and `git-askpass` (`0700`) exclusively on RAM-only `tmpfs` (`/run/hatchery`), and redacts full secret values plus nested JSON fields (`access_token`, `refresh_token`, `id_token`) to `[REDACTED]` in guest logs and errors (with defense-in-depth redaction in the runner).
 - **Key rotation / re-sync:** Run [`deploy/sync-agy-oauth.sh`](deploy/sync-agy-oauth.sh) from an authenticated macOS workstation to re-extract the `gemini`/`antigravity` OAuth bundle from Apple Keychain (stripping the `go-keyring-base64:` prefix), validate its JSON without printing secrets, install it atomically as `/etc/hatchery/agy-oauth-token` on `homedesktop`, and restart `hatchery-runner.service`.

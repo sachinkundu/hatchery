@@ -67,14 +67,18 @@ const (
 
 // TriggerPayload is the input sent to Hatchet when triggering dev-flow.
 type TriggerPayload struct {
-	IssueID      string            `json:"issue_id"`
-	Title        string            `json:"title"`
-	GitProvider  string            `json:"git_provider,omitempty"`
-	GitRemote    string            `json:"git_remote,omitempty"`
-	Repo         string            `json:"repo,omitempty"`
-	BaseBranch   string            `json:"base_branch,omitempty"`
-	WaitForHuman bool              `json:"wait_for_human"`
-	Models       map[string]string `json:"models,omitempty"`
+	IssueID        string            `json:"issue_id"`
+	Title          string            `json:"title"`
+	GitProvider    string            `json:"git_provider,omitempty"`
+	GitRemote      string            `json:"git_remote,omitempty"`
+	VMGitRemote    string            `json:"vm_git_remote,omitempty"`
+	Repo           string            `json:"repo,omitempty"`
+	BaseBranch     string            `json:"base_branch,omitempty"`
+	BotUsername    string            `json:"bot_username,omitempty"`
+	GitAuthorName  string            `json:"git_author_name,omitempty"`
+	GitAuthorEmail string            `json:"git_author_email,omitempty"`
+	WaitForHuman   bool              `json:"wait_for_human"`
+	Models         map[string]string `json:"models,omitempty"`
 }
 
 // HumanResponsePayload is the payload pushed to Hatchet on linear:human:response.
@@ -213,8 +217,12 @@ func ClassifyIssueEvent(event WebhookEvent, issue WebhookIssueData, cfg RouterCo
 	if hasProjCfg {
 		trigger.GitProvider = projCfg.GitProvider
 		trigger.GitRemote = projCfg.GitRemote
+		trigger.VMGitRemote = projCfg.VMGitRemote
 		trigger.Repo = projCfg.Repo
 		trigger.BaseBranch = projCfg.BaseBranch
+		trigger.BotUsername = projCfg.BotUsername
+		trigger.GitAuthorName = projCfg.GitAuthor.Name
+		trigger.GitAuthorEmail = projCfg.GitAuthor.Email
 		trigger.Models = projCfg.Models
 	}
 	return ClassifiedAction{

@@ -10,10 +10,18 @@ func TestLoadAndClassifyWithProjectRegistry(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "projects.json")
 	raw := `{
+		"hosts": {
+			"local-forgejo": {
+				"provider": "forgejo",
+				"url": "https://forgejo.local",
+				"vm_url": "http://10.200.0.1:8098",
+				"auth": {"type": "bot_token", "credential": "forgejo-token", "bot_username": "hatchery-bot"},
+				"git_author": {"name": "Hatchery", "email": "hatchery-bot@local"}
+			}
+		},
 		"projects": {
 			"hatchery-test": {
-				"git_provider": "forgejo",
-				"git_remote": "https://forgejo.local/sachin/hatchery-test.git",
+				"host": "local-forgejo",
 				"repo": "sachin/hatchery-test",
 				"trigger_states": ["Todo"],
 				"models": {"planner": "gemini-pro"}
@@ -50,8 +58,11 @@ func TestLoadAndClassifyWithProjectRegistry(t *testing.T) {
 	if res.Trigger.GitProvider != "forgejo" || res.Trigger.Repo != "sachin/hatchery-test" || res.Trigger.BaseBranch != "main" {
 		t.Fatalf("unexpected trigger: %+v", res.Trigger)
 	}
-	if res.Trigger.GitRemote != "https://forgejo.local/sachin/hatchery-test.git" {
-		t.Fatalf("git_remote = %q", res.Trigger.GitRemote)
+	if res.Trigger.GitRemote != "https://forgejo.local/sachin/hatchery-test.git" || res.Trigger.VMGitRemote != "http://10.200.0.1:8098/sachin/hatchery-test.git" {
+		t.Fatalf("unexpected remotes: %+v", res.Trigger)
+	}
+	if res.Trigger.BotUsername != "hatchery-bot" || res.Trigger.GitAuthorName != "Hatchery" || res.Trigger.GitAuthorEmail != "hatchery-bot@local" {
+		t.Fatalf("unexpected bot attribution: %+v", res.Trigger)
 	}
 
 	// Unlisted project is ignored.
@@ -69,6 +80,7 @@ func TestParseProjectRegistry_Errors(t *testing.T) {
 		`{"projects":{"":{"repo":"a/b","git_remote":"https://x/a/b.git"}}}`,
 		`{"projects":{"p":{"git_remote":"https://x/a/b.git"}}}`,
 		`{"projects":{"p":{"repo":"a/b"}}}`,
+		`{"projects":{"p":{"host":"missing-host","repo":"a/b"}}}`,
 	}
 	for _, raw := range cases {
 		if _, err := ParseProjectRegistry([]byte(raw)); err == nil {

@@ -1,8 +1,23 @@
 {
+  "hosts": {
+    "local-forgejo": {
+      "provider": "forgejo",
+      "url": "https://homedesktop.tailde98db.ts.net:8460",
+      "vm_url": "http://10.200.0.1:8098",
+      "auth": {
+        "type": "bot_token",
+        "credential": "forgejo-token",
+        "bot_username": "hatchery-bot"
+      },
+      "git_author": {
+        "name": "Hatchery",
+        "email": "hatchery-bot@local"
+      }
+    }
+  },
   "projects": {
     "hatchery-test": {
-      "git_provider": "forgejo",
-      "git_remote": "https://homedesktop.tailde98db.ts.net:8460/sachin/hatchery-test.git",
+      "host": "local-forgejo",
       "repo": "sachin/hatchery-test",
       "base_branch": "main",
       "trigger_states": ["Ready", "Todo"]

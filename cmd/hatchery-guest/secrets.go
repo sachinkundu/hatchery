@@ -22,6 +22,10 @@ var allowedSecretKeys = []string{
 	"GEMINI_API_KEY",
 	"FORGEJO_TOKEN",
 	"FORGEJO_USER",
+	"GIT_AUTHOR_NAME",
+	"GIT_AUTHOR_EMAIL",
+	"GIT_COMMITTER_NAME",
+	"GIT_COMMITTER_EMAIL",
 }
 
 //nolint:gosec // shell helper reads tokens from runtime env; contains no hardcoded secret
