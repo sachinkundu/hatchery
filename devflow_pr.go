@@ -446,7 +446,7 @@ func runPRFeedbackLoop(
 		}
 		state.WorkspaceJobID = reviewRes.ID
 
-		verdict, err := parseReviewVerdict(reviewOut.Response)
+		verdict, err := parseAgyReviewVerdict(reviewOut)
 		if err != nil {
 			return "", fmt.Errorf("pr-feedback-review round %d cycle %d: %w", round, cycle, err)
 		}

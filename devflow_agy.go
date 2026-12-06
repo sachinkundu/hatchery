@@ -56,10 +56,11 @@ type agyStepSpec struct {
 }
 
 type agyJSONOutput struct {
-	ConversationID string `json:"conversation_id,omitempty"`
-	Status         string `json:"status,omitempty"`
-	Response       string `json:"response,omitempty"`
-	Error          string `json:"error,omitempty"`
+	ConversationID   string          `json:"conversation_id,omitempty"`
+	Status           string          `json:"status,omitempty"`
+	Response         string          `json:"response,omitempty"`
+	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
+	Error            string          `json:"error,omitempty"`
 }
 
 type reviewVerdict struct {
@@ -227,15 +228,25 @@ func parseAgyOutput(stdout string) (agyJSONOutput, error) {
 	return agyJSONOutput{}, fmt.Errorf("could not parse agy JSON output: %s", truncateText(trimmed, 240))
 }
 
+func parseAgyReviewVerdict(out agyJSONOutput) (reviewVerdict, error) {
+	trimmed := strings.TrimSpace(string(out.StructuredOutput))
+	if trimmed != "" && trimmed != "null" {
+		if verdict, err := parseReviewVerdict(trimmed); err == nil {
+			return verdict, nil
+		}
+	}
+	return parseReviewVerdict(out.Response)
+}
+
 func parseReviewVerdict(raw string) (reviewVerdict, error) {
 	cleaned := stripJSONFences(raw)
 	if cleaned == "" {
 		return reviewVerdict{}, errors.New("empty reviewer verdict response")
 	}
 
-	var verdict reviewVerdict
-	if err := json.Unmarshal([]byte(cleaned), &verdict); err != nil {
-		return reviewVerdict{}, fmt.Errorf("parse reviewer verdict JSON: %w", err)
+	verdict, err := unmarshalReviewVerdict(cleaned)
+	if err != nil {
+		return reviewVerdict{}, err
 	}
 	verdict.Verdict = strings.ToLower(strings.TrimSpace(verdict.Verdict))
 	if verdict.Verdict != "approve" && verdict.Verdict != "revise" {
@@ -248,6 +259,27 @@ func parseReviewVerdict(raw string) (reviewVerdict, error) {
 	}
 	if verdict.Feedback == "" {
 		verdict.Feedback = verdict.Summary
+	}
+	return verdict, nil
+}
+
+func unmarshalReviewVerdict(cleaned string) (reviewVerdict, error) {
+	var verdict reviewVerdict
+	if err := json.Unmarshal([]byte(cleaned), &verdict); err == nil {
+		return verdict, nil
+	}
+	for _, rawLine := range slices.Backward(strings.Split(cleaned, "\n")) {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var candidate reviewVerdict
+		if err := json.Unmarshal([]byte(line), &candidate); err == nil && candidate.Verdict != "" {
+			return candidate, nil
+		}
+	}
+	if err := json.Unmarshal([]byte(cleaned), &verdict); err != nil {
+		return reviewVerdict{}, fmt.Errorf("parse reviewer verdict JSON: %w", err)
 	}
 	return verdict, nil
 }

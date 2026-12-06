@@ -625,6 +625,21 @@ func TestParseAgyOutputAndFullLogFallback(t *testing.T) {
 		t.Fatalf("parseReviewVerdict fenced = (%+v, %v)", verdict, err)
 	}
 
+	prosePrefixed := "I'm going to inspect the repository state.\n{\"verdict\":\"approve\",\"summary\":\"Looks good\"}\n"
+	verdict, err = parseReviewVerdict(prosePrefixed)
+	if err != nil || verdict.Verdict != "approve" || verdict.Summary != "Looks good" {
+		t.Fatalf("parseReviewVerdict prosePrefixed = (%+v, %v)", verdict, err)
+	}
+
+	structuredVerdict, err := parseAgyReviewVerdict(agyJSONOutput{
+		Status:           "SUCCESS",
+		Response:         "I'm going to inspect the repo.",
+		StructuredOutput: []byte(`{"verdict":"approve","summary":"Structured OK"}`),
+	})
+	if err != nil || structuredVerdict.Verdict != "approve" || structuredVerdict.Summary != "Structured OK" {
+		t.Fatalf("parseAgyReviewVerdict structured = (%+v, %v)", structuredVerdict, err)
+	}
+
 	sb := &fakeSandboxRunner{
 		logs: map[string]string{
 			"job-1/stdout.log": `{"status":"SUCCESS","response":"full log content"}`,

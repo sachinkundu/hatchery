@@ -341,7 +341,7 @@ func runPlanReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlow
 		}
 		state.WorkspaceJobID = reviewRes.ID
 
-		verdict, err := parseReviewVerdict(reviewOut.Response)
+		verdict, err := parseAgyReviewVerdict(reviewOut)
 		if err != nil {
 			return lastVerdict, fmt.Errorf("plan-review cycle %d: %w", state.PlanCycles, err)
 		}
@@ -472,7 +472,7 @@ func runImplementReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in de
 		}
 		state.WorkspaceJobID = reviewRes.ID
 
-		verdict, err := parseReviewVerdict(reviewOut.Response)
+		verdict, err := parseAgyReviewVerdict(reviewOut)
 		if err != nil {
 			return fmt.Errorf("code-review cycle %d: %w", state.ImplCycles, err)
 		}
