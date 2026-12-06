@@ -11,7 +11,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>/Users/sachin/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>HATCHET_CLIENT_SERVER_URL</key>
         <string>https://homedesktop.tailde98db.ts.net:8450</string>
         <key>HATCHET_CLIENT_HOST_PORT</key>

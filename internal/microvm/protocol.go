@@ -83,14 +83,27 @@ type Request struct {
 // StepInput is the Hatchet task input schema shared by sandbox-job (Firecracker)
 // and ios-sandbox-job (macOS).
 type StepInput struct {
-	Command     string   `json:"command"`
-	Bundle      string   `json:"bundle,omitempty"`
-	ResumeFrom  string   `json:"resume_from,omitempty"`
-	Stage       string   `json:"stage,omitempty"`
-	Cycle       int      `json:"cycle,omitempty"`
-	Model       string   `json:"model,omitempty"`
-	Credentials []string `json:"credentials,omitempty"`
-	WorkingDir  string   `json:"working_dir,omitempty"`
+	Command      string   `json:"command"`
+	Bundle       string   `json:"bundle,omitempty"`
+	ResumeFrom   string   `json:"resume_from,omitempty"`
+	Stage        string   `json:"stage,omitempty"`
+	Cycle        int      `json:"cycle,omitempty"`
+	Model        string   `json:"model,omitempty"`
+	Credentials  []string `json:"credentials,omitempty"`
+	WorkingDir   string   `json:"working_dir,omitempty"`
+	CacheKey     string   `json:"cache_key,omitempty"`
+	DeveloperDir string   `json:"developer_dir,omitempty"`
+}
+
+// LogReadInput identifies a saved log stream for a completed or running job.
+type LogReadInput struct {
+	JobID string `json:"job_id"`
+	Name  string `json:"name"`
+}
+
+// LogReadResult returns the captured log content for a job stream.
+type LogReadResult struct {
+	Content string `json:"content"`
 }
 
 func (r Request) Validate() error {

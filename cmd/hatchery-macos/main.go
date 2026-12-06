@@ -129,8 +129,8 @@ func runWorker(ctx context.Context) error {
 	})
 
 	sandbox := client.NewStandaloneTask("ios-sandbox-job", func(ctx hatchet.Context, input microvm.StepInput) (microvm.Result, error) {
-		if strings.TrimSpace(input.Command) == "" {
-			return microvm.Result{}, errors.New("command is required")
+		if err := validateStepInput(input); err != nil {
+			return microvm.Result{}, err
 		}
 		return runIOSCommand(ctx, input)
 	}, hatchet.WithScheduleTimeout(iosScheduleTimeout),
@@ -138,7 +138,17 @@ func runWorker(ctx context.Context) error {
 		iosConcurrency,
 	)
 
-	worker, err := client.NewWorker(workerName, hatchet.WithWorkflows(sandbox))
+	readLog := client.NewStandaloneTask("ios-read-log", func(_ hatchet.Context, input microvm.LogReadInput) (microvm.LogReadResult, error) {
+		base, err := jobsBaseDir()
+		if err != nil {
+			return microvm.LogReadResult{}, err
+		}
+		return readJobLog(base, input)
+	}, hatchet.WithScheduleTimeout(5*time.Minute),
+		hatchet.WithExecutionTimeout(30*time.Second),
+	)
+
+	worker, err := client.NewWorker(workerName, hatchet.WithWorkflows(sandbox, readLog))
 	if err != nil {
 		return fmt.Errorf("create Hatchet worker: %w", err)
 	}
@@ -150,20 +160,12 @@ func runWorker(ctx context.Context) error {
 	return nil
 }
 
-func jobsBaseDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
+func detectXcodeVersion(env []string) string {
+	cmd := exec.Command("/usr/bin/xcodebuild", "-version")
+	if len(env) > 0 {
+		cmd.Env = env
 	}
-	dir := filepath.Join(home, "Library", "Application Support", "hatchery-ios", "jobs")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
-	}
-	return dir, nil
-}
-
-func detectXcodeVersion() string {
-	out, err := exec.Command("/usr/bin/xcodebuild", "-version").Output()
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
@@ -178,19 +180,38 @@ func runIOSCommand(ctx hatchet.Context, input microvm.StepInput) (microvm.Result
 	}
 	jobID := ctx.WorkflowRunId()
 	jobDir := filepath.Join(base, jobID)
-	workDir := filepath.Join(jobDir, "workspace")
-	if err := os.MkdirAll(workDir, 0750); err != nil {
+	workDir, err := prepareWorkspace(base, jobID, input.ResumeFrom, input.WorkingDir)
+	if err != nil {
 		return microvm.Result{}, err
 	}
-	if input.WorkingDir != "" {
-		resolved, err := validateWorkingDir(input.WorkingDir)
-		if err != nil {
-			return microvm.Result{}, err
-		}
-		workDir = resolved
+	cacheDir, err := prepareCacheDir(input.CacheKey)
+	if err != nil {
+		return microvm.Result{}, err
 	}
-	ctx.Log(fmt.Sprintf("Running macOS/iOS job %s in %s (artifacts at %s)", jobID, workDir, jobDir))
-	return executeMacCommand(ctx, jobID, jobDir, workDir, "run", input.Command)
+	runtimeDir, err := os.MkdirTemp("", "hatchery-ios-run-*")
+	if err != nil {
+		return microvm.Result{}, fmt.Errorf("create ephemeral runtime dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(runtimeDir) }()
+
+	env, redact, err := prepareJobEnv(input, cacheDir, runtimeDir)
+	if err != nil {
+		return microvm.Result{}, err
+	}
+	stage := strings.TrimSpace(input.Stage)
+	if stage == "" {
+		stage = "run"
+	}
+	ctx.Log(fmt.Sprintf("Running macOS/iOS job %s (stage=%s) in %s (artifacts at %s)", jobID, stage, workDir, jobDir))
+	return executeMacCommand(ctx, macExecSpec{
+		JobID:   jobID,
+		JobDir:  jobDir,
+		WorkDir: workDir,
+		Stage:   stage,
+		Command: input.Command,
+		Env:     env,
+		Redact:  redact,
+	})
 }
 
 func validateWorkingDir(dir string) (string, error) {
@@ -213,28 +234,39 @@ func validateWorkingDir(dir string) (string, error) {
 	return clean, nil
 }
 
-func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, command string) (microvm.Result, error) {
+type macExecSpec struct {
+	JobID   string
+	JobDir  string
+	WorkDir string
+	Stage   string
+	Command string
+	Env     []string
+	Redact  []string
+}
+
+func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, error) {
 	createdAt := time.Now().UTC()
 	runCtx, cancel := context.WithTimeout(ctx, defaultCommandLimit)
 	defer cancel()
 
-	stdoutFile, err := os.OpenFile(filepath.Join(jobDir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600) //nolint:gosec // jobDir is created under jobsBaseDir with validated run ID
+	stdoutFile, err := os.OpenFile(filepath.Join(spec.JobDir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return microvm.Result{}, err
 	}
 	defer func() { _ = stdoutFile.Close() }()
 
-	stderrFile, err := os.OpenFile(filepath.Join(jobDir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600) //nolint:gosec // jobDir is created under jobsBaseDir with validated run ID
+	stderrFile, err := os.OpenFile(filepath.Join(spec.JobDir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return microvm.Result{}, err
 	}
 	defer func() { _ = stderrFile.Close() }()
 
-	outCapture := executil.NewBoundedLogWriter(stdoutFile, microvm.MaxLogBytes, microvm.PreviewBytes, nil)
-	errCapture := executil.NewBoundedLogWriter(stderrFile, microvm.MaxLogBytes, microvm.PreviewBytes, nil)
+	outCapture := executil.NewBoundedLogWriter(stdoutFile, microvm.MaxLogBytes, microvm.PreviewBytes, spec.Redact)
+	errCapture := executil.NewBoundedLogWriter(stderrFile, microvm.MaxLogBytes, microvm.PreviewBytes, spec.Redact)
 
-	cmd := exec.CommandContext(runCtx, "/bin/zsh", "-lc", command) //nolint:gosec // macOS worker intentionally executes workflow shell commands
-	cmd.Dir = workDir
+	cmd := exec.CommandContext(runCtx, "/bin/zsh", "-lc", spec.Command) //nolint:gosec // macOS worker intentionally executes workflow shell commands
+	cmd.Dir = spec.WorkDir
+	cmd.Env = spec.Env
 	cmd.Stdout = outCapture
 	cmd.Stderr = errCapture
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -250,22 +282,26 @@ func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, comma
 	finishedAt := time.Now().UTC()
 
 	result := microvm.Result{
-		ID:              jobID,
+		ID:              spec.JobID,
 		State:           "completed",
-		Stage:           stage,
+		Stage:           spec.Stage,
 		Stdout:          executil.HatchetPreview(outCapture.Preview()),
 		Stderr:          executil.HatchetPreview(errCapture.Preview()),
 		StdoutBytes:     outCapture.Written(),
 		StderrBytes:     errCapture.Written(),
 		OutputTruncated: outCapture.Truncated() || errCapture.Truncated(),
-		ArtifactDir:     jobDir,
-		Workspace:       workDir,
-		XcodeVersion:    detectXcodeVersion(),
+		ArtifactDir:     spec.JobDir,
+		Workspace:       spec.WorkDir,
+		XcodeVersion:    detectXcodeVersion(spec.Env),
 		CreatedAt:       createdAt,
 		FinishedAt:      &finishedAt,
 	}
 
 	applyRunError(runCtx, runErr, &result)
+	result.Error = microvm.RedactString(result.Error, spec.Redact)
+	if result.TimedOut || result.State == "cancelled" {
+		shutdownBootedSimulators()
+	}
 
 	if result.Stdout != "" {
 		ctx.Log("macOS stdout (preview)\n" + result.Stdout)
