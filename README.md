@@ -1,5 +1,13 @@
 # Hatchery
 
+[![CI](https://homedesktop.tailde98db.ts.net:8460/sachin/hatchery/actions/workflows/ci.yml/badge.svg)](https://homedesktop.tailde98db.ts.net:8460/sachin/hatchery/actions?workflow=ci.yml)
+[![Nightly Security](https://homedesktop.tailde98db.ts.net:8460/sachin/hatchery/actions/workflows/security-nightly.yml/badge.svg)](https://homedesktop.tailde98db.ts.net:8460/sachin/hatchery/actions?workflow=security-nightly.yml)
+[![Quality Gate Status](https://homedesktop.tailde98db.ts.net:8461/api/project_badges/measure?project=hatchery&metric=alert_status)](https://homedesktop.tailde98db.ts.net:8461/dashboard?id=hatchery)
+[![Coverage](https://homedesktop.tailde98db.ts.net:8461/api/project_badges/measure?project=hatchery&metric=coverage)](https://homedesktop.tailde98db.ts.net:8461/component_measures?id=hatchery&metric=coverage)
+[![Security Rating](https://homedesktop.tailde98db.ts.net:8461/api/project_badges/measure?project=hatchery&metric=security_rating)](https://homedesktop.tailde98db.ts.net:8461/dashboard?id=hatchery)
+[![Reliability Rating](https://homedesktop.tailde98db.ts.net:8461/api/project_badges/measure?project=hatchery&metric=reliability_rating)](https://homedesktop.tailde98db.ts.net:8461/dashboard?id=hatchery)
+[![Maintainability Rating](https://homedesktop.tailde98db.ts.net:8461/api/project_badges/measure?project=hatchery&metric=sqale_rating)](https://homedesktop.tailde98db.ts.net:8461/dashboard?id=hatchery)
+
 Hatchery is the execution layer of a self-hosted **software factory** built on [Hatchet](https://hatchet.run/) and [Firecracker](https://firecracker-microvm.github.io/).
 
 Hatchet handles workflow scheduling, retries, concurrency limits, logs, and OpenTelemetry traces, while Hatchery runs workloads across dedicated workers:
