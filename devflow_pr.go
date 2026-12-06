@@ -377,13 +377,13 @@ func handlePRFeedbackRound(
 	pushCmd := buildPushPRFeedbackCommand(state.Branch, state.IssueID, round)
 	pushRes, err := rt.sandbox.RunStep(ctx, "push-pr-feedback", round, microvm.Request{
 		Command:     pushCmd,
-		ResumeFrom:  state.WorkspaceJobID,
+		ResumeFrom:  state.codeWorkspaceID(),
 		Credentials: []string{microvm.CredentialForgejo},
 	})
 	if err != nil {
 		return fmt.Errorf("pr-review: push feedback round %d commits: %w", round, err)
 	}
-	state.WorkspaceJobID = pushRes.ID
+	state.setCodeWorkspaceID(pushRes.ID)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
@@ -421,13 +421,13 @@ func runPRFeedbackLoop(
 			Model:        in.Models.Implementer,
 			Mode:         agyModeAuto,
 			Prompt:       buildPRFeedbackPrompt(*state, prFeedback, reviewFeedback),
-			ResumeFrom:   state.WorkspaceJobID,
+			ResumeFrom:   state.codeWorkspaceID(),
 			RestoreState: "PR Review",
 		})
 		if err != nil {
 			return "", err
 		}
-		state.WorkspaceJobID = implRes.ID
+		state.setCodeWorkspaceID(implRes.ID)
 		summary = strings.TrimSpace(implOut.Response)
 		state.Diff = summary
 
@@ -438,13 +438,13 @@ func runPRFeedbackLoop(
 			Mode:         agyModePlan,
 			Prompt:       buildCodeReviewerPrompt(*state),
 			JSONSchema:   reviewVerdictSchema,
-			ResumeFrom:   state.WorkspaceJobID,
+			ResumeFrom:   state.codeWorkspaceID(),
 			RestoreState: "PR Review",
 		})
 		if err != nil {
 			return "", err
 		}
-		state.WorkspaceJobID = reviewRes.ID
+		state.setCodeWorkspaceID(reviewRes.ID)
 
 		verdict, err := parseAgyReviewVerdict(reviewOut)
 		if err != nil {

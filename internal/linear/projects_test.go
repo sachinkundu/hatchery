@@ -81,6 +81,8 @@ func TestParseProjectRegistry_Errors(t *testing.T) {
 		`{"projects":{"p":{"git_remote":"https://x/a/b.git"}}}`,
 		`{"projects":{"p":{"repo":"a/b"}}}`,
 		`{"projects":{"p":{"host":"missing-host","repo":"a/b"}}}`,
+		`{"projects":{"p":{"repo":"a/b","git_remote":"https://x/a/b.git","code_runner":"windows"}}}`,
+		`{"projects":{"p":{"repo":"a/b","git_remote":"https://x/a/b.git","ci_mode":"invalid"}}}`,
 	}
 	for _, raw := range cases {
 		if _, err := ParseProjectRegistry([]byte(raw)); err == nil {
@@ -89,5 +91,15 @@ func TestParseProjectRegistry_Errors(t *testing.T) {
 	}
 	if _, err := LoadProjectRegistry("/nonexistent/projects.json"); err == nil {
 		t.Fatal("expected error for missing file")
+	}
+
+	iosRaw := `{"projects":{"ios-app":{"repo":"a/ios","git_remote":"https://x/a/ios.git","code_runner":"macos","ci_mode":"local","setup_command":"xcodegen","verify_command":"swift test"}}}`
+	projects, err := ParseProjectRegistry([]byte(iosRaw))
+	if err != nil {
+		t.Fatalf("ParseProjectRegistry ios-app error = %v", err)
+	}
+	got := projects["ios-app"]
+	if got.CodeRunner != "macos" || got.CIMode != "local" || got.SetupCommand != "xcodegen" || got.VerifyCommand != "swift test" {
+		t.Fatalf("unexpected ios-app config: %+v", got)
 	}
 }

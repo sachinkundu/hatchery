@@ -76,7 +76,7 @@ func runWorker(ctx context.Context) error {
 		hatchet.WithMaxReassignmentsAllowed(3), sandboxConcurrency,
 	)
 
-	devFlowRT, err := newDevFlowRuntime(sandbox)
+	devFlowRT, err := newDevFlowRuntime(client, sandbox)
 	if err != nil {
 		return fmt.Errorf("initialize dev-flow runtime: %w", err)
 	}
@@ -92,9 +92,10 @@ func runWorker(ctx context.Context) error {
 	return nil
 }
 
-func newDevFlowRuntime(sandbox *http.Client) (devFlowRuntime, error) {
+func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client) (devFlowRuntime, error) {
 	rt := devFlowRuntime{
-		sandbox: httpSandboxRunner{client: sandbox},
+		sandbox:      httpSandboxRunner{client: sandbox},
+		macosSandbox: hatchetMacSandboxRunner{client: client},
 	}
 
 	clientID := loadOptionalSecret("LINEAR_CLIENT_ID", "linear-client-id")

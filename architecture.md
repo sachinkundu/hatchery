@@ -22,7 +22,7 @@ The PNG above contains the editable Excalidraw scene. The live canvas also has a
 
 | Workflow | Input and execution |
 | --- | --- |
-| `dev-flow` | 7-node software development workflow (`intake` → `plan-and-review` → `open-pr` → `implement-and-review` → `ci-and-fix` → `pr-review` → `conclude`) using durable tasks for bounded agent review/CI loops, Linear gates (Plan & escalations), and event-driven Git-host PR review. All seven nodes run live against Firecracker `agy` sandboxes, Linear, and Forgejo. [Design doc](docs/dev-flow.md) · [Example input](deploy/dev-flow-input.json) |
+| `dev-flow` | 7-node software development workflow (`intake` → `plan-and-review` → `open-pr` → `implement-and-review` → `ci-and-fix` → `pr-review` → `conclude`) using durable tasks for bounded agent review/CI loops, Linear gates (Plan & escalations), and event-driven Git-host PR review. Supports hybrid execution (`code_runner: "macos"` routes `implement-and-review`, `ci-and-fix`, and `pr-review` code updates to `software-factory-worker-ios` via Git branch handoff while keeping `intake`, `plan-and-review`, `open-pr`, and `conclude` on `homedesktop` Firecracker) and `ci_mode: "local"` for worker-executed verification (`verify_command`). [Design doc](docs/dev-flow.md) · [Example input](deploy/dev-flow-input.json) |
 | `sandbox-job` | Runs a shell `command` in `/work/workspace`. Start with an empty workspace, import a staged `.tar` or `.tar.gz` named by `bundle`, or use `resume_from` to clone a saved workspace disk. Stage any additional dependencies with the workspace or provide them in the guest image. |
 
 ## Job lifecycle

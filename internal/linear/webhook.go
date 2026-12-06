@@ -79,6 +79,11 @@ type TriggerPayload struct {
 	GitAuthorEmail string            `json:"git_author_email,omitempty"`
 	WaitForHuman   bool              `json:"wait_for_human"`
 	Models         map[string]string `json:"models,omitempty"`
+	CodeRunner     string            `json:"code_runner,omitempty"`
+	CIMode         string            `json:"ci_mode,omitempty"`
+	SetupCommand   string            `json:"setup_command,omitempty"`
+	VerifyCommand  string            `json:"verify_command,omitempty"`
+	DeveloperDir   string            `json:"developer_dir,omitempty"`
 }
 
 // HumanResponsePayload is the payload pushed to Hatchet on linear:human:response.
@@ -238,6 +243,11 @@ func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, c
 		trigger.GitAuthorName = projCfg.GitAuthor.Name
 		trigger.GitAuthorEmail = projCfg.GitAuthor.Email
 		trigger.Models = projCfg.Models
+		trigger.CodeRunner = projCfg.CodeRunner
+		trigger.CIMode = projCfg.CIMode
+		trigger.SetupCommand = projCfg.SetupCommand
+		trigger.VerifyCommand = projCfg.VerifyCommand
+		trigger.DeveloperDir = projCfg.DeveloperDir
 	}
 	return ClassifiedAction{
 		Kind:    ActionTriggerFlow,

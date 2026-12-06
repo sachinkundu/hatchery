@@ -28,9 +28,29 @@ type linearClient interface {
 type forgeFactory func(gitProvider, gitRemote string) (forge.Provider, error)
 
 type devFlowRuntime struct {
-	sandbox sandboxRunner
-	linear  linearClient
-	forge   forgeFactory
+	sandbox      sandboxRunner
+	macosSandbox sandboxRunner
+	linear       linearClient
+	forge        forgeFactory
+}
+
+func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, error) {
+	if !state.usesMacOSCodeRunner() {
+		if rt.sandbox == nil {
+			return devFlowRuntime{}, errors.New("sandbox runner is not configured")
+		}
+		return rt, nil
+	}
+	if rt.macosSandbox == nil {
+		return devFlowRuntime{}, errors.New("macos sandbox runner is not configured for code_runner=macos")
+	}
+	codeRT := rt
+	if mac, ok := rt.macosSandbox.(hatchetMacSandboxRunner); ok {
+		codeRT.sandbox = mac.withProjectContext(state.Repo, state.DeveloperDir)
+	} else {
+		codeRT.sandbox = rt.macosSandbox
+	}
+	return codeRT, nil
 }
 
 func (rt devFlowRuntime) moveLinear(ctx hatchet.Context, issueID, stateName, persona, body string) error {
@@ -77,36 +97,70 @@ type devFlowInput struct {
 	SimulateImplRevisions int           `json:"simulate_impl_revisions,omitempty"`
 	SimulateCIFailures    int           `json:"simulate_ci_failures,omitempty"`
 	Models                devFlowModels `json:"models,omitzero"`
+	CodeRunner            string        `json:"code_runner,omitempty"`
+	CIMode                string        `json:"ci_mode,omitempty"`
+	SetupCommand          string        `json:"setup_command,omitempty"`
+	VerifyCommand         string        `json:"verify_command,omitempty"`
+	DeveloperDir          string        `json:"developer_dir,omitempty"`
 }
 
 type devFlowState struct {
-	IssueID          string   `json:"issue_id"`
-	IssueDescription string   `json:"issue_description,omitempty"`
-	IssueURL         string   `json:"issue_url,omitempty"`
-	Title            string   `json:"title"`
-	GitProvider      string   `json:"git_provider,omitempty"`
-	GitRemote        string   `json:"git_remote,omitempty"`
-	VMGitRemote      string   `json:"vm_git_remote,omitempty"`
-	Repo             string   `json:"repo"`
-	BaseBranch       string   `json:"base_branch,omitempty"`
-	BotUsername      string   `json:"bot_username,omitempty"`
-	Branch           string   `json:"branch"`
-	WorkspaceJobID   string   `json:"workspace_job_id,omitempty"`
-	Plan             string   `json:"plan,omitempty"`
-	PlanCycles       int      `json:"plan_cycles,omitempty"`
-	PRNumber         int      `json:"pr_number,omitempty"`
-	PRURL            string   `json:"pr_url,omitempty"`
-	HeadSHA          string   `json:"head_sha,omitempty"`
-	Diff             string   `json:"diff,omitempty"`
-	ImplCycles       int      `json:"impl_cycles,omitempty"`
-	CIPassed         bool     `json:"ci_passed,omitempty"`
-	CICycles         int      `json:"ci_cycles,omitempty"`
-	PRApproved       bool     `json:"pr_approved,omitempty"`
-	PRFeedbackCycles int      `json:"pr_feedback_cycles,omitempty"`
-	FinalState       string   `json:"final_state,omitempty"`
-	CompoundLog      string   `json:"compound_log,omitempty"`
-	Report           string   `json:"report,omitempty"`
-	Trace            []string `json:"trace,omitempty"`
+	IssueID            string   `json:"issue_id"`
+	IssueDescription   string   `json:"issue_description,omitempty"`
+	IssueURL           string   `json:"issue_url,omitempty"`
+	Title              string   `json:"title"`
+	GitProvider        string   `json:"git_provider,omitempty"`
+	GitRemote          string   `json:"git_remote,omitempty"`
+	VMGitRemote        string   `json:"vm_git_remote,omitempty"`
+	Repo               string   `json:"repo"`
+	BaseBranch         string   `json:"base_branch,omitempty"`
+	BotUsername        string   `json:"bot_username,omitempty"`
+	Branch             string   `json:"branch"`
+	CodeRunner         string   `json:"code_runner,omitempty"`
+	CIMode             string   `json:"ci_mode,omitempty"`
+	SetupCommand       string   `json:"setup_command,omitempty"`
+	VerifyCommand      string   `json:"verify_command,omitempty"`
+	DeveloperDir       string   `json:"developer_dir,omitempty"`
+	WorkspaceJobID     string   `json:"workspace_job_id,omitempty"`
+	CodeWorkspaceJobID string   `json:"code_workspace_job_id,omitempty"`
+	Plan               string   `json:"plan,omitempty"`
+	PlanCycles         int      `json:"plan_cycles,omitempty"`
+	PRNumber           int      `json:"pr_number,omitempty"`
+	PRURL              string   `json:"pr_url,omitempty"`
+	HeadSHA            string   `json:"head_sha,omitempty"`
+	Diff               string   `json:"diff,omitempty"`
+	ImplCycles         int      `json:"impl_cycles,omitempty"`
+	CIPassed           bool     `json:"ci_passed,omitempty"`
+	CICycles           int      `json:"ci_cycles,omitempty"`
+	PRApproved         bool     `json:"pr_approved,omitempty"`
+	PRFeedbackCycles   int      `json:"pr_feedback_cycles,omitempty"`
+	FinalState         string   `json:"final_state,omitempty"`
+	CompoundLog        string   `json:"compound_log,omitempty"`
+	Report             string   `json:"report,omitempty"`
+	Trace              []string `json:"trace,omitempty"`
+}
+
+func (s devFlowState) usesMacOSCodeRunner() bool {
+	return strings.EqualFold(strings.TrimSpace(s.CodeRunner), "macos")
+}
+
+func (s devFlowState) usesLocalCI() bool {
+	return strings.EqualFold(strings.TrimSpace(s.CIMode), "local")
+}
+
+func (s devFlowState) codeWorkspaceID() string {
+	if s.usesMacOSCodeRunner() {
+		return s.CodeWorkspaceJobID
+	}
+	return s.WorkspaceJobID
+}
+
+func (s *devFlowState) setCodeWorkspaceID(id string) {
+	if s.usesMacOSCodeRunner() {
+		s.CodeWorkspaceJobID = id
+		return
+	}
+	s.WorkspaceJobID = id
 }
 
 type humanGateResponse struct {
@@ -220,15 +274,20 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 
 	branch := "hatchery/" + strings.ToLower(in.IssueID)
 	state := devFlowState{
-		IssueID:     in.IssueID,
-		Title:       in.Title,
-		GitProvider: in.GitProvider,
-		GitRemote:   in.GitRemote,
-		VMGitRemote: in.VMGitRemote,
-		Repo:        in.Repo,
-		BaseBranch:  in.BaseBranch,
-		BotUsername: in.BotUsername,
-		Branch:      branch,
+		IssueID:       in.IssueID,
+		Title:         in.Title,
+		GitProvider:   in.GitProvider,
+		GitRemote:     in.GitRemote,
+		VMGitRemote:   in.VMGitRemote,
+		Repo:          in.Repo,
+		BaseBranch:    in.BaseBranch,
+		BotUsername:   in.BotUsername,
+		Branch:        branch,
+		CodeRunner:    strings.ToLower(strings.TrimSpace(in.CodeRunner)),
+		CIMode:        strings.ToLower(strings.TrimSpace(in.CIMode)),
+		SetupCommand:  strings.TrimSpace(in.SetupCommand),
+		VerifyCommand: strings.TrimSpace(in.VerifyCommand),
+		DeveloperDir:  strings.TrimSpace(in.DeveloperDir),
 	}
 
 	if rt.linear != nil {
@@ -407,34 +466,62 @@ func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt 
 }
 
 func handleImplementAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
-	if rt.sandbox == nil {
-		return devFlowState{}, errors.New("implement-and-review: sandbox runner is not configured")
-	}
 	in := raw.withDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
 	}
+	codeRT, err := rt.withCodeRunner(state)
+	if err != nil {
+		return state, fmt.Errorf("implement-and-review: %w", err)
+	}
+	if err := ensureCodeWorkspace(ctx, codeRT, in, &state); err != nil {
+		return state, err
+	}
 
-	if err := runImplementReviewLoop(ctx, rt, in, &state); err != nil {
+	if err := runImplementReviewLoop(ctx, codeRT, in, &state); err != nil {
 		return state, err
 	}
 
 	pushCmd := buildPushPRCommand(state.Branch, state.IssueID, state.Title)
-	pushRes, err := rt.sandbox.RunStep(ctx, "push-pr", 1, microvm.Request{
+	pushRes, err := codeRT.sandbox.RunStep(ctx, "push-pr", 1, microvm.Request{
 		Command:     pushCmd,
-		ResumeFrom:  state.WorkspaceJobID,
+		ResumeFrom:  state.codeWorkspaceID(),
 		Credentials: []string{microvm.CredentialForgejo},
 	})
 	if err != nil {
 		return state, fmt.Errorf("implement-and-review: push commits to %s: %w", state.Branch, err)
 	}
-	state.WorkspaceJobID = pushRes.ID
+	state.setCodeWorkspaceID(pushRes.ID)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
 	state.Trace = append(state.Trace, "implement:push")
 	return state, nil
+}
+
+func ensureCodeWorkspace(ctx hatchet.Context, codeRT devFlowRuntime, in devFlowInput, state *devFlowState) error {
+	if !state.usesMacOSCodeRunner() || state.CodeWorkspaceJobID != "" {
+		return nil
+	}
+	remote := strings.TrimSpace(state.GitRemote)
+	if remote == "" {
+		return errors.New("implement-and-review: git_remote is required for macos code_runner")
+	}
+	checkoutCmd := buildCodeCheckoutCommand(remote, state.Branch, in.GitAuthorName, in.GitAuthorEmail, state.SetupCommand)
+	res, err := codeRT.sandbox.RunStep(ctx, "macos-checkout", 1, microvm.Request{
+		Command:     checkoutCmd,
+		Credentials: []string{microvm.CredentialForgejo},
+	})
+	if err != nil {
+		return fmt.Errorf("implement-and-review: macos checkout %s: %w", state.Branch, err)
+	}
+	state.CodeWorkspaceJobID = res.ID
+	if sha := parseHeadSHA(res.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	state.Trace = append(state.Trace, "macos:checkout")
+	return nil
 }
 
 func runImplementReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState) error {
@@ -447,13 +534,13 @@ func runImplementReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in de
 			Model:        in.Models.Implementer,
 			Mode:         agyModeAuto,
 			Prompt:       buildImplementerPrompt(*state, feedback),
-			ResumeFrom:   state.WorkspaceJobID,
+			ResumeFrom:   state.codeWorkspaceID(),
 			RestoreState: "In Progress",
 		})
 		if err != nil {
 			return err
 		}
-		state.WorkspaceJobID = implRes.ID
+		state.setCodeWorkspaceID(implRes.ID)
 		state.Diff = strings.TrimSpace(implOut.Response)
 		state.Trace = append(state.Trace, fmt.Sprintf("implement:%d", state.ImplCycles))
 
@@ -464,13 +551,13 @@ func runImplementReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in de
 			Mode:         agyModePlan,
 			Prompt:       buildCodeReviewerPrompt(*state),
 			JSONSchema:   reviewVerdictSchema,
-			ResumeFrom:   state.WorkspaceJobID,
+			ResumeFrom:   state.codeWorkspaceID(),
 			RestoreState: "In Progress",
 		})
 		if err != nil {
 			return err
 		}
-		state.WorkspaceJobID = reviewRes.ID
+		state.setCodeWorkspaceID(reviewRes.ID)
 
 		verdict, err := parseAgyReviewVerdict(reviewOut)
 		if err != nil {
@@ -521,9 +608,6 @@ func forgeBaseURLFromRemote(gitRemote string) (string, error) {
 }
 
 func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
-	if rt.sandbox == nil {
-		return devFlowState{}, errors.New("ci-and-fix: sandbox runner is not configured")
-	}
 	if rt.forge == nil {
 		return devFlowState{}, errors.New("ci-and-fix: forge provider is not configured")
 	}
@@ -532,18 +616,22 @@ func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return devFlowState{}, err
 	}
+	codeRT, err := rt.withCodeRunner(state)
+	if err != nil {
+		return state, fmt.Errorf("ci-and-fix: %w", err)
+	}
 
-	provider, err := rt.forge(state.GitProvider, state.GitRemote)
+	provider, err := codeRT.forge(state.GitProvider, state.GitRemote)
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: init forge provider: %w", err)
 	}
 
-	if err := rt.moveLinear(ctx, state.IssueID, "CI & Fixing", "", ""); err != nil {
+	if err := codeRT.moveLinear(ctx, state.IssueID, "CI & Fixing", "", ""); err != nil {
 		return state, fmt.Errorf("ci-and-fix: move issue to CI & Fixing: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:CI & Fixing")
 
-	if err := ensureCIGreen(ctx, rt, in, provider, &state, "CI & Fixing"); err != nil {
+	if err := ensureCIGreen(ctx, codeRT, in, provider, &state, "CI & Fixing"); err != nil {
 		return state, err
 	}
 	return state, nil
@@ -607,7 +695,17 @@ func runCIWindow(
 	var lastSummary, lastLogs string
 	for cycle := 1; cycle <= in.MaxCICycles; cycle++ {
 		state.CICycles++
-		passed, summary, logs, err := observeCIOnce(ctx, provider, state.Repo, state.HeadSHA)
+		var (
+			passed  bool
+			summary string
+			logs    string
+			err     error
+		)
+		if state.usesLocalCI() {
+			passed, summary, logs, err = observeLocalCIOnce(ctx, rt, state)
+		} else {
+			passed, summary, logs, err = observeCIOnce(ctx, provider, state.Repo, state.HeadSHA)
+		}
 		if err != nil {
 			return false, lastSummary, lastLogs, err
 		}
@@ -660,6 +758,33 @@ func observeCIOnce(ctx hatchet.DurableContext, provider forge.Provider, repo, sh
 	return false, summary, logs, nil
 }
 
+func observeLocalCIOnce(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState) (bool, string, string, error) {
+	verifyCmd := strings.TrimSpace(state.VerifyCommand)
+	if verifyCmd == "" {
+		return false, "", "", errors.New("ci_mode=local requires verify_command to be configured")
+	}
+	res, runErr := rt.sandbox.RunStep(ctx, "verify-ci", state.CICycles, microvm.Request{
+		Command:    verifyCmd,
+		ResumeFrom: state.codeWorkspaceID(),
+	})
+	if runErr == nil {
+		return true, "local verification passed: " + verifyCmd, "", nil
+	}
+	stdout, stderr := readFullStepLogs(ctx, rt.sandbox, res)
+	var logParts []string
+	if strings.TrimSpace(stdout) != "" {
+		logParts = append(logParts, stdout)
+	}
+	if strings.TrimSpace(stderr) != "" {
+		logParts = append(logParts, stderr)
+	}
+	logs := strings.Join(logParts, "\n")
+	if logs == "" {
+		logs = runErr.Error()
+	}
+	return false, fmt.Sprintf("local verification failed (%s): %v", verifyCmd, runErr), logs, nil
+}
+
 func runCIFixStep(
 	ctx hatchet.DurableContext,
 	rt devFlowRuntime,
@@ -673,24 +798,24 @@ func runCIFixStep(
 		Model:        in.Models.CIFixer,
 		Mode:         agyModeAuto,
 		Prompt:       buildCIFixerPrompt(*state, summary, logs, humanGuidance),
-		ResumeFrom:   state.WorkspaceJobID,
+		ResumeFrom:   state.codeWorkspaceID(),
 		RestoreState: restoreState,
 	})
 	if err != nil {
 		return err
 	}
-	state.WorkspaceJobID = fixRes.ID
+	state.setCodeWorkspaceID(fixRes.ID)
 
 	pushCmd := buildPushCIFixCommand(state.Branch, state.IssueID, state.CICycles)
 	pushRes, err := rt.sandbox.RunStep(ctx, "push-ci-fix", state.CICycles, microvm.Request{
 		Command:     pushCmd,
-		ResumeFrom:  state.WorkspaceJobID,
+		ResumeFrom:  state.codeWorkspaceID(),
 		Credentials: []string{microvm.CredentialForgejo},
 	})
 	if err != nil {
 		return fmt.Errorf("ci-and-fix: push fix cycle %d to %s: %w", state.CICycles, state.Branch, err)
 	}
-	state.WorkspaceJobID = pushRes.ID
+	state.setCodeWorkspaceID(pushRes.ID)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
@@ -712,9 +837,6 @@ func formatCIEscalationComment(state devFlowState, maxCycles int, summary, logs 
 }
 
 func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
-	if rt.sandbox == nil {
-		return devFlowState{}, errors.New("pr-review: sandbox runner is not configured")
-	}
 	if rt.forge == nil {
 		return devFlowState{}, errors.New("pr-review: forge provider is not configured")
 	}
@@ -723,8 +845,12 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return devFlowState{}, err
 	}
+	codeRT, err := rt.withCodeRunner(state)
+	if err != nil {
+		return state, fmt.Errorf("pr-review: %w", err)
+	}
 
-	provider, err := rt.forge(state.GitProvider, state.GitRemote)
+	provider, err := codeRT.forge(state.GitProvider, state.GitRemote)
 	if err != nil {
 		return state, fmt.Errorf("pr-review: init forge provider: %w", err)
 	}
@@ -742,7 +868,7 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	state.Trace = append(state.Trace, "pr:ready")
 
 	reviewBody := fmt.Sprintf("PR #%d ready for review: %s", state.PRNumber, state.PRURL)
-	if err := rt.moveLinear(ctx, state.IssueID, "PR Review", "Hatchery", reviewBody); err != nil {
+	if err := codeRT.moveLinear(ctx, state.IssueID, "PR Review", "Hatchery", reviewBody); err != nil {
 		return state, fmt.Errorf("pr-review: move issue to PR Review: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:PR Review")
@@ -758,7 +884,7 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if botUser == "" {
 		botUser = strings.TrimSpace(state.BotUsername)
 	}
-	return observePRSurface(ctx, rt, in, provider, state, botUser)
+	return observePRSurface(ctx, codeRT, in, provider, state, botUser)
 }
 
 func observePRSurface(

@@ -44,6 +44,56 @@ func (r httpSandboxRunner) ReadLog(ctx context.Context, jobID, name string) (str
 	return fetchSandboxLog(ctx, r.client, jobID, name, microvm.MaxLogBytes)
 }
 
+type hatchetMacSandboxRunner struct {
+	client       *hatchet.Client
+	cacheKey     string
+	developerDir string
+}
+
+func (r hatchetMacSandboxRunner) withProjectContext(cacheKey, developerDir string) hatchetMacSandboxRunner {
+	r.cacheKey = cacheKey
+	r.developerDir = developerDir
+	return r
+}
+
+func (r hatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycle int, req microvm.Request) (microvm.Result, error) {
+	input := microvm.StepInput{
+		Command:      req.Command,
+		Bundle:       req.Bundle,
+		ResumeFrom:   req.ResumeFrom,
+		Stage:        stage,
+		Cycle:        cycle,
+		Model:        req.Model,
+		Credentials:  req.Credentials,
+		CacheKey:     r.cacheKey,
+		DeveloperDir: r.developerDir,
+	}
+	wr, err := r.client.Run(ctx, "ios-sandbox-job", input)
+	if err != nil {
+		return microvm.Result{}, err
+	}
+	var res microvm.Result
+	if err := wr.TaskOutput("ios-sandbox-job").Into(&res); err != nil {
+		return microvm.Result{}, fmt.Errorf("decode ios-sandbox-job result: %w", err)
+	}
+	return res, nil
+}
+
+func (r hatchetMacSandboxRunner) ReadLog(ctx context.Context, jobID, name string) (string, error) {
+	wr, err := r.client.Run(ctx, "ios-read-log", microvm.LogReadInput{
+		JobID: jobID,
+		Name:  name,
+	})
+	if err != nil {
+		return "", err
+	}
+	var res microvm.LogReadResult
+	if err := wr.TaskOutput("ios-read-log").Into(&res); err != nil {
+		return "", fmt.Errorf("decode ios-read-log result: %w", err)
+	}
+	return res.Content, nil
+}
+
 type agyStepSpec struct {
 	Stage        string
 	Cycle        int
@@ -104,6 +154,24 @@ func buildCloneCommand(cloneURL, baseBranch, branch, authorName, authorEmail str
 	}
 	if strings.TrimSpace(authorEmail) != "" {
 		lines = append(lines, fmt.Sprintf("git config user.email %s", shellQuote(strings.TrimSpace(authorEmail))))
+	}
+	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
+	return strings.Join(lines, "\n")
+}
+
+func buildCodeCheckoutCommand(cloneURL, branch, authorName, authorEmail, setupCmd string) string {
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf("git clone --branch %s %s .", shellQuote(branch), shellQuote(cloneURL)),
+	}
+	if strings.TrimSpace(authorName) != "" {
+		lines = append(lines, fmt.Sprintf("git config user.name %s", shellQuote(strings.TrimSpace(authorName))))
+	}
+	if strings.TrimSpace(authorEmail) != "" {
+		lines = append(lines, fmt.Sprintf("git config user.email %s", shellQuote(strings.TrimSpace(authorEmail))))
+	}
+	if strings.TrimSpace(setupCmd) != "" {
+		lines = append(lines, strings.TrimSpace(setupCmd))
 	}
 	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
 	return strings.Join(lines, "\n")
@@ -466,6 +534,9 @@ func buildImplementerPrompt(state devFlowState, feedback string) string {
 	if feedback != "" {
 		fmt.Fprintf(&b, "Code review feedback to address:\n%s\n\n", feedback)
 	}
+	if state.VerifyCommand != "" {
+		fmt.Fprintf(&b, "Project verification command: `%s`\n\n", state.VerifyCommand)
+	}
 	fmt.Fprintf(&b, "You are on git branch %s (base %s). Implement the plan, write or update tests, and run the repository's local checks/tests to verify everything passes. Commit your changes with a clear commit message (or leave clean staged/working changes ready to commit) and summarize what you changed.", state.Branch, state.BaseBranch)
 	return b.String()
 }
@@ -494,6 +565,9 @@ func buildCIFixerPrompt(state devFlowState, summary, failingLogs, humanGuidance 
 	if humanGuidance != "" {
 		fmt.Fprintf(&b, "Human guidance:\n%s\n\n", humanGuidance)
 	}
+	if state.VerifyCommand != "" {
+		fmt.Fprintf(&b, "Project verification command: `%s`\n\n", state.VerifyCommand)
+	}
 	b.WriteString("Diagnose the CI failure, fix the root cause in the repository, run the local tests/checks to confirm they pass, and commit your fix (or leave clean changes ready to commit). Summarize the root cause and fix.")
 	return b.String()
 }
@@ -510,6 +584,9 @@ func buildPRFeedbackPrompt(state devFlowState, prFeedback, reviewFeedback string
 	fmt.Fprintf(&b, "Human PR review feedback on %s (branch %s):\n%s\n\n", state.PRURL, state.Branch, prFeedback)
 	if reviewFeedback != "" {
 		fmt.Fprintf(&b, "Internal code reviewer feedback to address:\n%s\n\n", reviewFeedback)
+	}
+	if state.VerifyCommand != "" {
+		fmt.Fprintf(&b, "Project verification command: `%s`\n\n", state.VerifyCommand)
 	}
 	b.WriteString("Address every human review comment, inline diff comment, and change request carefully. If code changes are needed, edit the files, update tests, run local checks/tests, and commit your changes (or leave clean changes ready to commit). If the human only asked a question and no code changes are required, do not make unnecessary edits. Provide a concise Markdown reply summarizing what you changed or answering their questions.")
 	return b.String()

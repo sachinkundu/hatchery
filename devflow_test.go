@@ -988,3 +988,142 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 		t.Fatalf("handleConclude parent err = %v, want %v", err, wantErr)
 	}
 }
+
+func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
+	lin := &fakeLinearClient{}
+	fg := &fakeForgeProvider{}
+	var linuxStages []string
+	var macStages []string
+	verifyAttempts := 0
+
+	linuxSB := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			linuxStages = append(linuxStages, call.stage)
+			id := fmt.Sprintf("linux-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "intake":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base001\n"}, nil
+			case "plan":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "iOS plan"})}, nil
+			case "plan-review":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"ok"}`)})}, nil
+			case "open-pr":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=open001\n"}, nil
+			case "conclude-checkout":
+				if call.req.ResumeFrom != "linux-open-pr-1" {
+					t.Fatalf("conclude-checkout ResumeFrom = %q, want linux-open-pr-1", call.req.ResumeFrom)
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=main001\n"}, nil
+			case "conclude":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "iOS done"})}, nil
+			case "conclude-push":
+				return microvm.Result{ID: id, State: "completed", Stdout: "COMPOUND_PUSHED=false\nHEAD_SHA=main001\n"}, nil
+			default:
+				t.Fatalf("unexpected linux stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	macSB := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			macStages = append(macStages, call.stage)
+			id := fmt.Sprintf("mac-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "macos-checkout":
+				if !strings.Contains(call.req.Command, "https://forgejo.local/sachin/ios-app.git") || !strings.Contains(call.req.Command, "xcodegen") {
+					t.Fatalf("unexpected macos-checkout command: %s", call.req.Command)
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=open001\n"}, nil
+			case "implement":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "implemented swift code"})}, nil
+			case "code-review":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"swift ok"}`)})}, nil
+			case "push-pr":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=impl001\n"}, nil
+			case "verify-ci":
+				verifyAttempts++
+				if verifyAttempts == 1 {
+					return microvm.Result{ID: id, State: "failed", Stderr: "XCTAssertEqual failed"}, errors.New("exit status 1")
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: "All tests passed"}, nil
+			case "fix-ci":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "fixed swift test"})}, nil
+			case "push-ci-fix":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=fix001\n"}, nil
+			default:
+				t.Fatalf("unexpected mac stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox:      linuxSB,
+		macosSandbox: macSB,
+		linear:       lin,
+		forge:        func(_, _ string) (forge.Provider, error) { return fg, nil },
+	}
+	in := devFlowInput{
+		IssueID:       "IOS-1",
+		Title:         "Add Swift feature",
+		GitProvider:   "forgejo",
+		GitRemote:     "https://forgejo.local/sachin/ios-app.git",
+		VMGitRemote:   "http://10.200.0.1:8098/sachin/ios-app.git",
+		Repo:          "sachin/ios-app",
+		BaseBranch:    "main",
+		CodeRunner:    "macos",
+		CIMode:        "local",
+		SetupCommand:  "xcodegen",
+		VerifyCommand: "swift test",
+		WaitForHuman:  false,
+	}
+
+	ctx := &fakeDurableContext{}
+	state, err := handleIntake(ctx, in, rt)
+	if err != nil {
+		t.Fatalf("intake: %v", err)
+	}
+	ctx.parentState = state
+	state, err = handlePlanAndReview(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("plan-and-review: %v", err)
+	}
+	ctx.parentState = state
+	state, err = handleOpenPR(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("open-pr: %v", err)
+	}
+	ctx.parentState = state
+	state, err = handleImplementAndReview(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("implement-and-review: %v", err)
+	}
+	ctx.parentState = state
+	state, err = handleCIAndFix(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("ci-and-fix: %v", err)
+	}
+	ctx.parentState = state
+	state, err = handlePRReview(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("pr-review: %v", err)
+	}
+	ctx.parentState = state
+	state, err = handleConclude(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("conclude: %v", err)
+	}
+
+	wantLinux := []string{"intake", "plan", "plan-review", "open-pr", "conclude-checkout", "conclude", "conclude-push"}
+	wantMac := []string{"macos-checkout", "implement", "code-review", "push-pr", "verify-ci", "fix-ci", "push-ci-fix", "verify-ci"}
+	if !slices.Equal(linuxStages, wantLinux) {
+		t.Fatalf("linux stages = %v, want %v", linuxStages, wantLinux)
+	}
+	if !slices.Equal(macStages, wantMac) {
+		t.Fatalf("mac stages = %v, want %v", macStages, wantMac)
+	}
+	if !state.CIPassed || state.FinalState != "Done" {
+		t.Fatalf("unexpected final hybrid state: %+v", state)
+	}
+}

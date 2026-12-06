@@ -44,6 +44,11 @@ type ProjectConfig struct {
 	Models        map[string]string `json:"models,omitempty"`
 	BotUsername   string            `json:"bot_username,omitempty"`
 	GitAuthor     GitAuthorConfig   `json:"git_author,omitzero"`
+	CodeRunner    string            `json:"code_runner,omitempty"`    // "firecracker" (default) or "macos"
+	CIMode        string            `json:"ci_mode,omitempty"`        // "forge" (default) or "local"
+	SetupCommand  string            `json:"setup_command,omitempty"`  // optional command run once after checkout on code_runner
+	VerifyCommand string            `json:"verify_command,omitempty"` // verification command used by ci_mode=local and agent prompts
+	DeveloperDir  string            `json:"developer_dir,omitempty"`  // optional Xcode DEVELOPER_DIR for code_runner=macos
 }
 
 type projectRegistryFile struct {
@@ -111,6 +116,17 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 	if cfg.BaseBranch == "" {
 		cfg.BaseBranch = "main"
 	}
+	cfg.CodeRunner = strings.ToLower(strings.TrimSpace(cfg.CodeRunner))
+	if cfg.CodeRunner != "" && cfg.CodeRunner != "firecracker" && cfg.CodeRunner != "macos" {
+		return ProjectConfig{}, fmt.Errorf("linear: project %q has unsupported code_runner %q", name, cfg.CodeRunner)
+	}
+	cfg.CIMode = strings.ToLower(strings.TrimSpace(cfg.CIMode))
+	if cfg.CIMode != "" && cfg.CIMode != "forge" && cfg.CIMode != "local" {
+		return ProjectConfig{}, fmt.Errorf("linear: project %q has unsupported ci_mode %q", name, cfg.CIMode)
+	}
+	cfg.SetupCommand = strings.TrimSpace(cfg.SetupCommand)
+	cfg.VerifyCommand = strings.TrimSpace(cfg.VerifyCommand)
+	cfg.DeveloperDir = strings.TrimSpace(cfg.DeveloperDir)
 	return cfg, nil
 }
 

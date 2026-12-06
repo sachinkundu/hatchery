@@ -21,6 +21,15 @@
       "repo": "sachin/hatchery-test",
       "base_branch": "main",
       "trigger_states": ["Ready", "Todo"]
+    },
+    "hatchery-ios-test": {
+      "host": "local-forgejo",
+      "repo": "sachin/hatchery-ios-test",
+      "base_branch": "main",
+      "trigger_states": ["Ready", "Todo"],
+      "code_runner": "macos",
+      "ci_mode": "local",
+      "verify_command": "swift test"
     }
   }
 }
