@@ -16,18 +16,11 @@ mkdir -p "$root"/{bin,dev,etc/ssl/certs,proc,run,tmp,usr/bin,usr/lib/git-core,us
 copy_file_to_root() {
     local src="$1"
     local dst="${root}${src}"
-    if [[ -e "$dst" || -L "$dst" ]]; then
+    if [[ -e "$dst" ]]; then
         return
     fi
     mkdir -p "$(dirname "$dst")"
-    cp -a "$src" "$dst"
-    if [[ -L "$src" ]]; then
-        local target
-        target=$(readlink -f "$src")
-        if [[ -e "$target" ]]; then
-            copy_file_to_root "$target"
-        fi
-    fi
+    cp -L --preserve=mode "$src" "$dst"
 }
 
 copy_elf_deps() {
