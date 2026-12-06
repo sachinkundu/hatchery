@@ -58,6 +58,7 @@ type bridgeConfig struct {
 	listenAddr    string
 	triggerStates []string
 	projectNames  []string
+	projects      map[string]linear.ProjectConfig
 	teamKeys      []string
 	defaultRepo   string
 }
@@ -75,9 +76,17 @@ func loadBridgeConfig() (bridgeConfig, error) {
 	if err != nil {
 		return bridgeConfig{}, fmt.Errorf("load linear oauth client secret: %w", err)
 	}
+
+	var projects map[string]linear.ProjectConfig
+	if projectsFile := strings.TrimSpace(os.Getenv("HATCHERY_PROJECTS_FILE")); projectsFile != "" {
+		projects, err = linear.LoadProjectRegistry(projectsFile)
+		if err != nil {
+			return bridgeConfig{}, err
+		}
+	}
 	projectNames := splitCSV(os.Getenv("HATCHERY_LINEAR_PROJECTS"))
-	if len(projectNames) == 0 {
-		return bridgeConfig{}, errors.New("HATCHERY_LINEAR_PROJECTS must specify at least one tracked Linear project")
+	if len(projects) == 0 && len(projectNames) == 0 {
+		return bridgeConfig{}, errors.New("HATCHERY_PROJECTS_FILE or HATCHERY_LINEAR_PROJECTS must configure at least one tracked Linear project")
 	}
 	triggerStates := splitCSV(os.Getenv("HATCHERY_TRIGGER_STATES"))
 	if len(triggerStates) == 0 {
@@ -94,6 +103,7 @@ func loadBridgeConfig() (bridgeConfig, error) {
 		listenAddr:    listenAddr,
 		triggerStates: triggerStates,
 		projectNames:  projectNames,
+		projects:      projects,
 		teamKeys:      splitCSV(os.Getenv("HATCHERY_LINEAR_TEAMS")),
 		defaultRepo:   strings.TrimSpace(os.Getenv("HATCHERY_DEFAULT_REPO")),
 	}, nil
@@ -136,6 +146,7 @@ func run(ctx context.Context) error {
 			AppActorID:    actor.ID,
 			TriggerStates: cfg.triggerStates,
 			ProjectNames:  cfg.projectNames,
+			Projects:      cfg.projects,
 			TeamKeys:      cfg.teamKeys,
 			DefaultRepo:   cfg.defaultRepo,
 		},

@@ -80,6 +80,10 @@ func run(logs *guestLogs) (*os.File, microvm.GuestResult) {
 		result.Error = err.Error()
 		return workspace, result
 	}
+	if err := mountDevPts(); err != nil {
+		result.Error = err.Error()
+		return workspace, result
+	}
 	if err := configureNetwork(); err != nil {
 		result.Error = err.Error()
 		return workspace, result

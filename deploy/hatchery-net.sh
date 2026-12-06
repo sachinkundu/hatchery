@@ -7,9 +7,11 @@ HOST_CIDR="${HATCHERY_HOST_CIDR:-10.200.0.1/30}"
 HOST_IP="${HOST_CIDR%%/*}"
 GUEST_IP="${HATCHERY_GUEST_IP:-10.200.0.2}"
 SUBNET_CIDR="${HATCHERY_SUBNET_CIDR:-10.200.0.0/30}"
+FORGEJO_PORT="${HATCHERY_FORGEJO_PORT:-8098}"
 
 INPUT_CHAIN="HATCHERY-INPUT"
 FORWARD_CHAIN="HATCHERY-FORWARD"
+PREROUTING_CHAIN="HATCHERY-PREROUTING"
 POSTROUTING_CHAIN="HATCHERY-POSTROUTING"
 
 detect_uplink() {
@@ -71,12 +73,23 @@ up() {
     ip link set dev "$TAP_DEV" up
 
     sysctl -q -w net.ipv4.ip_forward=1
+    sysctl -q -w "net.ipv4.conf.${TAP_DEV}.route_localnet=1"
 
-    # Host isolation: allow only DNS to the TAP gateway on INPUT.
+    # Scoped DNAT: allow ONLY the configured local Forgejo HTTP port via the TAP gateway.
+    ensure_chain iptables nat "$PREROUTING_CHAIN"
+    if [[ -n "$FORGEJO_PORT" && "$FORGEJO_PORT" != "0" ]]; then
+        iptables -w -t nat -A "$PREROUTING_CHAIN" -i "$TAP_DEV" -s "${GUEST_IP}/32" -d "$HOST_IP" -p tcp --dport "$FORGEJO_PORT" -j DNAT --to-destination "127.0.0.1:${FORGEJO_PORT}"
+    fi
+    ensure_jump iptables nat PREROUTING I -i "$TAP_DEV" -j "$PREROUTING_CHAIN"
+
+    # Host isolation: allow only DNS and the scoped local Forgejo port on INPUT.
     ensure_chain iptables filter "$INPUT_CHAIN"
     iptables -w -A "$INPUT_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
     iptables -w -A "$INPUT_CHAIN" -p udp -d "$HOST_IP" --dport 53 -j ACCEPT
     iptables -w -A "$INPUT_CHAIN" -p tcp -d "$HOST_IP" --dport 53 -j ACCEPT
+    if [[ -n "$FORGEJO_PORT" && "$FORGEJO_PORT" != "0" ]]; then
+        iptables -w -A "$INPUT_CHAIN" -p tcp -s "${GUEST_IP}/32" -d 127.0.0.1 --dport "$FORGEJO_PORT" -j ACCEPT
+    fi
     iptables -w -A "$INPUT_CHAIN" -j DROP
     ensure_jump iptables filter INPUT I -i "$TAP_DEV" -j "$INPUT_CHAIN"
 
@@ -111,9 +124,11 @@ down() {
     delete_jump iptables filter INPUT -i "$TAP_DEV" -j "$INPUT_CHAIN"
     delete_jump iptables filter FORWARD -i "$TAP_DEV" -j "$FORWARD_CHAIN"
     delete_jump iptables filter FORWARD -o "$TAP_DEV" -j "$FORWARD_CHAIN"
+    delete_jump iptables nat PREROUTING -i "$TAP_DEV" -j "$PREROUTING_CHAIN"
     delete_jump iptables nat POSTROUTING -s "$SUBNET_CIDR" -j "$POSTROUTING_CHAIN"
     delete_chain iptables filter "$INPUT_CHAIN"
     delete_chain iptables filter "$FORWARD_CHAIN"
+    delete_chain iptables nat "$PREROUTING_CHAIN"
     delete_chain iptables nat "$POSTROUTING_CHAIN"
 
     delete_jump ip6tables filter INPUT -i "$TAP_DEV" -j "$INPUT_CHAIN"

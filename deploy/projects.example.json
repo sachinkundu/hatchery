@@ -1,0 +1,11 @@
+{
+  "projects": {
+    "hatchery-test": {
+      "git_provider": "forgejo",
+      "git_remote": "https://homedesktop.tailde98db.ts.net:8460/sachin/hatchery-test.git",
+      "repo": "sachin/hatchery-test",
+      "base_branch": "main",
+      "trigger_states": ["Ready", "Todo"]
+    }
+  }
+}

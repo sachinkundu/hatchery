@@ -1,0 +1,529 @@
+package forge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultPollInterval       = 5 * time.Second
+	defaultWaitTimeout        = 20 * time.Minute
+	defaultInitialGracePeriod = 20 * time.Second
+	defaultMaxLogBytes        = 64 * 1024
+	maxAPIResponseBytes       = 4 * 1024 * 1024
+	wipTitlePrefix            = "WIP: "
+)
+
+// ForgejoConfig configures a Forgejo API v1 Provider client.
+type ForgejoConfig struct {
+	BaseURL     string
+	Token       string
+	HTTPClient  *http.Client
+	MaxLogBytes int
+	Now         func() time.Time
+}
+
+// ForgejoClient implements Provider against a Forgejo instance.
+type ForgejoClient struct {
+	baseURL     string
+	token       string
+	httpClient  *http.Client
+	maxLogBytes int
+	now         func() time.Time
+}
+
+// NewForgejoClient constructs a Forgejo API client.
+func NewForgejoClient(cfg ForgejoConfig) (*ForgejoClient, error) {
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		return nil, errors.New("forge: base_url is required")
+	}
+	if _, err := url.ParseRequestURI(base); err != nil {
+		return nil, fmt.Errorf("forge: invalid base_url %q: %w", base, err)
+	}
+	token := strings.TrimSpace(cfg.Token)
+	if token == "" {
+		return nil, errors.New("forge: api token is required")
+	}
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	maxLog := cfg.MaxLogBytes
+	if maxLog <= 0 {
+		maxLog = defaultMaxLogBytes
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &ForgejoClient{
+		baseURL:     base,
+		token:       token,
+		httpClient:  httpClient,
+		maxLogBytes: maxLog,
+		now:         nowFn,
+	}, nil
+}
+
+type forgejoPR struct {
+	Number  int    `json:"number"`
+	Title   string `json:"title"`
+	HTMLURL string `json:"html_url"`
+	Draft   bool   `json:"draft"`
+	State   string `json:"state"`
+	Merged  bool   `json:"merged"`
+	Head    struct {
+		Ref string `json:"ref"`
+		SHA string `json:"sha"`
+	} `json:"head"`
+	Base struct {
+		Ref string `json:"ref"`
+	} `json:"base"`
+}
+
+func (p forgejoPR) toPullRequest() PullRequest {
+	return PullRequest{
+		Number:  p.Number,
+		Title:   p.Title,
+		HTMLURL: p.HTMLURL,
+		Head:    p.Head.Ref,
+		Base:    p.Base.Ref,
+		Draft:   p.Draft || hasWIPPrefix(p.Title),
+		State:   p.State,
+		Merged:  p.Merged,
+	}
+}
+
+// CreateDraftPR opens a draft pull request on Forgejo.
+func (c *ForgejoClient) CreateDraftPR(ctx context.Context, input CreatePRInput) (PullRequest, error) {
+	owner, name, err := splitRepo(input.Repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	head := strings.TrimSpace(input.Head)
+	base := strings.TrimSpace(input.Base)
+	title := strings.TrimSpace(input.Title)
+	if head == "" || base == "" || title == "" {
+		return PullRequest{}, errors.New("forge: head, base, and title are required")
+	}
+
+	if !hasWIPPrefix(title) {
+		title = wipTitlePrefix + title
+	}
+
+	body := map[string]any{
+		"head":  head,
+		"base":  base,
+		"title": title,
+		"body":  input.Body,
+	}
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls", c.baseURL, url.PathEscape(owner), url.PathEscape(name))
+
+	var pr forgejoPR
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, body, &pr); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: create draft PR: %w", err)
+	}
+	return pr.toPullRequest(), nil
+}
+
+// MarkPRReady transitions a Forgejo draft pull request to ready for review by removing its WIP prefix.
+func (c *ForgejoClient) MarkPRReady(ctx context.Context, repo string, number int) (PullRequest, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	if number <= 0 {
+		return PullRequest{}, errors.New("forge: pull request number must be positive")
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d", c.baseURL, url.PathEscape(owner), url.PathEscape(name), number)
+	var current forgejoPR
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &current); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: fetch PR #%d: %w", number, err)
+	}
+
+	cleanTitle := stripWIPPrefix(current.Title)
+	if !current.Draft && cleanTitle == current.Title {
+		return current.toPullRequest(), nil
+	}
+
+	var updated forgejoPR
+	if err := c.doJSON(ctx, http.MethodPatch, endpoint, map[string]any{"title": cleanTitle}, &updated); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: mark PR #%d ready: %w", number, err)
+	}
+	return updated.toPullRequest(), nil
+}
+
+type forgejoCombinedStatus struct {
+	State    string `json:"state"`
+	SHA      string `json:"sha"`
+	Statuses []struct {
+		ID          int64  `json:"id"`
+		Context     string `json:"context"`
+		Status      string `json:"status"`
+		TargetURL   string `json:"target_url"`
+		Description string `json:"description"`
+	} `json:"statuses"`
+}
+
+type forgejoActionsRun struct {
+	ID        int64  `json:"id"`
+	Title     string `json:"title"`
+	Status    string `json:"status"`
+	CommitSHA string `json:"commit_sha"`
+	HeadSHA   string `json:"head_sha"`
+	HTMLURL   string `json:"html_url"`
+}
+
+func (r forgejoActionsRun) sha() string {
+	if r.CommitSHA != "" {
+		return r.CommitSHA
+	}
+	return r.HeadSHA
+}
+
+type forgejoActionsRunsResponse struct {
+	WorkflowRuns []forgejoActionsRun `json:"workflow_runs"`
+}
+
+type forgejoActionsJob struct {
+	ID      int64  `json:"id"`
+	RunID   int64  `json:"run_id"`
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	HTMLURL string `json:"html_url"`
+}
+
+// GetCIStatus inspects Forgejo commit statuses and Actions jobs for sha.
+func (c *ForgejoClient) GetCIStatus(ctx context.Context, repo, sha string) (CIStatus, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return CIStatus{}, err
+	}
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
+		return CIStatus{}, errors.New("forge: commit sha is required")
+	}
+
+	statusURL := fmt.Sprintf("%s/api/v1/repos/%s/%s/commits/%s/status", c.baseURL, url.PathEscape(owner), url.PathEscape(name), url.PathEscape(sha))
+	var combined forgejoCombinedStatus
+	if err := c.doJSON(ctx, http.MethodGet, statusURL, nil, &combined); err != nil {
+		return CIStatus{}, fmt.Errorf("forge: get commit status: %w", err)
+	}
+
+	jobs, _ := c.listActionsJobsForSHA(ctx, owner, name, sha)
+	return aggregateCIStatus(sha, combined, jobs), nil
+}
+
+// WaitForCI polls GetCIStatus until CI reaches a terminal state (success, failure, error) or times out.
+func (c *ForgejoClient) WaitForCI(ctx context.Context, repo, sha string, opts WaitCIOptions) (CIStatus, error) {
+	pollInterval := opts.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultPollInterval
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = defaultWaitTimeout
+	}
+	grace := opts.InitialGracePeriod
+	if grace <= 0 {
+		grace = defaultInitialGracePeriod
+	}
+
+	start := c.now()
+	deadline := start.Add(timeout)
+
+	for {
+		status, err := c.GetCIStatus(ctx, repo, sha)
+		if err != nil {
+			return CIStatus{}, err
+		}
+		if status.State != CIStatePending {
+			return status, nil
+		}
+		if len(status.Jobs) == 0 && c.now().Sub(start) > grace && status.Summary == "no checks reported" {
+			return status, fmt.Errorf("forge: no CI checks reported for %s after %s", shortSHA(sha), grace)
+		}
+		if !c.now().Before(deadline) {
+			return status, fmt.Errorf("forge: timed out waiting for CI on %s after %s", shortSHA(sha), timeout)
+		}
+
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return CIStatus{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// GetFailingJobLogs fetches stdout logs for failing Forgejo Actions jobs (falling back to commit status descriptions).
+func (c *ForgejoClient) GetFailingJobLogs(ctx context.Context, repo, sha string) (string, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return "", err
+	}
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
+		return "", errors.New("forge: commit sha is required")
+	}
+
+	jobs, err := c.listActionsJobsForSHA(ctx, owner, name, sha)
+	if err != nil {
+		return "", err
+	}
+
+	var sections []string
+	for _, job := range jobs {
+		if !isFailureState(job.Status) {
+			continue
+		}
+		jobLog, logErr := c.fetchJobLog(ctx, owner, name, job.ID)
+		if logErr != nil {
+			sections = append(sections, fmt.Sprintf("=== Job %s (#%d) [%s] ===\n(unable to fetch log: %v)", job.Name, job.ID, job.Status, logErr))
+			continue
+		}
+		sections = append(sections, fmt.Sprintf("=== Job %s (#%d) [%s] ===\n%s", job.Name, job.ID, job.Status, strings.TrimSpace(jobLog)))
+	}
+
+	if len(sections) == 0 {
+		status, statusErr := c.GetCIStatus(ctx, repo, sha)
+		if statusErr != nil {
+			return "", statusErr
+		}
+		for _, job := range status.Jobs {
+			if isFailureState(job.Status) {
+				sections = append(sections, fmt.Sprintf("=== Check %s [%s] ===\n%s", job.Name, job.Status, job.Description))
+			}
+		}
+	}
+
+	combined := strings.Join(sections, "\n\n")
+	return tailTruncate(combined, c.maxLogBytes), nil
+}
+
+func (c *ForgejoClient) listActionsJobsForSHA(ctx context.Context, owner, name, sha string) ([]forgejoActionsJob, error) {
+	runsURL := fmt.Sprintf("%s/api/v1/repos/%s/%s/actions/runs?limit=50", c.baseURL, url.PathEscape(owner), url.PathEscape(name))
+	var runsResp forgejoActionsRunsResponse
+	if err := c.doJSON(ctx, http.MethodGet, runsURL, nil, &runsResp); err != nil {
+		return nil, fmt.Errorf("forge: list actions runs: %w", err)
+	}
+
+	var jobs []forgejoActionsJob
+	for _, run := range runsResp.WorkflowRuns {
+		runSHA := run.sha()
+		if !matchesSHA(runSHA, sha) {
+			continue
+		}
+		jobsURL := fmt.Sprintf("%s/api/v1/repos/%s/%s/actions/runs/%s/jobs",
+			c.baseURL, url.PathEscape(owner), url.PathEscape(name), strconv.FormatInt(run.ID, 10))
+		var runJobs []forgejoActionsJob
+		if err := c.doJSON(ctx, http.MethodGet, jobsURL, nil, &runJobs); err != nil {
+			return nil, fmt.Errorf("forge: list jobs for run %d: %w", run.ID, err)
+		}
+		jobs = append(jobs, runJobs...)
+	}
+	return jobs, nil
+}
+
+func (c *ForgejoClient) fetchJobLog(ctx context.Context, owner, name string, jobID int64) (string, error) {
+	logURL := fmt.Sprintf("%s/api/v1/repos/%s/%s/actions/jobs/%s/logs",
+		c.baseURL, url.PathEscape(owner), url.PathEscape(name), strconv.FormatInt(jobID, 10))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, logURL, http.NoBody)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "token "+c.token)
+	req.Header.Set("Accept", "text/plain, */*")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return string(body), nil
+}
+
+func (c *ForgejoClient) doJSON(ctx context.Context, method, endpoint string, reqBody, out any) error {
+	var bodyReader io.Reader = http.NoBody
+	if reqBody != nil {
+		raw, err := json.Marshal(reqBody)
+		if err != nil {
+			return fmt.Errorf("marshal request: %w", err)
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Authorization", "token "+c.token)
+	req.Header.Set("Accept", "application/json")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseBytes))
+	if err != nil {
+		return fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+	}
+	if out != nil && len(bytes.TrimSpace(rawResp)) > 0 {
+		if err := json.Unmarshal(rawResp, out); err != nil {
+			return fmt.Errorf("decode response: %w", err)
+		}
+	}
+	return nil
+}
+
+func aggregateCIStatus(sha string, combined forgejoCombinedStatus, actionsJobs []forgejoActionsJob) CIStatus {
+	jobs := make([]CheckJob, 0, len(actionsJobs)+len(combined.Statuses))
+	var hasPending, hasFailure, hasSuccess bool
+
+	for _, aj := range actionsJobs {
+		jobs = append(jobs, CheckJob{
+			ID:      aj.ID,
+			Name:    aj.Name,
+			Status:  aj.Status,
+			HTMLURL: aj.HTMLURL,
+		})
+		switch {
+		case isPendingState(aj.Status):
+			hasPending = true
+		case isFailureState(aj.Status):
+			hasFailure = true
+		case isSuccessState(aj.Status):
+			hasSuccess = true
+		}
+	}
+
+	for _, st := range combined.Statuses {
+		jobs = append(jobs, CheckJob{
+			ID:          st.ID,
+			Name:        st.Context,
+			Status:      st.Status,
+			HTMLURL:     st.TargetURL,
+			Description: st.Description,
+		})
+		switch {
+		case isPendingState(st.Status):
+			hasPending = true
+		case isFailureState(st.Status):
+			hasFailure = true
+		case isSuccessState(st.Status):
+			hasSuccess = true
+		}
+	}
+
+	switch {
+	case len(jobs) == 0:
+		return CIStatus{SHA: sha, State: CIStatePending, Summary: "no checks reported"}
+	case hasPending:
+		return CIStatus{SHA: sha, State: CIStatePending, Jobs: jobs, Summary: "checks in progress"}
+	case hasFailure:
+		return CIStatus{SHA: sha, State: CIStateFailure, Jobs: jobs, Summary: "one or more checks failed"}
+	case hasSuccess:
+		return CIStatus{SHA: sha, State: CIStateSuccess, Jobs: jobs, Summary: "all checks passed"}
+	default:
+		return CIStatus{SHA: sha, State: CIStateError, Jobs: jobs, Summary: "unknown check state"}
+	}
+}
+
+func isPendingState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "pending", "waiting", "running", "queued", "in_progress", "blocked":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFailureState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "failure", "failed", "error", "cancelled", "canceled", "timed_out":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSuccessState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "success", "passed", "skipped":
+		return true
+	default:
+		return false
+	}
+}
+
+func splitRepo(repo string) (string, string, error) {
+	parts := strings.Split(strings.Trim(strings.TrimSpace(repo), "/"), "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("forge: repo %q must be in owner/name format", repo)
+	}
+	return parts[0], strings.TrimSuffix(parts[1], ".git"), nil
+}
+
+func hasWIPPrefix(title string) bool {
+	lower := strings.ToLower(strings.TrimSpace(title))
+	return strings.HasPrefix(lower, "wip:") || strings.HasPrefix(lower, "[wip]") || strings.HasPrefix(lower, "draft:")
+}
+
+func stripWIPPrefix(title string) string {
+	trimmed := strings.TrimSpace(title)
+	for _, prefix := range []string{"WIP:", "wip:", "[WIP]", "[wip]", "Draft:", "draft:"} {
+		if after, ok := strings.CutPrefix(trimmed, prefix); ok {
+			return strings.TrimSpace(after)
+		}
+	}
+	return trimmed
+}
+
+func tailTruncate(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return "...(truncated)...\n" + s[len(s)-maxBytes:]
+}
+
+func matchesSHA(fullSHA, query string) bool {
+	if strings.EqualFold(fullSHA, query) {
+		return true
+	}
+	return len(query) >= 7 && strings.HasPrefix(strings.ToLower(fullSHA), strings.ToLower(query))
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}

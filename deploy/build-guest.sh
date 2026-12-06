@@ -110,6 +110,11 @@ for nss_lib in /usr/lib/x86_64-linux-gnu/libnss_files.so.2 /usr/lib/x86_64-linux
     fi
 done
 
+# Install bash (required by agy CLI's shell tool) and its shared libraries.
+bash_bin="${HATCHERY_BASH:-/bin/bash}"
+install -m 0755 "$bash_bin" "$root/bin/bash"
+copy_elf_deps "$bash_bin"
+
 # Install agy CLI (static musl build by default, or HATCHERY_AGY override).
 install_agy
 

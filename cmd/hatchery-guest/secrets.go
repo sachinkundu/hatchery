@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,6 +34,30 @@ esac
 
 func mountRuntimeTmpfs() error {
 	return mountRuntimeTmpfsWith(syscall.Mount, os.Mkdir, os.Lchown)
+}
+
+func mountDevPts() error {
+	return mountDevPtsWith(syscall.Mount, os.Mkdir, os.Lstat, os.Symlink)
+}
+
+func mountDevPtsWith(
+	mountFn func(source, target, fstype string, flags uintptr, data string) error,
+	mkdirFn func(name string, perm os.FileMode) error,
+	lstatFn func(name string) (os.FileInfo, error),
+	symlinkFn func(oldname, newname string) error,
+) error {
+	if err := mkdirFn("/dev/pts", 0755); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create /dev/pts: %w", err)
+	}
+	if err := mountFn("devpts", "/dev/pts", "devpts", syscall.MS_NOSUID|syscall.MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620"); err != nil {
+		return fmt.Errorf("mount devpts: %w", err)
+	}
+	if _, err := lstatFn("/dev/ptmx"); errors.Is(err, os.ErrNotExist) {
+		if err := symlinkFn("pts/ptmx", "/dev/ptmx"); err != nil {
+			return fmt.Errorf("symlink /dev/ptmx: %w", err)
+		}
+	}
+	return nil
 }
 
 func mountRuntimeTmpfsWith(

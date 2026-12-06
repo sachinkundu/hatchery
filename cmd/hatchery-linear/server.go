@@ -111,7 +111,7 @@ func (b *bridge) classifyIssue(ctx context.Context, event linear.WebhookEvent) (
 	if err := json.Unmarshal(event.Data, &issue); err != nil {
 		return linear.ClassifiedAction{}, fmt.Errorf("decode issue webhook data: %w", err)
 	}
-	if b.issues != nil && issue.ID != "" && (issue.State == nil || issue.Team == nil || (len(b.router.ProjectNames) > 0 && issue.Project == nil)) {
+	if b.issues != nil && issue.ID != "" && (issue.State == nil || issue.Team == nil || ((len(b.router.Projects) > 0 || len(b.router.ProjectNames) > 0) && issue.Project == nil)) {
 		full, err := b.issues.GetIssue(ctx, issue.ID)
 		if err != nil {
 			return linear.ClassifiedAction{}, fmt.Errorf("fetch issue %s: %w", issue.ID, err)

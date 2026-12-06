@@ -152,3 +152,23 @@ func TestMountRuntimeTmpfsWith(t *testing.T) {
 		t.Fatal("expected chown error")
 	}
 }
+
+func TestMountDevPtsWith(t *testing.T) {
+	okMount := func(_, _, _ string, _ uintptr, _ string) error { return nil }
+	okMkdir := func(_ string, _ os.FileMode) error { return nil }
+	missingStat := func(_ string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	okSymlink := func(_, _ string) error { return nil }
+
+	if err := mountDevPtsWith(okMount, okMkdir, missingStat, okSymlink); err != nil {
+		t.Fatalf("happy path error: %v", err)
+	}
+	if err := mountDevPtsWith(okMount, func(_ string, _ os.FileMode) error { return os.ErrPermission }, missingStat, okSymlink); err == nil {
+		t.Fatal("expected mkdir error")
+	}
+	if err := mountDevPtsWith(func(_, _, _ string, _ uintptr, _ string) error { return os.ErrPermission }, okMkdir, missingStat, okSymlink); err == nil {
+		t.Fatal("expected mount error")
+	}
+	if err := mountDevPtsWith(okMount, okMkdir, missingStat, func(_, _ string) error { return os.ErrPermission }); err == nil {
+		t.Fatal("expected symlink error")
+	}
+}

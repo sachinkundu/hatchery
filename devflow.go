@@ -25,7 +25,10 @@ type devFlowModels struct {
 type devFlowInput struct {
 	IssueID               string        `json:"issue_id,omitempty"`
 	Title                 string        `json:"title,omitempty"`
+	GitProvider           string        `json:"git_provider,omitempty"`
+	GitRemote             string        `json:"git_remote,omitempty"`
 	Repo                  string        `json:"repo,omitempty"`
+	BaseBranch            string        `json:"base_branch,omitempty"`
 	MaxPlanCycles         int           `json:"max_plan_cycles,omitempty"`
 	MaxImplCycles         int           `json:"max_impl_cycles,omitempty"`
 	MaxCICycles           int           `json:"max_ci_cycles,omitempty"`
@@ -39,7 +42,10 @@ type devFlowInput struct {
 type devFlowState struct {
 	IssueID     string   `json:"issue_id"`
 	Title       string   `json:"title"`
+	GitProvider string   `json:"git_provider,omitempty"`
+	GitRemote   string   `json:"git_remote,omitempty"`
 	Repo        string   `json:"repo"`
+	BaseBranch  string   `json:"base_branch,omitempty"`
 	Branch      string   `json:"branch"`
 	Plan        string   `json:"plan,omitempty"`
 	PlanCycles  int      `json:"plan_cycles,omitempty"`
@@ -71,6 +77,9 @@ func (in devFlowInput) withDefaults() devFlowInput {
 	}
 	if strings.TrimSpace(in.Repo) == "" {
 		in.Repo = "hatchery/demo"
+	}
+	if strings.TrimSpace(in.BaseBranch) == "" {
+		in.BaseBranch = "main"
 	}
 	if in.MaxPlanCycles <= 0 {
 		in.MaxPlanCycles = defaultDevFlowCycles
@@ -141,11 +150,14 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
 	branch := "hatchery/" + strings.ToLower(in.IssueID)
 	logLinearState(ctx, in.IssueID, "Planning", fmt.Sprintf("Picked up %q on branch %s", in.Title, branch))
 	return devFlowState{
-		IssueID: in.IssueID,
-		Title:   in.Title,
-		Repo:    in.Repo,
-		Branch:  branch,
-		Trace:   []string{"linear:Planning"},
+		IssueID:     in.IssueID,
+		Title:       in.Title,
+		GitProvider: in.GitProvider,
+		GitRemote:   in.GitRemote,
+		Repo:        in.Repo,
+		BaseBranch:  in.BaseBranch,
+		Branch:      branch,
+		Trace:       []string{"linear:Planning"},
 	}, nil
 }
 

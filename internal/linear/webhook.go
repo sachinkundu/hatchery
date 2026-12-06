@@ -67,10 +67,14 @@ const (
 
 // TriggerPayload is the input sent to Hatchet when triggering dev-flow.
 type TriggerPayload struct {
-	IssueID      string `json:"issue_id"`
-	Title        string `json:"title"`
-	Repo         string `json:"repo,omitempty"`
-	WaitForHuman bool   `json:"wait_for_human"`
+	IssueID      string            `json:"issue_id"`
+	Title        string            `json:"title"`
+	GitProvider  string            `json:"git_provider,omitempty"`
+	GitRemote    string            `json:"git_remote,omitempty"`
+	Repo         string            `json:"repo,omitempty"`
+	BaseBranch   string            `json:"base_branch,omitempty"`
+	WaitForHuman bool              `json:"wait_for_human"`
+	Models       map[string]string `json:"models,omitempty"`
 }
 
 // HumanResponsePayload is the payload pushed to Hatchet on linear:human:response.
@@ -94,6 +98,7 @@ type RouterConfig struct {
 	AppActorID    string
 	TriggerStates []string
 	ProjectNames  []string
+	Projects      map[string]ProjectConfig
 	TeamKeys      []string
 	DefaultRepo   string
 }
@@ -182,7 +187,16 @@ func ClassifyIssueEvent(event WebhookEvent, issue WebhookIssueData, cfg RouterCo
 	if issue.State != nil {
 		stateName = issue.State.Name
 	}
-	if !matchesTriggerState(stateName, cfg.TriggerStates) {
+	projCfg, hasProjCfg := ProjectConfig{}, false
+	if issue.Project != nil {
+		projCfg, hasProjCfg = lookupProjectConfig(cfg.Projects, issue.Project.Name)
+	}
+
+	triggerStates := cfg.TriggerStates
+	if hasProjCfg && len(projCfg.TriggerStates) > 0 {
+		triggerStates = projCfg.TriggerStates
+	}
+	if !matchesTriggerState(stateName, triggerStates) {
 		return ClassifiedAction{Kind: ActionIgnore, Reason: fmt.Sprintf("state %q is not a trigger state", stateName)}
 	}
 
@@ -190,15 +204,23 @@ func ClassifyIssueEvent(event WebhookEvent, issue WebhookIssueData, cfg RouterCo
 	if issueID == "" {
 		issueID = issue.ID
 	}
+	trigger := &TriggerPayload{
+		IssueID:      issueID,
+		Title:        issue.Title,
+		Repo:         cfg.DefaultRepo,
+		WaitForHuman: true,
+	}
+	if hasProjCfg {
+		trigger.GitProvider = projCfg.GitProvider
+		trigger.GitRemote = projCfg.GitRemote
+		trigger.Repo = projCfg.Repo
+		trigger.BaseBranch = projCfg.BaseBranch
+		trigger.Models = projCfg.Models
+	}
 	return ClassifiedAction{
-		Kind:   ActionTriggerFlow,
-		Reason: fmt.Sprintf("issue %s entered trigger state %q", issueID, stateName),
-		Trigger: &TriggerPayload{
-			IssueID:      issueID,
-			Title:        issue.Title,
-			Repo:         cfg.DefaultRepo,
-			WaitForHuman: true,
-		},
+		Kind:    ActionTriggerFlow,
+		Reason:  fmt.Sprintf("issue %s entered trigger state %q", issueID, stateName),
+		Trigger: trigger,
 	}
 }
 
@@ -383,7 +405,7 @@ func matchesTriggerState(stateName string, triggerStates []string) bool {
 }
 
 func matchesScope(issue WebhookIssueData, cfg RouterConfig) bool {
-	if len(cfg.ProjectNames) == 0 {
+	if len(cfg.Projects) == 0 && len(cfg.ProjectNames) == 0 {
 		return false
 	}
 	if len(cfg.TeamKeys) > 0 {
@@ -400,6 +422,10 @@ func matchesScope(issue WebhookIssueData, cfg RouterConfig) bool {
 	projName := ""
 	if issue.Project != nil {
 		projName = issue.Project.Name
+	}
+	if len(cfg.Projects) > 0 {
+		_, ok := lookupProjectConfig(cfg.Projects, projName)
+		return ok
 	}
 	return slices.ContainsFunc(cfg.ProjectNames, func(p string) bool {
 		return strings.EqualFold(strings.TrimSpace(p), projName)

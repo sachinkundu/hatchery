@@ -377,18 +377,24 @@ func TestBridge_AdditionalBranches(t *testing.T) {
 		t.Fatal("expected error when client secret missing")
 	}
 	t.Setenv("LINEAR_CLIENT_SECRET", "csec")
+	t.Setenv("HATCHERY_PROJECTS_FILE", "")
 	t.Setenv("HATCHERY_LINEAR_PROJECTS", "")
 	if _, err := loadBridgeConfig(); err == nil {
-		t.Fatal("expected error when HATCHERY_LINEAR_PROJECTS is empty")
+		t.Fatal("expected error when both HATCHERY_PROJECTS_FILE and HATCHERY_LINEAR_PROJECTS are empty")
 	}
-	t.Setenv("HATCHERY_LINEAR_PROJECTS", "hatchery-test")
+
+	projFile := filepath.Join(t.TempDir(), "projects.json")
+	if err := os.WriteFile(projFile, []byte(`{"projects":{"hatchery-test":{"git_provider":"forgejo","git_remote":"https://forgejo.local/sachin/hatchery-test.git","repo":"sachin/hatchery-test"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HATCHERY_PROJECTS_FILE", projFile)
 	t.Setenv("HATCHERY_TRIGGER_STATES", "")
 	t.Setenv("HATCHERY_LINEAR_LISTEN", "")
 	cfg, err := loadBridgeConfig()
 	if err != nil {
 		t.Fatalf("loadBridgeConfig: %v", err)
 	}
-	if cfg.listenAddr != defaultListenAddr || len(cfg.triggerStates) != 2 || len(cfg.projectNames) != 1 || cfg.projectNames[0] != "hatchery-test" {
+	if cfg.listenAddr != defaultListenAddr || len(cfg.triggerStates) != 2 || len(cfg.projects) != 1 {
 		t.Fatalf("unexpected default cfg: %+v", cfg)
 	}
 }

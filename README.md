@@ -28,7 +28,8 @@ See [architecture.md](architecture.md) for the full design, disk IPC protocol, r
 | `cmd/hatchery-guest` | Linux (VM) | Static Go binary compiled as `/init` (PID 1) inside a minimal read-only ext4 rootfs (BusyBox, Go, `git`, `agy` CLI, CA bundle). Configures `eth0`, mounts `/work` and RAM-only `/run` `tmpfs` for ephemeral secrets, runs commands as UID `1000`, redacts secrets from logs, publishes heartbeats/logs over raw virtio block devices, and exports workspace archives. |
 | `cmd/hatchery-macos` | macOS | Persistent `launchd` Hatchet worker (`software-factory-worker-ios`) that registers `ios-sandbox-job` for Xcode and iOS Simulator workloads. |
 | `cmd/hatchery-linear` | Linux | Lightweight Go webhook receiver exposed via Tailscale Funnel (`POST /webhooks/linear`) that verifies `Linear-Signature`, filters self-authored app events, triggers `dev-flow`, and emits `linear:human:response` Hatchet events. |
-| `internal/linear` | Shared | Linear GraphQL API client with `client_credentials` OAuth App (`actor=app`) auth, per-stage `createAsUser` comment personas, and HMAC-SHA256 webhook verification/routing. |
+| `internal/linear` | Shared | Linear GraphQL API client with `client_credentials` OAuth App (`actor=app`) auth, per-stage `createAsUser` comment personas, project registry loader, and HMAC-SHA256 webhook verification/routing. |
+| `internal/forge` | Shared | Git-host-agnostic `Provider` interface and Forgejo API v1 client for draft PRs, ready-for-review toggles, CI status/run polling, and failing job stdout extraction. |
 | `internal/microvm` | Shared | Block-device framing, progress/heartbeat records, request validation, and size/timeout constants shared between worker, runner, and guest. |
 
 ## Workflows
