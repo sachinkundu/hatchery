@@ -15,14 +15,17 @@ import (
 	"testing"
 	"time"
 
+	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 )
 
 type fakeDispatcher struct {
-	triggered []linear.TriggerPayload
-	pushed    []linear.HumanResponsePayload
-	runID     string
-	err       error
+	triggered   []linear.TriggerPayload
+	pushed      []linear.HumanResponsePayload
+	forgePREvts []forge.PRWebhookEvent
+	forgeCIEvts []forge.CIWebhookEvent
+	runID       string
+	err         error
 }
 
 func (f *fakeDispatcher) TriggerDevFlow(_ context.Context, payload linear.TriggerPayload) (string, error) {
@@ -38,6 +41,22 @@ func (f *fakeDispatcher) PushHumanResponse(_ context.Context, payload linear.Hum
 		return f.err
 	}
 	f.pushed = append(f.pushed, payload)
+	return nil
+}
+
+func (f *fakeDispatcher) PushForgePREvent(_ context.Context, payload forge.PRWebhookEvent) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.forgePREvts = append(f.forgePREvts, payload)
+	return nil
+}
+
+func (f *fakeDispatcher) PushForgeCIEvent(_ context.Context, payload forge.CIWebhookEvent) error {
+	if f.err != nil {
+		return f.err
+	}
+	f.forgeCIEvts = append(f.forgeCIEvts, payload)
 	return nil
 }
 
@@ -465,5 +484,66 @@ func TestBridge_PlanReviewBoardDragToPlanningAndInProgress(t *testing.T) {
 	}
 	if len(disp.pushed) != 2 || disp.pushed[1].Gate != "plan" || disp.pushed[1].Action != "approve" {
 		t.Fatalf("unexpected pushed approve event: %+v", disp.pushed)
+	}
+}
+
+func TestBridge_ForgejoWebhooks(t *testing.T) {
+	forgeSecret := []byte("forge-secret")
+	disp := &fakeDispatcher{}
+	b := &bridge{
+		webhookSecret:      []byte("linear-secret"),
+		forgeWebhookSecret: forgeSecret,
+		router: linear.RouterConfig{
+			Projects: map[string]linear.ProjectConfig{
+				"hatchery-test": {
+					Repo:        "sachin/hatchery-test",
+					BotUsername: "hatchery-bot",
+				},
+			},
+		},
+		dispatcher: disp,
+	}
+	h := b.handler()
+
+	// Bad signature rejected.
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/forgejo", bytes.NewBufferString(`{}`))
+	req.Header.Set(forge.ForgejoSignatureHeader, "bad")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bad sig status = %d, want 401", rec.Code)
+	}
+
+	// Untracked repo ignored.
+	untracked := `{"repository":{"full_name":"other/repo"},"sha":"abc123","state":"success"}`
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/forgejo", bytes.NewBufferString(untracked))
+	req.Header.Set(forge.ForgejoSignatureHeader, sign([]byte(untracked), forgeSecret))
+	req.Header.Set(forge.ForgejoEventHeader, "status")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || len(disp.forgeCIEvts) != 0 {
+		t.Fatalf("untracked repo: code=%d events=%+v", rec.Code, disp.forgeCIEvts)
+	}
+
+	// CI status event pushed.
+	ciPayload := `{"repository":{"full_name":"sachin/hatchery-test"},"sha":"abc1234567","state":"failure"}`
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/forgejo", bytes.NewBufferString(ciPayload))
+	req.Header.Set(forge.ForgejoSignatureHeader, sign([]byte(ciPayload), forgeSecret))
+	req.Header.Set(forge.ForgejoEventHeader, "status")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || len(disp.forgeCIEvts) != 1 || disp.forgeCIEvts[0].State != "failure" {
+		t.Fatalf("ci webhook: code=%d body=%s events=%+v", rec.Code, rec.Body.String(), disp.forgeCIEvts)
+	}
+
+	// PR approved event pushed.
+	prPayload := `{"repository":{"full_name":"sachin/hatchery-test"},"sender":{"login":"sachin"},"pull_request":{"number":9}}`
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/forgejo", bytes.NewBufferString(prPayload))
+	req.Header.Set(forge.ForgejoSignatureHeader, sign([]byte(prPayload), forgeSecret))
+	req.Header.Set(forge.ForgejoEventHeader, "pull_request_approved")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || len(disp.forgePREvts) != 1 || disp.forgePREvts[0].Action != "approved" || disp.forgePREvts[0].PRNumber != 9 {
+		t.Fatalf("pr webhook: code=%d body=%s events=%+v", rec.Code, rec.Body.String(), disp.forgePREvts)
 	}
 }

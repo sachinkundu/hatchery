@@ -97,6 +97,7 @@ func (p forgejoPR) toPullRequest() PullRequest {
 		Title:   p.Title,
 		HTMLURL: p.HTMLURL,
 		Head:    p.Head.Ref,
+		HeadSHA: p.Head.SHA,
 		Base:    p.Base.Ref,
 		Draft:   p.Draft || hasWIPPrefix(p.Title),
 		State:   p.State,
@@ -136,6 +137,24 @@ func (c *ForgejoClient) CreateDraftPR(ctx context.Context, input CreatePRInput) 
 	return pr.toPullRequest(), nil
 }
 
+// GetPR fetches the current pull request metadata from Forgejo.
+func (c *ForgejoClient) GetPR(ctx context.Context, repo string, number int) (PullRequest, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	if number <= 0 {
+		return PullRequest{}, errors.New("forge: pull request number must be positive")
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d", c.baseURL, url.PathEscape(owner), url.PathEscape(name), number)
+	var current forgejoPR
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &current); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: fetch PR #%d: %w", number, err)
+	}
+	return current.toPullRequest(), nil
+}
+
 // MarkPRReady transitions a Forgejo draft pull request to ready for review by removing its WIP prefix.
 func (c *ForgejoClient) MarkPRReady(ctx context.Context, repo string, number int) (PullRequest, error) {
 	owner, name, err := splitRepo(repo)
@@ -162,6 +181,197 @@ func (c *ForgejoClient) MarkPRReady(ctx context.Context, repo string, number int
 		return PullRequest{}, fmt.Errorf("forge: mark PR #%d ready: %w", number, err)
 	}
 	return updated.toPullRequest(), nil
+}
+
+type forgejoUser struct {
+	Login string `json:"login"`
+}
+
+type forgejoPRReview struct {
+	ID            int64        `json:"id"`
+	User          *forgejoUser `json:"user,omitempty"`
+	State         string       `json:"state"`
+	Body          string       `json:"body"`
+	CommitID      string       `json:"commit_id"`
+	CommentsCount int64        `json:"comments_count"`
+	Dismissed     bool         `json:"dismissed"`
+	Stale         bool         `json:"stale"`
+	SubmittedAt   time.Time    `json:"submitted_at"`
+	HTMLURL       string       `json:"html_url"`
+}
+
+type forgejoPRReviewComment struct {
+	ID               int64        `json:"id"`
+	ReviewID         int64        `json:"pull_request_review_id"`
+	User             *forgejoUser `json:"user,omitempty"`
+	Path             string       `json:"path"`
+	Position         uint64       `json:"position"`
+	OriginalPosition uint64       `json:"original_position"`
+	DiffHunk         string       `json:"diff_hunk"`
+	Body             string       `json:"body"`
+	CreatedAt        time.Time    `json:"created_at"`
+	UpdatedAt        time.Time    `json:"updated_at"`
+	HTMLURL          string       `json:"html_url"`
+}
+
+type forgejoIssueComment struct {
+	ID        int64        `json:"id"`
+	User      *forgejoUser `json:"user,omitempty"`
+	Body      string       `json:"body"`
+	CreatedAt time.Time    `json:"created_at"`
+	UpdatedAt time.Time    `json:"updated_at"`
+	HTMLURL   string       `json:"html_url"`
+}
+
+func normalizeReviewState(raw string) ReviewState {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "APPROVED":
+		return ReviewStateApproved
+	case "REQUEST_CHANGES", "CHANGES_REQUESTED":
+		return ReviewStateRequestChanges
+	case "COMMENT", "COMMENTED":
+		return ReviewStateComment
+	case "PENDING":
+		return ReviewStatePending
+	case "DISMISSED":
+		return ReviewStateDismissed
+	default:
+		return ReviewState(strings.ToUpper(strings.TrimSpace(raw)))
+	}
+}
+
+func forgejoLogin(u *forgejoUser) string {
+	if u == nil {
+		return ""
+	}
+	return strings.TrimSpace(u.Login)
+}
+
+// ListPRReviews lists all formal reviews on a pull request and attaches any inline diff comments.
+func (c *ForgejoClient) ListPRReviews(ctx context.Context, repo string, number int) ([]PRReview, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	if number <= 0 {
+		return nil, errors.New("forge: pull request number must be positive")
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d/reviews", c.baseURL, url.PathEscape(owner), url.PathEscape(name), number)
+	var rawReviews []forgejoPRReview
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &rawReviews); err != nil {
+		return nil, fmt.Errorf("forge: list reviews for PR #%d: %w", number, err)
+	}
+
+	reviews := make([]PRReview, 0, len(rawReviews))
+	for _, rr := range rawReviews {
+		state := normalizeReviewState(rr.State)
+		review := PRReview{
+			ID:          rr.ID,
+			Author:      forgejoLogin(rr.User),
+			State:       state,
+			Body:        rr.Body,
+			CommitID:    rr.CommitID,
+			SubmittedAt: rr.SubmittedAt,
+			Dismissed:   rr.Dismissed,
+			Stale:       rr.Stale,
+			HTMLURL:     rr.HTMLURL,
+		}
+		if rr.CommentsCount > 0 && !rr.Dismissed && state != ReviewStatePending {
+			inline, err := c.listReviewComments(ctx, owner, name, number, rr.ID)
+			if err != nil {
+				return nil, err
+			}
+			review.Comments = inline
+		}
+		reviews = append(reviews, review)
+	}
+	return reviews, nil
+}
+
+func (c *ForgejoClient) listReviewComments(ctx context.Context, owner, name string, number int, reviewID int64) ([]PRReviewComment, error) {
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d/reviews/%s/comments",
+		c.baseURL, url.PathEscape(owner), url.PathEscape(name), number, strconv.FormatInt(reviewID, 10))
+	var raw []forgejoPRReviewComment
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &raw); err != nil {
+		return nil, fmt.Errorf("forge: list inline comments for PR #%d review %d: %w", number, reviewID, err)
+	}
+	out := make([]PRReviewComment, 0, len(raw))
+	for _, rc := range raw {
+		out = append(out, PRReviewComment{
+			ID:           rc.ID,
+			ReviewID:     rc.ReviewID,
+			Author:       forgejoLogin(rc.User),
+			Path:         rc.Path,
+			Line:         rc.Position,
+			OriginalLine: rc.OriginalPosition,
+			DiffHunk:     rc.DiffHunk,
+			Body:         rc.Body,
+			CreatedAt:    rc.CreatedAt,
+			UpdatedAt:    rc.UpdatedAt,
+			HTMLURL:      rc.HTMLURL,
+		})
+	}
+	return out, nil
+}
+
+// ListPRComments lists general conversation comments on a pull request.
+func (c *ForgejoClient) ListPRComments(ctx context.Context, repo string, number int) ([]PRComment, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	if number <= 0 {
+		return nil, errors.New("forge: pull request number must be positive")
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/issues/%d/comments", c.baseURL, url.PathEscape(owner), url.PathEscape(name), number)
+	var raw []forgejoIssueComment
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &raw); err != nil {
+		return nil, fmt.Errorf("forge: list comments for PR #%d: %w", number, err)
+	}
+
+	out := make([]PRComment, 0, len(raw))
+	for _, rc := range raw {
+		out = append(out, PRComment{
+			ID:        rc.ID,
+			Author:    forgejoLogin(rc.User),
+			Body:      rc.Body,
+			CreatedAt: rc.CreatedAt,
+			UpdatedAt: rc.UpdatedAt,
+			HTMLURL:   rc.HTMLURL,
+		})
+	}
+	return out, nil
+}
+
+// CreatePRComment posts a general conversation comment on a pull request.
+func (c *ForgejoClient) CreatePRComment(ctx context.Context, repo string, number int, body string) (PRComment, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return PRComment{}, err
+	}
+	if number <= 0 {
+		return PRComment{}, errors.New("forge: pull request number must be positive")
+	}
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return PRComment{}, errors.New("forge: comment body is required")
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/issues/%d/comments", c.baseURL, url.PathEscape(owner), url.PathEscape(name), number)
+	var created forgejoIssueComment
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, map[string]any{"body": trimmed}, &created); err != nil {
+		return PRComment{}, fmt.Errorf("forge: create comment on PR #%d: %w", number, err)
+	}
+	return PRComment{
+		ID:        created.ID,
+		Author:    forgejoLogin(created.User),
+		Body:      created.Body,
+		CreatedAt: created.CreatedAt,
+		UpdatedAt: created.UpdatedAt,
+		HTMLURL:   created.HTMLURL,
+	}, nil
 }
 
 type forgejoCombinedStatus struct {

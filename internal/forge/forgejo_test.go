@@ -232,3 +232,81 @@ func TestForgejoClient_WaitForCISuccessAndTimeout(t *testing.T) {
 		t.Fatal("expected context canceled error")
 	}
 }
+
+func TestForgejoClient_PRReviewsAndComments(t *testing.T) {
+	var postedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/pulls/9":
+			_, _ = w.Write([]byte(`{"number":9,"title":"Add Divide","html_url":"https://forgejo.local/sachin/hatchery-test/pulls/9","draft":false,"state":"open","merged":false,"head":{"ref":"hatchery/sac-305","sha":"deadbeef1234"},"base":{"ref":"main"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/pulls/9/reviews":
+			_, _ = w.Write([]byte(`[
+				{"id":101,"user":{"login":"sachin"},"state":"REQUEST_CHANGES","body":"Handle divide by zero","comments_count":1,"dismissed":false,"submitted_at":"2026-12-06T12:00:00Z"},
+				{"id":102,"user":{"login":"sachin"},"state":"PENDING","body":"draft","comments_count":1,"dismissed":false,"submitted_at":"2026-12-06T12:01:00Z"},
+				{"id":103,"user":{"login":"sachin"},"state":"APPROVED","body":"LGTM","comments_count":0,"dismissed":false,"submitted_at":"2026-12-06T12:05:00Z"}
+			]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/pulls/9/reviews/101/comments":
+			_, _ = w.Write([]byte(`[
+				{"id":501,"pull_request_review_id":101,"user":{"login":"sachin"},"path":"calc.go","position":12,"diff_hunk":"@@ -10,3 +10,5 @@","body":"Return error when b == 0","created_at":"2026-12-06T12:00:00Z"}
+			]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/issues/9/comments":
+			_, _ = w.Write([]byte(`[
+				{"id":601,"user":{"login":"sachin"},"body":"Please also update README","created_at":"2026-12-06T12:02:00Z"}
+			]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/issues/9/comments":
+			var req map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			postedBody = req["body"]
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":602,"user":{"login":"hatchery-bot"},"body":"` + postedBody + `","created_at":"2026-12-06T12:03:00Z"}`))
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewForgejoClient(ForgejoConfig{
+		BaseURL:    srv.URL,
+		Token:      "tok",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewForgejoClient: %v", err)
+	}
+
+	pr, err := client.GetPR(context.Background(), "sachin/hatchery-test", 9)
+	if err != nil || pr.HeadSHA != "deadbeef1234" || pr.Merged {
+		t.Fatalf("GetPR = (%+v, %v)", pr, err)
+	}
+
+	reviews, err := client.ListPRReviews(context.Background(), "sachin/hatchery-test", 9)
+	if err != nil {
+		t.Fatalf("ListPRReviews: %v", err)
+	}
+	if len(reviews) != 3 {
+		t.Fatalf("len(reviews) = %d, want 3", len(reviews))
+	}
+	if reviews[0].State != ReviewStateRequestChanges || len(reviews[0].Comments) != 1 || reviews[0].Comments[0].Path != "calc.go" || reviews[0].Comments[0].Line != 12 {
+		t.Fatalf("unexpected first review: %+v", reviews[0])
+	}
+	if reviews[1].State != ReviewStatePending || len(reviews[1].Comments) != 0 {
+		t.Fatalf("pending review should not fetch inline comments: %+v", reviews[1])
+	}
+	if reviews[2].State != ReviewStateApproved || reviews[2].Author != "sachin" {
+		t.Fatalf("unexpected approval review: %+v", reviews[2])
+	}
+
+	comments, err := client.ListPRComments(context.Background(), "sachin/hatchery-test", 9)
+	if err != nil || len(comments) != 1 || comments[0].Author != "sachin" {
+		t.Fatalf("ListPRComments = (%+v, %v)", comments, err)
+	}
+
+	created, err := client.CreatePRComment(context.Background(), "sachin/hatchery-test", 9, "Addressed feedback.")
+	if err != nil || created.ID != 602 || postedBody != "Addressed feedback." {
+		t.Fatalf("CreatePRComment = (%+v, %v)", created, err)
+	}
+
+	if _, err := client.CreatePRComment(context.Background(), "sachin/hatchery-test", 9, "   "); err == nil {
+		t.Fatal("expected error for empty PR comment body")
+	}
+}

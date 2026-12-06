@@ -10,6 +10,7 @@ LoadCredential=hatchet-token:/etc/hatchery/hatchet-token
 LoadCredential=linear-client-id:/etc/hatchery/linear-client-id
 LoadCredential=linear-client-secret:/etc/hatchery/linear-client-secret
 LoadCredential=linear-webhook-secret:/etc/hatchery/linear-webhook-secret
+LoadCredential=forgejo-webhook-secret:/etc/hatchery/forgejo-webhook-secret
 LoadCredential=projects.json:/etc/hatchery/projects.json
 Environment=HATCHET_CLIENT_SERVER_URL=http://127.0.0.1:8091
 Environment=HATCHET_CLIENT_HOST_PORT=127.0.0.1:8092

@@ -133,6 +133,62 @@ func buildPushPRCommand(branch, issueID, title string) string {
 	return strings.Join(lines, "\n")
 }
 
+func buildPushCIFixCommand(branch, issueID string, cycle int) string {
+	msg := fmt.Sprintf("fix(%s): resolve CI failure (cycle %d)", issueID, cycle)
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf("git checkout %s", shellQuote(branch)),
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
+		fmt.Sprintf("git push origin %s", shellQuote(branch)),
+		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildPushPRFeedbackCommand(branch, issueID string, cycle int) string {
+	msg := fmt.Sprintf("fix(%s): address PR review feedback (round %d)", issueID, cycle)
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf("git checkout %s", shellQuote(branch)),
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
+		fmt.Sprintf("git push origin %s", shellQuote(branch)),
+		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildConcludeCheckoutCommand(baseBranch string) string {
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf("git fetch origin %s", shellQuote(baseBranch)),
+		fmt.Sprintf("git checkout -B %s %s", shellQuote(baseBranch), shellQuote("origin/"+baseBranch)),
+		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildConcludePushCommand(baseBranch, issueID string) string {
+	msg := fmt.Sprintf("chore(compound): record learnings from %s", issueID)
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf("git checkout %s", shellQuote(baseBranch)),
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
+		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -gt 0 ]; then git push origin %s && printf 'COMPOUND_PUSHED=true\n'; else printf 'COMPOUND_PUSHED=false\n'; fi`,
+			shellQuote("origin/"+baseBranch), shellQuote(baseBranch)),
+		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func parseCompoundPushed(stdout string) bool {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if strings.TrimSpace(line) == "COMPOUND_PUSHED=true" {
+			return true
+		}
+	}
+	return false
+}
+
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
@@ -390,5 +446,63 @@ func buildCodeReviewerPrompt(state devFlowState) string {
 	}
 	fmt.Fprintf(&b, "Approved implementation plan:\n%s\n\n", state.Plan)
 	fmt.Fprintf(&b, "Inspect git status, git diff %s...HEAD, and any uncommitted changes on branch %s. Verify correctness, tests, error handling, security, and adherence to the plan. Return a JSON object matching the required schema with verdict \"approve\" or \"revise\", a concise summary, and actionable feedback/issues if revisions are needed.", state.BaseBranch, state.Branch)
+	return b.String()
+}
+
+func buildCIFixerPrompt(state devFlowState, summary, failingLogs, humanGuidance string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are the Hatchery CI Fixer for issue %s: %s.\n\n", state.IssueID, state.Title)
+	fmt.Fprintf(&b, "Branch: %s (base: %s, HEAD: %s).\n", state.Branch, state.BaseBranch, state.HeadSHA)
+	if summary != "" {
+		fmt.Fprintf(&b, "CI status summary: %s\n\n", summary)
+	}
+	if failingLogs != "" {
+		fmt.Fprintf(&b, "Failing CI logs:\n```\n%s\n```\n\n", truncateText(failingLogs, 16000))
+	}
+	if humanGuidance != "" {
+		fmt.Fprintf(&b, "Human guidance:\n%s\n\n", humanGuidance)
+	}
+	b.WriteString("Diagnose the CI failure, fix the root cause in the repository, run the local tests/checks to confirm they pass, and commit your fix (or leave clean changes ready to commit). Summarize the root cause and fix.")
+	return b.String()
+}
+
+func buildPRFeedbackPrompt(state devFlowState, prFeedback, reviewFeedback string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are the Hatchery PR Feedback Implementer for issue %s: %s.\n\n", state.IssueID, state.Title)
+	if state.IssueDescription != "" {
+		fmt.Fprintf(&b, "Issue description:\n%s\n\n", state.IssueDescription)
+	}
+	if state.Plan != "" {
+		fmt.Fprintf(&b, "Approved implementation plan:\n%s\n\n", state.Plan)
+	}
+	fmt.Fprintf(&b, "Human PR review feedback on %s (branch %s):\n%s\n\n", state.PRURL, state.Branch, prFeedback)
+	if reviewFeedback != "" {
+		fmt.Fprintf(&b, "Internal code reviewer feedback to address:\n%s\n\n", reviewFeedback)
+	}
+	b.WriteString("Address every human review comment, inline diff comment, and change request carefully. If code changes are needed, edit the files, update tests, run local checks/tests, and commit your changes (or leave clean changes ready to commit). If the human only asked a question and no code changes are required, do not make unnecessary edits. Provide a concise Markdown reply summarizing what you changed or answering their questions.")
+	return b.String()
+}
+
+func buildConcluderPrompt(state devFlowState) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are the Hatchery Concluder for issue %s: %s.\n\n", state.IssueID, state.Title)
+	if state.IssueDescription != "" {
+		fmt.Fprintf(&b, "Issue description:\n%s\n\n", state.IssueDescription)
+	}
+	fmt.Fprintf(&b, "Repository: %s (base branch: %s, PR: %s).\n", state.Repo, state.BaseBranch, state.PRURL)
+	fmt.Fprintf(&b, "Workflow summary: plan_cycles=%d, impl_cycles=%d, ci_cycles=%d, pr_feedback_cycles=%d.\n\n",
+		state.PlanCycles, state.ImplCycles, state.CICycles, state.PRFeedbackCycles)
+	if state.Plan != "" {
+		fmt.Fprintf(&b, "Approved plan:\n%s\n\n", truncateText(state.Plan, 4000))
+	}
+	if state.Diff != "" {
+		fmt.Fprintf(&b, "Implementation summary:\n%s\n\n", truncateText(state.Diff, 4000))
+	}
+	fmt.Fprintf(&b, "You are currently checked out on `%s` (NOT the feature branch). "+
+		"Your job is the agent-owned compound step:\n"+
+		"1. Inspect existing project instructions (`AGENTS.md`, skills, hooks, or rules if present).\n"+
+		"2. Only if this task revealed durable repository conventions, pitfalls, or workflows worth preserving, update `AGENTS.md`, skills, hooks, or rules directly on `%s`. Do NOT edit application source code.\n"+
+		"3. Return a concise Markdown final report for Linear covering: what was delivered, PR link, CI & PR review summary, and what (if anything) was compounded to `%s`.",
+		state.BaseBranch, state.BaseBranch, state.BaseBranch)
 	return b.String()
 }

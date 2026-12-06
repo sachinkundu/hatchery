@@ -99,6 +99,7 @@ type devFlowState struct {
 	VMGitRemote      string   `json:"vm_git_remote,omitempty"`
 	Repo             string   `json:"repo"`
 	BaseBranch       string   `json:"base_branch,omitempty"`
+	BotUsername      string   `json:"bot_username,omitempty"`
 	Branch           string   `json:"branch"`
 	WorkspaceJobID   string   `json:"workspace_job_id,omitempty"`
 	Plan             string   `json:"plan,omitempty"`
@@ -111,6 +112,7 @@ type devFlowState struct {
 	CIPassed         bool     `json:"ci_passed,omitempty"`
 	CICycles         int      `json:"ci_cycles,omitempty"`
 	PRApproved       bool     `json:"pr_approved,omitempty"`
+	PRFeedbackCycles int      `json:"pr_feedback_cycles,omitempty"`
 	FinalState       string   `json:"final_state,omitempty"`
 	CompoundLog      string   `json:"compound_log,omitempty"`
 	Report           string   `json:"report,omitempty"`
@@ -194,15 +196,15 @@ func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 	}, hatchet.WithParents(openPR), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
 
 	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleCIAndFix(ctx, raw, implementAndReview)
+		return handleCIAndFix(ctx, raw, implementAndReview, rt)
 	}, hatchet.WithParents(implementAndReview), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
 
 	prReview := wf.NewDurableTask("pr-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handlePRReview(ctx, raw, ciAndFix)
+		return handlePRReview(ctx, raw, ciAndFix, rt)
 	}, hatchet.WithParents(ciAndFix), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
 
-	wf.NewTask("conclude", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
-		return handleConclude(ctx, raw, prReview)
+	wf.NewDurableTask("conclude", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleConclude(ctx, raw, prReview, rt)
 	}, hatchet.WithParents(prReview), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
 
 	return wf
@@ -235,6 +237,7 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 		VMGitRemote: in.VMGitRemote,
 		Repo:        in.Repo,
 		BaseBranch:  in.BaseBranch,
+		BotUsername: in.BotUsername,
 		Branch:      branch,
 	}
 
@@ -535,85 +538,360 @@ func forgeBaseURLFromRemote(gitRemote string) (string, error) {
 	return parsed.Scheme + "://" + parsed.Host, nil
 }
 
-func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task) (devFlowState, error) {
+func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if rt.sandbox == nil {
+		return devFlowState{}, errors.New("ci-and-fix: sandbox runner is not configured")
+	}
+	if rt.forge == nil {
+		return devFlowState{}, errors.New("ci-and-fix: forge provider is not configured")
+	}
 	in := raw.withDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
 	}
 
-	logLinearState(ctx, state.IssueID, "CI & Fixing", "Observing Forgejo CI on "+state.Branch)
+	provider, err := rt.forge(state.GitProvider, state.GitRemote)
+	if err != nil {
+		return state, fmt.Errorf("ci-and-fix: init forge provider: %w", err)
+	}
+
+	comment := fmt.Sprintf("Observing Forgejo CI on branch `%s` (HEAD `%s`).", state.Branch, state.HeadSHA)
+	if err := rt.moveLinear(ctx, state.IssueID, "CI & Fixing", "Hatchery CI", comment); err != nil {
+		return state, fmt.Errorf("ci-and-fix: move issue to CI & Fixing: %w", err)
+	}
 	state.Trace = append(state.Trace, "linear:CI & Fixing")
+
+	if err := ensureCIGreen(ctx, rt, in, provider, &state, "CI & Fixing"); err != nil {
+		return state, err
+	}
+	return state, nil
+}
+
+func ensureCIGreen(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	provider forge.Provider,
+	state *devFlowState,
+	restoreState string,
+) error {
+	var humanGuidance string
 	for {
-		if runCIWindow(ctx, in, &state) {
-			state.CIPassed = true
-			return state, nil
+		passed, lastSummary, lastLogs, err := runCIWindow(ctx, rt, in, provider, state, restoreState, humanGuidance)
+		if err != nil {
+			return err
 		}
-		logLinearState(ctx, state.IssueID, "Needs Human", fmt.Sprintf("CI failed %d consecutive cycles; awaiting human guidance", in.MaxCICycles))
+		if passed {
+			state.CIPassed = true
+			return nil
+		}
+
+		escComment := formatCIEscalationComment(*state, in.MaxCICycles, lastSummary, lastLogs)
+		if err := rt.moveLinear(ctx, state.IssueID, "Needs Human", "Hatchery CI", escComment); err != nil {
+			return fmt.Errorf("ci-and-fix: move issue to Needs Human: %w", err)
+		}
 		state.Trace = append(state.Trace, "linear:Needs Human")
+
 		gate, err := waitHumanGate(ctx, in, state.IssueID, "ci-escalation", &state.Trace)
 		if err != nil {
-			return state, err
+			return err
 		}
 		if gate.Action == "abort" {
-			return state, fmt.Errorf("dev-flow aborted at CI escalation: %s", gate.Feedback)
+			return fmt.Errorf("dev-flow aborted at CI escalation: %s", gate.Feedback)
 		}
-		logLinearState(ctx, state.IssueID, "CI & Fixing", "Resuming CI loop after human guidance")
-		state.Trace = append(state.Trace, "linear:CI & Fixing")
+		humanGuidance = gate.Feedback
+
+		if state.PRNumber > 0 {
+			if pr, prErr := provider.GetPR(ctx, state.Repo, state.PRNumber); prErr == nil && pr.HeadSHA != "" {
+				state.HeadSHA = pr.HeadSHA
+			}
+		}
+		if err := rt.moveLinear(ctx, state.IssueID, restoreState, "Hatchery CI", "Resuming CI observation and fix loop after human guidance."); err != nil {
+			return fmt.Errorf("ci-and-fix: restore issue state %s: %w", restoreState, err)
+		}
+		state.Trace = append(state.Trace, "linear:"+restoreState)
 	}
 }
 
-func runCIWindow(ctx hatchet.Context, in devFlowInput, state *devFlowState) bool {
+func runCIWindow(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	provider forge.Provider,
+	state *devFlowState,
+	restoreState string,
+	humanGuidance string,
+) (bool, string, string, error) {
+	var lastSummary, lastLogs string
 	for cycle := 1; cycle <= in.MaxCICycles; cycle++ {
 		state.CICycles++
-		ctx.Log(fmt.Sprintf("[hello-world observe-ci] repo=%s branch=%s cycle=%d", state.Repo, state.Branch, cycle))
-		if state.CICycles > in.SimulateCIFailures {
-			state.Trace = append(state.Trace, fmt.Sprintf("observe-ci:%d:passed=true", state.CICycles))
-			return true
+		passed, summary, logs, err := observeCIOnce(ctx, provider, state.Repo, state.HeadSHA)
+		if err != nil {
+			return false, lastSummary, lastLogs, err
 		}
+		if passed {
+			state.Trace = append(state.Trace, fmt.Sprintf("observe-ci:%d:passed=true", state.CICycles))
+			return true, summary, "", nil
+		}
+		lastSummary, lastLogs = summary, logs
 		state.Trace = append(state.Trace, fmt.Sprintf("observe-ci:%d:passed=false", state.CICycles))
-		ctx.Log(fmt.Sprintf("[hello-world fix-ci] issue=%s cycle=%d model=%s", state.IssueID, cycle, in.Models.CIFixer))
-		state.Trace = append(state.Trace, fmt.Sprintf("fix-ci:%d", state.CICycles))
+
+		if err := runCIFixStep(ctx, rt, in, state, restoreState, summary, logs, humanGuidance); err != nil {
+			return false, lastSummary, lastLogs, err
+		}
+		humanGuidance = ""
 	}
-	return false
+	return false, lastSummary, lastLogs, nil
 }
 
-func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task) (devFlowState, error) {
+func observeCIOnce(ctx hatchet.DurableContext, provider forge.Provider, repo, sha string) (bool, string, string, error) {
+	status, err := provider.GetCIStatus(ctx, repo, sha)
+	for err == nil && status.State == forge.CIStatePending {
+		evt, waitErr := waitForgeCIEvent(ctx, repo, sha)
+		if waitErr != nil {
+			return false, "", "", fmt.Errorf("wait for CI webhook on %s: %w", sha, waitErr)
+		}
+		status, err = provider.GetCIStatus(ctx, repo, sha)
+		if err == nil && status.State == forge.CIStatePending && len(status.Jobs) == 0 && evt.State != "" {
+			status.State = forge.CIState(evt.State)
+			status.Summary = "reported via webhook: " + evt.State
+		}
+	}
+	if err == nil && status.State == forge.CIStateSuccess {
+		return true, status.Summary, "", nil
+	}
+	summary := status.Summary
+	if err != nil {
+		if summary != "" {
+			summary = fmt.Sprintf("%s (%v)", summary, err)
+		} else {
+			summary = err.Error()
+		}
+	}
+	logs, logErr := provider.GetFailingJobLogs(ctx, repo, sha)
+	if logErr != nil && logs == "" {
+		logs = fmt.Sprintf("unable to fetch CI logs: %v", logErr)
+	}
+	if logs == "" {
+		logs = summary
+	}
+	return false, summary, logs, nil
+}
+
+func runCIFixStep(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	restoreState, summary, logs, humanGuidance string,
+) error {
+	fixRes, _, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
+		Stage:        "fix-ci",
+		Cycle:        state.CICycles,
+		Model:        in.Models.CIFixer,
+		Mode:         agyModeAuto,
+		Prompt:       buildCIFixerPrompt(*state, summary, logs, humanGuidance),
+		ResumeFrom:   state.WorkspaceJobID,
+		RestoreState: restoreState,
+	})
+	if err != nil {
+		return err
+	}
+	state.WorkspaceJobID = fixRes.ID
+
+	pushCmd := buildPushCIFixCommand(state.Branch, state.IssueID, state.CICycles)
+	pushRes, err := rt.sandbox.RunStep(ctx, "push-ci-fix", state.CICycles, microvm.Request{
+		Command:     pushCmd,
+		ResumeFrom:  state.WorkspaceJobID,
+		Credentials: []string{microvm.CredentialForgejo},
+	})
+	if err != nil {
+		return fmt.Errorf("ci-and-fix: push fix cycle %d to %s: %w", state.CICycles, state.Branch, err)
+	}
+	state.WorkspaceJobID = pushRes.ID
+	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	state.Trace = append(state.Trace, fmt.Sprintf("fix-ci:%d", state.CICycles))
+	return nil
+}
+
+func formatCIEscalationComment(state devFlowState, maxCycles int, summary, logs string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "CI failed %d consecutive cycle(s) on `%s` (HEAD `%s`).\n\n", maxCycles, state.Branch, state.HeadSHA)
+	if summary != "" {
+		fmt.Fprintf(&b, "**Summary:** %s\n\n", summary)
+	}
+	if logs != "" {
+		fmt.Fprintf(&b, "**Last failing logs (excerpt):**\n```\n%s\n```\n\n", truncateText(logs, 2500))
+	}
+	b.WriteString("Reply `/resume ci <guidance>` to retry the CI fix loop (or `/abort ci` to stop).")
+	return b.String()
+}
+
+func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if rt.sandbox == nil {
+		return devFlowState{}, errors.New("pr-review: sandbox runner is not configured")
+	}
+	if rt.forge == nil {
+		return devFlowState{}, errors.New("pr-review: forge provider is not configured")
+	}
 	in := raw.withDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
 	}
 
-	logLinearState(ctx, state.IssueID, "PR Review", "CI green; PR ready for human review: "+state.PRURL)
+	provider, err := rt.forge(state.GitProvider, state.GitRemote)
+	if err != nil {
+		return state, fmt.Errorf("pr-review: init forge provider: %w", err)
+	}
+
+	pr, err := provider.MarkPRReady(ctx, state.Repo, state.PRNumber)
+	if err != nil {
+		return state, fmt.Errorf("pr-review: mark PR #%d ready: %w", state.PRNumber, err)
+	}
+	if pr.HTMLURL != "" {
+		state.PRURL = pr.HTMLURL
+	}
+	if pr.HeadSHA != "" {
+		state.HeadSHA = pr.HeadSHA
+	}
+	state.Trace = append(state.Trace, "pr:ready")
+
+	reviewBody := fmt.Sprintf(
+		"CI is green on `%s` (HEAD `%s`) and PR #%d is ready for human review:\n%s\n\n"+
+			"Leave inline diff comments, request changes, post PR conversation comments, or **Approve** directly on the PR surface.",
+		state.Branch, state.HeadSHA, state.PRNumber, state.PRURL,
+	)
+	if err := rt.moveLinear(ctx, state.IssueID, "PR Review", "Hatchery", reviewBody); err != nil {
+		return state, fmt.Errorf("pr-review: move issue to PR Review: %w", err)
+	}
 	state.Trace = append(state.Trace, "linear:PR Review")
-	gate, err := waitHumanGate(ctx, in, state.IssueID, "pr", &state.Trace)
+
+	if !in.WaitForHuman {
+		ctx.Log("[gate:pr] wait_for_human=false; auto-approving")
+		state.PRApproved = true
+		state.Trace = append(state.Trace, "gate:pr:auto-approve")
+		return state, nil
+	}
+
+	botUser := strings.TrimSpace(in.BotUsername)
+	if botUser == "" {
+		botUser = strings.TrimSpace(state.BotUsername)
+	}
+	return observePRSurface(ctx, rt, in, provider, state, botUser)
+}
+
+func observePRSurface(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	provider forge.Provider,
+	state devFlowState,
+	botUser string,
+) (devFlowState, error) {
+	seenReviews := make(map[int64]bool)
+	seenComments := make(map[int64]bool)
+
+	for {
+		activity, err := fetchPRActivity(ctx, provider, state.Repo, state.PRNumber)
+		if err != nil {
+			return state, fmt.Errorf("pr-review: %w", err)
+		}
+		decision := evaluatePRActivity(activity, botUser, seenReviews, seenComments)
+		switch decision.Action {
+		case prActionWait:
+			if _, err := waitForgePREvent(ctx, state.Repo, state.PRNumber); err != nil {
+				return state, fmt.Errorf("pr-review: wait for PR event: %w", err)
+			}
+		case prActionClosed:
+			state.Trace = append(state.Trace, "pr:closed")
+			_ = rt.moveLinear(ctx, state.IssueID, "Canceled", "Hatchery", "PR was closed without merging; aborting dev-flow.")
+			return state, errors.New("dev-flow aborted: PR closed without merging")
+		case prActionApproved:
+			state.PRApproved = true
+			state.Trace = append(state.Trace, "pr:approved")
+			if err := rt.commentLinear(ctx, state.IssueID, "Hatchery", decision.Summary+"; proceeding to conclude."); err != nil {
+				return state, fmt.Errorf("pr-review: post approval comment: %w", err)
+			}
+			return state, nil
+		case prActionFeedback:
+			if err := handlePRFeedbackRound(ctx, rt, in, provider, &state, decision); err != nil {
+				return state, err
+			}
+		}
+	}
+}
+
+func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if rt.sandbox == nil {
+		return devFlowState{}, errors.New("conclude: sandbox runner is not configured")
+	}
+	in := raw.withDefaults()
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+
+	if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "Hatchery Concluder",
+		fmt.Sprintf("PR approved; compounding learnings directly on `%s`.", state.BaseBranch)); err != nil {
+		return state, fmt.Errorf("conclude: move issue to Concluding: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Concluding")
+
+	checkoutRes, err := rt.sandbox.RunStep(ctx, "conclude-checkout", 1, microvm.Request{
+		Command:     buildConcludeCheckoutCommand(state.BaseBranch),
+		ResumeFrom:  state.WorkspaceJobID,
+		Credentials: []string{microvm.CredentialForgejo},
+	})
+	if err != nil {
+		return state, fmt.Errorf("conclude: checkout %s: %w", state.BaseBranch, err)
+	}
+	state.WorkspaceJobID = checkoutRes.ID
+
+	concludeRes, concludeOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, &state, agyStepSpec{
+		Stage:        "conclude",
+		Cycle:        1,
+		Model:        in.Models.Concluder,
+		Mode:         agyModeAuto,
+		Prompt:       buildConcluderPrompt(state),
+		ResumeFrom:   state.WorkspaceJobID,
+		RestoreState: "Concluding",
+	})
 	if err != nil {
 		return state, err
 	}
-	state.PRApproved = gate.Action != "revise"
-	return state, nil
-}
+	state.WorkspaceJobID = concludeRes.ID
 
-func handleConclude(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Task) (devFlowState, error) {
-	in := raw.withDefaults()
-	state, err := readParentState(ctx, parent)
+	pushRes, err := rt.sandbox.RunStep(ctx, "conclude-push", 1, microvm.Request{
+		Command:     buildConcludePushCommand(state.BaseBranch, state.IssueID),
+		ResumeFrom:  state.WorkspaceJobID,
+		Credentials: []string{microvm.CredentialForgejo},
+	})
 	if err != nil {
-		return devFlowState{}, err
+		return state, fmt.Errorf("conclude: push compound updates to %s: %w", state.BaseBranch, err)
+	}
+	state.WorkspaceJobID = pushRes.ID
+	if parseCompoundPushed(pushRes.Stdout) {
+		state.CompoundLog = fmt.Sprintf("Pushed compound updates directly to %s (HEAD %s)", state.BaseBranch, parseHeadSHA(pushRes.Stdout))
+	} else {
+		state.CompoundLog = fmt.Sprintf("No compound updates required on %s", state.BaseBranch)
 	}
 
-	logLinearState(ctx, state.IssueID, "Concluding", "Compounding learnings directly to main")
-	ctx.Log(fmt.Sprintf("[hello-world conclude] issue=%s model=%s updating AGENTS.md / skills / hooks directly on main", state.IssueID, in.Models.Concluder))
-	state.CompoundLog = "Updated AGENTS.md / skills / hooks directly on main (hello-world)"
-	state.Report = fmt.Sprintf("Completed %s (%s): plan approved, PR green, learnings compounded.", state.IssueID, state.PRURL)
+	report := strings.TrimSpace(concludeOut.Response)
+	if report == "" {
+		report = fmt.Sprintf("Completed **%s** (%s). %s.", state.IssueID, state.PRURL, state.CompoundLog)
+	}
+	state.Report = report
 	state.FinalState = "Done"
-	logLinearState(ctx, state.IssueID, "Done", state.Report)
-	state.Trace = append(state.Trace, "linear:Concluding", "conclude", "linear:Done")
-	return state, nil
-}
+	state.Trace = append(state.Trace, "conclude", "linear:Done")
 
-func logLinearState(ctx hatchet.Context, issueID, state, comment string) {
-	ctx.Log(fmt.Sprintf("[hello-world linear] %s -> %s (%s)", issueID, state, comment))
+	if err := rt.moveLinear(ctx, state.IssueID, "Done", "Hatchery Concluder", state.Report); err != nil {
+		return state, fmt.Errorf("conclude: move issue to Done: %w", err)
+	}
+	return state, nil
 }
 
 type gateWaiter interface {

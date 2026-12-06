@@ -21,10 +21,69 @@ type PullRequest struct {
 	Title   string `json:"title"`
 	HTMLURL string `json:"html_url"`
 	Head    string `json:"head"`
+	HeadSHA string `json:"head_sha,omitempty"`
 	Base    string `json:"base"`
 	Draft   bool   `json:"draft"`
 	State   string `json:"state"`
 	Merged  bool   `json:"merged"`
+}
+
+// ReviewState represents the outcome of a pull request review on a Git forge.
+type ReviewState string
+
+const (
+	ReviewStateApproved       ReviewState = "APPROVED"
+	ReviewStateRequestChanges ReviewState = "REQUEST_CHANGES"
+	ReviewStateComment        ReviewState = "COMMENT"
+	ReviewStatePending        ReviewState = "PENDING"
+	ReviewStateDismissed      ReviewState = "DISMISSED"
+)
+
+// PRReviewComment describes an inline diff comment attached to a PR review.
+type PRReviewComment struct {
+	ID           int64     `json:"id"`
+	ReviewID     int64     `json:"review_id,omitempty"`
+	Author       string    `json:"author,omitempty"`
+	Path         string    `json:"path,omitempty"`
+	Line         uint64    `json:"line,omitempty"`
+	OriginalLine uint64    `json:"original_line,omitempty"`
+	DiffHunk     string    `json:"diff_hunk,omitempty"`
+	Body         string    `json:"body"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	HTMLURL      string    `json:"html_url,omitempty"`
+}
+
+// PRReview describes a formal review (approval, change request, or inline comment review) on a PR.
+type PRReview struct {
+	ID          int64             `json:"id"`
+	Author      string            `json:"author,omitempty"`
+	State       ReviewState       `json:"state"`
+	Body        string            `json:"body,omitempty"`
+	CommitID    string            `json:"commit_id,omitempty"`
+	SubmittedAt time.Time         `json:"submitted_at"`
+	Dismissed   bool              `json:"dismissed,omitempty"`
+	Stale       bool              `json:"stale,omitempty"`
+	Comments    []PRReviewComment `json:"comments,omitempty"`
+	HTMLURL     string            `json:"html_url,omitempty"`
+}
+
+// PRComment describes a general conversation comment on a PR.
+type PRComment struct {
+	ID        int64     `json:"id"`
+	Author    string    `json:"author,omitempty"`
+	Body      string    `json:"body"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+	HTMLURL   string    `json:"html_url,omitempty"`
+}
+
+// PRActivity is a snapshot of a pull request's state, formal reviews (with inline diff comments),
+// and general conversation comments.
+type PRActivity struct {
+	PR       PullRequest `json:"pr"`
+	Reviews  []PRReview  `json:"reviews,omitempty"`
+	Comments []PRComment `json:"comments,omitempty"`
 }
 
 // CreatePRInput configures opening a pull request.
@@ -62,11 +121,15 @@ type WaitCIOptions struct {
 	InitialGracePeriod time.Duration
 }
 
-// Provider is a Git-host-agnostic interface for PR lifecycle and CI observation.
+// Provider is a Git-host-agnostic interface for PR lifecycle, review surface, and CI observation.
 // Implementations exist for Forgejo (and can be added for GitHub or other hosts).
 type Provider interface {
 	CreateDraftPR(ctx context.Context, input CreatePRInput) (PullRequest, error)
+	GetPR(ctx context.Context, repo string, number int) (PullRequest, error)
 	MarkPRReady(ctx context.Context, repo string, number int) (PullRequest, error)
+	ListPRReviews(ctx context.Context, repo string, number int) ([]PRReview, error)
+	ListPRComments(ctx context.Context, repo string, number int) ([]PRComment, error)
+	CreatePRComment(ctx context.Context, repo string, number int, body string) (PRComment, error)
 	GetCIStatus(ctx context.Context, repo, sha string) (CIStatus, error)
 	WaitForCI(ctx context.Context, repo, sha string, opts WaitCIOptions) (CIStatus, error)
 	GetFailingJobLogs(ctx context.Context, repo, sha string) (string, error)

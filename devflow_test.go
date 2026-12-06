@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hatchet-dev/hatchet/pkg/client/create" //nolint:staticcheck // required to implement hatchet.Context.ParentOutput
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
@@ -93,9 +94,21 @@ func (f *fakeLinearClient) CreateComment(_ context.Context, input linear.Comment
 }
 
 type fakeForgeProvider struct {
-	createdPRs []forge.CreatePRInput
-	prResp     forge.PullRequest
-	createErr  error
+	createdPRs     []forge.CreatePRInput
+	prResp         forge.PullRequest
+	createErr      error
+	markReadyCalls int
+	markReadyResp  forge.PullRequest
+	markReadyErr   error
+
+	ciResponses []forge.CIStatus
+	ciErrs      []error
+	ciCall      int
+	failingLogs string
+
+	activitySteps []forge.PRActivity
+	activityIdx   int
+	prComments    []string
 }
 
 func (f *fakeForgeProvider) CreateDraftPR(_ context.Context, input forge.CreatePRInput) (forge.PullRequest, error) {
@@ -117,31 +130,109 @@ func (f *fakeForgeProvider) CreateDraftPR(_ context.Context, input forge.CreateP
 	return f.prResp, nil
 }
 
-func (f *fakeForgeProvider) MarkPRReady(_ context.Context, _ string, _ int) (forge.PullRequest, error) {
-	return forge.PullRequest{}, nil
+func (f *fakeForgeProvider) currentActivity() forge.PRActivity {
+	if len(f.activitySteps) == 0 {
+		return forge.PRActivity{PR: f.prResp}
+	}
+	idx := min(f.activityIdx, len(f.activitySteps)-1)
+	return f.activitySteps[idx]
 }
 
-func (f *fakeForgeProvider) GetCIStatus(_ context.Context, _, _ string) (forge.CIStatus, error) {
-	return forge.CIStatus{}, nil
+func (f *fakeForgeProvider) GetPR(_ context.Context, _ string, _ int) (forge.PullRequest, error) {
+	return f.currentActivity().PR, nil
 }
 
-func (f *fakeForgeProvider) WaitForCI(_ context.Context, _, _ string, _ forge.WaitCIOptions) (forge.CIStatus, error) {
-	return forge.CIStatus{}, nil
+func (f *fakeForgeProvider) MarkPRReady(_ context.Context, _ string, number int) (forge.PullRequest, error) {
+	f.markReadyCalls++
+	if f.markReadyErr != nil {
+		return forge.PullRequest{}, f.markReadyErr
+	}
+	if f.markReadyResp.HTMLURL != "" {
+		return f.markReadyResp, nil
+	}
+	pr := f.prResp
+	pr.Number = number
+	pr.Draft = false
+	if pr.HTMLURL == "" {
+		pr.HTMLURL = fmt.Sprintf("https://forgejo.local/repo/pulls/%d", number)
+	}
+	return pr, nil
+}
+
+func (f *fakeForgeProvider) ListPRReviews(_ context.Context, _ string, _ int) ([]forge.PRReview, error) {
+	return f.currentActivity().Reviews, nil
+}
+
+func (f *fakeForgeProvider) ListPRComments(_ context.Context, _ string, _ int) ([]forge.PRComment, error) {
+	act := f.currentActivity()
+	if f.activityIdx+1 < len(f.activitySteps) {
+		f.activityIdx++
+	}
+	return act.Comments, nil
+}
+
+func (f *fakeForgeProvider) CreatePRComment(_ context.Context, _ string, _ int, body string) (forge.PRComment, error) {
+	f.prComments = append(f.prComments, body)
+	return forge.PRComment{ID: int64(900 + len(f.prComments)), Author: "hatchery-bot", Body: body}, nil
+}
+
+func (f *fakeForgeProvider) GetCIStatus(_ context.Context, _, sha string) (forge.CIStatus, error) {
+	idx := f.ciCall
+	f.ciCall++
+	var err error
+	if idx < len(f.ciErrs) {
+		err = f.ciErrs[idx]
+	}
+	if idx < len(f.ciResponses) {
+		st := f.ciResponses[idx]
+		if st.SHA == "" {
+			st.SHA = sha
+		}
+		return st, err
+	}
+	return forge.CIStatus{SHA: sha, State: forge.CIStateSuccess, Summary: "all checks passed"}, err
+}
+
+func (f *fakeForgeProvider) WaitForCI(ctx context.Context, repo, sha string, _ forge.WaitCIOptions) (forge.CIStatus, error) {
+	return f.GetCIStatus(ctx, repo, sha)
 }
 
 func (f *fakeForgeProvider) GetFailingJobLogs(_ context.Context, _, _ string) (string, error) {
-	return "", nil
+	if f.failingLogs != "" {
+		return f.failingLogs, nil
+	}
+	return "FAIL TestAdd: expected 4, got 5", nil
 }
 
 type fakeDurableContext struct {
 	hatchet.DurableContext
-	parentState devFlowState
-	parentErr   error
-	waitErr     error
-	waitEvents  []string
-	waitExprs   []string
-	waitResults []humanGateResponse
-	logs        []string
+	parentState      devFlowState
+	parentErr        error
+	waitErr          error
+	waitEvents       []string
+	waitExprs        []string
+	waitResults      []humanGateResponse
+	forgeWaitEvents  []string
+	forgeWaitExprs   []string
+	forgeWaitResults []any
+	logs             []string
+}
+
+func (f *fakeDurableContext) WaitForForgeEvent(eventKey, expr string, out any) error {
+	f.forgeWaitEvents = append(f.forgeWaitEvents, eventKey)
+	f.forgeWaitExprs = append(f.forgeWaitExprs, expr)
+	if f.waitErr != nil {
+		return f.waitErr
+	}
+	if len(f.forgeWaitResults) > 0 && out != nil {
+		raw, err := json.Marshal(f.forgeWaitResults[0])
+		if err != nil {
+			return err
+		}
+		f.forgeWaitResults = f.forgeWaitResults[1:]
+		return json.Unmarshal(raw, out)
+	}
+	return nil
 }
 
 func (f *fakeDurableContext) Log(message string) {
@@ -558,40 +649,311 @@ func TestParseAgyOutputAndFullLogFallback(t *testing.T) {
 	}
 }
 
-func TestDevFlowRemainingStubStagesAndErrors(t *testing.T) {
-	in := devFlowInput{
-		IssueID:            "ENG-8",
-		MaxCICycles:        2,
-		SimulateCIFailures: 2,
+func TestDevFlowCIAndFixEscalationAndRecovery(t *testing.T) {
+	lin := &fakeLinearClient{}
+	fg := &fakeForgeProvider{
+		ciResponses: []forge.CIStatus{
+			{State: forge.CIStatePending, Summary: "checks in progress"},
+			{State: forge.CIStateFailure, Summary: "unit tests failed"},
+			{State: forge.CIStateFailure, Summary: "lint failed"},
+			{State: forge.CIStateSuccess, Summary: "all checks passed"},
+		},
+		failingLogs: "FAIL TestDivide: panic divide by zero",
 	}
-	ctx := &fakeDurableContext{
-		parentState: devFlowState{
-			IssueID: "ENG-8",
-			Title:   "Cap test",
-			Repo:    "sachin/hatchery",
-			Branch:  "hatchery/eng-8",
-			PRURL:   "https://forgejo.local/sachin/hatchery/pulls/1",
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "fix-ci":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Fixed CI failure"}),
+				}, nil
+			case "push-ci-fix":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: fmt.Sprintf("HEAD_SHA=fixsha%d\n", call.cycle),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
 		},
 	}
 
-	state, err := handleCIAndFix(ctx, in, nil)
-	if err != nil || !state.CIPassed || state.CICycles != 3 {
-		t.Fatalf("handleCIAndFix = (%+v, %v)", state, err)
+	rt := devFlowRuntime{
+		sandbox: sb,
+		linear:  lin,
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+	}
+	in := devFlowInput{
+		IssueID:      "SAC-300",
+		MaxCICycles:  2,
+		WaitForHuman: true,
+	}
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-300",
+			Title:          "CI fix test",
+			GitProvider:    "forgejo",
+			GitRemote:      "https://forgejo.local/sachin/hatchery-test.git",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-300",
+			WorkspaceJobID: "job-push-pr-1",
+			HeadSHA:        "initsha",
+			PRNumber:       7,
+			PRURL:          "https://forgejo.local/sachin/hatchery-test/pulls/7",
+		},
+		waitResults: []humanGateResponse{
+			{IssueID: "SAC-300", Gate: "ci-escalation", Action: "resume", Feedback: "Guard zero divisor"},
+		},
+	}
+
+	state, err := handleCIAndFix(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleCIAndFix: %v", err)
+	}
+	if !state.CIPassed || state.CICycles != 3 || state.HeadSHA != "fixsha2" {
+		t.Fatalf("unexpected CI state: %+v", state)
 	}
 	if !slices.Contains(state.Trace, "linear:Needs Human") {
-		t.Fatalf("expected Needs Human in trace: %v", state.Trace)
+		t.Fatalf("expected Needs Human escalation in trace: %v", state.Trace)
+	}
+	if len(ctx.waitExprs) != 1 || ctx.waitExprs[0] != "input.issue_id == 'SAC-300' && input.gate == 'ci-escalation'" {
+		t.Fatalf("unexpected waitExprs: %v", ctx.waitExprs)
+	}
+}
+
+func TestDevFlowPRReviewSurfaceAllInputTypes(t *testing.T) {
+	t0 := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	lin := &fakeLinearClient{}
+	fg := &fakeForgeProvider{
+		markReadyResp: forge.PullRequest{
+			Number:  12,
+			Title:   "SAC-300: Demo",
+			HTMLURL: "https://forgejo.local/sachin/hatchery-test/pulls/12",
+			HeadSHA: "sha-initial",
+			State:   "open",
+		},
+		activitySteps: []forge.PRActivity{
+			// Poll 1: nothing yet (only bot comment & pending review) -> durable sleep.
+			{
+				PR: forge.PullRequest{Number: 12, State: "open", HeadSHA: "sha-initial"},
+				Reviews: []forge.PRReview{
+					{ID: 1, Author: "sachin", State: forge.ReviewStatePending, Body: "draft", SubmittedAt: t0},
+				},
+				Comments: []forge.PRComment{
+					{ID: 10, Author: "hatchery-bot", Body: "bot note", CreatedAt: t0},
+				},
+			},
+			// Poll 2: general PR conversation comment + inline diff comment review -> feedback round 1.
+			{
+				PR: forge.PullRequest{Number: 12, State: "open", HeadSHA: "sha-initial"},
+				Reviews: []forge.PRReview{
+					{
+						ID: 2, Author: "sachin", State: forge.ReviewStateComment, SubmittedAt: t0.Add(time.Minute),
+						Comments: []forge.PRReviewComment{
+							{ID: 201, ReviewID: 2, Author: "sachin", Path: "calc.go", Line: 9, Body: "Add doc comment"},
+						},
+					},
+				},
+				Comments: []forge.PRComment{
+					{ID: 10, Author: "hatchery-bot", Body: "bot note", CreatedAt: t0},
+					{ID: 11, Author: "sachin", Body: "Please also export helper", CreatedAt: t0.Add(2 * time.Minute)},
+				},
+			},
+			// Poll 3: formal REQUEST_CHANGES review -> feedback round 2.
+			{
+				PR: forge.PullRequest{Number: 12, State: "open", HeadSHA: "sha-fb-1"},
+				Reviews: []forge.PRReview{
+					{ID: 2, Author: "sachin", State: forge.ReviewStateComment, SubmittedAt: t0.Add(time.Minute)},
+					{ID: 3, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "Handle negative input", SubmittedAt: t0.Add(3 * time.Minute)},
+				},
+				Comments: []forge.PRComment{
+					{ID: 11, Author: "sachin", Body: "Please also export helper", CreatedAt: t0.Add(2 * time.Minute)},
+				},
+			},
+			// Poll 4: formal APPROVED review -> proceed to conclude.
+			{
+				PR: forge.PullRequest{Number: 12, State: "open", HeadSHA: "sha-fb-2"},
+				Reviews: []forge.PRReview{
+					{ID: 2, Author: "sachin", State: forge.ReviewStateComment, SubmittedAt: t0.Add(time.Minute)},
+					{ID: 3, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "Handle negative input", SubmittedAt: t0.Add(3 * time.Minute)},
+					{ID: 4, Author: "sachin", State: forge.ReviewStateApproved, Body: "Looks great!", SubmittedAt: t0.Add(4 * time.Minute)},
+				},
+			},
+		},
 	}
 
-	ctx.parentState = state
-	state, err = handlePRReview(ctx, in, nil)
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "pr-feedback":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("Addressed feedback round %d", call.cycle)}),
+				}, nil
+			case "pr-feedback-review":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"clean"}`}),
+				}, nil
+			case "push-pr-feedback":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: fmt.Sprintf("HEAD_SHA=sha-fb-%d\n", call.cycle),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox: sb,
+		linear:  lin,
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+	}
+	in := devFlowInput{
+		IssueID:       "SAC-300",
+		BotUsername:   "hatchery-bot",
+		MaxImplCycles: 2,
+		MaxCICycles:   2,
+		WaitForHuman:  true,
+	}
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-300",
+			Title:          "PR surface test",
+			GitProvider:    "forgejo",
+			GitRemote:      "https://forgejo.local/sachin/hatchery-test.git",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-300",
+			WorkspaceJobID: "job-ci-1",
+			HeadSHA:        "sha-initial",
+			PRNumber:       12,
+			PRURL:          "https://forgejo.local/sachin/hatchery-test/pulls/12",
+		},
+	}
+
+	state, err := handlePRReview(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handlePRReview: %v", err)
+	}
+	if !state.PRApproved || state.PRFeedbackCycles != 2 || state.HeadSHA != "sha-fb-2" {
+		t.Fatalf("unexpected PR review state: %+v", state)
+	}
+	if fg.markReadyCalls != 1 {
+		t.Fatalf("markReadyCalls = %d, want 1", fg.markReadyCalls)
+	}
+	if len(ctx.forgeWaitEvents) != 1 || ctx.forgeWaitEvents[0] != forge.PREventKey {
+		t.Fatalf("expected 1 forge:pr:event wait, got %v", ctx.forgeWaitEvents)
+	}
+	if len(fg.prComments) != 2 {
+		t.Fatalf("expected 2 bot reply comments on PR, got %v", fg.prComments)
+	}
+	if fg.ciCall != 2 {
+		t.Fatalf("expected CI re-observed after both feedback pushes, got %d", fg.ciCall)
+	}
+}
+
+func TestDevFlowPRReviewMergedAndClosed(t *testing.T) {
+	// Direct merge on Git host proceeds as approved.
+	fgMerged := &fakeForgeProvider{
+		activitySteps: []forge.PRActivity{
+			{PR: forge.PullRequest{Number: 5, State: "closed", Merged: true}},
+		},
+	}
+	rtMerged := devFlowRuntime{
+		sandbox: &fakeSandboxRunner{},
+		linear:  &fakeLinearClient{},
+		forge:   func(_, _ string) (forge.Provider, error) { return fgMerged, nil },
+	}
+	ctx := &fakeDurableContext{parentState: devFlowState{IssueID: "SAC-300", Repo: "sachin/hatchery-test", PRNumber: 5, Branch: "hatchery/sac-300"}}
+	state, err := handlePRReview(ctx, devFlowInput{IssueID: "SAC-300", WaitForHuman: true}, nil, rtMerged)
 	if err != nil || !state.PRApproved {
-		t.Fatalf("handlePRReview = (%+v, %v)", state, err)
+		t.Fatalf("merged PR = (%+v, %v), want approved", state, err)
 	}
 
-	ctx.parentState = state
-	state, err = handleConclude(ctx, in, nil)
-	if err != nil || state.FinalState != "Done" {
-		t.Fatalf("handleConclude = (%+v, %v)", state, err)
+	// Closed without merge aborts and moves Linear issue to Canceled.
+	linClosed := &fakeLinearClient{}
+	fgClosed := &fakeForgeProvider{
+		activitySteps: []forge.PRActivity{
+			{PR: forge.PullRequest{Number: 6, State: "closed", Merged: false}},
+		},
+	}
+	rtClosed := devFlowRuntime{
+		sandbox: &fakeSandboxRunner{},
+		linear:  linClosed,
+		forge:   func(_, _ string) (forge.Provider, error) { return fgClosed, nil },
+	}
+	ctxClosed := &fakeDurableContext{parentState: devFlowState{IssueID: "SAC-300", Repo: "sachin/hatchery-test", PRNumber: 6, Branch: "hatchery/sac-300"}}
+	if _, err := handlePRReview(ctxClosed, devFlowInput{IssueID: "SAC-300", WaitForHuman: true}, nil, rtClosed); err == nil || !strings.Contains(err.Error(), "closed without merging") {
+		t.Fatalf("expected closed PR abort error, got %v", err)
+	}
+	if !slices.ContainsFunc(linClosed.moves, func(m recordedLinearMove) bool { return m.state == "Canceled" }) {
+		t.Fatalf("expected Linear move to Canceled, got %+v", linClosed.moves)
+	}
+}
+
+func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
+	lin := &fakeLinearClient{}
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "conclude-checkout":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=main0001\n"}, nil
+			case "conclude":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "## Final Report\nAll done and compounded."}),
+				}, nil
+			case "conclude-push":
+				return microvm.Result{ID: id, State: "completed", Stdout: "COMPOUND_PUSHED=true\nHEAD_SHA=main0002\n"}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{sandbox: sb, linear: lin}
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-300",
+			Title:          "Conclude test",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-300",
+			WorkspaceJobID: "job-pr-1",
+			PRURL:          "https://forgejo.local/sachin/hatchery-test/pulls/12",
+		},
+	}
+
+	state, err := handleConclude(ctx, devFlowInput{IssueID: "SAC-300"}, nil, rt)
+	if err != nil {
+		t.Fatalf("handleConclude: %v", err)
+	}
+	if state.FinalState != "Done" || !strings.Contains(state.CompoundLog, "main0002") || !strings.Contains(state.Report, "Final Report") {
+		t.Fatalf("unexpected conclude state: %+v", state)
+	}
+	gotStates := make([]string, 0, len(lin.moves))
+	for _, m := range lin.moves {
+		gotStates = append(gotStates, m.state)
+	}
+	if !slices.Equal(gotStates, []string{"Concluding", "Done"}) {
+		t.Fatalf("linear moves = %v, want [Concluding Done]", gotStates)
 	}
 
 	baseURL, err := forgeBaseURLFromRemote("https://homedesktop.tailde98db.ts.net:8460/sachin/hatchery-test.git")
@@ -608,7 +970,7 @@ func TestDevFlowRemainingStubStagesAndErrors(t *testing.T) {
 	if _, err := handleOpenPR(errCtx, devFlowInput{}, &hatchet.Task{}, devFlowRuntime{sandbox: &fakeSandboxRunner{}, forge: func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil }}); !errors.Is(err, wantErr) {
 		t.Fatalf("handleOpenPR parent err = %v, want %v", err, wantErr)
 	}
-	if _, err := handleConclude(errCtx, devFlowInput{}, &hatchet.Task{}); !errors.Is(err, wantErr) {
+	if _, err := handleConclude(errCtx, devFlowInput{}, &hatchet.Task{}, devFlowRuntime{sandbox: &fakeSandboxRunner{}}); !errors.Is(err, wantErr) {
 		t.Fatalf("handleConclude parent err = %v, want %v", err, wantErr)
 	}
 }

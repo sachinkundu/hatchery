@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 )
 
@@ -23,6 +24,8 @@ const (
 type hatchetDispatcher interface {
 	TriggerDevFlow(ctx context.Context, payload linear.TriggerPayload) (string, error)
 	PushHumanResponse(ctx context.Context, payload linear.HumanResponsePayload) error
+	PushForgePREvent(ctx context.Context, payload forge.PRWebhookEvent) error
+	PushForgeCIEvent(ctx context.Context, payload forge.CIWebhookEvent) error
 }
 
 type issueFetcher interface {
@@ -30,12 +33,13 @@ type issueFetcher interface {
 }
 
 type bridge struct {
-	webhookSecret []byte
-	router        linear.RouterConfig
-	issues        issueFetcher
-	dispatcher    hatchetDispatcher
-	now           func() time.Time
-	replayWindow  time.Duration
+	webhookSecret      []byte
+	forgeWebhookSecret []byte
+	router             linear.RouterConfig
+	issues             issueFetcher
+	dispatcher         hatchetDispatcher
+	now                func() time.Time
+	replayWindow       time.Duration
 }
 
 type webhookResponse struct {
@@ -49,6 +53,7 @@ func (b *bridge) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", b.handleHealth)
 	mux.HandleFunc("POST /webhooks/linear", b.handleLinearWebhook)
+	mux.HandleFunc("POST /webhooks/forgejo", b.handleForgejoWebhook)
 	return mux
 }
 
@@ -91,6 +96,95 @@ func (b *bridge) handleLinearWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	b.dispatch(r.Context(), w, action)
+}
+
+func (b *bridge) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
+	body, err := readLimitedBody(w, r)
+	if err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, webhookResponse{Status: "error", Reason: "payload too large"})
+		return
+	}
+
+	sig := firstHeader(r, forge.ForgejoSignatureHeader, forge.GiteaSignatureHeader, forge.HubSignature256Header)
+	if !forge.VerifyWebhookSignature(body, sig, b.forgeWebhookSecret) {
+		writeJSON(w, http.StatusUnauthorized, webhookResponse{Status: "error", Reason: "invalid signature"})
+		return
+	}
+
+	repo, botUser, tracked := b.resolveForgeRepo(body)
+	if !tracked {
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: fmt.Sprintf("untracked repository %q", repo)})
+		return
+	}
+
+	eventType := firstHeader(r, forge.ForgejoEventHeader, forge.GiteaEventHeader, forge.GitHubEventHeader)
+	classified, err := forge.ClassifyForgejoWebhook(eventType, body, botUser)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, webhookResponse{Status: "error", Reason: err.Error()})
+		return
+	}
+
+	b.dispatchForge(r.Context(), w, classified)
+}
+
+func (b *bridge) resolveForgeRepo(body []byte) (string, string, bool) {
+	var peek struct {
+		Repository *struct {
+			FullName string `json:"full_name"`
+		} `json:"repository"`
+	}
+	if err := json.Unmarshal(body, &peek); err != nil || peek.Repository == nil {
+		return "", "", false
+	}
+	repo := strings.Trim(strings.TrimSpace(peek.Repository.FullName), "/")
+	if repo == "" {
+		return "", "", false
+	}
+	for _, cfg := range b.router.Projects {
+		if strings.EqualFold(strings.Trim(strings.TrimSpace(cfg.Repo), "/"), repo) {
+			return repo, cfg.BotUsername, true
+		}
+	}
+	if b.router.DefaultRepo != "" && strings.EqualFold(strings.Trim(strings.TrimSpace(b.router.DefaultRepo), "/"), repo) {
+		return repo, "", true
+	}
+	return repo, "", false
+}
+
+func (b *bridge) dispatchForge(ctx context.Context, w http.ResponseWriter, classified forge.ClassifiedWebhook) {
+	switch classified.Kind {
+	case forge.WebhookActionIgnore:
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: classified.Reason})
+	case forge.WebhookActionPREvent:
+		if err := b.dispatcher.PushForgePREvent(ctx, *classified.PREvent); err != nil {
+			log.Printf("hatchet push %s failed: %v", forge.PREventKey, err)
+			writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: "failed to push forge PR event"})
+			return
+		}
+		log.Printf("pushed %s repo=%s pr=#%d action=%s author=%s",
+			forge.PREventKey, classified.PREvent.Repo, classified.PREvent.PRNumber, classified.PREvent.Action, classified.PREvent.Author)
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ok", Action: string(classified.Kind), Reason: classified.Reason})
+	case forge.WebhookActionCIStatus:
+		if err := b.dispatcher.PushForgeCIEvent(ctx, *classified.CIEvent); err != nil {
+			log.Printf("hatchet push %s failed: %v", forge.CIStatusEventKey, err)
+			writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: "failed to push forge CI event"})
+			return
+		}
+		log.Printf("pushed %s repo=%s sha=%s state=%s",
+			forge.CIStatusEventKey, classified.CIEvent.Repo, classified.CIEvent.SHA, classified.CIEvent.State)
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ok", Action: string(classified.Kind), Reason: classified.Reason})
+	default:
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: "unknown forge action"})
+	}
+}
+
+func firstHeader(r *http.Request, names ...string) string {
+	for _, name := range names {
+		if v := strings.TrimSpace(r.Header.Get(name)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (b *bridge) classify(ctx context.Context, event linear.WebhookEvent) (linear.ClassifiedAction, error) {
