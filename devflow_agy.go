@@ -381,7 +381,7 @@ func escalateAuthGate(
 		return fmt.Errorf("dev-flow aborted at auth escalation: %s", gate.Feedback)
 	}
 	if restoreState != "" {
-		if err := rt.moveLinear(ctx, state.IssueID, restoreState, "Hatchery", "OAuth credentials refreshed; retrying sandboxed step from last saved workspace."); err != nil {
+		if err := rt.moveLinear(ctx, state.IssueID, restoreState, "", ""); err != nil {
 			return fmt.Errorf("restore issue state %s after auth escalation: %w", restoreState, err)
 		}
 		state.Trace = append(state.Trace, "linear:"+restoreState)

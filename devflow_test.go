@@ -59,11 +59,10 @@ type recordedLinearMove struct {
 }
 
 type fakeLinearClient struct {
-	issue    linear.Issue
-	getErr   error
-	moveErr  error
-	moves    []recordedLinearMove
-	comments []linear.CommentInput
+	issue   linear.Issue
+	getErr  error
+	moveErr error
+	moves   []recordedLinearMove
 }
 
 func (f *fakeLinearClient) GetIssue(_ context.Context, idOrIdentifier string) (linear.Issue, error) {
@@ -86,11 +85,6 @@ func (f *fakeLinearClient) MoveAndComment(_ context.Context, issueIDOrIdentifier
 		comment: comment,
 	})
 	return nil
-}
-
-func (f *fakeLinearClient) CreateComment(_ context.Context, input linear.CommentInput) (linear.Comment, error) {
-	f.comments = append(f.comments, input)
-	return linear.Comment{ID: "cmt-1", Body: input.Body}, nil
 }
 
 type fakeForgeProvider struct {
@@ -451,9 +445,6 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	}
 	if state.ImplCycles != 2 || state.HeadSHA != "cccc3333" || state.WorkspaceJobID != "job-push-pr-1" {
 		t.Fatalf("unexpected impl state: %+v", state)
-	}
-	if len(lin.comments) != 1 || !strings.Contains(lin.comments[0].Body, "cccc3333") {
-		t.Fatalf("expected Linear push summary comment, got: %+v", lin.comments)
 	}
 
 	// Verify resume_from chaining across every sandbox step after intake.

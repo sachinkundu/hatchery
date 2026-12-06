@@ -23,7 +23,6 @@ const (
 type linearClient interface {
 	GetIssue(ctx context.Context, idOrIdentifier string) (linear.Issue, error)
 	MoveAndComment(ctx context.Context, issueIDOrIdentifier, stateName string, comment linear.CommentInput) error
-	CreateComment(ctx context.Context, input linear.CommentInput) (linear.Comment, error)
 }
 
 type forgeFactory func(gitProvider, gitRemote string) (forge.Provider, error)
@@ -35,7 +34,11 @@ type devFlowRuntime struct {
 }
 
 func (rt devFlowRuntime) moveLinear(ctx hatchet.Context, issueID, stateName, persona, body string) error {
-	ctx.Log(fmt.Sprintf("[linear] %s -> %s (%s)", issueID, stateName, truncateText(strings.ReplaceAll(body, "\n", " "), 160)))
+	if strings.TrimSpace(body) != "" {
+		ctx.Log(fmt.Sprintf("[linear] %s -> %s (%s)", issueID, stateName, truncateText(strings.ReplaceAll(body, "\n", " "), 160)))
+	} else {
+		ctx.Log(fmt.Sprintf("[linear] %s -> %s", issueID, stateName))
+	}
 	if rt.linear == nil {
 		return nil
 	}
@@ -44,19 +47,6 @@ func (rt devFlowRuntime) moveLinear(ctx hatchet.Context, issueID, stateName, per
 		Body:         body,
 		CreateAsUser: persona,
 	})
-}
-
-func (rt devFlowRuntime) commentLinear(ctx hatchet.Context, issueID, persona, body string) error {
-	ctx.Log(fmt.Sprintf("[linear comment] %s (%s)", issueID, truncateText(strings.ReplaceAll(body, "\n", " "), 160)))
-	if rt.linear == nil {
-		return nil
-	}
-	_, err := rt.linear.CreateComment(ctx, linear.CommentInput{
-		IssueID:      issueID,
-		Body:         body,
-		CreateAsUser: persona,
-	})
-	return err
 }
 
 type devFlowModels struct {
@@ -267,8 +257,7 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 	}
 	state.Trace = append(state.Trace, "intake:clone")
 
-	comment := fmt.Sprintf("Picked up **%s** on branch `%s` from `%s`.", state.Title, state.Branch, state.Repo)
-	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "Hatchery Intake", comment); err != nil {
+	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 		return state, fmt.Errorf("intake: move linear issue to Planning: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:Planning")
@@ -307,7 +296,7 @@ func handlePlanAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 		}
 		if gate.Action == "revise" {
 			feedback = gate.Feedback
-			if err := rt.moveLinear(ctx, state.IssueID, "Planning", "Hatchery Planner", "Revising plan based on human feedback."); err != nil {
+			if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 				return state, fmt.Errorf("plan-and-review: move issue back to Planning: %w", err)
 			}
 			state.Trace = append(state.Trace, "linear:Planning")
@@ -410,8 +399,7 @@ func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt 
 	state.PRNumber = pr.Number
 	state.PRURL = pr.HTMLURL
 
-	comment := fmt.Sprintf("Opened draft PR #%d on `%s`: %s", pr.Number, state.Branch, pr.HTMLURL)
-	if err := rt.moveLinear(ctx, state.IssueID, "In Progress", "Hatchery", comment); err != nil {
+	if err := rt.moveLinear(ctx, state.IssueID, "In Progress", "", ""); err != nil {
 		return state, fmt.Errorf("open-pr: move issue to In Progress: %w", err)
 	}
 	state.Trace = append(state.Trace, "open-pr:"+state.PRURL, "linear:In Progress")
@@ -446,12 +434,6 @@ func handleImplementAndReview(ctx hatchet.DurableContext, raw devFlowInput, pare
 		state.HeadSHA = sha
 	}
 	state.Trace = append(state.Trace, "implement:push")
-
-	comment := fmt.Sprintf("Pushed implementation commits to `%s` after %d cycle(s) (HEAD `%s`).\nPR: %s",
-		state.Branch, state.ImplCycles, state.HeadSHA, state.PRURL)
-	if err := rt.commentLinear(ctx, state.IssueID, "Hatchery Implementer", comment); err != nil {
-		return state, fmt.Errorf("implement-and-review: post Linear summary: %w", err)
-	}
 	return state, nil
 }
 
@@ -556,8 +538,7 @@ func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		return state, fmt.Errorf("ci-and-fix: init forge provider: %w", err)
 	}
 
-	comment := fmt.Sprintf("Observing Forgejo CI on branch `%s` (HEAD `%s`).", state.Branch, state.HeadSHA)
-	if err := rt.moveLinear(ctx, state.IssueID, "CI & Fixing", "Hatchery CI", comment); err != nil {
+	if err := rt.moveLinear(ctx, state.IssueID, "CI & Fixing", "", ""); err != nil {
 		return state, fmt.Errorf("ci-and-fix: move issue to CI & Fixing: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:CI & Fixing")
@@ -607,7 +588,7 @@ func ensureCIGreen(
 				state.HeadSHA = pr.HeadSHA
 			}
 		}
-		if err := rt.moveLinear(ctx, state.IssueID, restoreState, "Hatchery CI", "Resuming CI observation and fix loop after human guidance."); err != nil {
+		if err := rt.moveLinear(ctx, state.IssueID, restoreState, "", ""); err != nil {
 			return fmt.Errorf("ci-and-fix: restore issue state %s: %w", restoreState, err)
 		}
 		state.Trace = append(state.Trace, "linear:"+restoreState)
@@ -760,11 +741,7 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	}
 	state.Trace = append(state.Trace, "pr:ready")
 
-	reviewBody := fmt.Sprintf(
-		"CI is green on `%s` (HEAD `%s`) and PR #%d is ready for human review:\n%s\n\n"+
-			"Leave inline diff comments, request changes, post PR conversation comments, or **Approve** directly on the PR surface.",
-		state.Branch, state.HeadSHA, state.PRNumber, state.PRURL,
-	)
+	reviewBody := fmt.Sprintf("PR #%d ready for review: %s", state.PRNumber, state.PRURL)
 	if err := rt.moveLinear(ctx, state.IssueID, "PR Review", "Hatchery", reviewBody); err != nil {
 		return state, fmt.Errorf("pr-review: move issue to PR Review: %w", err)
 	}
@@ -808,14 +785,12 @@ func observePRSurface(
 			}
 		case prActionClosed:
 			state.Trace = append(state.Trace, "pr:closed")
-			_ = rt.moveLinear(ctx, state.IssueID, "Canceled", "Hatchery", "PR was closed without merging; aborting dev-flow.")
+			_ = rt.moveLinear(ctx, state.IssueID, "Canceled", "", "")
 			return state, errors.New("dev-flow aborted: PR closed without merging")
 		case prActionApproved:
 			state.PRApproved = true
 			state.Trace = append(state.Trace, "pr:approved")
-			if err := rt.commentLinear(ctx, state.IssueID, "Hatchery", decision.Summary+"; proceeding to conclude."); err != nil {
-				return state, fmt.Errorf("pr-review: post approval comment: %w", err)
-			}
+			ctx.Log(fmt.Sprintf("[pr-review] %s; proceeding to conclude", decision.Summary))
 			return state, nil
 		case prActionFeedback:
 			if err := handlePRFeedbackRound(ctx, rt, in, provider, &state, decision); err != nil {
@@ -835,8 +810,7 @@ func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		return devFlowState{}, err
 	}
 
-	if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "Hatchery Concluder",
-		fmt.Sprintf("PR approved; compounding learnings directly on `%s`.", state.BaseBranch)); err != nil {
+	if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {
 		return state, fmt.Errorf("conclude: move issue to Concluding: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:Concluding")

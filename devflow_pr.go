@@ -366,11 +366,7 @@ func handlePRFeedbackRound(
 	state.PRFeedbackCycles++
 	round := state.PRFeedbackCycles
 	state.Trace = append(state.Trace, fmt.Sprintf("pr:feedback:%d:%s", round, decision.Summary))
-
-	notice := fmt.Sprintf("Received PR review feedback (%s); running agent update round %d.", decision.Summary, round)
-	if err := rt.commentLinear(ctx, state.IssueID, "Hatchery", notice); err != nil {
-		return fmt.Errorf("pr-review: comment on Linear for feedback round %d: %w", round, err)
-	}
+	ctx.Log(fmt.Sprintf("[pr-review] round %d (%s); running agent update loop", round, decision.Summary))
 
 	replySummary, err := runPRFeedbackLoop(ctx, rt, in, state, decision.Feedback, round)
 	if err != nil {
