@@ -141,6 +141,10 @@ func evaluatePRActivity(activity forge.PRActivity, botUsername string, seenRevie
 		}
 	}
 
+	if !hasFeedbackTrigger(reviews, comments, botUsername) {
+		return prSurfaceDecision{Action: prActionWait}
+	}
+
 	feedbackReviews := make([]forge.PRReview, 0, len(reviews))
 	for _, r := range reviews {
 		if r.State != forge.ReviewStateApproved {
@@ -157,6 +161,40 @@ func evaluatePRActivity(activity forge.PRActivity, botUsername string, seenRevie
 		Feedback: feedback,
 		Kinds:    kinds,
 	}
+}
+
+// hasFeedbackTrigger reports whether unseen PR activity contains an explicit
+// "send" signal: a formal REQUEST_CHANGES review or a direct @<botUsername> mention.
+// Standalone PR comments and single inline COMMENT reviews accumulate silently
+// until one of these triggers arrives so all feedback is batched in one agent run.
+func hasFeedbackTrigger(reviews []forge.PRReview, comments []forge.PRComment, botUsername string) bool {
+	for _, r := range reviews {
+		if r.State == forge.ReviewStateRequestChanges {
+			return true
+		}
+		if mentionsBot(r.Body, botUsername) {
+			return true
+		}
+		for _, ic := range r.Comments {
+			if mentionsBot(ic.Body, botUsername) {
+				return true
+			}
+		}
+	}
+	for _, c := range comments {
+		if mentionsBot(c.Body, botUsername) {
+			return true
+		}
+	}
+	return false
+}
+
+func mentionsBot(body, botUsername string) bool {
+	bot := strings.TrimSpace(botUsername)
+	if bot == "" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(body), "@"+strings.ToLower(bot))
 }
 
 func filterUnseenHumanReviews(reviews []forge.PRReview, botUsername string, seen map[int64]bool) []forge.PRReview {

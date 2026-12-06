@@ -739,20 +739,11 @@ func TestDevFlowPRReviewSurfaceAllInputTypes(t *testing.T) {
 			State:   "open",
 		},
 		activitySteps: []forge.PRActivity{
-			// Poll 1: nothing yet (only bot comment & pending review) -> durable sleep.
+			// Poll 1: standalone PR comment + single inline comment (no REQUEST_CHANGES or @bot mention) -> accumulates silently and waits!
 			{
 				PR: forge.PullRequest{Number: 12, State: "open", HeadSHA: "sha-initial"},
 				Reviews: []forge.PRReview{
 					{ID: 1, Author: "sachin", State: forge.ReviewStatePending, Body: "draft", SubmittedAt: t0},
-				},
-				Comments: []forge.PRComment{
-					{ID: 10, Author: "hatchery-bot", Body: "bot note", CreatedAt: t0},
-				},
-			},
-			// Poll 2: general PR conversation comment + inline diff comment review -> feedback round 1.
-			{
-				PR: forge.PullRequest{Number: 12, State: "open", HeadSHA: "sha-initial"},
-				Reviews: []forge.PRReview{
 					{
 						ID: 2, Author: "sachin", State: forge.ReviewStateComment, SubmittedAt: t0.Add(time.Minute),
 						Comments: []forge.PRReviewComment{
@@ -765,7 +756,23 @@ func TestDevFlowPRReviewSurfaceAllInputTypes(t *testing.T) {
 					{ID: 11, Author: "sachin", Body: "Please also export helper", CreatedAt: t0.Add(2 * time.Minute)},
 				},
 			},
-			// Poll 3: formal REQUEST_CHANGES review -> feedback round 2.
+			// Poll 2: formal REQUEST_CHANGES arrives -> batches the accumulated inline comment + standalone comment + change request in round 1!
+			{
+				PR: forge.PullRequest{Number: 12, State: "open", HeadSHA: "sha-initial"},
+				Reviews: []forge.PRReview{
+					{
+						ID: 2, Author: "sachin", State: forge.ReviewStateComment, SubmittedAt: t0.Add(time.Minute),
+						Comments: []forge.PRReviewComment{
+							{ID: 201, ReviewID: 2, Author: "sachin", Path: "calc.go", Line: 9, Body: "Add doc comment"},
+						},
+					},
+					{ID: 3, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "Handle negative input", SubmittedAt: t0.Add(3 * time.Minute)},
+				},
+				Comments: []forge.PRComment{
+					{ID: 11, Author: "sachin", Body: "Please also export helper", CreatedAt: t0.Add(2 * time.Minute)},
+				},
+			},
+			// Poll 3: direct @hatchery-bot mention in a standalone PR comment -> triggers round 2 immediately!
 			{
 				PR: forge.PullRequest{Number: 12, State: "open", HeadSHA: "sha-fb-1"},
 				Reviews: []forge.PRReview{
@@ -774,6 +781,7 @@ func TestDevFlowPRReviewSurfaceAllInputTypes(t *testing.T) {
 				},
 				Comments: []forge.PRComment{
 					{ID: 11, Author: "sachin", Body: "Please also export helper", CreatedAt: t0.Add(2 * time.Minute)},
+					{ID: 12, Author: "sachin", Body: "@hatchery-bot please also add a benchmark", CreatedAt: t0.Add(4 * time.Minute)},
 				},
 			},
 			// Poll 4: formal APPROVED review -> proceed to conclude.
@@ -782,7 +790,7 @@ func TestDevFlowPRReviewSurfaceAllInputTypes(t *testing.T) {
 				Reviews: []forge.PRReview{
 					{ID: 2, Author: "sachin", State: forge.ReviewStateComment, SubmittedAt: t0.Add(time.Minute)},
 					{ID: 3, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "Handle negative input", SubmittedAt: t0.Add(3 * time.Minute)},
-					{ID: 4, Author: "sachin", State: forge.ReviewStateApproved, Body: "Looks great!", SubmittedAt: t0.Add(4 * time.Minute)},
+					{ID: 4, Author: "sachin", State: forge.ReviewStateApproved, Body: "Looks great!", SubmittedAt: t0.Add(5 * time.Minute)},
 				},
 			},
 		},
