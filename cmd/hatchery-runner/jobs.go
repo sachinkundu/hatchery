@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/unix"
+
 	"hatchery/internal/microvm"
 )
 
@@ -103,18 +104,9 @@ func (s *jobServer) start(id string, request microvm.Request) (microvm.Result, e
 		return microvm.Result{}, errBusy
 	}
 
-	if err := checkFreeSpace(); err != nil {
-		return microvm.Result{}, err
-	}
-	bundle, err := bundlePath(request.Bundle)
+	bundle, err := validateStartResources(request)
 	if err != nil {
 		return microvm.Result{}, err
-	}
-	if request.ResumeFrom != "" {
-		saved, err := os.Stat(filepath.Join(jobsDir, request.ResumeFrom, "workspace.ext4"))
-		if err != nil || !saved.Mode().IsRegular() || saved.Size() != microvm.WorkspaceBytes {
-			return microvm.Result{}, errWorkspace
-		}
 	}
 
 	if err := os.Mkdir(dir, 0700); err != nil {
@@ -134,6 +126,23 @@ func (s *jobServer) start(id string, request microvm.Request) (microvm.Result, e
 	s.activeID, s.stop = id, cancel
 	go s.run(ctx, cancel, record, request, bundle)
 	return record.Result, nil
+}
+
+func validateStartResources(request microvm.Request) (string, error) {
+	if err := checkFreeSpace(); err != nil {
+		return "", err
+	}
+	bundle, err := bundlePath(request.Bundle)
+	if err != nil {
+		return "", err
+	}
+	if request.ResumeFrom != "" {
+		saved, err := os.Stat(filepath.Join(jobsDir, request.ResumeFrom, "workspace.ext4"))
+		if err != nil || !saved.Mode().IsRegular() || saved.Size() != microvm.WorkspaceBytes {
+			return "", errWorkspace
+		}
+	}
+	return bundle, nil
 }
 
 func bundlePath(name string) (string, error) {
@@ -279,7 +288,7 @@ func (s *jobServer) artifact(w http.ResponseWriter, r *http.Request) {
 	if handleLookupError(w, err) {
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if handleLookupError(w, err) {
 		return
@@ -368,7 +377,7 @@ func writeRecord(dir string, record jobRecord) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	defer func() { _ = os.Remove(file.Name()) }()
 	writeErr := json.NewEncoder(file).Encode(record)
 	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
 		return err
@@ -380,7 +389,7 @@ func writeRecord(dir string, record jobRecord) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
+	defer func() { _ = d.Close() }()
 	return d.Sync()
 }
 
@@ -401,7 +410,7 @@ func tail(path string) (string, int64) {
 	if err != nil {
 		return "", 0
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		return "", 0

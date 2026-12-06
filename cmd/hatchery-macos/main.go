@@ -28,16 +28,16 @@ import (
 )
 
 const (
-	workerName           = "software-factory-worker-ios"
-	defaultServerURL     = "https://homedesktop.tailde98db.ts.net:8450"
-	defaultGRPCHostPort  = "homedesktop.tailde98db.ts.net:8451"
-	defaultTLSStrategy   = "tls"
-	defaultProfile       = "default"
-	iosScheduleTimeout   = 48 * time.Hour
-	iosExecutionTimeout  = 2 * time.Hour
-	maxCapturedLogBytes  = 8 << 20
-	previewBytes         = 4096
-	defaultCommandLimit  = 1 * time.Hour
+	workerName          = "software-factory-worker-ios"
+	defaultServerURL    = "https://homedesktop.tailde98db.ts.net:8450"
+	defaultGRPCHostPort = "homedesktop.tailde98db.ts.net:8451"
+	defaultTLSStrategy  = "tls"
+	defaultProfile      = "default"
+	iosScheduleTimeout  = 48 * time.Hour
+	iosExecutionTimeout = 2 * time.Hour
+	maxCapturedLogBytes = 8 << 20
+	previewBytes        = 4096
+	defaultCommandLimit = 1 * time.Hour
 )
 
 type iosFactoryInput struct {
@@ -72,9 +72,9 @@ type iosJobResult struct {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if err := runWorker(ctx); err != nil {
+	err := runWorker(ctx)
+	stop()
+	if err != nil {
 		log.Fatal(err)
 	}
 }
@@ -133,21 +133,12 @@ func decodeKeychainToken(raw string) (string, error) {
 	return token, nil
 }
 
-func runWorker(ctx context.Context) error {
-	if err := configureHatchetEnv(); err != nil {
-		return err
-	}
-
-	client, err := hatchet.NewClient()
-	if err != nil {
-		return fmt.Errorf("create Hatchet client: %w", err)
-	}
-
+func newInstrumentor(ctx context.Context) (*hatchetotel.Instrumentor, error) {
 	var traceOptions []hatchetotel.InstrumentorOption
 	if endpoint := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"); endpoint != "" {
 		exporter, err := otlptracegrpc.New(ctx, otlptracegrpc.WithEndpointURL(endpoint))
 		if err != nil {
-			return fmt.Errorf("create external OpenTelemetry exporter: %w", err)
+			return nil, fmt.Errorf("create external OpenTelemetry exporter: %w", err)
 		}
 		provider := sdktrace.NewTracerProvider(
 			sdktrace.WithResource(resource.NewSchemaless(
@@ -161,7 +152,24 @@ func runWorker(ctx context.Context) error {
 
 	instrumentor, err := hatchetotel.NewInstrumentor(traceOptions...)
 	if err != nil {
-		return fmt.Errorf("create Hatchet OpenTelemetry instrumentor: %w", err)
+		return nil, fmt.Errorf("create Hatchet OpenTelemetry instrumentor: %w", err)
+	}
+	return instrumentor, nil
+}
+
+func runWorker(ctx context.Context) error {
+	if err := configureHatchetEnv(); err != nil {
+		return err
+	}
+
+	client, err := hatchet.NewClient()
+	if err != nil {
+		return fmt.Errorf("create Hatchet client: %w", err)
+	}
+
+	instrumentor, err := newInstrumentor(ctx)
+	if err != nil {
+		return err
 	}
 	defer func() {
 		flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -351,13 +359,13 @@ func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, comma
 	if err != nil {
 		return iosJobResult{}, err
 	}
-	defer stdoutFile.Close()
+	defer func() { _ = stdoutFile.Close() }()
 
 	stderrFile, err := os.OpenFile(filepath.Join(jobDir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return iosJobResult{}, err
 	}
-	defer stderrFile.Close()
+	defer func() { _ = stderrFile.Close() }()
 
 	outCapture := &boundedLogWriter{file: stdoutFile, limit: maxCapturedLogBytes}
 	errCapture := &boundedLogWriter{file: stderrFile, limit: maxCapturedLogBytes}
@@ -391,27 +399,7 @@ func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, comma
 		FinishedAt:      time.Now().UTC(),
 	}
 
-	if runErr == nil {
-		code := 0
-		result.ExitStatus = &code
-	} else {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			code := exitErr.ExitCode()
-			result.ExitStatus = &code
-			result.State = "failed"
-			result.Error = fmt.Sprintf("command exited with status %d", code)
-		} else if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			result.State = "failed"
-			result.Error = fmt.Sprintf("command exceeded %s time limit", defaultCommandLimit)
-		} else if errors.Is(runCtx.Err(), context.Canceled) {
-			result.State = "cancelled"
-			result.Error = "job was cancelled"
-		} else {
-			result.State = "failed"
-			result.Error = runErr.Error()
-		}
-	}
+	applyRunError(runCtx, runErr, &result)
 
 	if result.Stdout != "" {
 		ctx.Log("macOS stdout (preview)\n" + result.Stdout)
@@ -424,6 +412,31 @@ func executeMacCommand(ctx hatchet.Context, jobID, jobDir, workDir, stage, comma
 		return result, fmt.Errorf("%s. Artifacts at %s", result.Error, result.ArtifactDir)
 	}
 	return result, nil
+}
+
+func applyRunError(runCtx context.Context, runErr error, result *iosJobResult) {
+	if runErr == nil {
+		code := 0
+		result.ExitStatus = &code
+		return
+	}
+	var exitErr *exec.ExitError
+	switch {
+	case errors.As(runErr, &exitErr):
+		code := exitErr.ExitCode()
+		result.ExitStatus = &code
+		result.State = "failed"
+		result.Error = fmt.Sprintf("command exited with status %d", code)
+	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		result.State = "failed"
+		result.Error = fmt.Sprintf("command exceeded %s time limit", defaultCommandLimit)
+	case errors.Is(runCtx.Err(), context.Canceled):
+		result.State = "cancelled"
+		result.Error = "job was cancelled"
+	default:
+		result.State = "failed"
+		result.Error = runErr.Error()
+	}
 }
 
 type boundedLogWriter struct {

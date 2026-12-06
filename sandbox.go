@@ -13,6 +13,7 @@ import (
 	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
 	"hatchery/internal/microvm"
 )
 
@@ -51,63 +52,108 @@ func executeSandbox(ctx hatchet.Context, client *http.Client, request microvm.Re
 	}
 	id := ctx.WorkflowRunId()
 	url := "http://runner/jobs/" + id
-	defer func() {
-		if errors.Is(context.Cause(ctx.GetContext()), hatchet.ErrTaskCancelled) {
-			cancelCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
-			defer stop()
-			_, _, _ = sandboxRequest(cancelCtx, client, http.MethodPost, url+"/cancel", nil)
-		}
-	}()
+	defer cancelSandboxIfNeeded(ctx, client, url)
 
-	method := http.MethodPut
-	var unreachableSince time.Time
-	var nextLog time.Time
-	queued := false
+	poller := &sandboxPoller{
+		ctx:     ctx,
+		client:  client,
+		id:      id,
+		url:     url,
+		payload: payload,
+		method:  http.MethodPut,
+	}
 	for {
-		body := payload
-		if method == http.MethodGet {
-			body = nil
+		done, res, err := poller.step()
+		if done {
+			return res, err
 		}
-		status, code, err := sandboxRequest(ctx, client, method, url, body)
-		switch {
-		case err == nil:
-			result = status
-			unreachableSince = time.Time{}
-			if method == http.MethodPut {
-				ctx.Log(fmt.Sprintf("Sandbox job %s saves artifacts at %s", id, result.ArtifactDir))
-				method = http.MethodGet
-				nextLog = time.Now().Add(5 * time.Minute)
-			}
-			if result.State != "running" {
-				return reportSandboxResult(ctx, result)
-			}
-			if time.Now().After(nextLog) {
-				ctx.Log(fmt.Sprintf("Sandbox still running, captured %d stdout bytes and %d stderr bytes", result.StdoutBytes, result.StderrBytes))
-				nextLog = time.Now().Add(5 * time.Minute)
-			}
-		case method == http.MethodPut && code == http.StatusConflict && strings.Contains(err.Error(), "runner is busy"):
-			unreachableSince = time.Time{}
-			if !queued {
-				ctx.Log("Waiting for a sandbox slot on homedesktop")
-				queued = true
-			}
-		case code == 0 || code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout:
-			if unreachableSince.IsZero() {
-				unreachableSince = time.Now()
-			}
-			if time.Since(unreachableSince) >= 2*time.Minute {
-				return result, fmt.Errorf("sandbox runner was unreachable for 2 minutes: %w", err)
-			}
-		default:
-			return result, err
-		}
-
 		select {
 		case <-ctx.Done():
-			return result, ctx.Err()
+			return poller.result, ctx.Err()
 		case <-time.After(sandboxPollInterval):
 		}
 	}
+}
+
+func cancelSandboxIfNeeded(ctx hatchet.Context, client *http.Client, url string) {
+	if !errors.Is(context.Cause(ctx.GetContext()), hatchet.ErrTaskCancelled) {
+		return
+	}
+	cancelCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	_, _, _ = sandboxRequest(cancelCtx, client, http.MethodPost, url+"/cancel", nil)
+}
+
+type sandboxPoller struct {
+	ctx              hatchet.Context
+	client           *http.Client
+	id               string
+	url              string
+	payload          []byte
+	method           string
+	result           microvm.Result
+	unreachableSince time.Time
+	nextLog          time.Time
+	queued           bool
+}
+
+func (p *sandboxPoller) step() (bool, microvm.Result, error) {
+	body := p.payload
+	if p.method == http.MethodGet {
+		body = nil
+	}
+	status, code, err := sandboxRequest(p.ctx, p.client, p.method, p.url, body)
+	switch {
+	case err == nil:
+		return p.handleStatus(status)
+	case p.method == http.MethodPut && code == http.StatusConflict && strings.Contains(err.Error(), "runner is busy"):
+		p.unreachableSince = time.Time{}
+		if !p.queued {
+			p.ctx.Log("Waiting for a sandbox slot on homedesktop")
+			p.queued = true
+		}
+		return false, p.result, nil
+	case isRetryableStatus(code):
+		return p.handleUnreachable(err)
+	default:
+		return true, p.result, err
+	}
+}
+
+func (p *sandboxPoller) handleStatus(status microvm.Result) (bool, microvm.Result, error) {
+	p.result = status
+	p.unreachableSince = time.Time{}
+	if p.method == http.MethodPut {
+		p.ctx.Log(fmt.Sprintf("Sandbox job %s saves artifacts at %s", p.id, p.result.ArtifactDir))
+		p.method = http.MethodGet
+		p.nextLog = time.Now().Add(5 * time.Minute)
+	}
+	if p.result.State != "running" {
+		res, err := reportSandboxResult(p.ctx, p.result)
+		return true, res, err
+	}
+	if time.Now().After(p.nextLog) {
+		p.ctx.Log(fmt.Sprintf("Sandbox still running, captured %d stdout bytes and %d stderr bytes", p.result.StdoutBytes, p.result.StderrBytes))
+		p.nextLog = time.Now().Add(5 * time.Minute)
+	}
+	return false, p.result, nil
+}
+
+func (p *sandboxPoller) handleUnreachable(err error) (bool, microvm.Result, error) {
+	if p.unreachableSince.IsZero() {
+		p.unreachableSince = time.Now()
+	}
+	if time.Since(p.unreachableSince) >= 2*time.Minute {
+		return true, p.result, fmt.Errorf("sandbox runner was unreachable for 2 minutes: %w", err)
+	}
+	return false, p.result, nil
+}
+
+func isRetryableStatus(code int) bool {
+	return code == 0 ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
 }
 
 func sandboxRequest(ctx context.Context, client *http.Client, method, url string, payload []byte) (microvm.Result, int, error) {
@@ -121,7 +167,7 @@ func sandboxRequest(ctx context.Context, client *http.Client, method, url string
 	if err != nil {
 		return result, 0, fmt.Errorf("contact sandbox runner: %w", err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
 		message, _ := io.ReadAll(io.LimitReader(response.Body, 512))
 		return result, response.StatusCode, fmt.Errorf("sandbox runner (%s): %s", response.Status, strings.TrimSpace(string(message)))

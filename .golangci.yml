@@ -1,0 +1,90 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    gofmt:
+      simplify: true
+    goimports:
+      local-prefixes:
+        - hatchery
+
+linters:
+  default: standard
+  enable:
+    # Correctness & bugs
+    - bodyclose
+    - durationcheck
+    - errorlint
+    - fatcontext
+    - makezero
+    - nilerr
+    - nilnil
+    - unconvert
+    - unparam
+    # Style & consistency
+    - gocritic
+    - misspell
+    - modernize
+    - nolintlint
+    - revive
+    - usestdlibvars
+    - whitespace
+    # Complexity
+    - funlen
+    - gocognit
+    - gocyclo
+    - nestif
+  settings:
+    errcheck:
+      check-type-assertions: true
+    funlen:
+      lines: 100
+      statements: 60
+      ignore-comments: true
+    gocognit:
+      min-complexity: 20
+    gocyclo:
+      min-complexity: 15
+    nestif:
+      min-complexity: 5
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    revive:
+      rules:
+        - name: blank-imports
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: empty-block
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: errorf
+        - name: exported
+          disabled: true
+        - name: increment-decrement
+        - name: indent-error-flow
+        - name: range
+        - name: receiver-naming
+        - name: superfluous-else
+        - name: time-naming
+        - name: unexported-return
+        - name: unreachable-code
+        - name: unused-parameter
+        - name: var-declaration
+        - name: var-naming
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - funlen
+          - gocyclo
+          - gocognit
+          - errcheck

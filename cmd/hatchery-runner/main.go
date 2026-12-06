@@ -35,11 +35,11 @@ func serve() error {
 	}
 	socket := os.NewFile(3, "hatchery-runner.socket")
 	listener, err := net.FileListener(socket)
-	socket.Close()
+	_ = socket.Close()
 	if err != nil {
 		return err
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 
 	vmm, err := user.Lookup("hatchery-vmm")
 	if err != nil {

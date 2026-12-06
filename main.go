@@ -31,24 +31,19 @@ type artifact struct {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if err := runWorker(ctx); err != nil {
+	err := runWorker(ctx)
+	stop()
+	if err != nil {
 		log.Fatal(err)
 	}
 }
 
-func runWorker(ctx context.Context) error {
-	client, err := hatchet.NewClient()
-	if err != nil {
-		return fmt.Errorf("create Hatchet client: %w", err)
-	}
-
+func newInstrumentor(ctx context.Context) (*hatchetotel.Instrumentor, error) {
 	var traceOptions []hatchetotel.InstrumentorOption
 	if endpoint := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"); endpoint != "" {
 		exporter, err := otlptracegrpc.New(ctx, otlptracegrpc.WithEndpointURL(endpoint))
 		if err != nil {
-			return fmt.Errorf("create external OpenTelemetry exporter: %w", err)
+			return nil, fmt.Errorf("create external OpenTelemetry exporter: %w", err)
 		}
 		provider := sdktrace.NewTracerProvider(
 			sdktrace.WithResource(resource.NewSchemaless(
@@ -62,7 +57,20 @@ func runWorker(ctx context.Context) error {
 
 	instrumentor, err := hatchetotel.NewInstrumentor(traceOptions...)
 	if err != nil {
-		return fmt.Errorf("create Hatchet OpenTelemetry instrumentor: %w", err)
+		return nil, fmt.Errorf("create Hatchet OpenTelemetry instrumentor: %w", err)
+	}
+	return instrumentor, nil
+}
+
+func runWorker(ctx context.Context) error {
+	client, err := hatchet.NewClient()
+	if err != nil {
+		return fmt.Errorf("create Hatchet client: %w", err)
+	}
+
+	instrumentor, err := newInstrumentor(ctx)
+	if err != nil {
+		return err
 	}
 	defer func() {
 		flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

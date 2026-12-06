@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  quality:
+    name: Code quality & tests
+    runs-on: ubuntu-latest
+    env:
+      GOLANGCI_LINT_VERSION: v2.15.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install golangci-lint
+        run: |
+          BIN_DIR="$(go env GOPATH)/bin"
+          curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b "${BIN_DIR}" "${GOLANGCI_LINT_VERSION}"
+          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
+      - name: Code style (gofmt & goimports)
+        run: make fmt-check
+
+      - name: Lint & complexity (linux & darwin)
+        run: make lint
+
+      - name: Go vet (linux & darwin)
+        run: make vet
+
+      - name: Build (linux & darwin)
+        run: make build
+
+      - name: Tests (race, coverage & cross-OS compile)
+        run: make test
+
+      - name: Module tidiness
+        run: make tidy-check

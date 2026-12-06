@@ -42,7 +42,7 @@ func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request m
 	if err != nil {
 		return fmt.Errorf("prepare microVM: %w", err)
 	}
-	defer disk.Close()
+	defer func() { _ = disk.Close() }()
 	logs, err := openLogs(result.ArtifactDir, disk)
 	if err != nil {
 		return err
@@ -78,6 +78,18 @@ func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request m
 	}()
 	log.Printf("started microVM %s for job %s (pid=%d)", id, result.ID, cmd.Process.Pid)
 
+	return waitForVM(ctx, disk, result, logs, exited, &waitErr, &diagnostics)
+}
+
+func waitForVM(
+	ctx context.Context,
+	disk *os.File,
+	result *microvm.Result,
+	logs *capturedLogs,
+	exited <-chan struct{},
+	waitErr *error,
+	diagnostics *diagnosticOutput,
+) error {
 	poll := time.NewTicker(500 * time.Millisecond)
 	defer poll.Stop()
 	lastHeartbeat := time.Now()
@@ -88,7 +100,7 @@ func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request m
 		case <-exited:
 			finished, err := readGuestResult(disk, result)
 			if !finished && err == nil && ctx.Err() == nil {
-				err = fmt.Errorf("Firecracker exited before the guest finished (%v): %s", waitErr, diagnostics.String())
+				err = fmt.Errorf("firecracker exited before the guest finished (%w): %s", *waitErr, diagnostics.String())
 			}
 			return err
 		case <-poll.C:
@@ -131,7 +143,7 @@ func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, req
 	}
 	workspace := filepath.Join(artifacts, "workspace.ext4")
 	tmp := workspace + ".partial"
-	defer os.Remove(tmp)
+	defer func() { _ = os.Remove(tmp) }()
 	copy := exec.CommandContext(ctx, "/usr/bin/cp", "--reflink=auto", "--sparse=always", "--", template, tmp)
 	if out, err := copy.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("copy workspace disk: %w: %s", err, out)
@@ -154,7 +166,7 @@ func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, req
 		return nil, err
 	}
 	if err := resultDisk.Chown(s.vmmUID, s.vmmGID); err != nil {
-		resultDisk.Close()
+		_ = resultDisk.Close()
 		return nil, err
 	}
 	return resultDisk, nil
@@ -169,7 +181,7 @@ func writeInputDisk(path string, request microvm.Request, bundle string) error {
 		if err != nil {
 			return err
 		}
-		defer source.Close()
+		defer func() { _ = source.Close() }()
 		info, err := source.Stat()
 		if err != nil {
 			return err
@@ -184,7 +196,7 @@ func writeInputDisk(path string, request microvm.Request, bundle string) error {
 	if err != nil {
 		return err
 	}
-	defer disk.Close()
+	defer func() { _ = disk.Close() }()
 	payload, err := json.Marshal(input)
 	if err != nil {
 		return err
@@ -206,7 +218,7 @@ func createDisk(path string, size int64, mode os.FileMode) (*os.File, error) {
 		return nil, err
 	}
 	if err := f.Truncate(size); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	return f, nil
@@ -243,7 +255,7 @@ func saveArchive(dir string, src io.Reader) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	defer func() { _ = os.Remove(tmp.Name()) }()
 	_, copyErr := io.Copy(tmp, src)
 	if err := errors.Join(copyErr, tmp.Sync(), tmp.Close()); err != nil {
 		return err
@@ -263,15 +275,15 @@ func openLogs(dir string, disk *os.File) (*capturedLogs, error) {
 	}
 	in, err := os.OpenFile(filepath.Join(dir, "stderr.log"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
-		out.Close()
+		_ = out.Close()
 		return nil, err
 	}
 	return &capturedLogs{disk: disk, stdout: out, stderr: in}, nil
 }
 
 func (l *capturedLogs) close() {
-	l.stdout.Close()
-	l.stderr.Close()
+	_ = l.stdout.Close()
+	_ = l.stderr.Close()
 }
 
 func (l *capturedLogs) collect() (bool, error) {

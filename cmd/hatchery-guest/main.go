@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
 	"hatchery/internal/microvm"
 )
 
@@ -41,7 +42,7 @@ func main() {
 		if err := unix.Syncfs(int(workspace.Fd())); err != nil {
 			result.Error = fmt.Sprintf("sync workspace: %v", err)
 		}
-		workspace.Close()
+		_ = workspace.Close()
 	}
 	if err := logs.flush(); err != nil {
 		panic(err)
@@ -56,7 +57,7 @@ func main() {
 	if err := microvm.WriteFrame(disk, payload); err != nil {
 		panic(err)
 	}
-	disk.Close()
+	_ = disk.Close()
 	// The host stops the VM after it reads the committed result.
 	_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF)
 	for {
@@ -76,6 +77,26 @@ func run(logs *guestLogs) (*os.File, microvm.GuestResult) {
 		return nil, result
 	}
 
+	stopHeartbeat := startHeartbeat(logs, workspace)
+	defer stopHeartbeat()
+
+	input, err := readInput(logs)
+	if err != nil {
+		result.Error = err.Error()
+		return workspace, result
+	}
+
+	if input.Source != "" {
+		return workspace, runGoSource(logs, input.Source)
+	}
+
+	result.Stage = "run"
+	result.ExitStatus, result.Error = execute(&logs.stdout, &logs.stderr, nil, "/bin/sh", "-c", input.Command)
+	result.ArchiveBytes, result.ArchiveError = archiveWorkspace(logs)
+	return workspace, result
+}
+
+func startHeartbeat(logs *guestLogs, workspace *os.File) func() {
 	done := make(chan struct{})
 	stopped := make(chan struct{})
 	go func() {
@@ -98,46 +119,40 @@ func run(logs *guestLogs) (*os.File, microvm.GuestResult) {
 			}
 		}
 	}()
-	defer func() {
+	return func() {
 		close(done)
 		<-stopped
-	}()
+	}
+}
 
-	input, err := readInput(logs)
-	if err != nil {
+func runGoSource(logs *guestLogs, source string) microvm.GuestResult {
+	result := microvm.GuestResult{Stage: "setup"}
+	if err := os.WriteFile(workDir+"/main.go", []byte(source), 0644); err != nil {
 		result.Error = err.Error()
-		return workspace, result
+		return result
 	}
-
-	if input.Source != "" {
-		if err := os.WriteFile(workDir+"/main.go", []byte(input.Source), 0644); err != nil {
-			result.Error = err.Error()
-			return workspace, result
-		}
-		result.Stage = "build"
-		result.ExitStatus, result.Error = execute(&logs.stdout, &logs.stderr, nil, "/go/bin/go", "build", "-p=2", "-o", toolDir+"/program", "main.go")
-		if result.ExitStatus != nil && *result.ExitStatus == 0 {
-			result.Stage = "run"
-			result.ExitStatus, result.Error = execute(&logs.stdout, &logs.stderr, nil, toolDir+"/program")
-		}
-		return workspace, result
+	result.Stage = "build"
+	result.ExitStatus, result.Error = execute(&logs.stdout, &logs.stderr, nil, "/go/bin/go", "build", "-p=2", "-o", toolDir+"/program", "main.go")
+	if result.ExitStatus != nil && *result.ExitStatus == 0 {
+		result.Stage = "run"
+		result.ExitStatus, result.Error = execute(&logs.stdout, &logs.stderr, nil, toolDir+"/program")
 	}
+	return result
+}
 
-	result.Stage = "run"
-	result.ExitStatus, result.Error = execute(&logs.stdout, &logs.stderr, nil, "/bin/sh", "-c", input.Command)
+func archiveWorkspace(logs *guestLogs) (int64, string) {
 	archive := &archiveWriter{w: io.NewOffsetWriter(logs.disk, microvm.ArchiveOffset)}
 	code, errText := execute(archive, &logs.stderr, nil, "/bin/busybox", "tar", "-czf", "-", "-C", workDir, ".")
 	switch {
 	case archive.full:
-		result.ArchiveError = "workspace archive exceeds 128 MiB"
+		return 0, "workspace archive exceeds 128 MiB"
 	case errText != "":
-		result.ArchiveError = errText
+		return 0, errText
 	case code == nil || *code != 0:
-		result.ArchiveError = "could not archive the workspace"
+		return 0, "could not archive the workspace"
 	default:
-		result.ArchiveBytes = archive.size
+		return archive.size, ""
 	}
-	return workspace, result
 }
 
 func mountWorkspace() (*os.File, error) {
@@ -164,7 +179,7 @@ func readInput(logs *guestLogs) (microvm.GuestInput, error) {
 	if err != nil {
 		return input, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	payload, err := microvm.ReadFrame(f, microvm.MaxRequestBytes)
 	if err != nil {
 		return input, err
@@ -208,7 +223,11 @@ func execute(stdout, stderr io.Writer, stdin io.Reader, executable string, args 
 		code := 0
 		return &code, ""
 	case errors.As(err, &exit):
-		status := exit.Sys().(syscall.WaitStatus)
+		status, ok := exit.Sys().(syscall.WaitStatus)
+		if !ok {
+			code := exit.ExitCode()
+			return &code, ""
+		}
 		code := status.ExitStatus()
 		if status.Signaled() {
 			code = 128 + int(status.Signal())
