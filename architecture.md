@@ -102,7 +102,7 @@ Linear serves as the human-facing control plane for `dev-flow` via [`cmd/hatcher
 
 Hatchery keeps agent actions visually and cryptographically separated from human actions across every connected platform:
 
-| Layer | Linear | Forgejo (`bot_token`) | GitHub (`github_app`, planned) | GitLab (`project_token`, planned) |
+| Layer | Linear | Forgejo (`bot_token`) | GitHub (`github_app`) | GitLab (`project_token`, planned) |
 | --- | --- | --- | --- | --- |
 | **Platform actor** (PRs, comments, state moves) | OAuth App (`actor=app`, **Hatchery**) | Dedicated `hatchery-bot` account + PAT + Hatchery avatar | Native GitHub App installation token (`hatchery[bot]`) | Native project/group access token bot |
 | **Git commits** | — | Runner injects `GIT_AUTHOR_*` / `GIT_COMMITTER_*` (`Hatchery <hatchery-bot@local>`) from host config | Same (`hatchery[bot]` noreply email) | Same |

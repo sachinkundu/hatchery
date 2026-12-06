@@ -20,17 +20,19 @@ const (
 )
 
 // GitHubConfig configures a GitHub API v3 + GraphQL client.
+// Provide either TokenSource (recommended, e.g. NewGitHubAppTokenSource) or a static Token.
 type GitHubConfig struct {
-	BaseURL    string
-	Token      string
-	HTTPClient *http.Client
+	BaseURL     string
+	Token       string
+	TokenSource TokenSource
+	HTTPClient  *http.Client
 }
 
 // GitHubClient implements Provider against the GitHub REST and GraphQL APIs.
 type GitHubClient struct {
-	baseURL    string
-	token      string
-	httpClient *http.Client
+	baseURL     string
+	tokenSource TokenSource
+	httpClient  *http.Client
 }
 
 // NewGitHubClient validates cfg and returns a GitHub Provider client.
@@ -39,18 +41,22 @@ func NewGitHubClient(cfg GitHubConfig) (*GitHubClient, error) {
 	if baseURL == "" {
 		baseURL = defaultGitHubBaseURL
 	}
-	token := strings.TrimSpace(cfg.Token)
-	if token == "" {
-		return nil, errors.New("forge: github token is required")
+	tokenSource := cfg.TokenSource
+	if tokenSource == nil {
+		token := strings.TrimSpace(cfg.Token)
+		if token == "" {
+			return nil, errors.New("forge: github token or token_source is required")
+		}
+		tokenSource = StaticTokenSource(token)
 	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &GitHubClient{
-		baseURL:    baseURL,
-		token:      token,
-		httpClient: client,
+		baseURL:     baseURL,
+		tokenSource: tokenSource,
+		httpClient:  client,
 	}, nil
 }
 
@@ -507,11 +513,15 @@ func (c *GitHubClient) doJSON(ctx context.Context, method, path string, reqBody 
 		}
 		bodyReader = bytes.NewReader(encoded)
 	}
+	token, err := c.tokenSource.Token(ctx)
+	if err != nil {
+		return fmt.Errorf("resolve github token: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
 	if reqBody != nil {
@@ -538,11 +548,15 @@ func (c *GitHubClient) doJSON(ctx context.Context, method, path string, reqBody 
 }
 
 func (c *GitHubClient) doRaw(ctx context.Context, method, path string) (string, error) {
+	token, err := c.tokenSource.Token(ctx)
+	if err != nil {
+		return "", fmt.Errorf("resolve github token: %w", err)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, nil)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
 

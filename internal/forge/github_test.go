@@ -2,11 +2,19 @@ package forge
 
 import (
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGitHubClientLifecycleAndCI(t *testing.T) {
@@ -155,5 +163,80 @@ func TestClassifyGitHubWebhook(t *testing.T) {
 	}`), "hatchery[bot]")
 	if err != nil || res.Kind != WebhookActionPREvent || res.PREvent.Action != "merged" {
 		t.Fatalf("merged PR = (%+v, %v)", res, err)
+	}
+}
+
+func TestGitHubAppTokenSourceSigningCachingAndRefresh(t *testing.T) {
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(privKey),
+	})
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/app/installations/98765/access_tokens" {
+			http.NotFound(w, r)
+			return
+		}
+		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		parts := strings.Split(auth, ".")
+		if len(parts) != 3 {
+			t.Errorf("invalid JWT parts: %q", auth)
+			http.Error(w, "bad jwt", http.StatusUnauthorized)
+			return
+		}
+		sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+		if err != nil {
+			t.Errorf("decode jwt sig: %v", err)
+			http.Error(w, "bad sig", http.StatusUnauthorized)
+			return
+		}
+		digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+		if err := rsa.VerifyPKCS1v15(&privKey.PublicKey, crypto.SHA256, digest[:], sig); err != nil {
+			t.Errorf("verify RS256 signature failed: %v", err)
+			http.Error(w, "invalid sig", http.StatusUnauthorized)
+			return
+		}
+		calls++
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":      "ghs_install_token_" + string(rune('0'+calls)),
+			"expires_at": now.Add(time.Hour).Format(time.RFC3339),
+		})
+	}))
+	defer srv.Close()
+
+	ts, err := NewGitHubAppTokenSource(GitHubAppConfig{
+		AppID:          "123456",
+		InstallationID: "98765",
+		PrivateKeyPEM:  pemBytes,
+		BaseURL:        srv.URL,
+		HTTPClient:     srv.Client(),
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewGitHubAppTokenSource error = %v", err)
+	}
+
+	ctx := context.Background()
+	tok1, err := ts.Token(ctx)
+	if err != nil || tok1 != "ghs_install_token_1" {
+		t.Fatalf("first Token = (%q, %v)", tok1, err)
+	}
+	// Cached hit within lifetime
+	now = now.Add(30 * time.Minute)
+	tok2, err := ts.Token(ctx)
+	if err != nil || tok2 != tok1 || calls != 1 {
+		t.Fatalf("cached Token = (%q, %v, calls=%d)", tok2, err, calls)
+	}
+	// Refresh within 5 minutes of expiry
+	now = now.Add(26 * time.Minute)
+	tok3, err := ts.Token(ctx)
+	if err != nil || tok3 != "ghs_install_token_2" || calls != 2 {
+		t.Fatalf("refreshed Token = (%q, %v, calls=%d)", tok3, err, calls)
 	}
 }

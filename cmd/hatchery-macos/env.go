@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"hatchery/internal/executil"
+	"hatchery/internal/forge"
 	"hatchery/internal/microvm"
 )
 
@@ -20,6 +21,7 @@ const (
 	forgejoBotKeychainService = "hatchery-forgejo"
 	forgejoBotKeychainAccount = "hatchery-bot"
 	forgejoFallbackService    = "forgejo"
+	githubAppKeychainService  = "hatchery-github-app"
 	githubBotKeychainService  = "hatchery-github"
 	githubBotKeychainAccount  = "x-access-token"
 	githubFallbackService     = "github"
@@ -136,6 +138,11 @@ func loadForgejoCredential() (string, string, error) {
 }
 
 func loadGitHubCredential() (string, string, error) {
+	if token, ok, err := mintGitHubAppToken(); err != nil {
+		return "", "", err
+	} else if ok {
+		return githubBotKeychainAccount, token, nil
+	}
 	if token := strings.TrimSpace(os.Getenv("HATCHERY_GITHUB_TOKEN")); token != "" {
 		user := strings.TrimSpace(os.Getenv("HATCHERY_GITHUB_USER"))
 		if user == "" {
@@ -150,8 +157,46 @@ func loadGitHubCredential() (string, string, error) {
 	if token, err := readKeychainSecret(githubFallbackService, user); err == nil && token != "" {
 		return githubBotKeychainAccount, token, nil
 	}
-	return "", "", fmt.Errorf("github credential not found in macOS Keychain (tried service=%s account=%s and service=%s)",
-		githubBotKeychainService, githubBotKeychainAccount, githubFallbackService)
+	return "", "", fmt.Errorf("github credential not found (configure GitHub App HATCHERY_GITHUB_APP_ID/HATCHERY_GITHUB_INSTALLATION_ID + Keychain %s, or Keychain %s)",
+		githubAppKeychainService, githubBotKeychainService)
+}
+
+func mintGitHubAppToken() (string, bool, error) {
+	appID := strings.TrimSpace(os.Getenv("HATCHERY_GITHUB_APP_ID"))
+	instID := strings.TrimSpace(os.Getenv("HATCHERY_GITHUB_INSTALLATION_ID"))
+	if appID == "" && instID == "" {
+		return "", false, nil
+	}
+	var pemBytes []byte
+	if keyFile := strings.TrimSpace(os.Getenv("HATCHERY_GITHUB_APP_PRIVATE_KEY_FILE")); keyFile != "" {
+		data, err := os.ReadFile(filepath.Clean(keyFile)) //nolint:gosec // operator-configured GitHub App private key path
+		if err != nil {
+			return "", true, fmt.Errorf("read HATCHERY_GITHUB_APP_PRIVATE_KEY_FILE: %w", err)
+		}
+		pemBytes = data
+	} else {
+		raw, err := readKeychainSecret(githubAppKeychainService, appID)
+		if err != nil || raw == "" {
+			return "", true, fmt.Errorf("github app private key not found in macOS Keychain (service=%s account=%s)", githubAppKeychainService, appID)
+		}
+		pemBytes = []byte(raw)
+	}
+	ts, err := forge.NewGitHubAppTokenSource(forge.GitHubAppConfig{
+		AppID:          appID,
+		InstallationID: instID,
+		PrivateKeyPEM:  pemBytes,
+		BaseURL:        strings.TrimSpace(os.Getenv("HATCHERY_GITHUB_API_URL")),
+	})
+	if err != nil {
+		return "", true, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	token, err := ts.Token(ctx)
+	if err != nil {
+		return "", true, fmt.Errorf("mint github app installation token: %w", err)
+	}
+	return token, true, nil
 }
 
 func validateDeveloperDir(dir string) (string, error) {
