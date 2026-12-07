@@ -62,6 +62,10 @@ func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir string) ([]stri
 	env := ensureLocalBinPath(os.Environ())
 	env = setEnvVar(env, "HATCHERY_CACHE_DIR", cacheDir)
 	env = setEnvVar(env, "TMPDIR", runtimeDir)
+	env = setEnvVar(env, "OPENSPEC_TELEMETRY", "0")
+	env = setEnvVar(env, "OPENSPEC_NO_COMPLETIONS", "1")
+	env = setEnvVar(env, "OPENSPEC_NO_UPDATE_CHECK", "1")
+	env = setEnvVar(env, "NO_COLOR", "1")
 
 	if model := strings.TrimSpace(input.Model); model != "" {
 		env = setEnvVar(env, "HATCHERY_MODEL", model)

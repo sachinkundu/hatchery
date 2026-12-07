@@ -15,181 +15,215 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
 	}
 
-	t.Run("planner", func(t *testing.T) {
-		out, err := r.Render(Planner, PlannerData{
+	if got := len(AllNames()); got != 14 {
+		t.Fatalf("len(AllNames()) = %d, want 14", got)
+	}
+
+	t.Run("proposer & proposal_reviewer", func(t *testing.T) {
+		out, err := r.Render(Proposer, ProposerData{
 			IssueID:          "SAC-1",
 			Title:            "Add widget",
 			IssueDescription: "Build a widget",
 			Repo:             "sachin/hatchery-test",
-			Branch:           "hatchery/sac-1",
 			BaseBranch:       "main",
-			Plan:             "Old plan",
-			Feedback:         "Add edge cases",
+			ProposalBranch:   "hatchery/sac-1-proposal",
+			ChangeID:         "sac-1",
+			ChangeDir:        "openspec/changes/sac-1",
+			Feedback:         "Add rollback note",
 		})
 		if err != nil {
-			t.Fatalf("Render(Planner) error: %v", err)
+			t.Fatalf("Render(Proposer) error: %v", err)
 		}
 		for _, want := range []string{
-			"Hatchery Planner for issue SAC-1: Add widget.",
-			"Issue description:\nBuild a widget",
-			"Repository: sachin/hatchery-test (branch: hatchery/sac-1, base: main).",
-			"Previous plan:\nOld plan",
-			"Feedback to address:\nAdd edge cases",
-			"Do not modify files.",
+			"Hatchery OpenSpec Proposer for issue SAC-1: Add widget.",
+			"openspec/changes/sac-1/proposal.md",
+			"Feedback to address:\nAdd rollback note",
 		} {
 			if !strings.Contains(out, want) {
-				t.Errorf("planner prompt missing %q\ngot:\n%s", want, out)
+				t.Errorf("proposer prompt missing %q\ngot:\n%s", want, out)
 			}
+		}
+
+		rev, err := r.Render(ProposalReviewer, ProposalReviewerData{
+			IssueID:    "SAC-1",
+			Title:      "Add widget",
+			BaseBranch: "main",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
+		})
+		if err != nil || !strings.Contains(rev, `verdict "approve" or "revise"`) {
+			t.Fatalf("ProposalReviewer = (%q, %v)", rev, err)
 		}
 	})
 
-	t.Run("plan_reviewer", func(t *testing.T) {
-		out, err := r.Render(PlanReviewer, PlanReviewerData{
-			IssueID:          "SAC-1",
-			Title:            "Add widget",
-			IssueDescription: "Build a widget",
-			Plan:             "Step 1: create widget.go",
+	t.Run("designer & design_reviewer", func(t *testing.T) {
+		out, err := r.Render(Designer, DesignerData{
+			IssueID:      "SAC-1",
+			Title:        "Add widget",
+			Repo:         "sachin/hatchery-test",
+			BaseBranch:   "main",
+			DesignBranch: "hatchery/sac-1-design",
+			ChangeID:     "sac-1",
+			ChangeDir:    "openspec/changes/sac-1",
+			Feedback:     "Cite architecture.md",
 		})
-		if err != nil {
-			t.Fatalf("Render(PlanReviewer) error: %v", err)
+		if err != nil || !strings.Contains(out, "architecture.md") || !strings.Contains(out, "openspec/changes/sac-1/design.md") {
+			t.Fatalf("Designer = (%q, %v)", out, err)
 		}
-		for _, want := range []string{
-			"Hatchery Plan Reviewer for issue SAC-1: Add widget.",
-			"Proposed implementation plan:\nStep 1: create widget.go",
-			`verdict "approve" or "revise"`,
-		} {
-			if !strings.Contains(out, want) {
-				t.Errorf("plan_reviewer prompt missing %q\ngot:\n%s", want, out)
-			}
+
+		rev, err := r.Render(DesignReviewer, DesignReviewerData{
+			IssueID:    "SAC-1",
+			Title:      "Add widget",
+			BaseBranch: "main",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
+		})
+		if err != nil || !strings.Contains(rev, "design.md") {
+			t.Fatalf("DesignReviewer = (%q, %v)", rev, err)
 		}
 	})
 
-	t.Run("implementer", func(t *testing.T) {
-		out, err := r.Render(Implementer, ImplementerData{
+	t.Run("spec_tasks & spec_tasks_reviewer", func(t *testing.T) {
+		out, err := r.Render(SpecTasks, SpecTasksData{
+			IssueID:    "SAC-1",
+			Title:      "Add widget",
+			Repo:       "sachin/hatchery-test",
+			BaseBranch: "main",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
+		})
+		if err != nil || !strings.Contains(out, "tasks.md") || !strings.Contains(out, "openspec validate sac-1 --strict") {
+			t.Fatalf("SpecTasks = (%q, %v)", out, err)
+		}
+
+		rev, err := r.Render(SpecTasksReviewer, SpecTasksReviewerData{
+			IssueID:    "SAC-1",
+			Title:      "Add widget",
+			BaseBranch: "main",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
+		})
+		if err != nil || !strings.Contains(rev, "tasks.md") {
+			t.Fatalf("SpecTasksReviewer = (%q, %v)", rev, err)
+		}
+	})
+
+	t.Run("implementer, review triad & archiver", func(t *testing.T) {
+		impl, err := r.Render(Implementer, ImplementerData{
 			IssueID:       "SAC-1",
 			Title:         "Add widget",
-			Plan:          "Step 1",
+			ChangeID:      "sac-1",
+			ChangeDir:     "openspec/changes/sac-1",
 			Feedback:      "Fix nil check",
 			VerifyCommand: "make check",
 			Branch:        "hatchery/sac-1",
 			BaseBranch:    "main",
 		})
-		if err != nil {
-			t.Fatalf("Render(Implementer) error: %v", err)
+		if err != nil || !strings.Contains(impl, "apply-change") || !strings.Contains(impl, "`make check`") {
+			t.Fatalf("Implementer = (%q, %v)", impl, err)
 		}
-		for _, want := range []string{
-			"Hatchery Implementer for issue SAC-1: Add widget.",
-			"Code review feedback to address:\nFix nil check",
-			"Project verification command: `make check`",
-			"You are on git branch hatchery/sac-1 (base main).",
-		} {
-			if !strings.Contains(out, want) {
-				t.Errorf("implementer prompt missing %q\ngot:\n%s", want, out)
-			}
-		}
-	})
 
-	t.Run("code_reviewer", func(t *testing.T) {
-		out, err := r.Render(CodeReviewer, CodeReviewerData{
+		ver, err := r.Render(OpenSpecVerifier, OpenSpecVerifierData{
 			IssueID:    "SAC-1",
 			Title:      "Add widget",
-			Plan:       "Step 1",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
 			Branch:     "hatchery/sac-1",
 			BaseBranch: "main",
 		})
-		if err != nil {
-			t.Fatalf("Render(CodeReviewer) error: %v", err)
+		if err != nil || !strings.Contains(ver, "verify-change") {
+			t.Fatalf("OpenSpecVerifier = (%q, %v)", ver, err)
 		}
-		for _, want := range []string{
-			"Hatchery Code Reviewer for issue SAC-1: Add widget.",
-			"git diff main...HEAD",
-			"on branch hatchery/sac-1",
-		} {
-			if !strings.Contains(out, want) {
-				t.Errorf("code_reviewer prompt missing %q\ngot:\n%s", want, out)
-			}
+
+		codeRev, err := r.Render(CodeReviewer, CodeReviewerData{
+			IssueID:    "SAC-1",
+			Title:      "Add widget",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
+			Branch:     "hatchery/sac-1",
+			BaseBranch: "main",
+		})
+		if err != nil || !strings.Contains(codeRev, "git diff main...HEAD") {
+			t.Fatalf("CodeReviewer = (%q, %v)", codeRev, err)
+		}
+
+		secRev, err := r.Render(SecurityReviewer, SecurityReviewerData{
+			IssueID:    "SAC-1",
+			Title:      "Add widget",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
+			Branch:     "hatchery/sac-1",
+			BaseBranch: "main",
+		})
+		if err != nil || !strings.Contains(secRev, "SAST") {
+			t.Fatalf("SecurityReviewer = (%q, %v)", secRev, err)
+		}
+
+		arch, err := r.Render(Archiver, ArchiverData{
+			IssueID:    "SAC-1",
+			Title:      "Add widget",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
+			Branch:     "hatchery/sac-1",
+			BaseBranch: "main",
+		})
+		if err != nil || !strings.Contains(arch, "openspec archive sac-1 --yes") {
+			t.Fatalf("Archiver = (%q, %v)", arch, err)
 		}
 	})
 
-	t.Run("ci_fixer truncates long logs", func(t *testing.T) {
+	t.Run("ci_fixer, pr_feedback & concluder", func(t *testing.T) {
 		longLogs := strings.Repeat("x", 17000)
-		out, err := r.Render(CIFixer, CIFixerData{
+		ciOut, err := r.Render(CIFixer, CIFixerData{
 			IssueID:       "SAC-1",
 			Title:         "Add widget",
+			ChangeID:      "sac-1",
+			ChangeDir:     "openspec/changes/sac-1",
 			Branch:        "hatchery/sac-1",
 			BaseBranch:    "main",
 			HeadSHA:       "abc123",
-			Summary:       "unit tests failed",
 			FailingLogs:   longLogs,
 			HumanGuidance: "check timeout",
-			VerifyCommand: "go test ./...",
 		})
-		if err != nil {
-			t.Fatalf("Render(CIFixer) error: %v", err)
+		if err != nil || !strings.Contains(ciOut, strings.Repeat("x", 16000)+"...") {
+			t.Fatalf("CIFixer = (%v)", err)
 		}
-		if strings.Contains(out, longLogs) {
-			t.Error("expected failing logs to be truncated")
-		}
-		if !strings.Contains(out, strings.Repeat("x", 16000)+"...") {
-			t.Error("expected failing logs to be truncated at 16000 chars with ellipsis")
-		}
-		if !strings.Contains(out, "Human guidance:\ncheck timeout") {
-			t.Errorf("ci_fixer prompt missing human guidance\ngot:\n%s", out)
-		}
-	})
 
-	t.Run("pr_feedback", func(t *testing.T) {
-		out, err := r.Render(PRFeedback, PRFeedbackData{
-			IssueID:        "SAC-1",
-			Title:          "Add widget",
-			Plan:           "Step 1",
-			PRURL:          "https://git.local/pr/42",
-			Branch:         "hatchery/sac-1",
-			PRFeedback:     "Please rename foo to bar",
-			ReviewFeedback: "Add doc comment",
-			VerifyCommand:  "make check",
+		fbOut, err := r.Render(PRFeedback, PRFeedbackData{
+			IssueID:           "SAC-1",
+			Title:             "Add widget",
+			ChangeID:          "sac-1",
+			ChangeDir:         "openspec/changes/sac-1",
+			ArchivedChangeDir: "openspec/changes/archive/2026-12-07-sac-1",
+			PRURL:             "https://git.local/pr/42",
+			Branch:            "hatchery/sac-1",
+			BaseBranch:        "main",
+			PRFeedback:        "Rename foo to bar",
 		})
-		if err != nil {
-			t.Fatalf("Render(PRFeedback) error: %v", err)
+		if err != nil || !strings.Contains(fbOut, "openspec/changes/archive/2026-12-07-sac-1") {
+			t.Fatalf("PRFeedback = (%q, %v)", fbOut, err)
 		}
-		for _, want := range []string{
-			"Human PR review feedback on https://git.local/pr/42 (branch hatchery/sac-1):\nPlease rename foo to bar",
-			"Internal code reviewer feedback to address:\nAdd doc comment",
-			"Project verification command: `make check`",
-		} {
-			if !strings.Contains(out, want) {
-				t.Errorf("pr_feedback prompt missing %q\ngot:\n%s", want, out)
-			}
-		}
-	})
 
-	t.Run("concluder truncates plan and diff", func(t *testing.T) {
-		longPlan := strings.Repeat("p", 4500)
 		longDiff := strings.Repeat("d", 4500)
-		out, err := r.Render(Concluder, ConcluderData{
+		concOut, err := r.Render(Concluder, ConcluderData{
 			IssueID:          "SAC-1",
 			Title:            "Add widget",
 			Repo:             "sachin/hatchery-test",
 			BaseBranch:       "main",
+			ChangeID:         "sac-1",
+			ProposalPRURL:    "https://git.local/pr/40",
+			DesignPRURL:      "https://git.local/pr/41",
 			PRURL:            "https://git.local/pr/42",
-			PlanCycles:       2,
+			ProposalCycles:   1,
+			DesignCycles:     2,
+			SpecTasksCycles:  1,
 			ImplCycles:       1,
 			CICycles:         1,
-			PRFeedbackCycles: 2,
-			Plan:             longPlan,
+			PRFeedbackCycles: 1,
 			Diff:             longDiff,
 		})
-		if err != nil {
-			t.Fatalf("Render(Concluder) error: %v", err)
-		}
-		if !strings.Contains(out, "plan_cycles=2, impl_cycles=1, ci_cycles=1, pr_feedback_cycles=2.") {
-			t.Errorf("concluder prompt missing workflow summary\ngot:\n%s", out)
-		}
-		if !strings.Contains(out, strings.Repeat("p", 4000)+"...") {
-			t.Error("expected concluder plan to be truncated at 4000 chars")
-		}
-		if !strings.Contains(out, strings.Repeat("d", 4000)+"...") {
-			t.Error("expected concluder diff to be truncated at 4000 chars")
+		if err != nil || !strings.Contains(concOut, "compound loop") || !strings.Contains(concOut, strings.Repeat("d", 4000)+"...") {
+			t.Fatalf("Concluder = (%q, %v)", concOut, err)
 		}
 	})
 }
@@ -207,16 +241,15 @@ func TestRenderer_LiveReloadFromDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDirRenderer: %v", err)
 	}
-	got, err := r.Render(Planner, PlannerData{IssueID: "SAC-9"})
+	got, err := r.Render(Proposer, ProposerData{IssueID: "SAC-9"})
 	if err != nil || got != "v1 SAC-9" {
 		t.Fatalf("first render = (%q, %v), want (%q, nil)", got, err, "v1 SAC-9")
 	}
 
-	// Editing a template on disk takes effect on the next render without restart.
-	if err := os.WriteFile(filepath.Join(dir, Planner.Filename()), []byte("v2 {{ .IssueID }}"), 0o600); err != nil {
-		t.Fatalf("rewrite planner: %v", err)
+	if err := os.WriteFile(filepath.Join(dir, Proposer.Filename()), []byte("v2 {{ .IssueID }}"), 0o600); err != nil {
+		t.Fatalf("rewrite proposer: %v", err)
 	}
-	got, err = r.Render(Planner, PlannerData{IssueID: "SAC-9"})
+	got, err = r.Render(Proposer, ProposerData{IssueID: "SAC-9"})
 	if err != nil || got != "v2 SAC-9" {
 		t.Fatalf("second render = (%q, %v), want (%q, nil)", got, err, "v2 SAC-9")
 	}
@@ -263,7 +296,7 @@ func TestRenderer_Errors(t *testing.T) {
 
 	t.Run("missing template fails validation", func(t *testing.T) {
 		r, err := NewRenderer(NewFSLoader(fstest.MapFS{
-			"planner.tmpl": {Data: []byte("hello {{ .IssueID }}")},
+			"proposer.tmpl": {Data: []byte("hello {{ .IssueID }}")},
 		}))
 		if err != nil {
 			t.Fatal(err)
@@ -275,36 +308,36 @@ func TestRenderer_Errors(t *testing.T) {
 
 	t.Run("empty template fails", func(t *testing.T) {
 		r, err := NewRenderer(NewFSLoader(fstest.MapFS{
-			"planner.tmpl": {Data: []byte("   \n")},
+			"proposer.tmpl": {Data: []byte("   \n")},
 		}))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.Render(Planner, PlannerData{}); err == nil {
+		if _, err := r.Render(Proposer, ProposerData{}); err == nil {
 			t.Fatal("expected error for empty template")
 		}
 	})
 
 	t.Run("invalid template syntax", func(t *testing.T) {
 		r, err := NewRenderer(NewFSLoader(fstest.MapFS{
-			"planner.tmpl": {Data: []byte("{{ .IssueID ")},
+			"proposer.tmpl": {Data: []byte("{{ .IssueID ")},
 		}))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.Render(Planner, PlannerData{}); err == nil {
+		if _, err := r.Render(Proposer, ProposerData{}); err == nil {
 			t.Fatal("expected parse error")
 		}
 	})
 
 	t.Run("unknown field fails loudly", func(t *testing.T) {
 		r, err := NewRenderer(NewFSLoader(fstest.MapFS{
-			"planner.tmpl": {Data: []byte("{{ .DoesNotExist }}")},
+			"proposer.tmpl": {Data: []byte("{{ .DoesNotExist }}")},
 		}))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.Render(Planner, PlannerData{}); err == nil {
+		if _, err := r.Render(Proposer, ProposerData{}); err == nil {
 			t.Fatal("expected render error for unknown field")
 		}
 	})

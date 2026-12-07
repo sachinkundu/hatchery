@@ -104,6 +104,8 @@ type fakeForgeProvider struct {
 	markReadyCalls int
 	markReadyResp  forge.PullRequest
 	markReadyErr   error
+	mergedPRs      []int
+	mergeErr       error
 
 	ciResponses []forge.CIStatus
 	ciErrs      []error
@@ -166,6 +168,14 @@ func (f *fakeForgeProvider) MarkPRReady(_ context.Context, _ string, number int)
 		pr.HTMLURL = fmt.Sprintf("https://forgejo.local/repo/pulls/%d", number)
 	}
 	return pr, nil
+}
+
+func (f *fakeForgeProvider) MergePR(_ context.Context, _ string, number int) error {
+	if f.mergeErr != nil {
+		return f.mergeErr
+	}
+	f.mergedPRs = append(f.mergedPRs, number)
+	return nil
 }
 
 func (f *fakeForgeProvider) ListPRReviews(_ context.Context, _ string, _ int) ([]forge.PRReview, error) {
@@ -325,8 +335,14 @@ func TestDevFlowInputPreservesOverrides(t *testing.T) {
 	if got.Models.Planner != "gemini-pro-custom" || got.Models.PlanReviewer != "gemini-flash-custom" {
 		t.Fatalf("unexpected model overrides: %+v", got.Models)
 	}
-	if got.Models.Implementer != defaultDevFlowModel {
-		t.Fatalf("Implementer = %q, want %q", got.Models.Implementer, defaultDevFlowModel)
+	if got.Models.Proposer != "gemini-pro-custom" || got.Models.Designer != "gemini-pro-custom" || got.Models.SpecTasks != "gemini-pro-custom" {
+		t.Fatalf("expected planning sub-models to inherit Planner override: %+v", got.Models)
+	}
+	if got.Models.ProposalReviewer != "gemini-flash-custom" || got.Models.DesignReviewer != "gemini-flash-custom" || got.Models.SpecTasksReviewer != "gemini-flash-custom" {
+		t.Fatalf("expected planning reviewers to inherit PlanReviewer override: %+v", got.Models)
+	}
+	if got.Models.Implementer != defaultDevFlowModel || got.Models.OpenSpecVerifier != defaultDevFlowModel || got.Models.SecurityReviewer != defaultDevFlowModel || got.Models.Archiver != defaultDevFlowModel {
+		t.Fatalf("unexpected default code models: %+v", got.Models)
 	}
 }
 
@@ -335,8 +351,8 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 		issue: linear.Issue{
 			ID:          "uuid-sac-299",
 			Identifier:  "SAC-299",
-			Title:       "Wire dev-flow first half",
-			Description: "Replace stubs with agy sandboxes",
+			Title:       "Wire OpenSpec dev-flow",
+			Description: "Move planning and implementation to OpenSpec sub-flows",
 			URL:         "https://linear.app/sachin/issue/SAC-299",
 		},
 	}
@@ -345,46 +361,93 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
 			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
 			switch call.stage {
-			case "intake":
+			case "intake", "openspec-bootstrap", "design-sync-base", "specs-sync-base":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=aaaa1111\n"}, nil
-			case "plan":
+			case "propose":
 				return microvm.Result{
 					ID:     id,
 					State:  "completed",
-					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("## Plan v%d\n- Step 1", call.cycle)}),
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("## Proposal v%d", call.cycle)}),
 				}, nil
-			case "plan-review":
-				verdict := reviewVerdict{Verdict: "approve", Summary: "Looks solid"}
+			case "proposal-review":
+				verdict := reviewVerdict{Verdict: "approve", Summary: "Proposal solid"}
 				if call.cycle == 1 {
-					verdict = reviewVerdict{Verdict: "revise", Summary: "Needs tests", Feedback: "Add unit test plan"}
+					verdict = reviewVerdict{Verdict: "revise", Summary: "Clarify capabilities", Feedback: "List modified capability"}
 				}
 				return microvm.Result{
 					ID:     id,
 					State:  "completed",
 					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, verdict)}),
 				}, nil
-			case "push-plan":
-				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=plan1111\n"}, nil
+			case "push-proposal":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=prop1111\n"}, nil
+			case "design":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "## Design v1"}),
+				}, nil
+			case "design-review":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Design matches architecture.md"}`}),
+				}, nil
+			case "push-design":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=dsgn1111\n"}, nil
+			case "specs-tasks":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Generated specs and tasks.md"}),
+				}, nil
+			case "openspec-validate":
+				if call.cycle == 1 {
+					return microvm.Result{ID: id, State: "failed", Stderr: "tasks.md missing checkbox"}, errors.New("exit status 1")
+				}
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "specs-tasks-review":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Specs and tasks valid"}`}),
+				}, nil
 			case "open-pr":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=bbbb2222\n"}, nil
 			case "implement":
 				return microvm.Result{
 					ID:     id,
 					State:  "completed",
-					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("Implemented v%d", call.cycle)}),
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("Applied tasks v%d", call.cycle)}),
 				}, nil
-			case "code-review":
-				verdict := reviewVerdict{Verdict: "approve", Summary: "Clean diff"}
+			case "openspec-verify", "code-review":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`}),
+				}, nil
+			case "security-review":
+				verdict := reviewVerdict{Verdict: "approve", Summary: "SAST clean"}
 				if call.cycle == 1 {
-					verdict = reviewVerdict{Verdict: "revise", Summary: "Missing edge case", Issues: []string{"Handle 412 error"}}
+					verdict = reviewVerdict{Verdict: "revise", Summary: "Path traversal check needed", Issues: []string{"Validate path under root"}}
 				}
 				return microvm.Result{
 					ID:     id,
 					State:  "completed",
 					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, verdict)}),
 				}, nil
+			case "openspec-archive":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Archived sac-299"}),
+				}, nil
 			case "push-pr":
-				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=cccc3333\n"}, nil
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: "HEAD_SHA=cccc3333\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-sac-299\n",
+				}, nil
 			default:
 				t.Fatalf("unexpected stage %q", call.stage)
 				return microvm.Result{}, nil
@@ -428,7 +491,7 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handleIntake: %v", err)
 	}
-	if state.Branch != "hatchery/sac-299" || state.Title != "Wire dev-flow first half" || state.WorkspaceJobID != "job-intake-1" {
+	if state.Branch != "hatchery/sac-299" || state.ChangeID != "sac-299" || state.ChangeDir != "openspec/changes/sac-299" || state.WorkspaceJobID != "job-intake-1" {
 		t.Fatalf("unexpected intake state: %+v", state)
 	}
 	if !strings.Contains(sb.calls[0].req.Command, "http://10.200.0.1:8098/sachin/hatchery-test.git") {
@@ -440,8 +503,11 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handlePlanAndReview: %v", err)
 	}
-	if state.PlanCycles != 2 || state.WorkspaceJobID != "job-push-plan-1" || state.PlanPRNumber != 42 || state.PlanBranch != "hatchery/sac-299-plan" || state.PlanFile != "docs/plans/sac-299.md" {
-		t.Fatalf("unexpected plan state: %+v", state)
+	if state.ProposalCycles != 2 || state.DesignCycles != 1 || state.SpecTasksCycles != 2 || state.ProposalPRNumber != 42 || state.DesignPRNumber != 43 {
+		t.Fatalf("unexpected OpenSpec plan state: %+v", state)
+	}
+	if !slices.Equal(fg.mergedPRs, []int{42, 43}) {
+		t.Fatalf("expected Proposal PR #42 and Design PR #43 auto-merged, got %v", fg.mergedPRs)
 	}
 
 	ctx.parentState = state
@@ -449,14 +515,14 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handleOpenPR: %v", err)
 	}
-	if state.PRNumber != 43 || !strings.Contains(state.PRURL, "/pulls/43") || state.HeadSHA != "bbbb2222" {
+	if state.PRNumber != 44 || !strings.Contains(state.PRURL, "/pulls/44") || state.HeadSHA != "bbbb2222" {
 		t.Fatalf("unexpected open-pr state: %+v", state)
 	}
-	if len(fg.createdPRs) != 2 || fg.createdPRs[0].Draft || fg.createdPRs[0].Head != "hatchery/sac-299-plan" || !fg.createdPRs[1].Draft || fg.createdPRs[1].Head != "hatchery/sac-299" {
+	if len(fg.createdPRs) != 3 || fg.createdPRs[0].Head != "hatchery/sac-299-proposal" || fg.createdPRs[1].Head != "hatchery/sac-299-design" || !fg.createdPRs[2].Draft || fg.createdPRs[2].Head != "hatchery/sac-299" {
 		t.Fatalf("unexpected CreateDraftPR calls: %+v", fg.createdPRs)
 	}
-	if !strings.Contains(fg.createdPRs[1].Body, state.PlanPRURL) {
-		t.Fatalf("draft PR body missing Plan PR URL %q: %s", state.PlanPRURL, fg.createdPRs[1].Body)
+	if !strings.Contains(fg.createdPRs[2].Body, state.ProposalPRURL) || !strings.Contains(fg.createdPRs[2].Body, state.DesignPRURL) {
+		t.Fatalf("draft PR body missing Proposal/Design PR URLs: %s", fg.createdPRs[2].Body)
 	}
 
 	ctx.parentState = state
@@ -464,8 +530,11 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handleImplementAndReview: %v", err)
 	}
-	if state.ImplCycles != 2 || state.HeadSHA != "cccc3333" || state.WorkspaceJobID != "job-push-pr-1" {
+	if state.ImplCycles != 2 || state.HeadSHA != "cccc3333" || state.ArchivedChangeDir != "openspec/changes/archive/2026-12-07-sac-299" || state.WorkspaceJobID != "job-push-pr-1" {
 		t.Fatalf("unexpected impl state: %+v", state)
+	}
+	if !slices.Contains(state.Trace, "openspec:archive") || !slices.Contains(state.Trace, "code-review-flow:approve") {
+		t.Fatalf("expected openspec:archive and code-review-flow:approve in trace: %v", state.Trace)
 	}
 
 	// Verify resume_from chaining across every sandbox step after intake.
@@ -474,12 +543,12 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 			t.Errorf("call %d (%s) missing ResumeFrom", i, sb.calls[i].stage)
 		}
 	}
-	// Verify Linear state transitions: Planning -> Plan Review -> In Progress.
+	// Verify Linear state transitions: Planning -> Plan Review (proposal) -> Planning -> Plan Review (design) -> Planning (specs/tasks) -> In Progress.
 	gotStates := make([]string, 0, len(lin.moves))
 	for _, m := range lin.moves {
 		gotStates = append(gotStates, m.state)
 	}
-	wantStates := []string{"Planning", "Plan Review", "In Progress"}
+	wantStates := []string{"Planning", "Plan Review", "Planning", "Plan Review", "Planning", "In Progress"}
 	if !slices.Equal(gotStates, wantStates) {
 		t.Fatalf("linear moves = %v, want %v", gotStates, wantStates)
 	}
@@ -493,7 +562,7 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 	}{
 		{
 			name:  "runner HTTP 412 precondition failed",
-			stage: "plan",
+			stage: "propose",
 			fail: func(_ recordedSandboxCall) (microvm.Result, error) {
 				return microvm.Result{}, &sandboxHTTPError{
 					StatusCode: http.StatusPreconditionFailed,
@@ -504,7 +573,7 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 		},
 		{
 			name:  "agy JSON ERROR authentication failed or timed out",
-			stage: "plan",
+			stage: "propose",
 			fail: func(_ recordedSandboxCall) (microvm.Result, error) {
 				exit1 := 1
 				return microvm.Result{
@@ -517,7 +586,7 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 		},
 		{
 			name:  "stderr Authentication required",
-			stage: "plan",
+			stage: "propose",
 			fail: func(_ recordedSandboxCall) (microvm.Result, error) {
 				exit1 := 1
 				return microvm.Result{
@@ -540,14 +609,13 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 						attempts++
 						return tc.fail(call)
 					}
-					if call.stage == "push-plan" {
-						return microvm.Result{
-							ID:     "job-push-plan-ok",
-							State:  "completed",
-							Stdout: "HEAD_SHA=planok1\n",
-						}, nil
+					switch call.stage {
+					case "openspec-bootstrap", "design-sync-base", "specs-sync-base", "openspec-validate":
+						return microvm.Result{ID: "job-" + call.stage, State: "completed", Stdout: "HEAD_SHA=baseok1\n"}, nil
+					case "push-proposal", "push-design":
+						return microvm.Result{ID: "job-" + call.stage, State: "completed", Stdout: "HEAD_SHA=planok1\n"}, nil
 					}
-					if strings.HasPrefix(call.stage, "plan-review") {
+					if strings.HasSuffix(call.stage, "-review") {
 						return microvm.Result{
 							ID:     "job-review-ok",
 							State:  "completed",
@@ -555,9 +623,9 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 						}, nil
 					}
 					return microvm.Result{
-						ID:     "job-plan-retried",
+						ID:     "job-" + call.stage + "-ok",
 						State:  "completed",
-						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Recovered plan"}),
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Recovered artifact"}),
 					}, nil
 				},
 			}
@@ -568,6 +636,12 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 						PR: forge.PullRequest{Number: 42, State: "open"},
 						Reviews: []forge.PRReview{
 							{ID: 1, Author: "sachin", State: forge.ReviewStateApproved, SubmittedAt: time.Now()},
+						},
+					},
+					{
+						PR: forge.PullRequest{Number: 43, State: "open"},
+						Reviews: []forge.PRReview{
+							{ID: 2, Author: "sachin", State: forge.ReviewStateApproved, SubmittedAt: time.Now()},
 						},
 					},
 				},
@@ -598,15 +672,15 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 			if err != nil {
 				t.Fatalf("handlePlanAndReview: %v", err)
 			}
-			if state.Plan != "Recovered plan" || state.PlanPRNumber != 42 {
+			if state.ProposalPRNumber != 42 || state.DesignPRNumber != 43 {
 				t.Fatalf("unexpected plan state: %+v", state)
 			}
 			// Verify durable wait expression for auth gate.
 			if len(ctx.waitExprs) < 1 || ctx.waitExprs[0] != "input.issue_id == 'SAC-299' && input.gate == 'auth'" {
 				t.Fatalf("waitExprs = %v", ctx.waitExprs)
 			}
-			// Verify retry used a fresh attempt stage and preserved the last saved resume_from workspace disk.
-			if len(sb.calls) < 2 || sb.calls[1].stage != "plan-a1" || sb.calls[1].req.ResumeFrom != "job-intake-1" {
+			// Verify retry used a fresh attempt stage and preserved the bootstrapped workspace disk.
+			if len(sb.calls) < 3 || sb.calls[2].stage != "propose-a1" || sb.calls[2].req.ResumeFrom != "job-openspec-bootstrap" {
 				t.Fatalf("unexpected retry call: %+v", sb.calls)
 			}
 			// Verify Linear moved to Needs Human with refresh command and then restored to Planning.
@@ -621,28 +695,36 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 }
 
 func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
-	t.Run("revise on REQUEST_CHANGES with inline diff comment then approve", func(t *testing.T) {
+	t.Run("revise Proposal PR on REQUEST_CHANGES then approve+merge Proposal & Design PRs", func(t *testing.T) {
 		lin := &fakeLinearClient{}
-		var capturedPrompts []string
+		var proposerPrompts []string
 		sb := &fakeSandboxRunner{
 			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
 				switch call.stage {
-				case "push-plan":
-					return microvm.Result{ID: "job-push-plan-1", State: "completed", Stdout: "HEAD_SHA=plan001\n"}, nil
-				case "push-plan-feedback":
-					return microvm.Result{ID: fmt.Sprintf("job-push-plan-fb-%d", call.cycle), State: "completed", Stdout: "HEAD_SHA=plan002\n"}, nil
-				case "plan-review":
+				case "openspec-bootstrap", "design-sync-base", "specs-sync-base", "openspec-validate":
+					return microvm.Result{ID: "job-" + call.stage, State: "completed", Stdout: "HEAD_SHA=base001\n"}, nil
+				case "push-proposal", "push-design":
+					return microvm.Result{ID: "job-" + call.stage, State: "completed", Stdout: "HEAD_SHA=plan001\n"}, nil
+				case "push-proposal-feedback":
+					return microvm.Result{ID: fmt.Sprintf("job-push-prop-fb-%d", call.cycle), State: "completed", Stdout: "HEAD_SHA=prop002\n"}, nil
+				case "proposal-review", "design-review", "specs-tasks-review":
 					return microvm.Result{
-						ID:     fmt.Sprintf("job-pr-%d", call.cycle),
+						ID:     fmt.Sprintf("job-%s-%d", call.stage, call.cycle),
 						State:  "completed",
-						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"plan looks good"}`}),
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"artifact looks good"}`}),
+					}, nil
+				case "propose":
+					proposerPrompts = append(proposerPrompts, call.req.Command)
+					return microvm.Result{
+						ID:     fmt.Sprintf("job-prop-%d", call.cycle),
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("# Proposal cycle %d", call.cycle)}),
 					}, nil
 				default:
-					capturedPrompts = append(capturedPrompts, call.req.Command)
 					return microvm.Result{
-						ID:     fmt.Sprintf("job-p-%d", call.cycle),
+						ID:     fmt.Sprintf("job-%s-%d", call.stage, call.cycle),
 						State:  "completed",
-						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("# Plan cycle %d", call.cycle)}),
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "# Artifact"}),
 					}, nil
 				}
 			},
@@ -651,14 +733,14 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 		t0 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
 		fg := &fakeForgeProvider{
 			activitySteps: []forge.PRActivity{
-				// Step 1: standalone comment accumulates silently without waking planner.
+				// Step 1 (Proposal PR #42): standalone comment accumulates silently.
 				{
 					PR: forge.PullRequest{Number: 42, State: "open"},
 					Comments: []forge.PRComment{
 						{ID: 10, Author: "sachin", Body: "Also mention rollback steps", CreatedAt: t0},
 					},
 				},
-				// Step 2: formal REQUEST_CHANGES with inline diff comment wakes planner with batched feedback.
+				// Step 2 (Proposal PR #42): formal REQUEST_CHANGES with inline diff comment triggers revision.
 				{
 					PR: forge.PullRequest{Number: 42, State: "open"},
 					Comments: []forge.PRComment{
@@ -672,12 +754,12 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 							Body:        "Please address the inline note.",
 							SubmittedAt: t0.Add(time.Minute),
 							Comments: []forge.PRReviewComment{
-								{ID: 21, Author: "sachin", Path: "docs/plans/sac-299.md", Line: 12, Body: "Add edge case for empty repo"},
+								{ID: 21, Author: "sachin", Path: "openspec/changes/sac-299/proposal.md", Line: 12, Body: "Add edge case for empty repo"},
 							},
 						},
 					},
 				},
-				// Step 3: human approves the revised Plan PR.
+				// Step 3 (Proposal PR #42): human approves -> Hatchery auto-merges Proposal PR #42!
 				{
 					PR: forge.PullRequest{Number: 42, State: "open"},
 					Comments: []forge.PRComment{
@@ -686,6 +768,13 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 					Reviews: []forge.PRReview{
 						{ID: 20, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "Please address the inline note.", SubmittedAt: t0.Add(time.Minute)},
 						{ID: 30, Author: "sachin", State: forge.ReviewStateApproved, SubmittedAt: t0.Add(2 * time.Minute)},
+					},
+				},
+				// Step 4 (Design PR #43): human approves -> Hatchery auto-merges Design PR #43!
+				{
+					PR: forge.PullRequest{Number: 43, State: "open"},
+					Reviews: []forge.PRReview{
+						{ID: 40, Author: "sachin", State: forge.ReviewStateApproved, SubmittedAt: t0.Add(3 * time.Minute)},
 					},
 				},
 			},
@@ -715,33 +804,38 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 		if err != nil {
 			t.Fatalf("handlePlanAndReview: %v", err)
 		}
-		if state.PlanFeedbackCycles != 1 || state.PlanCycles != 2 || len(capturedPrompts) != 2 {
-			t.Fatalf("unexpected plan feedback state: cycles=%d fb=%d prompts=%d", state.PlanCycles, state.PlanFeedbackCycles, len(capturedPrompts))
+		if state.ProposalFeedbackCycles != 1 || state.ProposalCycles != 2 || len(proposerPrompts) != 2 {
+			t.Fatalf("unexpected proposal feedback state: cycles=%d fb=%d prompts=%d", state.ProposalCycles, state.ProposalFeedbackCycles, len(proposerPrompts))
 		}
-		if len(fg.prComments) != 1 || !strings.Contains(fg.prComments[0], "plan002") {
-			t.Fatalf("expected reply comment on plan PR with updated SHA, got: %+v", fg.prComments)
+		if !slices.Equal(fg.mergedPRs, []int{42, 43}) {
+			t.Fatalf("expected approved Proposal PR #42 and Design PR #43 to be auto-merged, got: %v", fg.mergedPRs)
+		}
+		if len(fg.prComments) != 1 || !strings.Contains(fg.prComments[0], "prop002") {
+			t.Fatalf("expected reply comment on proposal PR with updated SHA, got: %+v", fg.prComments)
 		}
 		gotStates := make([]string, 0, len(lin.moves))
 		for _, m := range lin.moves {
 			gotStates = append(gotStates, m.state)
 		}
-		wantStates := []string{"Plan Review", "Planning", "Plan Review"}
+		wantStates := []string{"Plan Review", "Planning", "Plan Review", "Planning", "Plan Review", "Planning"}
 		if !slices.Equal(gotStates, wantStates) {
 			t.Fatalf("linear moves = %v, want %v", gotStates, wantStates)
 		}
 	})
 
-	t.Run("close plan PR without merging aborts and cancels Linear issue", func(t *testing.T) {
+	t.Run("close proposal PR without merging aborts and cancels Linear issue", func(t *testing.T) {
 		lin := &fakeLinearClient{}
 		sb := &fakeSandboxRunner{
 			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
 				switch call.stage {
-				case "push-plan":
-					return microvm.Result{ID: "job-push-plan-1", State: "completed", Stdout: "HEAD_SHA=plan001\n"}, nil
-				case "plan-review":
+				case "openspec-bootstrap":
+					return microvm.Result{ID: "job-boot-1", State: "completed"}, nil
+				case "push-proposal":
+					return microvm.Result{ID: "job-push-prop-1", State: "completed", Stdout: "HEAD_SHA=prop001\n"}, nil
+				case "proposal-review":
 					return microvm.Result{ID: "job-pr-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
 				default:
-					return microvm.Result{ID: "job-p-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "# Plan"})}, nil
+					return microvm.Result{ID: "job-p-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "# Proposal"})}, nil
 				}
 			},
 		}
@@ -753,7 +847,7 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 		ctx := &fakeDurableContext{
 			parentState: devFlowState{
 				IssueID:        "SAC-299",
-				Title:          "Plan PR abort test",
+				Title:          "Proposal PR abort test",
 				Repo:           "sachin/hatchery-test",
 				BaseBranch:     "main",
 				Branch:         "hatchery/sac-299",
@@ -767,15 +861,15 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 			prompts: mustTestPrompts(t),
 		}
 		_, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 1}, nil, rt)
-		if err == nil || !strings.Contains(err.Error(), "plan PR #42 closed without merging") {
-			t.Fatalf("got err=%v, want plan PR closed abort", err)
+		if err == nil || !strings.Contains(err.Error(), "proposal PR #42 closed without merging") {
+			t.Fatalf("got err=%v, want proposal PR closed abort", err)
 		}
 		if !slices.ContainsFunc(lin.moves, func(m recordedLinearMove) bool { return m.state == "Canceled" }) {
-			t.Fatalf("expected move to Canceled on closed plan PR, got: %+v", lin.moves)
+			t.Fatalf("expected move to Canceled on closed proposal PR, got: %+v", lin.moves)
 		}
 	})
 
-	t.Run("error branches for missing config, forge failures, and unchanged plan reply", func(t *testing.T) {
+	t.Run("error branches for missing config, forge failures, and unchanged artifact reply", func(t *testing.T) {
 		ctx := &fakeDurableContext{
 			parentState: devFlowState{IssueID: "SAC-299", Title: "Errs", Repo: "sachin/hatchery-test", BaseBranch: "main"},
 		}
@@ -792,16 +886,18 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 			t.Fatalf("got err=%v, want init forge provider error", err)
 		}
 
-		// push-plan failure
+		// push-proposal failure
 		sbPushFail := &fakeSandboxRunner{
 			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
 				switch call.stage {
-				case "push-plan":
+				case "openspec-bootstrap":
+					return microvm.Result{ID: "job-boot-1", State: "completed"}, nil
+				case "push-proposal":
 					return microvm.Result{}, errors.New("git push rejected")
-				case "plan-review":
+				case "proposal-review":
 					return microvm.Result{ID: "job-pr-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
 				default:
-					return microvm.Result{ID: "job-p-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "# Plan"})}, nil
+					return microvm.Result{ID: "job-p-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "# Proposal"})}, nil
 				}
 			},
 		}
@@ -809,20 +905,22 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 			sandbox: sbPushFail,
 			forge:   func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
 			prompts: mustTestPrompts(t),
-		}); err == nil || !strings.Contains(err.Error(), "push plan branch") {
-			t.Fatalf("got err=%v, want push plan branch error", err)
+		}); err == nil || !strings.Contains(err.Error(), "push branch") {
+			t.Fatalf("got err=%v, want push branch error", err)
 		}
 
 		// CreateDraftPR failure
 		sbOK := &fakeSandboxRunner{
 			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
 				switch call.stage {
-				case "push-plan":
+				case "openspec-bootstrap":
+					return microvm.Result{ID: "job-boot-1", State: "completed"}, nil
+				case "push-proposal":
 					return microvm.Result{ID: "job-push-1", State: "completed", Stdout: "HEAD_SHA=abc1\n"}, nil
-				case "plan-review":
+				case "proposal-review":
 					return microvm.Result{ID: "job-pr-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
 				default:
-					return microvm.Result{ID: "job-p-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "# Plan"})}, nil
+					return microvm.Result{ID: "job-p-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "# Proposal"})}, nil
 				}
 			},
 		}
@@ -832,23 +930,24 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 			forge: func(_, _ string) (forge.Provider, error) {
 				return &fakeForgeProvider{createErr: errors.New("pr boom")}, nil
 			},
-		}); err == nil || !strings.Contains(err.Error(), "create plan PR") {
-			t.Fatalf("got err=%v, want create plan PR error", err)
+		}); err == nil || !strings.Contains(err.Error(), "create Proposal PR") {
+			t.Fatalf("got err=%v, want create Proposal PR error", err)
 		}
 
-		// WaitForForgeEvent error in observePlanPRSurface
+		// WaitForForgeEvent error in observeArtifactPRSurface
 		errCtx := &fakeDurableContext{waitErr: errors.New("wait boom")}
-		_, err := observePlanPRSurface(errCtx, devFlowRuntime{}, devFlowInput{}, &fakeForgeProvider{
+		st := devFlowState{IssueID: "SAC-299", Repo: "sachin/hatchery-test", ProposalPRNumber: 42}
+		_, err := observeArtifactPRSurface(errCtx, devFlowRuntime{}, devFlowInput{}, &fakeForgeProvider{
 			activitySteps: []forge.PRActivity{{PR: forge.PullRequest{Number: 42, State: "open"}}},
-		}, devFlowState{Repo: "sachin/hatchery-test", PlanPRNumber: 42}, "hatchery-bot")
-		if err == nil || !strings.Contains(err.Error(), "wait for plan PR event") {
-			t.Fatalf("got err=%v, want wait for plan PR event error", err)
+		}, st, proposalStageConfig(&st), "hatchery-bot")
+		if err == nil || !strings.Contains(err.Error(), "wait for PR event") {
+			t.Fatalf("got err=%v, want wait for PR event error", err)
 		}
 
-		// Unchanged plan reply formatting
-		reply := formatPlanPRFeedbackReply(1, "pr_comment", reviewVerdict{Verdict: "approve", Summary: "No edits needed"}, "docs/plans/sac-299.md", "abc1", false)
-		if !strings.Contains(reply, "No changes were needed to `docs/plans/sac-299.md`.") {
-			t.Fatalf("unexpected unchanged plan reply: %s", reply)
+		// Unchanged artifact reply formatting
+		reply := formatArtifactPRFeedbackReply("Proposal", 1, "pr_comment", reviewVerdict{Verdict: "approve", Summary: "No edits needed"}, "openspec/changes/sac-299/proposal.md", "abc1", false)
+		if !strings.Contains(reply, "No changes were needed to `openspec/changes/sac-299/proposal.md`.") {
+			t.Fatalf("unexpected unchanged artifact reply: %s", reply)
 		}
 	})
 }
@@ -1054,7 +1153,7 @@ func TestDevFlowPRReviewSurfaceAllInputTypes(t *testing.T) {
 					State:  "completed",
 					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("Addressed feedback round %d", call.cycle)}),
 				}, nil
-			case "pr-feedback-review":
+			case "openspec-verify", "code-review", "security-review":
 				return microvm.Result{
 					ID:     id,
 					State:  "completed",
@@ -1120,6 +1219,9 @@ func TestDevFlowPRReviewSurfaceAllInputTypes(t *testing.T) {
 	}
 	if fg.ciCall != 2 {
 		t.Fatalf("expected CI re-observed after both feedback pushes, got %d", fg.ciCall)
+	}
+	if !slices.Equal(fg.mergedPRs, []int{12}) {
+		t.Fatalf("expected approved Code PR #12 to be auto-merged, got %v", fg.mergedPRs)
 	}
 }
 
@@ -1244,13 +1346,13 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 			linuxStages = append(linuxStages, call.stage)
 			id := fmt.Sprintf("linux-%s-%d", call.stage, call.cycle)
 			switch call.stage {
-			case "intake":
+			case "intake", "openspec-bootstrap", "design-sync-base", "specs-sync-base", "openspec-validate":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base001\n"}, nil
-			case "plan":
-				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "iOS plan"})}, nil
-			case "plan-review":
+			case "propose", "design", "specs-tasks":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "iOS OpenSpec artifact"})}, nil
+			case "proposal-review", "design-review", "specs-tasks-review":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"ok"}`)})}, nil
-			case "push-plan":
+			case "push-proposal", "push-design":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=plan001\n"}, nil
 			case "open-pr":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=open001\n"}, nil
@@ -1280,12 +1382,12 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 					t.Fatalf("unexpected macos-checkout command: %s", call.req.Command)
 				}
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=open001\n"}, nil
-			case "implement":
+			case "implement", "openspec-archive":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "implemented swift code"})}, nil
-			case "code-review":
+			case "openspec-verify", "code-review", "security-review":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"swift ok"}`)})}, nil
 			case "push-pr":
-				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=impl001\n"}, nil
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=impl001\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-ios-1\n"}, nil
 			case "verify-ci":
 				verifyAttempts++
 				if verifyAttempts == 1 {
@@ -1361,15 +1463,108 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		t.Fatalf("conclude: %v", err)
 	}
 
-	wantLinux := []string{"intake", "plan", "plan-review", "push-plan", "open-pr", "conclude-checkout", "conclude", "conclude-push"}
-	wantMac := []string{"macos-checkout", "implement", "code-review", "push-pr", "verify-ci", "fix-ci", "push-ci-fix", "verify-ci"}
+	wantLinux := []string{
+		"intake",
+		"openspec-bootstrap", "propose", "proposal-review", "push-proposal",
+		"design-sync-base", "design", "design-review", "push-design",
+		"specs-sync-base", "specs-tasks", "openspec-validate", "specs-tasks-review",
+		"open-pr",
+		"conclude-checkout", "conclude", "conclude-push",
+	}
+	wantMac := []string{
+		"macos-checkout",
+		"implement", "openspec-verify", "code-review", "security-review", "openspec-archive", "push-pr",
+		"verify-ci", "fix-ci", "push-ci-fix", "verify-ci",
+	}
 	if !slices.Equal(linuxStages, wantLinux) {
 		t.Fatalf("linux stages = %v, want %v", linuxStages, wantLinux)
 	}
 	if !slices.Equal(macStages, wantMac) {
 		t.Fatalf("mac stages = %v, want %v", macStages, wantMac)
 	}
-	if !state.CIPassed || state.FinalState != "Done" {
+	if !state.CIPassed || state.FinalState != "Done" || state.ArchivedChangeDir != "openspec/changes/archive/2026-12-07-ios-1" {
 		t.Fatalf("unexpected final hybrid state: %+v", state)
+	}
+}
+
+type recordingSubflowRunner struct {
+	planCalls   int
+	implCalls   int
+	reviewCalls int
+}
+
+func (r *recordingSubflowRunner) RunPlanFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input subFlowInput) (devFlowState, error) {
+	r.planCalls++
+	return runInlineOpenSpecPlanFlow(ctx, rt, input)
+}
+
+func (r *recordingSubflowRunner) RunImplementFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input subFlowInput) (devFlowState, error) {
+	r.implCalls++
+	return runInlineOpenSpecImplementFlow(ctx, rt, input)
+}
+
+func (r *recordingSubflowRunner) RunCodeReviewFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input codeReviewInput) (codeReviewOutput, error) {
+	r.reviewCalls++
+	return runInlineCodeReviewFlow(ctx, rt, input)
+}
+
+func TestSubflowDelegationAndAggregation(t *testing.T) {
+	agg := aggregateCodeReviewVerdicts([]reviewCheckOutput{
+		{Name: "openspec-verify", Label: "OpenSpec Verify", Verdict: reviewVerdict{Verdict: "approve", Summary: "All specs satisfied"}, Trace: []string{"openspec-verify:1:approve"}},
+		{Name: "code-review", Label: "Code Quality", Verdict: reviewVerdict{Verdict: "revise", Summary: "Nil pointer risk", Feedback: "Check err before deref", Issues: []string{"foo.go:12"}}, Trace: []string{"code-review:1:revise"}},
+		{Name: "security-review", Label: "Security & SAST", Verdict: reviewVerdict{Verdict: "revise", Summary: "G304 path join", Issues: []string{"bar.go:44"}}, Trace: []string{"security-review:1:revise"}},
+	})
+	if agg.Verdict.Verdict != "revise" || len(agg.Verdict.Issues) != 2 {
+		t.Fatalf("unexpected aggregated verdict: %+v", agg)
+	}
+	if !strings.Contains(agg.Verdict.Feedback, "### Code Quality") || !strings.Contains(agg.Verdict.Feedback, "### Security & SAST") {
+		t.Fatalf("expected categorized feedback blocks, got:\n%s", agg.Verdict.Feedback)
+	}
+
+	subRec := &recordingSubflowRunner{}
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			if strings.HasSuffix(call.stage, "-review") || call.stage == "openspec-verify" {
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
+			}
+			if call.stage == "propose" || call.stage == "design" || call.stage == "specs-tasks" || call.stage == "implement" || call.stage == "openspec-archive" {
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"})}, nil
+			}
+			return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=sha1\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-sac-1\n"}, nil
+		},
+	}
+	rt := devFlowRuntime{
+		sandbox:  sb,
+		forge:    func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+		prompts:  mustTestPrompts(t),
+		subflows: subRec,
+	}
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{IssueID: "SAC-1", Title: "Subflow test", Repo: "sachin/hatchery-test", BaseBranch: "main", WorkspaceJobID: "job-init"},
+	}
+	in := devFlowInput{IssueID: "SAC-1", MaxPlanCycles: 1, MaxImplCycles: 1}
+	state, err := handlePlanAndReview(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handlePlanAndReview via subflowRunner: %v", err)
+	}
+	ctx.parentState = state
+	if _, err := handleImplementAndReview(ctx, in, nil, rt); err != nil {
+		t.Fatalf("handleImplementAndReview via subflowRunner: %v", err)
+	}
+	if subRec.planCalls != 1 || subRec.implCalls != 1 || subRec.reviewCalls != 1 {
+		t.Fatalf("unexpected subflow calls: %+v", subRec)
+	}
+
+	bootCmd := buildBootstrapOpenSpecCommand("main", "hatchery/sac-1-proposal", "sac-1")
+	if !strings.Contains(bootCmd, "openspec init --tools none") || !strings.Contains(bootCmd, "schema: spec-driven") {
+		t.Fatalf("unexpected bootstrap cmd:\n%s", bootCmd)
+	}
+	valCmd := buildValidateOpenSpecCommand("sac-1", "openspec/changes/sac-1")
+	if !strings.Contains(valCmd, "openspec validate 'sac-1' --strict") {
+		t.Fatalf("unexpected validate cmd:\n%s", valCmd)
+	}
+	if got := parseArchivedDir("HEAD_SHA=abc\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-sac-1\n"); got != "openspec/changes/archive/2026-12-07-sac-1" {
+		t.Fatalf("parseArchivedDir = %q", got)
 	}
 }

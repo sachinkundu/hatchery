@@ -176,52 +176,122 @@ func buildCodeCheckoutCommand(cloneURL, branch, authorName, authorEmail, setupCm
 	return strings.Join(lines, "\n")
 }
 
-func planBranchName(issueID string) string {
-	return "hatchery/" + strings.ToLower(strings.TrimSpace(issueID)) + "-plan"
+func openSpecChangeID(issueID string) string {
+	return strings.ToLower(strings.TrimSpace(issueID))
 }
 
-func planFilePath(issueID string) string {
-	return "docs/plans/" + strings.ToLower(strings.TrimSpace(issueID)) + ".md"
+func openSpecChangeDir(changeID string) string {
+	return "openspec/changes/" + strings.TrimSpace(changeID)
 }
 
-func buildPushPlanCommand(baseBranch, planBranch, planFile, planContent, issueID, title string, round int) string {
-	content := strings.TrimSpace(planContent) + "\n"
-	contentB64 := base64.StdEncoding.EncodeToString([]byte(content))
-	msg := fmt.Sprintf("docs(%s): add implementation plan for %s", issueID, title)
-	if round > 0 {
-		msg = fmt.Sprintf("docs(%s): revise implementation plan (round %d)", issueID, round)
+func proposalBranchName(issueID string) string {
+	return "hatchery/" + openSpecChangeID(issueID) + "-proposal"
+}
+
+func designBranchName(issueID string) string {
+	return "hatchery/" + openSpecChangeID(issueID) + "-design"
+}
+
+func buildBootstrapOpenSpecCommand(baseBranch, proposalBranch, changeID string) string {
+	changeDir := openSpecChangeDir(changeID)
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf("git fetch origin %s", shellQuote(baseBranch)),
+		fmt.Sprintf("git checkout -B %s %s", shellQuote(proposalBranch), shellQuote("origin/"+baseBranch)),
+		`if [ ! -f openspec/config.yaml ]; then`,
+		`  if command -v openspec >/dev/null 2>&1; then`,
+		`    openspec init --tools none --no-copilot-cloud --force >/dev/null 2>&1 || true`,
+		`  fi`,
+		`  if [ ! -f openspec/config.yaml ]; then`,
+		`    mkdir -p openspec/specs openspec/changes`,
+		`    printf 'schema: spec-driven\n' > openspec/config.yaml`,
+		`  fi`,
+		`fi`,
+		fmt.Sprintf(`if [ ! -d %s ]; then`, shellQuote(changeDir)),
+		`  if command -v openspec >/dev/null 2>&1; then`,
+		fmt.Sprintf(`    openspec new change %s >/dev/null 2>&1 || mkdir -p %s`, shellQuote(changeID), shellQuote(changeDir)),
+		`  else`,
+		fmt.Sprintf(`    mkdir -p %s`, shellQuote(changeDir)),
+		`  fi`,
+		`fi`,
+		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}
+	return strings.Join(lines, "\n")
+}
+
+func buildSyncOpenSpecBranchCommand(baseBranch, nextBranch string) string {
+	lines := []string{
+		"set -eu",
+		`carry_dir="${TMPDIR:-/tmp}/hatchery-openspec-carry"`,
+		`rm -rf "$carry_dir"`,
+		`if [ -d openspec ]; then mkdir -p "$carry_dir" && cp -a openspec/. "$carry_dir/"; fi`,
+		fmt.Sprintf("git fetch origin %s", shellQuote(baseBranch)),
+		"git reset --hard",
+		"git clean -fd",
+		fmt.Sprintf("git checkout -B %s %s", shellQuote(nextBranch), shellQuote("origin/"+baseBranch)),
+		`if [ -d "$carry_dir" ]; then mkdir -p openspec && cp -a "$carry_dir/." openspec/ && rm -rf "$carry_dir"; fi`,
+		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildPushArtifactBranchCommand(baseBranch, artifactBranch string, allowedPaths []string, msg string, round int) string {
 	lines := []string{"set -eu"}
 	if round == 0 {
-		lines = append(lines, fmt.Sprintf("git checkout -B %s", shellQuote(planBranch)))
+		lines = append(lines, fmt.Sprintf("git checkout -B %s", shellQuote(artifactBranch)))
 	} else {
-		lines = append(lines, fmt.Sprintf("git checkout %s", shellQuote(planBranch)))
+		lines = append(lines, fmt.Sprintf("git checkout %s", shellQuote(artifactBranch)))
+	}
+	for _, p := range allowedPaths {
+		quoted := shellQuote(p)
+		lines = append(lines, fmt.Sprintf(`if [ -e %s ]; then git add -- %s; fi`, quoted, quoted))
 	}
 	lines = append(lines,
-		fmt.Sprintf("mkdir -p \"$(dirname %s)\"", shellQuote(planFile)),
-		fmt.Sprintf("printf '%%s' %s | base64 -d > %s", shellQuote(contentB64), shellQuote(planFile)),
-		fmt.Sprintf("git add %s", shellQuote(planFile)),
-		fmt.Sprintf(`if [ -n "$(git status --porcelain -- %s)" ]; then git commit -m %s; fi`, shellQuote(planFile), shellQuote(msg)),
+		fmt.Sprintf(`if ! git diff --cached --quiet; then git commit -m %s; fi`, shellQuote(msg)),
 	)
 	if round == 0 {
 		lines = append(lines,
 			fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then git commit --allow-empty -m %s; fi`,
 				shellQuote("origin/"+baseBranch), shellQuote(msg)),
-			fmt.Sprintf("git push -u origin %s", shellQuote(planBranch)),
+			fmt.Sprintf("git push -u origin %s", shellQuote(artifactBranch)),
 		)
 	} else {
-		lines = append(lines, fmt.Sprintf("git push origin %s", shellQuote(planBranch)))
+		lines = append(lines, fmt.Sprintf("git push origin %s", shellQuote(artifactBranch)))
 	}
 	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
 	return strings.Join(lines, "\n")
 }
 
-func buildOpenPRPushCommand(baseBranch, branch, issueID, title string) string {
-	msg := fmt.Sprintf("chore(%s): open draft PR for %s", issueID, title)
+func buildValidateOpenSpecCommand(changeID, changeDir string) string {
+	tasksPath := shellQuote(changeDir + "/tasks.md")
+	specsDir := shellQuote(changeDir + "/specs")
+	metaPath := shellQuote(changeDir + "/.openspec.yaml")
 	lines := []string{
 		"set -eu",
+		fmt.Sprintf(`if [ ! -s %s ]; then echo "missing or empty %s/tasks.md" >&2; exit 1; fi`, tasksPath, changeDir),
+		fmt.Sprintf(`if ! grep -qE '^[[:space:]]*-[[:space:]]*\[[ xX]\]' %s; then echo "%s/tasks.md has no tracked - [ ] checkboxes" >&2; exit 1; fi`, tasksPath, changeDir),
+		fmt.Sprintf(`has_specs=0; if [ -d %s ] && [ -n "$(find %s -name 'spec.md' -print -quit 2>/dev/null)" ]; then has_specs=1; fi`, specsDir, specsDir),
+		fmt.Sprintf(`skip_specs=0; if [ -f %s ] && grep -qE 'skip_specs:[[:space:]]*true' %s; then skip_specs=1; fi`, metaPath, metaPath),
+		fmt.Sprintf(`if [ "$has_specs" -eq 0 ] && [ "$skip_specs" -eq 0 ]; then echo "missing delta specs under %s/specs/ (and skip_specs is not true)" >&2; exit 1; fi`, changeDir),
+		fmt.Sprintf(`if command -v openspec >/dev/null 2>&1; then openspec validate %s --strict; fi`, shellQuote(changeID)),
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildOpenPRPushCommand(baseBranch, branch, issueID, title string) string {
+	msg := fmt.Sprintf("chore(%s): add OpenSpec specs and tasks for %s", issueID, title)
+	lines := []string{
+		"set -eu",
+		`carry_dir="${TMPDIR:-/tmp}/hatchery-openspec-carry"`,
+		`rm -rf "$carry_dir"`,
+		`if [ -d openspec ]; then mkdir -p "$carry_dir" && cp -a openspec/. "$carry_dir/"; fi`,
 		fmt.Sprintf("git fetch origin %s", shellQuote(baseBranch)),
+		"git reset --hard",
+		"git clean -fd",
 		fmt.Sprintf("git checkout -B %s %s", shellQuote(branch), shellQuote("origin/"+baseBranch)),
+		`if [ -d "$carry_dir" ]; then mkdir -p openspec && cp -a "$carry_dir/." openspec/ && rm -rf "$carry_dir"; fi`,
+		`if [ -d openspec ]; then git add -- openspec; fi`,
+		fmt.Sprintf(`if ! git diff --cached --quiet; then git commit -m %s; fi`, shellQuote(msg)),
 		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then git commit --allow-empty -m %s; fi`,
 			shellQuote("origin/"+baseBranch), shellQuote(msg)),
 		fmt.Sprintf("git push -u origin %s", shellQuote(branch)),
@@ -230,7 +300,7 @@ func buildOpenPRPushCommand(baseBranch, branch, issueID, title string) string {
 	return strings.Join(lines, "\n")
 }
 
-func buildPushPRCommand(branch, issueID, title string) string {
+func buildPushPRCommand(branch, issueID, title, changeID string) string {
 	msg := fmt.Sprintf("feat(%s): %s", issueID, title)
 	lines := []string{
 		"set -eu",
@@ -238,6 +308,8 @@ func buildPushPRCommand(branch, issueID, title string) string {
 		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
 		fmt.Sprintf("git push origin %s", shellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+		fmt.Sprintf(`arch_dir=$(ls -d openspec/changes/archive/*-%s 2>/dev/null | tail -n 1 || true)`, shellQuote(changeID)),
+		`if [ -n "$arch_dir" ]; then printf 'ARCHIVED_DIR=%s\n' "$arch_dir"; fi`,
 	}
 	return strings.Join(lines, "\n")
 }
@@ -306,6 +378,15 @@ func parseHeadSHA(stdout string) string {
 	for line := range strings.SplitSeq(stdout, "\n") {
 		if sha, ok := strings.CutPrefix(strings.TrimSpace(line), "HEAD_SHA="); ok && strings.TrimSpace(sha) != "" {
 			return strings.TrimSpace(sha)
+		}
+	}
+	return ""
+}
+
+func parseArchivedDir(stdout string) string {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if dir, ok := strings.CutPrefix(strings.TrimSpace(line), "ARCHIVED_DIR="); ok && strings.TrimSpace(dir) != "" {
+			return strings.TrimSpace(dir)
 		}
 	}
 	return ""
@@ -543,34 +624,94 @@ func (rt devFlowRuntime) renderPrompt(name prompts.Name, data any) (string, erro
 	return rt.prompts.Render(name, data)
 }
 
-func (s devFlowState) plannerPromptData(feedback string) prompts.PlannerData {
-	return prompts.PlannerData{
+func (s devFlowState) proposerPromptData(feedback string) prompts.ProposerData {
+	s.ensureOpenSpecDefaults()
+	return prompts.ProposerData{
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,
 		Repo:             s.Repo,
-		Branch:           s.Branch,
 		BaseBranch:       s.BaseBranch,
-		Plan:             s.Plan,
+		ProposalBranch:   s.ProposalBranch,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
 		Feedback:         feedback,
 	}
 }
 
-func (s devFlowState) planReviewerPromptData() prompts.PlanReviewerData {
-	return prompts.PlanReviewerData{
+func (s devFlowState) proposalReviewerPromptData() prompts.ProposalReviewerData {
+	s.ensureOpenSpecDefaults()
+	return prompts.ProposalReviewerData{
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,
-		Plan:             s.Plan,
+		BaseBranch:       s.BaseBranch,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
+	}
+}
+
+func (s devFlowState) designerPromptData(feedback string) prompts.DesignerData {
+	s.ensureOpenSpecDefaults()
+	return prompts.DesignerData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		Repo:             s.Repo,
+		BaseBranch:       s.BaseBranch,
+		DesignBranch:     s.DesignBranch,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
+		Feedback:         feedback,
+	}
+}
+
+func (s devFlowState) designReviewerPromptData() prompts.DesignReviewerData {
+	s.ensureOpenSpecDefaults()
+	return prompts.DesignReviewerData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		BaseBranch:       s.BaseBranch,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
+	}
+}
+
+func (s devFlowState) specTasksPromptData(feedback string) prompts.SpecTasksData {
+	s.ensureOpenSpecDefaults()
+	return prompts.SpecTasksData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		Repo:             s.Repo,
+		BaseBranch:       s.BaseBranch,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
+		Feedback:         feedback,
+	}
+}
+
+func (s devFlowState) specTasksReviewerPromptData() prompts.SpecTasksReviewerData {
+	s.ensureOpenSpecDefaults()
+	return prompts.SpecTasksReviewerData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		BaseBranch:       s.BaseBranch,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
 	}
 }
 
 func (s devFlowState) implementerPromptData(feedback string) prompts.ImplementerData {
+	s.ensureOpenSpecDefaults()
 	return prompts.ImplementerData{
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,
-		Plan:             s.Plan,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
 		Feedback:         feedback,
 		VerifyCommand:    s.VerifyCommand,
 		Branch:           s.Branch,
@@ -578,58 +719,116 @@ func (s devFlowState) implementerPromptData(feedback string) prompts.Implementer
 	}
 }
 
-func (s devFlowState) codeReviewerPromptData() prompts.CodeReviewerData {
-	return prompts.CodeReviewerData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		Plan:             s.Plan,
-		Branch:           s.Branch,
-		BaseBranch:       s.BaseBranch,
+func (s devFlowState) openSpecVerifierPromptData() prompts.OpenSpecVerifierData {
+	s.ensureOpenSpecDefaults()
+	return prompts.OpenSpecVerifierData{
+		IssueID:           s.IssueID,
+		Title:             s.Title,
+		IssueDescription:  s.IssueDescription,
+		ChangeID:          s.ChangeID,
+		ChangeDir:         s.ChangeDir,
+		ArchivedChangeDir: s.ArchivedChangeDir,
+		Branch:            s.Branch,
+		BaseBranch:        s.BaseBranch,
 	}
 }
 
-func (s devFlowState) ciFixerPromptData(summary, failingLogs, humanGuidance string) prompts.CIFixerData {
-	return prompts.CIFixerData{
+func (s devFlowState) codeReviewerPromptData() prompts.CodeReviewerData {
+	s.ensureOpenSpecDefaults()
+	return prompts.CodeReviewerData{
+		IssueID:           s.IssueID,
+		Title:             s.Title,
+		IssueDescription:  s.IssueDescription,
+		ChangeID:          s.ChangeID,
+		ChangeDir:         s.ChangeDir,
+		ArchivedChangeDir: s.ArchivedChangeDir,
+		Branch:            s.Branch,
+		BaseBranch:        s.BaseBranch,
+	}
+}
+
+func (s devFlowState) securityReviewerPromptData() prompts.SecurityReviewerData {
+	s.ensureOpenSpecDefaults()
+	return prompts.SecurityReviewerData{
+		IssueID:           s.IssueID,
+		Title:             s.Title,
+		IssueDescription:  s.IssueDescription,
+		ChangeID:          s.ChangeID,
+		ChangeDir:         s.ChangeDir,
+		ArchivedChangeDir: s.ArchivedChangeDir,
+		Branch:            s.Branch,
+		BaseBranch:        s.BaseBranch,
+	}
+}
+
+func (s devFlowState) archiverPromptData() prompts.ArchiverData {
+	s.ensureOpenSpecDefaults()
+	return prompts.ArchiverData{
 		IssueID:       s.IssueID,
 		Title:         s.Title,
+		ChangeID:      s.ChangeID,
+		ChangeDir:     s.ChangeDir,
 		Branch:        s.Branch,
 		BaseBranch:    s.BaseBranch,
-		HeadSHA:       s.HeadSHA,
-		Summary:       summary,
-		FailingLogs:   failingLogs,
-		HumanGuidance: humanGuidance,
 		VerifyCommand: s.VerifyCommand,
 	}
 }
 
+func (s devFlowState) ciFixerPromptData(summary, failingLogs, humanGuidance string) prompts.CIFixerData {
+	s.ensureOpenSpecDefaults()
+	return prompts.CIFixerData{
+		IssueID:           s.IssueID,
+		Title:             s.Title,
+		ChangeID:          s.ChangeID,
+		ChangeDir:         s.ChangeDir,
+		ArchivedChangeDir: s.ArchivedChangeDir,
+		Branch:            s.Branch,
+		BaseBranch:        s.BaseBranch,
+		HeadSHA:           s.HeadSHA,
+		Summary:           summary,
+		FailingLogs:       failingLogs,
+		HumanGuidance:     humanGuidance,
+		VerifyCommand:     s.VerifyCommand,
+	}
+}
+
 func (s devFlowState) prFeedbackPromptData(prFeedback, reviewFeedback string) prompts.PRFeedbackData {
+	s.ensureOpenSpecDefaults()
 	return prompts.PRFeedbackData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		Plan:             s.Plan,
-		PRURL:            s.PRURL,
-		Branch:           s.Branch,
-		PRFeedback:       prFeedback,
-		ReviewFeedback:   reviewFeedback,
-		VerifyCommand:    s.VerifyCommand,
+		IssueID:           s.IssueID,
+		Title:             s.Title,
+		IssueDescription:  s.IssueDescription,
+		ChangeID:          s.ChangeID,
+		ChangeDir:         s.ChangeDir,
+		ArchivedChangeDir: s.ArchivedChangeDir,
+		PRURL:             s.PRURL,
+		Branch:            s.Branch,
+		BaseBranch:        s.BaseBranch,
+		PRFeedback:        prFeedback,
+		ReviewFeedback:    reviewFeedback,
+		VerifyCommand:     s.VerifyCommand,
 	}
 }
 
 func (s devFlowState) concluderPromptData() prompts.ConcluderData {
+	s.ensureOpenSpecDefaults()
 	return prompts.ConcluderData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		Repo:             s.Repo,
-		BaseBranch:       s.BaseBranch,
-		PRURL:            s.PRURL,
-		PlanCycles:       s.PlanCycles,
-		ImplCycles:       s.ImplCycles,
-		CICycles:         s.CICycles,
-		PRFeedbackCycles: s.PRFeedbackCycles,
-		Plan:             s.Plan,
-		Diff:             s.Diff,
+		IssueID:           s.IssueID,
+		Title:             s.Title,
+		IssueDescription:  s.IssueDescription,
+		Repo:              s.Repo,
+		BaseBranch:        s.BaseBranch,
+		ChangeID:          s.ChangeID,
+		ArchivedChangeDir: s.ArchivedChangeDir,
+		ProposalPRURL:     s.ProposalPRURL,
+		DesignPRURL:       s.DesignPRURL,
+		PRURL:             s.PRURL,
+		ProposalCycles:    s.ProposalCycles,
+		DesignCycles:      s.DesignCycles,
+		SpecTasksCycles:   s.SpecTasksCycles,
+		ImplCycles:        s.ImplCycles,
+		CICycles:          s.CICycles,
+		PRFeedbackCycles:  s.PRFeedbackCycles,
+		Diff:              s.Diff,
 	}
 }

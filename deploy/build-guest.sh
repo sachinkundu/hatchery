@@ -110,6 +110,55 @@ for nss_lib in /usr/lib/x86_64-linux-gnu/libnss_files.so.2 /usr/lib/x86_64-linux
     fi
 done
 
+install_openspec() {
+    local dst="$root/usr/bin/openspec"
+    if [[ -n "${HATCHERY_OPENSPEC:-}" ]]; then
+        install -m 0755 "$HATCHERY_OPENSPEC" "$dst"
+    else
+        local installer_url="${HATCHERY_OPENSPEC_INSTALLER:-https://raw.githubusercontent.com/Fission-AI/OpenSpec/main/scripts/binary/install.sh}"
+        curl -fsSL -o "$stage/install-openspec.sh" "$installer_url"
+        OPENSPEC_INSTALL_DIR="$root/usr/bin" sh "$stage/install-openspec.sh"
+    fi
+    copy_elf_deps "$dst"
+    for cpp_lib in /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /usr/lib/x86_64-linux-gnu/libgcc_s.so.1; do
+        if [[ -e "$cpp_lib" ]]; then
+            copy_file_to_root "$cpp_lib"
+        fi
+    done
+
+    local seed_home="$stage/openspec-home"
+    local seed_proj="$stage/openspec-seed"
+    mkdir -p "$seed_home/.config/openspec" "$seed_proj" "$root/usr/share/hatchery/openspec-skills"
+    cat > "$seed_home/.config/openspec/config.json" <<'JSON'
+{
+  "featureFlags": {},
+  "profile": "custom",
+  "delivery": "skills",
+  "workflows": [
+    "propose",
+    "explore",
+    "new",
+    "continue",
+    "ff",
+    "apply",
+    "verify",
+    "sync",
+    "archive",
+    "bulk-archive",
+    "update"
+  ],
+  "telemetry": { "enabled": false }
+}
+JSON
+    XDG_CONFIG_HOME="$seed_home/.config" HOME="$seed_home" OPENSPEC_TELEMETRY=0 OPENSPEC_NO_COMPLETIONS=1 OPENSPEC_NO_UPDATE_CHECK=1 NO_COLOR=1 \
+        "$dst" init "$seed_proj" --tools agents --profile custom --force >/dev/null
+    for skills_src in "$seed_home/.agents/skills" "$seed_proj/.agents/skills"; do
+        if [[ -d "$skills_src" ]]; then
+            cp -a "$skills_src/." "$root/usr/share/hatchery/openspec-skills/"
+        fi
+    done
+}
+
 # Install bash (required by agy CLI's shell tool) and its shared libraries.
 bash_bin="${HATCHERY_BASH:-/bin/bash}"
 install -m 0755 "$bash_bin" "$root/bin/bash"
@@ -117,6 +166,9 @@ copy_elf_deps "$bash_bin"
 
 # Install agy CLI (static musl build by default, or HATCHERY_AGY override).
 install_agy
+
+# Install OpenSpec CLI standalone binary and pre-generated agent skills.
+install_openspec
 
 go_root=$(go env GOROOT)
 cp -a "$go_root" "$root/go"

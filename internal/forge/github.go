@@ -161,6 +161,33 @@ func (c *GitHubClient) MarkPRReady(ctx context.Context, repo string, number int)
 	return c.GetPR(ctx, repo, number)
 }
 
+func (c *GitHubClient) MergePR(ctx context.Context, repo string, number int) error {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return err
+	}
+	if number <= 0 {
+		return errors.New("forge: pull request number must be positive")
+	}
+	pr, err := c.GetPR(ctx, repo, number)
+	if err != nil {
+		return err
+	}
+	if pr.Merged {
+		return nil
+	}
+	if pr.Draft {
+		if _, err := c.MarkPRReady(ctx, repo, number); err != nil {
+			return err
+		}
+	}
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/merge", owner, name, number)
+	if err := c.doJSON(ctx, http.MethodPut, path, map[string]any{"merge_method": "merge"}, nil); err != nil {
+		return fmt.Errorf("forge: github merge PR #%d: %w", number, err)
+	}
+	return nil
+}
+
 func (c *GitHubClient) ListPRReviews(ctx context.Context, repo string, number int) ([]PRReview, error) {
 	owner, name, err := splitRepo(repo)
 	if err != nil {

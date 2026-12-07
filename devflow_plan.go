@@ -1,0 +1,612 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
+	"hatchery/internal/forge"
+	"hatchery/internal/microvm"
+	"hatchery/internal/prompts"
+)
+
+const (
+	openSpecPlanWorkflowName     = "openspec-plan-flow"
+	openSpecPlanTerminalTaskName = "specs-and-tasks"
+)
+
+type subFlowInput struct {
+	FlowInput devFlowInput `json:"flow_input"`
+	State     devFlowState `json:"state"`
+}
+
+func registerOpenSpecPlanFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.WorkflowBase {
+	wf := client.NewWorkflow(openSpecPlanWorkflowName)
+
+	propose := wf.NewDurableTask("propose-and-review", func(ctx hatchet.DurableContext, in subFlowInput) (devFlowState, error) {
+		return runProposeAndReview(ctx, rt, in.FlowInput, in.State)
+	}, hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+
+	design := wf.NewDurableTask("design-and-review", func(ctx hatchet.DurableContext, in subFlowInput) (devFlowState, error) {
+		state, err := readParentState(ctx, propose)
+		if err != nil {
+			return devFlowState{}, err
+		}
+		return runDesignAndReview(ctx, rt, in.FlowInput, state)
+	}, hatchet.WithParents(propose), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+
+	wf.NewDurableTask(openSpecPlanTerminalTaskName, func(ctx hatchet.DurableContext, in subFlowInput) (devFlowState, error) {
+		state, err := readParentState(ctx, design)
+		if err != nil {
+			return devFlowState{}, err
+		}
+		return runSpecsAndTasks(ctx, rt, in.FlowInput, state)
+	}, hatchet.WithParents(design), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+
+	return wf
+}
+
+func runInlineOpenSpecPlanFlow(ctx hatchet.DurableContext, rt devFlowRuntime, in subFlowInput) (devFlowState, error) {
+	state, err := runProposeAndReview(ctx, rt, in.FlowInput, in.State)
+	if err != nil {
+		return state, err
+	}
+	state, err = runDesignAndReview(ctx, rt, in.FlowInput, state)
+	if err != nil {
+		return state, err
+	}
+	return runSpecsAndTasks(ctx, rt, in.FlowInput, state)
+}
+
+type artifactStageConfig struct {
+	kind          string // "proposal" or "design"
+	label         string // "Proposal" or "Design"
+	branch        string
+	artifactFile  string
+	allowedPaths  []string
+	runReviewLoop func(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState, feedback string) (reviewVerdict, error)
+	setPR         func(state *devFlowState, num int, url string)
+	getPRNumber   func(state devFlowState) int
+	incFeedback   func(state *devFlowState) int
+}
+
+func proposalStageConfig(state *devFlowState) artifactStageConfig {
+	state.ensureOpenSpecDefaults()
+	return artifactStageConfig{
+		kind:         "proposal",
+		label:        "Proposal",
+		branch:       state.ProposalBranch,
+		artifactFile: state.ChangeDir + "/proposal.md",
+		allowedPaths: []string{
+			"openspec/config.yaml",
+			state.ChangeDir + "/proposal.md",
+			state.ChangeDir + "/.openspec.yaml",
+		},
+		runReviewLoop: runProposalReviewLoop,
+		setPR: func(s *devFlowState, num int, u string) {
+			s.ProposalPRNumber = num
+			s.ProposalPRURL = u
+			s.PlanPRNumber = num
+			s.PlanPRURL = u
+		},
+		getPRNumber: func(s devFlowState) int { return s.ProposalPRNumber },
+		incFeedback: func(s *devFlowState) int {
+			s.ProposalFeedbackCycles++
+			s.PlanFeedbackCycles++
+			return s.ProposalFeedbackCycles
+		},
+	}
+}
+
+func designStageConfig(state *devFlowState) artifactStageConfig {
+	state.ensureOpenSpecDefaults()
+	return artifactStageConfig{
+		kind:         "design",
+		label:        "Design",
+		branch:       state.DesignBranch,
+		artifactFile: state.ChangeDir + "/design.md",
+		allowedPaths: []string{
+			state.ChangeDir + "/design.md",
+		},
+		runReviewLoop: runDesignReviewLoop,
+		setPR: func(s *devFlowState, num int, u string) {
+			s.DesignPRNumber = num
+			s.DesignPRURL = u
+			s.PlanPRNumber = num
+			s.PlanPRURL = u
+		},
+		getPRNumber: func(s devFlowState) int { return s.DesignPRNumber },
+		incFeedback: func(s *devFlowState) int {
+			s.DesignFeedbackCycles++
+			s.PlanFeedbackCycles++
+			return s.DesignFeedbackCycles
+		},
+	}
+}
+
+func runProposeAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlowInput, state devFlowState) (devFlowState, error) {
+	if err := validatePlanningRuntime(rt, "propose-and-review"); err != nil {
+		return devFlowState{}, err
+	}
+	in := raw.withDefaults()
+	state.ensureOpenSpecDefaults()
+
+	bootRes, err := rt.sandbox.RunStep(ctx, "openspec-bootstrap", 1, microvm.Request{
+		Command:     buildBootstrapOpenSpecCommand(state.BaseBranch, state.ProposalBranch, state.ChangeID),
+		ResumeFrom:  state.WorkspaceJobID,
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return state, fmt.Errorf("propose-and-review: bootstrap openspec: %w", err)
+	}
+	state.WorkspaceJobID = bootRes.ID
+	state.Trace = append(state.Trace, "openspec:bootstrap")
+
+	return executeArtifactPRStage(ctx, rt, in, state, proposalStageConfig(&state))
+}
+
+func runDesignAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlowInput, state devFlowState) (devFlowState, error) {
+	if err := validatePlanningRuntime(rt, "design-and-review"); err != nil {
+		return devFlowState{}, err
+	}
+	in := raw.withDefaults()
+	state.ensureOpenSpecDefaults()
+
+	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
+		return state, fmt.Errorf("design-and-review: move issue to Planning: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Planning")
+
+	syncRes, err := rt.sandbox.RunStep(ctx, "design-sync-base", 1, microvm.Request{
+		Command:     buildSyncOpenSpecBranchCommand(state.BaseBranch, state.DesignBranch),
+		ResumeFrom:  state.WorkspaceJobID,
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return state, fmt.Errorf("design-and-review: sync base branch %s: %w", state.BaseBranch, err)
+	}
+	state.WorkspaceJobID = syncRes.ID
+
+	return executeArtifactPRStage(ctx, rt, in, state, designStageConfig(&state))
+}
+
+func runSpecsAndTasks(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlowInput, state devFlowState) (devFlowState, error) {
+	if rt.sandbox == nil {
+		return devFlowState{}, errors.New("specs-and-tasks: sandbox runner is not configured")
+	}
+	in := raw.withDefaults()
+	state.ensureOpenSpecDefaults()
+
+	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
+		return state, fmt.Errorf("specs-and-tasks: move issue to Planning: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Planning")
+
+	syncRes, err := rt.sandbox.RunStep(ctx, "specs-sync-base", 1, microvm.Request{
+		Command:     buildSyncOpenSpecBranchCommand(state.BaseBranch, state.Branch),
+		ResumeFrom:  state.WorkspaceJobID,
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return state, fmt.Errorf("specs-and-tasks: sync base branch %s: %w", state.BaseBranch, err)
+	}
+	state.WorkspaceJobID = syncRes.ID
+
+	if _, err := runSpecsTasksReviewLoop(ctx, rt, in, &state, ""); err != nil {
+		return state, err
+	}
+	return state, nil
+}
+
+func validatePlanningRuntime(rt devFlowRuntime, stage string) error {
+	if rt.sandbox == nil {
+		return fmt.Errorf("%s: sandbox runner is not configured", stage)
+	}
+	if rt.forge == nil {
+		return fmt.Errorf("%s: forge provider is not configured", stage)
+	}
+	return nil
+}
+
+func executeArtifactPRStage(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	state devFlowState,
+	cfg artifactStageConfig,
+) (devFlowState, error) {
+	provider, err := rt.forge(state.GitProvider, state.GitRemote)
+	if err != nil {
+		return state, fmt.Errorf("%s: init forge provider: %w", cfg.kind, err)
+	}
+
+	lastVerdict, err := cfg.runReviewLoop(ctx, rt, in, &state, "")
+	if err != nil {
+		return state, err
+	}
+
+	if _, _, err := pushArtifactFiles(ctx, rt, &state, cfg, 0); err != nil {
+		return state, fmt.Errorf("%s: push branch %s: %w", cfg.kind, cfg.branch, err)
+	}
+
+	pr, err := provider.CreateDraftPR(ctx, forge.CreatePRInput{
+		Repo:  state.Repo,
+		Head:  cfg.branch,
+		Base:  state.BaseBranch,
+		Title: fmt.Sprintf("[%s] %s: %s", cfg.label, state.IssueID, state.Title),
+		Body:  buildArtifactPRBody(state, cfg, lastVerdict),
+		Draft: false,
+	})
+	if err != nil {
+		return state, fmt.Errorf("%s: create %s PR: %w", cfg.kind, cfg.label, err)
+	}
+	cfg.setPR(&state, pr.Number, pr.HTMLURL)
+	state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:%s", cfg.kind, pr.HTMLURL))
+
+	comment := formatArtifactReviewComment(state, cfg, pr, lastVerdict)
+	if err := rt.moveLinear(ctx, state.IssueID, "Plan Review", "Hatchery Planner", comment); err != nil {
+		return state, fmt.Errorf("%s: move issue to Plan Review: %w", cfg.kind, err)
+	}
+	state.Trace = append(state.Trace, "linear:Plan Review")
+
+	if !in.WaitForHuman {
+		ctx.Log(fmt.Sprintf("[gate:%s] wait_for_human=false; auto-approving and merging", cfg.kind))
+		if err := provider.MergePR(ctx, state.Repo, pr.Number); err != nil {
+			return state, fmt.Errorf("%s: auto-merge %s PR #%d: %w", cfg.kind, cfg.label, pr.Number, err)
+		}
+		state.Trace = append(state.Trace, fmt.Sprintf("gate:%s:auto-approve", cfg.kind), fmt.Sprintf("%s-pr:merged", cfg.kind))
+		return state, nil
+	}
+
+	return observeArtifactPRSurface(ctx, rt, in, provider, state, cfg, resolveBotUsername(in, state))
+}
+
+func runProposalReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState, feedback string) (reviewVerdict, error) {
+	var lastVerdict reviewVerdict
+	for cycle := 1; cycle <= in.MaxPlanCycles; cycle++ {
+		state.ProposalCycles++
+		state.PlanCycles++
+		genPrompt, err := rt.renderPrompt(prompts.Proposer, state.proposerPromptData(feedback))
+		if err != nil {
+			return lastVerdict, err
+		}
+		genRes, genOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
+			Stage:        "propose",
+			Cycle:        state.ProposalCycles,
+			Model:        in.Models.Proposer,
+			Mode:         agyModeAuto,
+			Prompt:       genPrompt,
+			ResumeFrom:   state.WorkspaceJobID,
+			RestoreState: "Planning",
+		})
+		if err != nil {
+			return lastVerdict, err
+		}
+		state.WorkspaceJobID = genRes.ID
+		state.Plan = strings.TrimSpace(genOut.Response)
+		state.Trace = append(state.Trace, fmt.Sprintf("propose:%d", state.ProposalCycles))
+
+		revPrompt, err := rt.renderPrompt(prompts.ProposalReviewer, state.proposalReviewerPromptData())
+		if err != nil {
+			return lastVerdict, err
+		}
+		verdict, revRes, err := executePlanningReviewer(ctx, rt, in, state, "proposal-review", state.ProposalCycles, in.Models.ProposalReviewer, revPrompt)
+		if err != nil {
+			return lastVerdict, err
+		}
+		state.WorkspaceJobID = revRes.ID
+		lastVerdict = verdict
+		state.Trace = append(state.Trace, fmt.Sprintf("proposal-review:%d:%s", state.ProposalCycles, verdict.Verdict))
+		if verdict.Verdict == "approve" {
+			return lastVerdict, nil
+		}
+		feedback = verdict.Feedback
+	}
+	return lastVerdict, nil
+}
+
+func runDesignReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState, feedback string) (reviewVerdict, error) {
+	var lastVerdict reviewVerdict
+	for cycle := 1; cycle <= in.MaxPlanCycles; cycle++ {
+		state.DesignCycles++
+		state.PlanCycles++
+		genPrompt, err := rt.renderPrompt(prompts.Designer, state.designerPromptData(feedback))
+		if err != nil {
+			return lastVerdict, err
+		}
+		genRes, genOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
+			Stage:        "design",
+			Cycle:        state.DesignCycles,
+			Model:        in.Models.Designer,
+			Mode:         agyModeAuto,
+			Prompt:       genPrompt,
+			ResumeFrom:   state.WorkspaceJobID,
+			RestoreState: "Planning",
+		})
+		if err != nil {
+			return lastVerdict, err
+		}
+		state.WorkspaceJobID = genRes.ID
+		if summary := strings.TrimSpace(genOut.Response); summary != "" {
+			state.Plan = summary
+		}
+		state.Trace = append(state.Trace, fmt.Sprintf("design:%d", state.DesignCycles))
+
+		revPrompt, err := rt.renderPrompt(prompts.DesignReviewer, state.designReviewerPromptData())
+		if err != nil {
+			return lastVerdict, err
+		}
+		verdict, revRes, err := executePlanningReviewer(ctx, rt, in, state, "design-review", state.DesignCycles, in.Models.DesignReviewer, revPrompt)
+		if err != nil {
+			return lastVerdict, err
+		}
+		state.WorkspaceJobID = revRes.ID
+		lastVerdict = verdict
+		state.Trace = append(state.Trace, fmt.Sprintf("design-review:%d:%s", state.DesignCycles, verdict.Verdict))
+		if verdict.Verdict == "approve" {
+			return lastVerdict, nil
+		}
+		feedback = verdict.Feedback
+	}
+	return lastVerdict, nil
+}
+
+func runSpecsTasksReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState, feedback string) (reviewVerdict, error) {
+	var lastVerdict reviewVerdict
+	for cycle := 1; cycle <= in.MaxPlanCycles; cycle++ {
+		state.SpecTasksCycles++
+		state.PlanCycles++
+		genPrompt, err := rt.renderPrompt(prompts.SpecTasks, state.specTasksPromptData(feedback))
+		if err != nil {
+			return lastVerdict, err
+		}
+		genRes, _, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
+			Stage:        "specs-tasks",
+			Cycle:        state.SpecTasksCycles,
+			Model:        in.Models.SpecTasks,
+			Mode:         agyModeAuto,
+			Prompt:       genPrompt,
+			ResumeFrom:   state.WorkspaceJobID,
+			RestoreState: "Planning",
+		})
+		if err != nil {
+			return lastVerdict, err
+		}
+		state.WorkspaceJobID = genRes.ID
+		state.Trace = append(state.Trace, fmt.Sprintf("specs-tasks:%d", state.SpecTasksCycles))
+
+		if valFeedback, ok := runOpenSpecStrictValidation(ctx, rt, state); !ok {
+			state.Trace = append(state.Trace, fmt.Sprintf("openspec-validate:%d:revise", state.SpecTasksCycles))
+			feedback = valFeedback
+			continue
+		}
+		state.Trace = append(state.Trace, fmt.Sprintf("openspec-validate:%d:pass", state.SpecTasksCycles))
+
+		revPrompt, err := rt.renderPrompt(prompts.SpecTasksReviewer, state.specTasksReviewerPromptData())
+		if err != nil {
+			return lastVerdict, err
+		}
+		verdict, revRes, err := executePlanningReviewer(ctx, rt, in, state, "specs-tasks-review", state.SpecTasksCycles, in.Models.SpecTasksReviewer, revPrompt)
+		if err != nil {
+			return lastVerdict, err
+		}
+		state.WorkspaceJobID = revRes.ID
+		lastVerdict = verdict
+		state.Trace = append(state.Trace, fmt.Sprintf("specs-tasks-review:%d:%s", state.SpecTasksCycles, verdict.Verdict))
+		if verdict.Verdict == "approve" {
+			return lastVerdict, nil
+		}
+		feedback = verdict.Feedback
+	}
+	return lastVerdict, nil
+}
+
+func runOpenSpecStrictValidation(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState) (string, bool) {
+	valRes, runErr := rt.sandbox.RunStep(ctx, "openspec-validate", state.SpecTasksCycles, microvm.Request{
+		Command:    buildValidateOpenSpecCommand(state.ChangeID, state.ChangeDir),
+		ResumeFrom: state.WorkspaceJobID,
+	})
+	if valRes.ID != "" && runErr == nil {
+		state.WorkspaceJobID = valRes.ID
+		return "", true
+	}
+	stdout, stderr := readFullStepLogs(ctx, rt.sandbox, valRes)
+	msg := strings.TrimSpace(stdout + "\n" + stderr)
+	if msg == "" && runErr != nil {
+		msg = runErr.Error()
+	}
+	return "OpenSpec strict validation failed:\n" + msg, false
+}
+
+func executePlanningReviewer(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	stage string,
+	cycle int,
+	model string,
+	promptText string,
+) (reviewVerdict, microvm.Result, error) {
+	revRes, revOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
+		Stage:        stage,
+		Cycle:        cycle,
+		Model:        model,
+		Mode:         agyModePlan,
+		Prompt:       promptText,
+		JSONSchema:   reviewVerdictSchema,
+		ResumeFrom:   state.WorkspaceJobID,
+		RestoreState: "Planning",
+	})
+	if err != nil {
+		return reviewVerdict{}, revRes, err
+	}
+	verdict, err := parseAgyReviewVerdict(revOut)
+	if err != nil {
+		return reviewVerdict{}, revRes, fmt.Errorf("%s cycle %d: %w", stage, cycle, err)
+	}
+	return verdict, revRes, nil
+}
+
+func pushArtifactFiles(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState, cfg artifactStageConfig, round int) (string, bool, error) {
+	prevSHA := state.HeadSHA
+	msg := fmt.Sprintf("docs(%s): add OpenSpec %s for %s", state.IssueID, cfg.kind, state.Title)
+	if round > 0 {
+		msg = fmt.Sprintf("docs(%s): revise OpenSpec %s (round %d)", state.IssueID, cfg.kind, round)
+	}
+	pushCmd := buildPushArtifactBranchCommand(state.BaseBranch, cfg.branch, cfg.allowedPaths, msg, round)
+	stage := "push-" + cfg.kind
+	cycle := 1
+	if round > 0 {
+		stage = fmt.Sprintf("push-%s-feedback", cfg.kind)
+		cycle = round
+	}
+	pushRes, err := rt.sandbox.RunStep(ctx, stage, cycle, microvm.Request{
+		Command:     pushCmd,
+		ResumeFrom:  state.WorkspaceJobID,
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return "", false, err
+	}
+	state.WorkspaceJobID = pushRes.ID
+	sha := parseHeadSHA(pushRes.Stdout)
+	if sha != "" {
+		state.HeadSHA = sha
+	}
+	return state.HeadSHA, sha != "" && sha != prevSHA, nil
+}
+
+func observeArtifactPRSurface(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	provider forge.Provider,
+	state devFlowState,
+	cfg artifactStageConfig,
+	botUser string,
+) (devFlowState, error) {
+	seenReviews := make(map[int64]bool)
+	seenComments := make(map[int64]bool)
+	prNumber := cfg.getPRNumber(state)
+
+	for {
+		activity, err := fetchPRActivity(ctx, provider, state.Repo, prNumber)
+		if err != nil {
+			return state, fmt.Errorf("%s-review: %w", cfg.kind, err)
+		}
+		decision := evaluatePRActivity(activity, botUser, seenReviews, seenComments)
+		switch decision.Action {
+		case prActionWait:
+			if err := waitForgePREvent(ctx, state.Repo, prNumber); err != nil {
+				return state, fmt.Errorf("%s-review: wait for PR event: %w", cfg.kind, err)
+			}
+		case prActionClosed:
+			state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:closed", cfg.kind))
+			_ = rt.moveLinear(ctx, state.IssueID, "Canceled", "", "")
+			return state, fmt.Errorf("dev-flow aborted: %s PR #%d closed without merging", cfg.kind, prNumber)
+		case prActionApproved:
+			state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:approved", cfg.kind))
+			if !activity.PR.Merged {
+				if err := provider.MergePR(ctx, state.Repo, prNumber); err != nil {
+					return state, fmt.Errorf("%s-review: merge approved PR #%d: %w", cfg.kind, prNumber, err)
+				}
+				state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:merged", cfg.kind))
+			}
+			ctx.Log(fmt.Sprintf("[%s-review] %s; advancing workflow", cfg.kind, decision.Summary))
+			return state, nil
+		case prActionFeedback:
+			if err := handleArtifactPRFeedbackRound(ctx, rt, in, provider, &state, cfg, decision); err != nil {
+				return state, err
+			}
+		}
+	}
+}
+
+func handleArtifactPRFeedbackRound(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	provider forge.Provider,
+	state *devFlowState,
+	cfg artifactStageConfig,
+	decision prSurfaceDecision,
+) error {
+	round := cfg.incFeedback(state)
+	prNumber := cfg.getPRNumber(*state)
+	state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:feedback:%d:%s", cfg.kind, round, decision.Summary))
+	ctx.Log(fmt.Sprintf("[%s-review] round %d (%s); revising %s", cfg.kind, round, decision.Summary, cfg.artifactFile))
+
+	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
+		return fmt.Errorf("%s-review: move issue back to Planning: %w", cfg.kind, err)
+	}
+	state.Trace = append(state.Trace, "linear:Planning")
+
+	lastVerdict, err := cfg.runReviewLoop(ctx, rt, in, state, decision.Feedback)
+	if err != nil {
+		return err
+	}
+
+	headSHA, pushedNewCommit, err := pushArtifactFiles(ctx, rt, state, cfg, round)
+	if err != nil {
+		return fmt.Errorf("%s-review: push revised %s (round %d): %w", cfg.kind, cfg.kind, round, err)
+	}
+	if pushedNewCommit {
+		state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:feedback-push:%d", cfg.kind, round))
+	}
+
+	reply := formatArtifactPRFeedbackReply(cfg.label, round, decision.Summary, lastVerdict, cfg.artifactFile, headSHA, pushedNewCommit)
+	if _, err := provider.CreatePRComment(ctx, state.Repo, prNumber, reply); err != nil {
+		return fmt.Errorf("%s-review: post reply comment on PR #%d: %w", cfg.kind, prNumber, err)
+	}
+
+	if err := rt.moveLinear(ctx, state.IssueID, "Plan Review", "", ""); err != nil {
+		return fmt.Errorf("%s-review: move issue back to Plan Review: %w", cfg.kind, err)
+	}
+	state.Trace = append(state.Trace, "linear:Plan Review")
+	return nil
+}
+
+func buildArtifactPRBody(state devFlowState, cfg artifactStageConfig, lastVerdict reviewVerdict) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "OpenSpec **%s** (`%s`) for **%s**", cfg.label, cfg.artifactFile, state.IssueID)
+	if state.IssueURL != "" {
+		fmt.Fprintf(&b, " ([Linear](%s))", state.IssueURL)
+	}
+	if cfg.kind == "design" && state.ProposalPRURL != "" {
+		fmt.Fprintf(&b, " — Proposal PR: %s", state.ProposalPRURL)
+	}
+	b.WriteString(".\n")
+	if lastVerdict.Summary != "" {
+		fmt.Fprintf(&b, "\n### %s Reviewer (%s)\n\n%s\n", cfg.label, lastVerdict.Verdict, lastVerdict.Summary)
+	}
+	b.WriteString("\n---\nLeave inline or general comments and submit **Request Changes** (or mention the bot) to revise, **Approve** (Hatchery will auto-merge) or **Merge** to advance, or **Close** to abort.")
+	return b.String()
+}
+
+func formatArtifactReviewComment(state devFlowState, cfg artifactStageConfig, pr forge.PullRequest, lastVerdict reviewVerdict) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s PR #%d ready for review: %s\n", cfg.label, pr.Number, pr.HTMLURL)
+	fmt.Fprintf(&b, "\nOpenSpec artifact: `%s` (change `%s`).\n", cfg.artifactFile, state.ChangeID)
+	if lastVerdict.Summary != "" {
+		fmt.Fprintf(&b, "\n**%s Reviewer (%s):** %s\n", cfg.label, lastVerdict.Verdict, lastVerdict.Summary)
+	}
+	b.WriteString("\nReview directly on the PR: submit **Request Changes** (or mention `@hatchery-bot`) to revise, **Approve** (auto-merges) or **Merge** to advance, or **Close** to abort.")
+	return b.String()
+}
+
+func formatArtifactPRFeedbackReply(label string, round int, kindsSummary string, lastVerdict reviewVerdict, artifactFile, headSHA string, pushedNewCommit bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Updated OpenSpec %s (round %d: `%s`).\n\n", strings.ToLower(label), round, kindsSummary)
+	if lastVerdict.Summary != "" {
+		fmt.Fprintf(&b, "**%s Reviewer (%s):** %s\n\n", label, lastVerdict.Verdict, truncateText(lastVerdict.Summary, 2000))
+	}
+	if pushedNewCommit {
+		fmt.Fprintf(&b, "Updated `%s` in commit `%s`. Ready for re-review.", artifactFile, headSHA)
+	} else {
+		fmt.Fprintf(&b, "No changes were needed to `%s`.", artifactFile)
+	}
+	return b.String()
+}

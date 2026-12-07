@@ -240,3 +240,43 @@ func TestGitHubAppTokenSourceSigningCachingAndRefresh(t *testing.T) {
 		t.Fatalf("refreshed Token = (%q, %v, calls=%d)", tok3, err, calls)
 	}
 }
+
+func TestGitHubClient_MergePR(t *testing.T) {
+	merged := false
+	var method string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/pulls/5":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 5,
+				"title":  "[Design] SAC-5",
+				"draft":  false,
+				"state":  "open",
+				"merged": merged,
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/repos/acme/app/pulls/5/merge":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			method = body["merge_method"]
+			merged = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"merged": true})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewGitHubClient(GitHubConfig{BaseURL: srv.URL, Token: "tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.MergePR(context.Background(), "acme/app", 5); err != nil {
+		t.Fatalf("MergePR: %v", err)
+	}
+	if !merged || method != "merge" {
+		t.Fatalf("unexpected merge state: merged=%v method=%q", merged, method)
+	}
+	if err := client.MergePR(context.Background(), "acme/app", 5); err != nil {
+		t.Fatalf("idempotent MergePR: %v", err)
+	}
+}

@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	runtimeMount = "/run"
-	runtimeDir   = "/run/hatchery"
+	runtimeMount       = "/run"
+	runtimeDir         = "/run/hatchery"
+	defaultSkillsStore = "/usr/share/hatchery/openspec-skills"
 )
 
 var allowedSecretKeys = []string{
@@ -94,6 +95,9 @@ func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, erro
 		if err != nil {
 			return nil, err
 		}
+		if err := seedOpenSpecSkills(homeDir, defaultSkillsStore); err != nil {
+			return nil, err
+		}
 		env = append(env, "HOME="+homeDir)
 	}
 	if input.Secrets["FORGEJO_TOKEN"] != "" || input.Secrets["GIT_TOKEN"] != "" {
@@ -125,6 +129,50 @@ func writeAgyOAuthToken(baseDir, token string) (string, error) {
 		}
 	}
 	return homeDir, nil
+}
+
+// seedOpenSpecSkills symlinks pre-baked OpenSpec skills from skillsStore into
+// the ephemeral guest HOME directory (.agents/skills and .gemini/config/skills)
+// so agy discovers them without modifying the cloned target repository.
+func seedOpenSpecSkills(homeDir, skillsStore string) error {
+	entries, err := os.ReadDir(skillsStore)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read openspec skills store: %w", err)
+	}
+	targets := []string{
+		filepath.Join(homeDir, ".agents", "skills"),
+		filepath.Join(homeDir, ".gemini", "config", "skills"),
+	}
+	for _, dstRoot := range targets {
+		if err := os.MkdirAll(dstRoot, 0755); err != nil { //nolint:gosec // guest user skill discovery directory
+			return fmt.Errorf("create skills dir %s: %w", dstRoot, err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			src := filepath.Join(skillsStore, entry.Name())
+			dst := filepath.Join(dstRoot, entry.Name())
+			if err := os.Symlink(src, dst); err != nil && !errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("symlink skill %s: %w", entry.Name(), err)
+			}
+			_ = chownGuest(dst)
+		}
+	}
+	for _, dir := range []string{
+		filepath.Join(homeDir, ".agents"),
+		filepath.Join(homeDir, ".agents", "skills"),
+		filepath.Join(homeDir, ".gemini", "config"),
+		filepath.Join(homeDir, ".gemini", "config", "skills"),
+	} {
+		if err := chownGuest(dir); err != nil {
+			return fmt.Errorf("chown skills dir %s: %w", dir, err)
+		}
+	}
+	return nil
 }
 
 func chownGuest(path string) error {

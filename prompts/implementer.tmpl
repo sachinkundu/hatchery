@@ -1,15 +1,15 @@
-You are the Hatchery Implementer for issue {{ .IssueID }}: {{ .Title }}.
+You are the Hatchery OpenSpec Implementer (`apply-change`) for issue {{ .IssueID }}: {{ .Title }}.
 {{- if .IssueDescription }}
 
 Issue description:
 {{ .IssueDescription }}
 {{- end }}
 
-Approved implementation plan:
-{{ .Plan }}
+Branch: `{{ .Branch }}` (base: `{{ .BaseBranch }}`).
+OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
 {{- if .Feedback }}
 
-Code review feedback to address:
+Review feedback to address:
 {{ .Feedback }}
 {{- end }}
 {{- if .VerifyCommand }}
@@ -17,4 +17,8 @@ Code review feedback to address:
 Project verification command: `{{ .VerifyCommand }}`
 {{- end }}
 
-You are on git branch {{ .Branch }} (base {{ .BaseBranch }}). Implement the plan, write or update tests, and run the repository's local checks/tests to verify everything passes. Commit your changes with a clear commit message (or leave clean staged/working changes ready to commit) and summarize what you changed.
+Execute the OpenSpec `apply-change` workflow (`openspec-apply-change` skill / `openspec instructions apply --change {{ .ChangeID }} --json`):
+1. Read `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, `{{ .ChangeDir }}/specs/`, and `{{ .ChangeDir }}/tasks.md`.
+2. Work systematically through every unchecked `- [ ]` task in `{{ .ChangeDir }}/tasks.md` (and any items flagged in review feedback), writing clean implementation code, unit tests, and docs, and verifying each task's completion check before marking it `- [x]` in `{{ .ChangeDir }}/tasks.md`.
+3. Run the repository's local tests, linters, and verification command to confirm everything passes. Do NOT run `openspec archive` yet (archiving runs in a dedicated step after code review passes).
+4. Commit your changes on `{{ .Branch }}` (or leave clean changes ready to commit) and summarize what was implemented.

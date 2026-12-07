@@ -14,22 +14,36 @@ import (
 type Name string
 
 const (
-	Planner      Name = "planner"
-	PlanReviewer Name = "plan_reviewer"
-	Implementer  Name = "implementer"
-	CodeReviewer Name = "code_reviewer"
-	CIFixer      Name = "ci_fixer"
-	PRFeedback   Name = "pr_feedback"
-	Concluder    Name = "concluder"
+	Proposer          Name = "proposer"
+	ProposalReviewer  Name = "proposal_reviewer"
+	Designer          Name = "designer"
+	DesignReviewer    Name = "design_reviewer"
+	SpecTasks         Name = "spec_tasks"
+	SpecTasksReviewer Name = "spec_tasks_reviewer"
+	Implementer       Name = "implementer"
+	OpenSpecVerifier  Name = "openspec_verifier"
+	CodeReviewer      Name = "code_reviewer"
+	SecurityReviewer  Name = "security_reviewer"
+	Archiver          Name = "archiver"
+	CIFixer           Name = "ci_fixer"
+	PRFeedback        Name = "pr_feedback"
+	Concluder         Name = "concluder"
 )
 
 // AllNames returns all required agent prompt template names in canonical order.
 func AllNames() []Name {
 	return []Name{
-		Planner,
-		PlanReviewer,
+		Proposer,
+		ProposalReviewer,
+		Designer,
+		DesignReviewer,
+		SpecTasks,
+		SpecTasksReviewer,
 		Implementer,
+		OpenSpecVerifier,
 		CodeReviewer,
+		SecurityReviewer,
+		Archiver,
 		CIFixer,
 		PRFeedback,
 		Concluder,
@@ -37,13 +51,20 @@ func AllNames() []Name {
 }
 
 var knownNames = map[Name]any{
-	Planner:      PlannerData{},
-	PlanReviewer: PlanReviewerData{},
-	Implementer:  ImplementerData{},
-	CodeReviewer: CodeReviewerData{},
-	CIFixer:      CIFixerData{},
-	PRFeedback:   PRFeedbackData{},
-	Concluder:    ConcluderData{},
+	Proposer:          ProposerData{},
+	ProposalReviewer:  ProposalReviewerData{},
+	Designer:          DesignerData{},
+	DesignReviewer:    DesignReviewerData{},
+	SpecTasks:         SpecTasksData{},
+	SpecTasksReviewer: SpecTasksReviewerData{},
+	Implementer:       ImplementerData{},
+	OpenSpecVerifier:  OpenSpecVerifierData{},
+	CodeReviewer:      CodeReviewerData{},
+	SecurityReviewer:  SecurityReviewerData{},
+	Archiver:          ArchiverData{},
+	CIFixer:           CIFixerData{},
+	PRFeedback:        PRFeedbackData{},
+	Concluder:         ConcluderData{},
 }
 
 // IsKnown reports whether name is a recognized prompt identifier.
@@ -57,88 +78,185 @@ func (n Name) Filename() string {
 	return string(n) + ".tmpl"
 }
 
-// PlannerData holds the template variables for the planner prompt.
-type PlannerData struct {
+// ProposerData holds variables for proposer.tmpl (explore & write proposal.md).
+type ProposerData struct {
 	IssueID          string
 	Title            string
 	IssueDescription string
 	Repo             string
-	Branch           string
 	BaseBranch       string
-	Plan             string
+	ProposalBranch   string
+	ChangeID         string
+	ChangeDir        string
 	Feedback         string
 }
 
-// PlanReviewerData holds the template variables for the plan_reviewer prompt.
-type PlanReviewerData struct {
+// ProposalReviewerData holds variables for proposal_reviewer.tmpl.
+type ProposalReviewerData struct {
 	IssueID          string
 	Title            string
 	IssueDescription string
-	Plan             string
+	BaseBranch       string
+	ChangeID         string
+	ChangeDir        string
 }
 
-// ImplementerData holds the template variables for the implementer prompt.
+// DesignerData holds variables for designer.tmpl (write design.md from repo architecture).
+type DesignerData struct {
+	IssueID          string
+	Title            string
+	IssueDescription string
+	Repo             string
+	BaseBranch       string
+	DesignBranch     string
+	ChangeID         string
+	ChangeDir        string
+	Feedback         string
+}
+
+// DesignReviewerData holds variables for design_reviewer.tmpl.
+type DesignReviewerData struct {
+	IssueID          string
+	Title            string
+	IssueDescription string
+	BaseBranch       string
+	ChangeID         string
+	ChangeDir        string
+}
+
+// SpecTasksData holds variables for spec_tasks.tmpl (write specs/** and tasks.md).
+type SpecTasksData struct {
+	IssueID          string
+	Title            string
+	IssueDescription string
+	Repo             string
+	BaseBranch       string
+	ChangeID         string
+	ChangeDir        string
+	Feedback         string
+}
+
+// SpecTasksReviewerData holds variables for spec_tasks_reviewer.tmpl.
+type SpecTasksReviewerData struct {
+	IssueID          string
+	Title            string
+	IssueDescription string
+	BaseBranch       string
+	ChangeID         string
+	ChangeDir        string
+}
+
+// ImplementerData holds variables for implementer.tmpl (apply-change over tasks.md).
 type ImplementerData struct {
 	IssueID          string
 	Title            string
 	IssueDescription string
-	Plan             string
+	ChangeID         string
+	ChangeDir        string
 	Feedback         string
 	VerifyCommand    string
 	Branch           string
 	BaseBranch       string
 }
 
-// CodeReviewerData holds the template variables for the code_reviewer prompt.
-type CodeReviewerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	Plan             string
-	Branch           string
-	BaseBranch       string
+// OpenSpecVerifierData holds variables for openspec_verifier.tmpl (verify-change).
+type OpenSpecVerifierData struct {
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	ChangeID          string
+	ChangeDir         string
+	ArchivedChangeDir string
+	Branch            string
+	BaseBranch        string
 }
 
-// CIFixerData holds the template variables for the ci_fixer prompt.
-type CIFixerData struct {
+// CodeReviewerData holds variables for code_reviewer.tmpl (code quality & architecture).
+type CodeReviewerData struct {
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	ChangeID          string
+	ChangeDir         string
+	ArchivedChangeDir string
+	Branch            string
+	BaseBranch        string
+}
+
+// SecurityReviewerData holds variables for security_reviewer.tmpl (SAST & security review).
+type SecurityReviewerData struct {
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	ChangeID          string
+	ChangeDir         string
+	ArchivedChangeDir string
+	Branch            string
+	BaseBranch        string
+}
+
+// ArchiverData holds variables for archiver.tmpl (code-level openspec archive-change).
+type ArchiverData struct {
 	IssueID       string
 	Title         string
+	ChangeID      string
+	ChangeDir     string
 	Branch        string
 	BaseBranch    string
-	HeadSHA       string
-	Summary       string
-	FailingLogs   string
-	HumanGuidance string
 	VerifyCommand string
 }
 
-// PRFeedbackData holds the template variables for the pr_feedback prompt.
-type PRFeedbackData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	Plan             string
-	PRURL            string
-	Branch           string
-	PRFeedback       string
-	ReviewFeedback   string
-	VerifyCommand    string
+// CIFixerData holds variables for ci_fixer.tmpl.
+type CIFixerData struct {
+	IssueID           string
+	Title             string
+	ChangeID          string
+	ChangeDir         string
+	ArchivedChangeDir string
+	Branch            string
+	BaseBranch        string
+	HeadSHA           string
+	Summary           string
+	FailingLogs       string
+	HumanGuidance     string
+	VerifyCommand     string
 }
 
-// ConcluderData holds the template variables for the concluder prompt.
+// PRFeedbackData holds variables for pr_feedback.tmpl.
+type PRFeedbackData struct {
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	ChangeID          string
+	ChangeDir         string
+	ArchivedChangeDir string
+	PRURL             string
+	Branch            string
+	BaseBranch        string
+	PRFeedback        string
+	ReviewFeedback    string
+	VerifyCommand     string
+}
+
+// ConcluderData holds variables for concluder.tmpl (compound loop on BaseBranch).
 type ConcluderData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	Repo             string
-	BaseBranch       string
-	PRURL            string
-	PlanCycles       int
-	ImplCycles       int
-	CICycles         int
-	PRFeedbackCycles int
-	Plan             string
-	Diff             string
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	Repo              string
+	BaseBranch        string
+	ChangeID          string
+	ArchivedChangeDir string
+	ProposalPRURL     string
+	DesignPRURL       string
+	PRURL             string
+	ProposalCycles    int
+	DesignCycles      int
+	SpecTasksCycles   int
+	ImplCycles        int
+	CICycles          int
+	PRFeedbackCycles  int
+	Diff              string
 }
 
 // Loader fetches raw prompt template text by name.

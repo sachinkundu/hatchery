@@ -81,8 +81,13 @@ func runWorker(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("initialize dev-flow runtime: %w", err)
 	}
-	devFlow := registerDevFlow(client, devFlowRT)
-	worker, err := client.NewWorker("software-factory-worker", hatchet.WithWorkflows(workspace, devFlow))
+	workflows := append([]hatchet.WorkflowBase{workspace}, registerDevFlowWorkflows(client, devFlowRT)...)
+	worker, err := client.NewWorker(
+		"software-factory-worker",
+		hatchet.WithWorkflows(workflows...),
+		hatchet.WithSlots(64),
+		hatchet.WithDurableSlots(64),
+	)
 	if err != nil {
 		return fmt.Errorf("create Hatchet worker: %w", err)
 	}
@@ -107,6 +112,7 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client) (devFlowRun
 		sandbox:      httpSandboxRunner{client: sandbox},
 		macosSandbox: hatchetMacSandboxRunner{client: client},
 		prompts:      promptStore,
+		subflows:     hatchetSubflowRunner{client: client},
 	}
 
 	clientID := loadOptionalSecret("LINEAR_CLIENT_ID", "linear-client-id")

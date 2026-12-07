@@ -236,6 +236,7 @@ func guestEnv() []string {
 		"GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"CGO_ENABLED=0", "GOENV=off", "GOTOOLCHAIN=local", "GOMAXPROCS=2",
+		"OPENSPEC_TELEMETRY=0", "OPENSPEC_NO_COMPLETIONS=1", "OPENSPEC_NO_UPDATE_CHECK=1", "NO_COLOR=1",
 	}
 }
 

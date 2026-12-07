@@ -127,6 +127,7 @@ type Provider interface {
 	CreateDraftPR(ctx context.Context, input CreatePRInput) (PullRequest, error)
 	GetPR(ctx context.Context, repo string, number int) (PullRequest, error)
 	MarkPRReady(ctx context.Context, repo string, number int) (PullRequest, error)
+	MergePR(ctx context.Context, repo string, number int) error
 	ListPRReviews(ctx context.Context, repo string, number int) ([]PRReview, error)
 	ListPRComments(ctx context.Context, repo string, number int) ([]PRComment, error)
 	CreatePRComment(ctx context.Context, repo string, number int, body string) (PRComment, error)

@@ -172,3 +172,39 @@ func TestMountDevPtsWith(t *testing.T) {
 		t.Fatal("expected symlink error")
 	}
 }
+
+func TestSeedOpenSpecSkills(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Missing store is a no-op.
+	if err := seedOpenSpecSkills(home, filepath.Join(t.TempDir(), "missing")); err != nil {
+		t.Fatalf("missing skills store should be ignored, got: %v", err)
+	}
+
+	store := t.TempDir()
+	skillDir := filepath.Join(store, "openspec-apply-change")
+	if err := os.MkdirAll(skillDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Apply"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, ".openspec-target"), []byte("agents"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := seedOpenSpecSkills(home, store); err != nil {
+		t.Fatalf("seedOpenSpecSkills: %v", err)
+	}
+	for _, rel := range []string{
+		filepath.Join(".agents", "skills", "openspec-apply-change", "SKILL.md"),
+		filepath.Join(".gemini", "config", "skills", "openspec-apply-change", "SKILL.md"),
+	} {
+		data, err := os.ReadFile(filepath.Join(home, rel))
+		if err != nil || string(data) != "# Apply" {
+			t.Fatalf("read seeded skill %s = (%q, %v)", rel, data, err)
+		}
+	}
+}

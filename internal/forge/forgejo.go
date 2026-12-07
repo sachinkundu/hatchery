@@ -184,6 +184,36 @@ func (c *ForgejoClient) MarkPRReady(ctx context.Context, repo string, number int
 	return updated.toPullRequest(), nil
 }
 
+// MergePR merges an open pull request on Forgejo. It is idempotent if the PR is already merged.
+func (c *ForgejoClient) MergePR(ctx context.Context, repo string, number int) error {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return err
+	}
+	if number <= 0 {
+		return errors.New("forge: pull request number must be positive")
+	}
+
+	pr, err := c.GetPR(ctx, repo, number)
+	if err != nil {
+		return err
+	}
+	if pr.Merged {
+		return nil
+	}
+	if pr.Draft {
+		if _, err := c.MarkPRReady(ctx, repo, number); err != nil {
+			return err
+		}
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d/merge", c.baseURL, url.PathEscape(owner), url.PathEscape(name), number)
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, map[string]any{"Do": "merge"}, nil); err != nil {
+		return fmt.Errorf("forge: merge PR #%d: %w", number, err)
+	}
+	return nil
+}
+
 type forgejoUser struct {
 	Login string `json:"login"`
 }

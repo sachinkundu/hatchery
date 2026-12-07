@@ -347,3 +347,60 @@ func TestForgejoClient_PRReviewsAndComments(t *testing.T) {
 		t.Fatal("expected error for empty PR comment body")
 	}
 }
+
+func TestForgejoClient_MergePR(t *testing.T) {
+	var merged bool
+	var mergeMethod string
+	var markedReady bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/pulls/12":
+			title := "WIP: [Proposal] SAC-12: Test"
+			draft := true
+			if markedReady || merged {
+				title = "[Proposal] SAC-12: Test"
+				draft = false
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 12,
+				"title":  title,
+				"draft":  draft,
+				"state":  "open",
+				"merged": merged,
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/pulls/12":
+			markedReady = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number": 12,
+				"title":  "[Proposal] SAC-12: Test",
+				"draft":  false,
+				"state":  "open",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/pulls/12/merge":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mergeMethod = body["Do"]
+			merged = true
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewForgejoClient(ForgejoConfig{BaseURL: srv.URL, Token: "tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.MergePR(context.Background(), "sachin/hatchery-test", 12); err != nil {
+		t.Fatalf("MergePR: %v", err)
+	}
+	if !markedReady || !merged || mergeMethod != "merge" {
+		t.Fatalf("unexpected merge state: markedReady=%v merged=%v method=%q", markedReady, merged, mergeMethod)
+	}
+	// Idempotent when already merged.
+	if err := client.MergePR(context.Background(), "sachin/hatchery-test", 12); err != nil {
+		t.Fatalf("idempotent MergePR: %v", err)
+	}
+}

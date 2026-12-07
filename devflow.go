@@ -28,12 +28,80 @@ type linearClient interface {
 
 type forgeFactory func(gitProvider, gitRemote string) (forge.Provider, error)
 
+type subflowRunner interface {
+	RunPlanFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input subFlowInput) (devFlowState, error)
+	RunImplementFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input subFlowInput) (devFlowState, error)
+	RunCodeReviewFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input codeReviewInput) (codeReviewOutput, error)
+}
+
+type hatchetSubflowRunner struct {
+	client *hatchet.Client
+}
+
+func (r hatchetSubflowRunner) RunPlanFlow(ctx hatchet.DurableContext, _ devFlowRuntime, input subFlowInput) (devFlowState, error) {
+	wr, err := r.client.Run(ctx, openSpecPlanWorkflowName, input)
+	if err != nil {
+		return devFlowState{}, fmt.Errorf("run %s child workflow: %w", openSpecPlanWorkflowName, err)
+	}
+	var out devFlowState
+	if err := wr.TaskOutput(openSpecPlanTerminalTaskName).Into(&out); err != nil {
+		return devFlowState{}, fmt.Errorf("decode %s output: %w", openSpecPlanWorkflowName, err)
+	}
+	return out, nil
+}
+
+func (r hatchetSubflowRunner) RunImplementFlow(ctx hatchet.DurableContext, _ devFlowRuntime, input subFlowInput) (devFlowState, error) {
+	wr, err := r.client.Run(ctx, openSpecImplementWorkflowName, input)
+	if err != nil {
+		return devFlowState{}, fmt.Errorf("run %s child workflow: %w", openSpecImplementWorkflowName, err)
+	}
+	var out devFlowState
+	if err := wr.TaskOutput(openSpecImplementTerminalTaskName).Into(&out); err != nil {
+		return devFlowState{}, fmt.Errorf("decode %s output: %w", openSpecImplementWorkflowName, err)
+	}
+	return out, nil
+}
+
+func (r hatchetSubflowRunner) RunCodeReviewFlow(ctx hatchet.DurableContext, _ devFlowRuntime, input codeReviewInput) (codeReviewOutput, error) {
+	wr, err := r.client.Run(ctx, codeReviewWorkflowName, input)
+	if err != nil {
+		return codeReviewOutput{}, fmt.Errorf("run %s child workflow: %w", codeReviewWorkflowName, err)
+	}
+	var out codeReviewOutput
+	if err := wr.TaskOutput(codeReviewTerminalTaskName).Into(&out); err != nil {
+		return codeReviewOutput{}, fmt.Errorf("decode %s output: %w", codeReviewWorkflowName, err)
+	}
+	return out, nil
+}
+
 type devFlowRuntime struct {
 	sandbox      sandboxRunner
 	macosSandbox sandboxRunner
 	linear       linearClient
 	forge        forgeFactory
 	prompts      prompts.Store
+	subflows     subflowRunner
+}
+
+func (rt devFlowRuntime) runPlanSubflow(ctx hatchet.DurableContext, input subFlowInput) (devFlowState, error) {
+	if rt.subflows != nil {
+		return rt.subflows.RunPlanFlow(ctx, rt, input)
+	}
+	return runInlineOpenSpecPlanFlow(ctx, rt, input)
+}
+
+func (rt devFlowRuntime) runImplementSubflow(ctx hatchet.DurableContext, input subFlowInput) (devFlowState, error) {
+	if rt.subflows != nil {
+		return rt.subflows.RunImplementFlow(ctx, rt, input)
+	}
+	return runInlineOpenSpecImplementFlow(ctx, rt, input)
+}
+
+func (rt devFlowRuntime) runCodeReviewSubflow(ctx hatchet.DurableContext, input codeReviewInput) (codeReviewOutput, error) {
+	if rt.subflows != nil {
+		return rt.subflows.RunCodeReviewFlow(ctx, rt, input)
+	}
+	return runInlineCodeReviewFlow(ctx, rt, input)
 }
 
 func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, error) {
@@ -72,12 +140,21 @@ func (rt devFlowRuntime) moveLinear(ctx hatchet.Context, issueID, stateName, per
 }
 
 type devFlowModels struct {
-	Planner      string `json:"planner,omitempty"`
-	PlanReviewer string `json:"plan_reviewer,omitempty"`
-	Implementer  string `json:"implementer,omitempty"`
-	CodeReviewer string `json:"code_reviewer,omitempty"`
-	CIFixer      string `json:"ci_fixer,omitempty"`
-	Concluder    string `json:"concluder,omitempty"`
+	Planner           string `json:"planner,omitempty"`
+	PlanReviewer      string `json:"plan_reviewer,omitempty"`
+	Proposer          string `json:"proposer,omitempty"`
+	ProposalReviewer  string `json:"proposal_reviewer,omitempty"`
+	Designer          string `json:"designer,omitempty"`
+	DesignReviewer    string `json:"design_reviewer,omitempty"`
+	SpecTasks         string `json:"spec_tasks,omitempty"`
+	SpecTasksReviewer string `json:"spec_tasks_reviewer,omitempty"`
+	Implementer       string `json:"implementer,omitempty"`
+	OpenSpecVerifier  string `json:"openspec_verifier,omitempty"`
+	CodeReviewer      string `json:"code_reviewer,omitempty"`
+	SecurityReviewer  string `json:"security_reviewer,omitempty"`
+	Archiver          string `json:"archiver,omitempty"`
+	CIFixer           string `json:"ci_fixer,omitempty"`
+	Concluder         string `json:"concluder,omitempty"`
 }
 
 type devFlowInput struct {
@@ -107,44 +184,77 @@ type devFlowInput struct {
 }
 
 type devFlowState struct {
-	IssueID            string   `json:"issue_id"`
-	IssueDescription   string   `json:"issue_description,omitempty"`
-	IssueURL           string   `json:"issue_url,omitempty"`
-	Title              string   `json:"title"`
-	GitProvider        string   `json:"git_provider,omitempty"`
-	GitRemote          string   `json:"git_remote,omitempty"`
-	VMGitRemote        string   `json:"vm_git_remote,omitempty"`
-	Repo               string   `json:"repo"`
-	BaseBranch         string   `json:"base_branch,omitempty"`
-	BotUsername        string   `json:"bot_username,omitempty"`
-	Branch             string   `json:"branch"`
-	CodeRunner         string   `json:"code_runner,omitempty"`
-	CIMode             string   `json:"ci_mode,omitempty"`
-	SetupCommand       string   `json:"setup_command,omitempty"`
-	VerifyCommand      string   `json:"verify_command,omitempty"`
-	DeveloperDir       string   `json:"developer_dir,omitempty"`
-	WorkspaceJobID     string   `json:"workspace_job_id,omitempty"`
-	CodeWorkspaceJobID string   `json:"code_workspace_job_id,omitempty"`
-	Plan               string   `json:"plan,omitempty"`
-	PlanBranch         string   `json:"plan_branch,omitempty"`
-	PlanFile           string   `json:"plan_file,omitempty"`
-	PlanPRNumber       int      `json:"plan_pr_number,omitempty"`
-	PlanPRURL          string   `json:"plan_pr_url,omitempty"`
-	PlanCycles         int      `json:"plan_cycles,omitempty"`
-	PlanFeedbackCycles int      `json:"plan_feedback_cycles,omitempty"`
-	PRNumber           int      `json:"pr_number,omitempty"`
-	PRURL              string   `json:"pr_url,omitempty"`
-	HeadSHA            string   `json:"head_sha,omitempty"`
-	Diff               string   `json:"diff,omitempty"`
-	ImplCycles         int      `json:"impl_cycles,omitempty"`
-	CIPassed           bool     `json:"ci_passed,omitempty"`
-	CICycles           int      `json:"ci_cycles,omitempty"`
-	PRApproved         bool     `json:"pr_approved,omitempty"`
-	PRFeedbackCycles   int      `json:"pr_feedback_cycles,omitempty"`
-	FinalState         string   `json:"final_state,omitempty"`
-	CompoundLog        string   `json:"compound_log,omitempty"`
-	Report             string   `json:"report,omitempty"`
-	Trace              []string `json:"trace,omitempty"`
+	IssueID                string   `json:"issue_id"`
+	IssueDescription       string   `json:"issue_description,omitempty"`
+	IssueURL               string   `json:"issue_url,omitempty"`
+	Title                  string   `json:"title"`
+	GitProvider            string   `json:"git_provider,omitempty"`
+	GitRemote              string   `json:"git_remote,omitempty"`
+	VMGitRemote            string   `json:"vm_git_remote,omitempty"`
+	Repo                   string   `json:"repo"`
+	BaseBranch             string   `json:"base_branch,omitempty"`
+	BotUsername            string   `json:"bot_username,omitempty"`
+	Branch                 string   `json:"branch"`
+	ChangeID               string   `json:"change_id,omitempty"`
+	ChangeDir              string   `json:"change_dir,omitempty"`
+	ArchivedChangeDir      string   `json:"archived_change_dir,omitempty"`
+	CodeRunner             string   `json:"code_runner,omitempty"`
+	CIMode                 string   `json:"ci_mode,omitempty"`
+	SetupCommand           string   `json:"setup_command,omitempty"`
+	VerifyCommand          string   `json:"verify_command,omitempty"`
+	DeveloperDir           string   `json:"developer_dir,omitempty"`
+	WorkspaceJobID         string   `json:"workspace_job_id,omitempty"`
+	CodeWorkspaceJobID     string   `json:"code_workspace_job_id,omitempty"`
+	Plan                   string   `json:"plan,omitempty"`
+	ProposalBranch         string   `json:"proposal_branch,omitempty"`
+	ProposalPRNumber       int      `json:"proposal_pr_number,omitempty"`
+	ProposalPRURL          string   `json:"proposal_pr_url,omitempty"`
+	ProposalCycles         int      `json:"proposal_cycles,omitempty"`
+	ProposalFeedbackCycles int      `json:"proposal_feedback_cycles,omitempty"`
+	DesignBranch           string   `json:"design_branch,omitempty"`
+	DesignPRNumber         int      `json:"design_pr_number,omitempty"`
+	DesignPRURL            string   `json:"design_pr_url,omitempty"`
+	DesignCycles           int      `json:"design_cycles,omitempty"`
+	DesignFeedbackCycles   int      `json:"design_feedback_cycles,omitempty"`
+	SpecTasksCycles        int      `json:"spec_tasks_cycles,omitempty"`
+	PlanPRNumber           int      `json:"plan_pr_number,omitempty"`
+	PlanPRURL              string   `json:"plan_pr_url,omitempty"`
+	PlanCycles             int      `json:"plan_cycles,omitempty"`
+	PlanFeedbackCycles     int      `json:"plan_feedback_cycles,omitempty"`
+	PRNumber               int      `json:"pr_number,omitempty"`
+	PRURL                  string   `json:"pr_url,omitempty"`
+	HeadSHA                string   `json:"head_sha,omitempty"`
+	Diff                   string   `json:"diff,omitempty"`
+	ImplCycles             int      `json:"impl_cycles,omitempty"`
+	CIPassed               bool     `json:"ci_passed,omitempty"`
+	CICycles               int      `json:"ci_cycles,omitempty"`
+	PRApproved             bool     `json:"pr_approved,omitempty"`
+	PRFeedbackCycles       int      `json:"pr_feedback_cycles,omitempty"`
+	FinalState             string   `json:"final_state,omitempty"`
+	CompoundLog            string   `json:"compound_log,omitempty"`
+	Report                 string   `json:"report,omitempty"`
+	Trace                  []string `json:"trace,omitempty"`
+}
+
+func (s *devFlowState) ensureOpenSpecDefaults() {
+	if strings.TrimSpace(s.BaseBranch) == "" {
+		s.BaseBranch = "main"
+	}
+	if strings.TrimSpace(s.Branch) == "" && strings.TrimSpace(s.IssueID) != "" {
+		s.Branch = "hatchery/" + openSpecChangeID(s.IssueID)
+	}
+	if strings.TrimSpace(s.ChangeID) == "" && strings.TrimSpace(s.IssueID) != "" {
+		s.ChangeID = openSpecChangeID(s.IssueID)
+	}
+	if strings.TrimSpace(s.ChangeDir) == "" && strings.TrimSpace(s.ChangeID) != "" {
+		s.ChangeDir = openSpecChangeDir(s.ChangeID)
+	}
+	if strings.TrimSpace(s.ProposalBranch) == "" && strings.TrimSpace(s.IssueID) != "" {
+		s.ProposalBranch = proposalBranchName(s.IssueID)
+	}
+	if strings.TrimSpace(s.DesignBranch) == "" && strings.TrimSpace(s.IssueID) != "" {
+		s.DesignBranch = designBranchName(s.IssueID)
+	}
 }
 
 func (s devFlowState) gitCredential() string {
@@ -220,11 +330,36 @@ func (in devFlowInput) cloneURL() string {
 func (m devFlowModels) withDefaults() devFlowModels {
 	m.Planner = defaultModel(m.Planner)
 	m.PlanReviewer = defaultModel(m.PlanReviewer)
+	m.Proposer = defaultModelFallback(m.Proposer, m.Planner)
+	m.ProposalReviewer = defaultModelFallback(m.ProposalReviewer, m.PlanReviewer)
+	m.Designer = defaultModelFallback(m.Designer, m.Planner)
+	m.DesignReviewer = defaultModelFallback(m.DesignReviewer, m.PlanReviewer)
+	m.SpecTasks = defaultModelFallback(m.SpecTasks, m.Planner)
+	m.SpecTasksReviewer = defaultModelFallback(m.SpecTasksReviewer, m.PlanReviewer)
 	m.Implementer = defaultModel(m.Implementer)
 	m.CodeReviewer = defaultModel(m.CodeReviewer)
+	m.OpenSpecVerifier = defaultModelFallback(m.OpenSpecVerifier, m.CodeReviewer)
+	m.SecurityReviewer = defaultModelFallback(m.SecurityReviewer, m.CodeReviewer)
+	m.Archiver = defaultModelFallback(m.Archiver, m.Implementer)
 	m.CIFixer = defaultModel(m.CIFixer)
 	m.Concluder = defaultModel(m.Concluder)
 	return m
+}
+
+func defaultModelFallback(value, fallback string) string {
+	if strings.TrimSpace(value) != "" {
+		return value
+	}
+	return defaultModel(fallback)
+}
+
+func registerDevFlowWorkflows(client *hatchet.Client, rt devFlowRuntime) []hatchet.WorkflowBase {
+	return []hatchet.WorkflowBase{
+		registerDevFlow(client, rt),
+		registerOpenSpecPlanFlow(client, rt),
+		registerOpenSpecImplementFlow(client, rt),
+		registerCodeReviewFlow(client, rt),
+	}
 }
 
 func defaultModel(value string) string {
@@ -287,21 +422,26 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 	}
 
 	branch := "hatchery/" + strings.ToLower(in.IssueID)
+	changeID := openSpecChangeID(in.IssueID)
 	state := devFlowState{
-		IssueID:       in.IssueID,
-		Title:         in.Title,
-		GitProvider:   in.GitProvider,
-		GitRemote:     in.GitRemote,
-		VMGitRemote:   in.VMGitRemote,
-		Repo:          in.Repo,
-		BaseBranch:    in.BaseBranch,
-		BotUsername:   in.BotUsername,
-		Branch:        branch,
-		CodeRunner:    strings.ToLower(strings.TrimSpace(in.CodeRunner)),
-		CIMode:        strings.ToLower(strings.TrimSpace(in.CIMode)),
-		SetupCommand:  strings.TrimSpace(in.SetupCommand),
-		VerifyCommand: strings.TrimSpace(in.VerifyCommand),
-		DeveloperDir:  strings.TrimSpace(in.DeveloperDir),
+		IssueID:        in.IssueID,
+		Title:          in.Title,
+		GitProvider:    in.GitProvider,
+		GitRemote:      in.GitRemote,
+		VMGitRemote:    in.VMGitRemote,
+		Repo:           in.Repo,
+		BaseBranch:     in.BaseBranch,
+		BotUsername:    in.BotUsername,
+		Branch:         branch,
+		ChangeID:       changeID,
+		ChangeDir:      openSpecChangeDir(changeID),
+		ProposalBranch: proposalBranchName(in.IssueID),
+		DesignBranch:   designBranchName(in.IssueID),
+		CodeRunner:     strings.ToLower(strings.TrimSpace(in.CodeRunner)),
+		CIMode:         strings.ToLower(strings.TrimSpace(in.CIMode)),
+		SetupCommand:   strings.TrimSpace(in.SetupCommand),
+		VerifyCommand:  strings.TrimSpace(in.VerifyCommand),
+		DeveloperDir:   strings.TrimSpace(in.DeveloperDir),
 	}
 
 	if rt.linear != nil {
@@ -338,123 +478,23 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 }
 
 func handlePlanAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
-	if rt.sandbox == nil {
-		return devFlowState{}, errors.New("plan-and-review: sandbox runner is not configured")
-	}
-	if rt.forge == nil {
-		return devFlowState{}, errors.New("plan-and-review: forge provider is not configured")
+	if err := validatePlanningRuntime(rt, "plan-and-review"); err != nil {
+		return devFlowState{}, err
 	}
 	in := raw.withDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
 	}
-
-	provider, err := rt.forge(state.GitProvider, state.GitRemote)
-	if err != nil {
+	state.ensureOpenSpecDefaults()
+	if _, err := rt.forge(state.GitProvider, state.GitRemote); err != nil {
 		return state, fmt.Errorf("plan-and-review: init forge provider: %w", err)
 	}
-	if strings.TrimSpace(state.PlanBranch) == "" {
-		state.PlanBranch = planBranchName(state.IssueID)
-	}
-	if strings.TrimSpace(state.PlanFile) == "" {
-		state.PlanFile = planFilePath(state.IssueID)
-	}
 
-	lastVerdict, err := runPlanReviewLoop(ctx, rt, in, &state, "")
-	if err != nil {
-		return state, err
-	}
-
-	if _, _, err := pushPlanFile(ctx, rt, &state, 0); err != nil {
-		return state, fmt.Errorf("plan-and-review: push plan branch %s: %w", state.PlanBranch, err)
-	}
-
-	pr, err := provider.CreateDraftPR(ctx, forge.CreatePRInput{
-		Repo:  state.Repo,
-		Head:  state.PlanBranch,
-		Base:  state.BaseBranch,
-		Title: fmt.Sprintf("[Plan] %s: %s", state.IssueID, state.Title),
-		Body:  buildPlanPRBody(state, lastVerdict),
-		Draft: false,
+	return rt.runPlanSubflow(ctx, subFlowInput{
+		FlowInput: in,
+		State:     state,
 	})
-	if err != nil {
-		return state, fmt.Errorf("plan-and-review: create plan PR: %w", err)
-	}
-	state.PlanPRNumber = pr.Number
-	state.PlanPRURL = pr.HTMLURL
-	state.Trace = append(state.Trace, "plan-pr:"+state.PlanPRURL)
-
-	reviewComment := formatPlanReviewComment(state, lastVerdict)
-	if err := rt.moveLinear(ctx, state.IssueID, "Plan Review", "Hatchery Planner", reviewComment); err != nil {
-		return state, fmt.Errorf("plan-and-review: move issue to Plan Review: %w", err)
-	}
-	state.Trace = append(state.Trace, "linear:Plan Review")
-
-	if !in.WaitForHuman {
-		ctx.Log("[gate:plan] wait_for_human=false; auto-approving")
-		state.Trace = append(state.Trace, "gate:plan:auto-approve")
-		return state, nil
-	}
-
-	return observePlanPRSurface(ctx, rt, in, provider, state, resolveBotUsername(in, state))
-}
-
-func runPlanReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState, feedback string) (reviewVerdict, error) {
-	var lastVerdict reviewVerdict
-	for cycle := 1; cycle <= in.MaxPlanCycles; cycle++ {
-		state.PlanCycles++
-		planPrompt, err := rt.renderPrompt(prompts.Planner, state.plannerPromptData(feedback))
-		if err != nil {
-			return lastVerdict, err
-		}
-		planRes, planOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
-			Stage:        "plan",
-			Cycle:        state.PlanCycles,
-			Model:        in.Models.Planner,
-			Mode:         agyModePlan,
-			Prompt:       planPrompt,
-			ResumeFrom:   state.WorkspaceJobID,
-			RestoreState: "Planning",
-		})
-		if err != nil {
-			return lastVerdict, err
-		}
-		state.WorkspaceJobID = planRes.ID
-		state.Plan = strings.TrimSpace(planOut.Response)
-		state.Trace = append(state.Trace, fmt.Sprintf("plan:%d", state.PlanCycles))
-
-		reviewPrompt, err := rt.renderPrompt(prompts.PlanReviewer, state.planReviewerPromptData())
-		if err != nil {
-			return lastVerdict, err
-		}
-		reviewRes, reviewOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
-			Stage:        "plan-review",
-			Cycle:        state.PlanCycles,
-			Model:        in.Models.PlanReviewer,
-			Mode:         agyModePlan,
-			Prompt:       reviewPrompt,
-			JSONSchema:   reviewVerdictSchema,
-			ResumeFrom:   state.WorkspaceJobID,
-			RestoreState: "Planning",
-		})
-		if err != nil {
-			return lastVerdict, err
-		}
-		state.WorkspaceJobID = reviewRes.ID
-
-		verdict, err := parseAgyReviewVerdict(reviewOut)
-		if err != nil {
-			return lastVerdict, fmt.Errorf("plan-review cycle %d: %w", state.PlanCycles, err)
-		}
-		lastVerdict = verdict
-		state.Trace = append(state.Trace, fmt.Sprintf("plan-review:%d:%s", state.PlanCycles, verdict.Verdict))
-		if verdict.Verdict == "approve" {
-			return lastVerdict, nil
-		}
-		feedback = verdict.Feedback
-	}
-	return lastVerdict, nil
 }
 
 func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
@@ -514,33 +554,15 @@ func handleImplementAndReview(ctx hatchet.DurableContext, raw devFlowInput, pare
 	if err != nil {
 		return devFlowState{}, err
 	}
-	codeRT, err := rt.withCodeRunner(state)
-	if err != nil {
+	state.ensureOpenSpecDefaults()
+	if _, err := rt.withCodeRunner(state); err != nil {
 		return state, fmt.Errorf("implement-and-review: %w", err)
 	}
-	if err := ensureCodeWorkspace(ctx, codeRT, in, &state); err != nil {
-		return state, err
-	}
 
-	if err := runImplementReviewLoop(ctx, codeRT, in, &state); err != nil {
-		return state, err
-	}
-
-	pushCmd := buildPushPRCommand(state.Branch, state.IssueID, state.Title)
-	pushRes, err := codeRT.sandbox.RunStep(ctx, "push-pr", 1, microvm.Request{
-		Command:     pushCmd,
-		ResumeFrom:  state.codeWorkspaceID(),
-		Credentials: []string{state.gitCredential()},
+	return rt.runImplementSubflow(ctx, subFlowInput{
+		FlowInput: in,
+		State:     state,
 	})
-	if err != nil {
-		return state, fmt.Errorf("implement-and-review: push commits to %s: %w", state.Branch, err)
-	}
-	state.setCodeWorkspaceID(pushRes.ID)
-	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
-		state.HeadSHA = sha
-	}
-	state.Trace = append(state.Trace, "implement:push")
-	return state, nil
 }
 
 func ensureCodeWorkspace(ctx hatchet.Context, codeRT devFlowRuntime, in devFlowInput, state *devFlowState) error {
@@ -567,104 +589,21 @@ func ensureCodeWorkspace(ctx hatchet.Context, codeRT devFlowRuntime, in devFlowI
 	return nil
 }
 
-func runImplementReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState) error {
-	var feedback string
-	for cycle := 1; cycle <= in.MaxImplCycles; cycle++ {
-		state.ImplCycles++
-		implPrompt, err := rt.renderPrompt(prompts.Implementer, state.implementerPromptData(feedback))
-		if err != nil {
-			return err
-		}
-		implRes, implOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
-			Stage:        "implement",
-			Cycle:        state.ImplCycles,
-			Model:        in.Models.Implementer,
-			Mode:         agyModeAuto,
-			Prompt:       implPrompt,
-			ResumeFrom:   state.codeWorkspaceID(),
-			RestoreState: "In Progress",
-		})
-		if err != nil {
-			return err
-		}
-		state.setCodeWorkspaceID(implRes.ID)
-		state.Diff = strings.TrimSpace(implOut.Response)
-		state.Trace = append(state.Trace, fmt.Sprintf("implement:%d", state.ImplCycles))
-
-		reviewPrompt, err := rt.renderPrompt(prompts.CodeReviewer, state.codeReviewerPromptData())
-		if err != nil {
-			return err
-		}
-		reviewRes, reviewOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
-			Stage:        "code-review",
-			Cycle:        state.ImplCycles,
-			Model:        in.Models.CodeReviewer,
-			Mode:         agyModePlan,
-			Prompt:       reviewPrompt,
-			JSONSchema:   reviewVerdictSchema,
-			ResumeFrom:   state.codeWorkspaceID(),
-			RestoreState: "In Progress",
-		})
-		if err != nil {
-			return err
-		}
-		state.setCodeWorkspaceID(reviewRes.ID)
-
-		verdict, err := parseAgyReviewVerdict(reviewOut)
-		if err != nil {
-			return fmt.Errorf("code-review cycle %d: %w", state.ImplCycles, err)
-		}
-		state.Trace = append(state.Trace, fmt.Sprintf("code-review:%d:%s", state.ImplCycles, verdict.Verdict))
-		if verdict.Verdict == "approve" {
-			return nil
-		}
-		feedback = verdict.Feedback
-	}
-	return nil
-}
-
-func formatPlanReviewComment(state devFlowState, lastVerdict reviewVerdict) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Plan PR #%d ready for review: %s\n", state.PlanPRNumber, state.PlanPRURL)
-	if state.PlanFile != "" {
-		fmt.Fprintf(&b, "\nPlan file: `%s` (cycle %d).\n", state.PlanFile, state.PlanCycles)
-	}
-	if lastVerdict.Summary != "" {
-		fmt.Fprintf(&b, "\n**Plan Reviewer (%s):** %s\n", lastVerdict.Verdict, lastVerdict.Summary)
-	}
-	b.WriteString("\nReview and comment directly on the Plan PR: submit **Request Changes** (or mention `@hatchery-bot`) to revise, **Approve** or **Merge** to start implementation, or **Close** to abort.")
-	return b.String()
-}
-
-func buildPlanPRBody(state devFlowState, lastVerdict reviewVerdict) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Implementation plan for **%s**", state.IssueID)
-	if state.IssueURL != "" {
-		fmt.Fprintf(&b, " ([Linear](%s))", state.IssueURL)
-	}
-	b.WriteString(".\n")
-	if state.PlanFile != "" {
-		fmt.Fprintf(&b, "\nPlan file: `%s`\n", state.PlanFile)
-	}
-	if lastVerdict.Summary != "" {
-		fmt.Fprintf(&b, "\n### Plan Reviewer (%s)\n\n%s\n", lastVerdict.Verdict, lastVerdict.Summary)
-	}
-	b.WriteString("\n---\nLeave inline or general comments on the plan and submit **Request Changes** (or mention the bot) to revise, **Approve** or **Merge** to proceed to implementation, or **Close** to abort.")
-	return b.String()
-}
-
 func buildDraftPRBody(state devFlowState) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Automated draft PR for **%s**", state.IssueID)
+	fmt.Fprintf(&b, "Automated OpenSpec draft PR for **%s**", state.IssueID)
 	if state.IssueURL != "" {
 		fmt.Fprintf(&b, " ([Linear](%s))", state.IssueURL)
 	}
-	if state.PlanPRURL != "" {
-		fmt.Fprintf(&b, " — Plan PR: %s", state.PlanPRURL)
+	if state.ChangeID != "" {
+		fmt.Fprintf(&b, " — OpenSpec change `%s`", state.ChangeID)
 	}
 	b.WriteString(".\n")
-	if state.Plan != "" {
-		fmt.Fprintf(&b, "\n## Approved Plan\n\n%s\n", state.Plan)
+	if state.ProposalPRURL != "" {
+		fmt.Fprintf(&b, "\n- **Proposal PR:** %s\n", state.ProposalPRURL)
+	}
+	if state.DesignPRURL != "" {
+		fmt.Fprintf(&b, "- **Design PR:** %s\n", state.DesignPRURL)
 	}
 	return b.String()
 }
@@ -997,6 +936,12 @@ func observePRSurface(
 		case prActionApproved:
 			state.PRApproved = true
 			state.Trace = append(state.Trace, "pr:approved")
+			if !activity.PR.Merged {
+				if err := provider.MergePR(ctx, state.Repo, state.PRNumber); err != nil {
+					return state, fmt.Errorf("pr-review: merge approved PR #%d: %w", state.PRNumber, err)
+				}
+				state.Trace = append(state.Trace, "pr:merged")
+			}
 			ctx.Log(fmt.Sprintf("[pr-review] %s; proceeding to conclude", decision.Summary))
 			return state, nil
 		case prActionFeedback:

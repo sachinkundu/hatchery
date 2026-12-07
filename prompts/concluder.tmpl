@@ -5,20 +5,16 @@ Issue description:
 {{ .IssueDescription }}
 {{- end }}
 
-Repository: {{ .Repo }} (base branch: {{ .BaseBranch }}, PR: {{ .PRURL }}).
-Workflow summary: plan_cycles={{ .PlanCycles }}, impl_cycles={{ .ImplCycles }}, ci_cycles={{ .CICycles }}, pr_feedback_cycles={{ .PRFeedbackCycles }}.
-{{- if .Plan }}
-
-Approved plan:
-{{ truncate .Plan 4000 }}
-{{- end }}
+Repository: {{ .Repo }} (base branch: `{{ .BaseBranch }}`, OpenSpec change: `{{ .ChangeID }}`{{- if .ArchivedChangeDir }}, archived at `{{ .ArchivedChangeDir }}`{{- end }}).
+Pull requests:{{- if .ProposalPRURL }} Proposal={{ .ProposalPRURL }}{{- end }}{{- if .DesignPRURL }} Design={{ .DesignPRURL }}{{- end }} Code={{ .PRURL }}.
+Workflow summary: proposal_cycles={{ .ProposalCycles }}, design_cycles={{ .DesignCycles }}, spec_tasks_cycles={{ .SpecTasksCycles }}, impl_cycles={{ .ImplCycles }}, ci_cycles={{ .CICycles }}, pr_feedback_cycles={{ .PRFeedbackCycles }}.
 {{- if .Diff }}
 
 Implementation summary:
 {{ truncate .Diff 4000 }}
 {{- end }}
 
-You are currently checked out on `{{ .BaseBranch }}` (NOT the feature branch). Your job is the agent-owned compound step:
-1. Inspect existing project instructions (`AGENTS.md`, skills, hooks, or rules if present).
-2. Only if this task revealed durable repository conventions, pitfalls, or workflows worth preserving, update `AGENTS.md`, skills, hooks, or rules directly on `{{ .BaseBranch }}`. Do NOT edit application source code.
-3. Return a concise Markdown final report for Linear covering: what was delivered, PR link, CI & PR review summary, and what (if anything) was compounded to `{{ .BaseBranch }}`.
+You are currently checked out on `{{ .BaseBranch }}` (NOT the feature branch). OpenSpec archiving already occurred on the Code PR branch. Your job is strictly the agent-owned **compound loop**:
+1. Inspect existing project instructions (`AGENTS.md`, `openspec/config.yaml` context/rules/operations guidance, skills, hooks, or rules if present).
+2. Only if this task revealed durable repository conventions, pitfalls, or workflows worth preserving for future agent runs, update `AGENTS.md`, `openspec/config.yaml`, skills, hooks, or rules directly on `{{ .BaseBranch }}`. Do NOT edit application source code or active/archived OpenSpec changes.
+3. Return a concise Markdown final report for Linear covering: what was delivered, Proposal/Design/Code PR links, CI & review summary, and what (if anything) was compounded to `{{ .BaseBranch }}`.
