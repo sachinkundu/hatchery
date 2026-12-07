@@ -760,6 +760,81 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 			t.Fatalf("expected move to Canceled on closed plan PR, got: %+v", lin.moves)
 		}
 	})
+
+	t.Run("error branches for missing config, forge failures, and unchanged plan reply", func(t *testing.T) {
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{IssueID: "SAC-299", Title: "Errs", Repo: "sachin/hatchery-test", BaseBranch: "main"},
+		}
+		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299"}, nil, devFlowRuntime{}); err == nil {
+			t.Fatal("expected error when sandbox is nil")
+		}
+		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299"}, nil, devFlowRuntime{sandbox: &fakeSandboxRunner{}}); err == nil {
+			t.Fatal("expected error when forge is nil")
+		}
+		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299"}, nil, devFlowRuntime{
+			sandbox: &fakeSandboxRunner{},
+			forge:   func(_, _ string) (forge.Provider, error) { return nil, errors.New("forge init boom") },
+		}); err == nil || !strings.Contains(err.Error(), "init forge provider") {
+			t.Fatalf("got err=%v, want init forge provider error", err)
+		}
+
+		// push-plan failure
+		sbPushFail := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				switch call.stage {
+				case "push-plan":
+					return microvm.Result{}, errors.New("git push rejected")
+				case "plan-review":
+					return microvm.Result{ID: "job-pr-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
+				default:
+					return microvm.Result{ID: "job-p-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "# Plan"})}, nil
+				}
+			},
+		}
+		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", MaxPlanCycles: 1}, nil, devFlowRuntime{
+			sandbox: sbPushFail,
+			forge:   func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+		}); err == nil || !strings.Contains(err.Error(), "push plan branch") {
+			t.Fatalf("got err=%v, want push plan branch error", err)
+		}
+
+		// CreateDraftPR failure
+		sbOK := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				switch call.stage {
+				case "push-plan":
+					return microvm.Result{ID: "job-push-1", State: "completed", Stdout: "HEAD_SHA=abc1\n"}, nil
+				case "plan-review":
+					return microvm.Result{ID: "job-pr-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
+				default:
+					return microvm.Result{ID: "job-p-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "# Plan"})}, nil
+				}
+			},
+		}
+		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", MaxPlanCycles: 1}, nil, devFlowRuntime{
+			sandbox: sbOK,
+			forge: func(_, _ string) (forge.Provider, error) {
+				return &fakeForgeProvider{createErr: errors.New("pr boom")}, nil
+			},
+		}); err == nil || !strings.Contains(err.Error(), "create plan PR") {
+			t.Fatalf("got err=%v, want create plan PR error", err)
+		}
+
+		// WaitForForgeEvent error in observePlanPRSurface
+		errCtx := &fakeDurableContext{waitErr: errors.New("wait boom")}
+		_, err := observePlanPRSurface(errCtx, devFlowRuntime{}, devFlowInput{}, &fakeForgeProvider{
+			activitySteps: []forge.PRActivity{{PR: forge.PullRequest{Number: 42, State: "open"}}},
+		}, devFlowState{Repo: "sachin/hatchery-test", PlanPRNumber: 42}, "hatchery-bot")
+		if err == nil || !strings.Contains(err.Error(), "wait for plan PR event") {
+			t.Fatalf("got err=%v, want wait for plan PR event error", err)
+		}
+
+		// Unchanged plan reply formatting
+		reply := formatPlanPRFeedbackReply(1, "pr_comment", reviewVerdict{Verdict: "approve", Summary: "No edits needed"}, "docs/plans/sac-299.md", "abc1", false)
+		if !strings.Contains(reply, "No changes were needed to `docs/plans/sac-299.md`.") {
+			t.Fatalf("unexpected unchanged plan reply: %s", reply)
+		}
+	})
 }
 
 func TestParseAgyOutputAndFullLogFallback(t *testing.T) {
