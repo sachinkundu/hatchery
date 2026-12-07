@@ -12,24 +12,24 @@ import (
 
 const (
 	openSpecImplementWorkflowName     = "openspec-implement-flow"
-	openSpecImplementTerminalTaskName = "apply-and-archive"
+	openSpecImplementTerminalTaskName = "apply-change"
 )
 
 func registerOpenSpecImplementFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.WorkflowBase {
 	wf := client.NewWorkflow(openSpecImplementWorkflowName)
 
 	wf.NewDurableTask(openSpecImplementTerminalTaskName, func(ctx hatchet.DurableContext, in subFlowInput) (devFlowState, error) {
-		return runApplyAndArchive(ctx, rt, in.FlowInput, in.State)
+		return runOpenSpecImplement(ctx, rt, in.FlowInput, in.State)
 	}, hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
 
 	return wf
 }
 
 func runInlineOpenSpecImplementFlow(ctx hatchet.DurableContext, rt devFlowRuntime, in subFlowInput) (devFlowState, error) {
-	return runApplyAndArchive(ctx, rt, in.FlowInput, in.State)
+	return runOpenSpecImplement(ctx, rt, in.FlowInput, in.State)
 }
 
-func runApplyAndArchive(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlowInput, state devFlowState) (devFlowState, error) {
+func runOpenSpecImplement(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlowInput, state devFlowState) (devFlowState, error) {
 	in := raw.withDefaults()
 	state.ensureOpenSpecDefaults()
 
@@ -45,11 +45,7 @@ func runApplyAndArchive(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFl
 		return state, err
 	}
 
-	if err := runCodeLevelOpenSpecArchive(ctx, codeRT, in, &state); err != nil {
-		return state, err
-	}
-
-	pushCmd := buildPushPRCommand(state.Branch, state.IssueID, state.Title, state.ChangeID)
+	pushCmd := buildPushPRCommand(state.Branch, state.IssueID, state.Title)
 	pushRes, err := codeRT.sandbox.RunStep(ctx, "push-pr", 1, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.codeWorkspaceID(),
@@ -61,9 +57,6 @@ func runApplyAndArchive(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFl
 	state.setCodeWorkspaceID(pushRes.ID)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
-	}
-	if archivedDir := parseArchivedDir(pushRes.Stdout); archivedDir != "" {
-		state.ArchivedChangeDir = archivedDir
 	}
 	state.Trace = append(state.Trace, "implement:push")
 	return state, nil
@@ -114,27 +107,5 @@ func runImplementAndReviewSubflowLoop(
 		}
 		feedback = reviewOut.Verdict.Feedback
 	}
-	return nil
-}
-
-func runCodeLevelOpenSpecArchive(ctx hatchet.DurableContext, codeRT devFlowRuntime, in devFlowInput, state *devFlowState) error {
-	archivePrompt, err := codeRT.renderPrompt(prompts.Archiver, state.archiverPromptData())
-	if err != nil {
-		return err
-	}
-	archRes, _, err := runAgyStepWithAuthEscalation(ctx, codeRT, in, state, agyStepSpec{
-		Stage:        "openspec-archive",
-		Cycle:        1,
-		Model:        in.Models.Archiver,
-		Mode:         agyModeAuto,
-		Prompt:       archivePrompt,
-		ResumeFrom:   state.codeWorkspaceID(),
-		RestoreState: "In Progress",
-	})
-	if err != nil {
-		return err
-	}
-	state.setCodeWorkspaceID(archRes.ID)
-	state.Trace = append(state.Trace, "openspec:archive")
 	return nil
 }

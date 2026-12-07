@@ -5,7 +5,7 @@ Issue description:
 {{ .IssueDescription }}
 {{- end }}
 
-OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`{{- if .ArchivedChangeDir }}, archived path: `{{ .ArchivedChangeDir }}`{{- end }}, canonical specs: `openspec/specs/`).
+OpenSpec change ID: `{{ .ChangeID }}` (active change directory: `{{ .ChangeDir }}`).
 
 Human PR review feedback on {{ .PRURL }} (branch `{{ .Branch }}`, base `{{ .BaseBranch }}`):
 {{ .PRFeedback }}
@@ -20,6 +20,6 @@ Project verification command: `{{ .VerifyCommand }}`
 {{- end }}
 
 Address every human review comment, inline diff comment, and change request carefully:
-1. If code or behavioral changes are needed, edit the files, update unit tests, update `openspec/specs/` (and archived/active OpenSpec artifacts if behavior changed) so specifications stay coherent (`openspec validate --all --strict`), and run local checks/tests.
+1. If code or behavioral changes are needed, edit the files, update unit tests, update the active OpenSpec artifacts in `{{ .ChangeDir }}/` (`specs/`, `tasks.md`, `design.md`) so specifications stay coherent (`openspec validate {{ .ChangeID }} --strict`), and run local checks/tests. Do NOT run `openspec archive` (keep `{{ .ChangeDir }}/` active on the PR branch until after PR approval).
 2. If the human only asked a question and no code changes are required, do not make unnecessary edits.
 3. Commit your changes (or leave clean changes ready to commit) and return a concise Markdown reply summarizing what you changed or answering their questions.

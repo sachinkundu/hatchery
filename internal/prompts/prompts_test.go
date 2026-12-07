@@ -162,12 +162,13 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		arch, err := r.Render(Archiver, ArchiverData{
 			IssueID:    "SAC-1",
 			Title:      "Add widget",
+			Repo:       "sachin/hatchery-test",
+			PRURL:      "https://git.local/pr/42",
 			ChangeID:   "sac-1",
 			ChangeDir:  "openspec/changes/sac-1",
-			Branch:     "hatchery/sac-1",
 			BaseBranch: "main",
 		})
-		if err != nil || !strings.Contains(arch, "openspec archive sac-1 --yes") {
+		if err != nil || !strings.Contains(arch, "openspec archive sac-1 --yes") || !strings.Contains(arch, "https://git.local/pr/42") {
 			t.Fatalf("Archiver = (%q, %v)", arch, err)
 		}
 	})
@@ -190,17 +191,16 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		}
 
 		fbOut, err := r.Render(PRFeedback, PRFeedbackData{
-			IssueID:           "SAC-1",
-			Title:             "Add widget",
-			ChangeID:          "sac-1",
-			ChangeDir:         "openspec/changes/sac-1",
-			ArchivedChangeDir: "openspec/changes/archive/2026-12-07-sac-1",
-			PRURL:             "https://git.local/pr/42",
-			Branch:            "hatchery/sac-1",
-			BaseBranch:        "main",
-			PRFeedback:        "Rename foo to bar",
+			IssueID:    "SAC-1",
+			Title:      "Add widget",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
+			PRURL:      "https://git.local/pr/42",
+			Branch:     "hatchery/sac-1",
+			BaseBranch: "main",
+			PRFeedback: "Rename foo to bar",
 		})
-		if err != nil || !strings.Contains(fbOut, "openspec/changes/archive/2026-12-07-sac-1") {
+		if err != nil || !strings.Contains(fbOut, "openspec/changes/sac-1") || !strings.Contains(fbOut, "Do NOT run `openspec archive`") {
 			t.Fatalf("PRFeedback = (%q, %v)", fbOut, err)
 		}
 

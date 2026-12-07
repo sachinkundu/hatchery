@@ -6,11 +6,11 @@ Issue description:
 {{- end }}
 
 Branch: `{{ .Branch }}` (base: `{{ .BaseBranch }}`).
-OpenSpec change ID: `{{ .ChangeID }}` (active change directory: `{{ .ChangeDir }}`{{- if .ArchivedChangeDir }}, archived path: `{{ .ArchivedChangeDir }}`{{- end }}).
+OpenSpec change ID: `{{ .ChangeID }}` (active change directory: `{{ .ChangeDir }}`).
 
-Run the OpenSpec `verify-change` verification check (`openspec-verify-change` skill) across `git status`, `git diff {{ .BaseBranch }}...HEAD`, and the OpenSpec artifacts:
-1. Completeness: Confirm every tracked checkbox in `tasks.md` is marked `- [x]` and actually implemented in code and tests.
-2. Spec compliance: Verify every requirement and Given/When/Then scenario in the change's `specs/` (or merged `openspec/specs/` if already archived) is implemented and covered by tests.
-3. Design coherence & validation: Confirm key decisions in `design.md` were followed and `openspec validate` passes without errors.
+Run the OpenSpec `verify-change` verification check (`openspec-verify-change` skill) across `git status`, `git diff {{ .BaseBranch }}...HEAD`, and the active OpenSpec artifacts in `{{ .ChangeDir }}/`:
+1. Completeness: Confirm every tracked checkbox in `{{ .ChangeDir }}/tasks.md` is marked `- [x]` and actually implemented in code and tests (and `{{ .ChangeDir }}/` remains active, not prematurely moved to `openspec/changes/archive/`).
+2. Spec compliance: Verify every requirement and Given/When/Then scenario in `{{ .ChangeDir }}/specs/` is implemented and covered by tests.
+3. Design coherence & validation: Confirm key decisions in `{{ .ChangeDir }}/design.md` were followed and `openspec validate {{ .ChangeID }} --strict` passes without errors.
 
 Return a JSON object matching the required schema with verdict "approve" or "revise", a concise summary, and concrete missing/divergent spec or task items if revisions are needed.

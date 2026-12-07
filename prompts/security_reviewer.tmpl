@@ -6,7 +6,7 @@ Issue description:
 {{- end }}
 
 Branch: `{{ .Branch }}` (base: `{{ .BaseBranch }}`).
-OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`{{- if .ArchivedChangeDir }}, archived path: `{{ .ArchivedChangeDir }}`{{- end }}).
+OpenSpec change ID: `{{ .ChangeID }}` (active change directory: `{{ .ChangeDir }}`).
 
 Perform a dedicated security and SAST review of `git diff {{ .BaseBranch }}...HEAD` and any uncommitted changes on `{{ .Branch }}`:
 1. Run available local static/security analyzers in read-only fashion if present in the environment (e.g., `gosec`, `govulncheck`, `go vet`, or repo lint/security targets that do not mutate files).

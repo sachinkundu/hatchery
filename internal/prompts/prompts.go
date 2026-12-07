@@ -161,81 +161,76 @@ type ImplementerData struct {
 
 // OpenSpecVerifierData holds variables for openspec_verifier.tmpl (verify-change).
 type OpenSpecVerifierData struct {
-	IssueID           string
-	Title             string
-	IssueDescription  string
-	ChangeID          string
-	ChangeDir         string
-	ArchivedChangeDir string
-	Branch            string
-	BaseBranch        string
+	IssueID          string
+	Title            string
+	IssueDescription string
+	ChangeID         string
+	ChangeDir        string
+	Branch           string
+	BaseBranch       string
 }
 
 // CodeReviewerData holds variables for code_reviewer.tmpl (code quality & architecture).
 type CodeReviewerData struct {
-	IssueID           string
-	Title             string
-	IssueDescription  string
-	ChangeID          string
-	ChangeDir         string
-	ArchivedChangeDir string
-	Branch            string
-	BaseBranch        string
+	IssueID          string
+	Title            string
+	IssueDescription string
+	ChangeID         string
+	ChangeDir        string
+	Branch           string
+	BaseBranch       string
 }
 
 // SecurityReviewerData holds variables for security_reviewer.tmpl (SAST & security review).
 type SecurityReviewerData struct {
-	IssueID           string
-	Title             string
-	IssueDescription  string
-	ChangeID          string
-	ChangeDir         string
-	ArchivedChangeDir string
-	Branch            string
-	BaseBranch        string
+	IssueID          string
+	Title            string
+	IssueDescription string
+	ChangeID         string
+	ChangeDir        string
+	Branch           string
+	BaseBranch       string
 }
 
-// ArchiverData holds variables for archiver.tmpl (code-level openspec archive-change).
+// ArchiverData holds variables for archiver.tmpl (post-PR-approval openspec archive-change on BaseBranch).
 type ArchiverData struct {
+	IssueID    string
+	Title      string
+	Repo       string
+	PRURL      string
+	ChangeID   string
+	ChangeDir  string
+	BaseBranch string
+}
+
+// CIFixerData holds variables for ci_fixer.tmpl.
+type CIFixerData struct {
 	IssueID       string
 	Title         string
 	ChangeID      string
 	ChangeDir     string
 	Branch        string
 	BaseBranch    string
+	HeadSHA       string
+	Summary       string
+	FailingLogs   string
+	HumanGuidance string
 	VerifyCommand string
-}
-
-// CIFixerData holds variables for ci_fixer.tmpl.
-type CIFixerData struct {
-	IssueID           string
-	Title             string
-	ChangeID          string
-	ChangeDir         string
-	ArchivedChangeDir string
-	Branch            string
-	BaseBranch        string
-	HeadSHA           string
-	Summary           string
-	FailingLogs       string
-	HumanGuidance     string
-	VerifyCommand     string
 }
 
 // PRFeedbackData holds variables for pr_feedback.tmpl.
 type PRFeedbackData struct {
-	IssueID           string
-	Title             string
-	IssueDescription  string
-	ChangeID          string
-	ChangeDir         string
-	ArchivedChangeDir string
-	PRURL             string
-	Branch            string
-	BaseBranch        string
-	PRFeedback        string
-	ReviewFeedback    string
-	VerifyCommand     string
+	IssueID          string
+	Title            string
+	IssueDescription string
+	ChangeID         string
+	ChangeDir        string
+	PRURL            string
+	Branch           string
+	BaseBranch       string
+	PRFeedback       string
+	ReviewFeedback   string
+	VerifyCommand    string
 }
 
 // ConcluderData holds variables for concluder.tmpl (compound loop on BaseBranch).

@@ -3,8 +3,8 @@ name: run-e2e
 description: >-
   Run a live end-to-end (E2E) verification of Hatchery's OpenSpec multi-subflow
   pipeline (Linear -> openspec-plan-flow [Proposal PR + Design PR + specs/tasks]
-  -> open-pr -> openspec-implement-flow [apply-change <-> code-review-flow +
-  openspec archive] -> ci-and-fix -> pr-review -> conclude -> Linear Done) and
+  -> open-pr -> openspec-implement-flow [apply-change <-> code-review-flow] ->
+  ci-and-fix -> pr-review -> archive-change -> conclude -> Linear Done) and
   report all live run/PR/artifact outputs. Use whenever the user invokes
   /run-e2e (with or without an optional steering prompt) or asks to run a live
   end-to-end test of Hatchery dev-flow.
@@ -51,12 +51,12 @@ At each human PR gate (`WaitForHuman: true`):
    - Wait until `[Design] <ISSUE-ID>: ...` opens and Linear returns to `Plan Review`.
    - Fetch and inspect `openspec/changes/<change-id>/design.md` on the PR branch.
    - Submit `APPROVED` (or steered feedback) and confirm Hatchery auto-merges `[Design]` into `BaseBranch`.
-3. **Automated `specs-and-tasks` → `open-pr` → `openspec-implement-flow` (`code-review-flow` + `openspec archive`) → `ci-and-fix`:**
-   - No human action needed while `specs-and-tasks` generates `specs/**` + `tasks.md` (`openspec validate --strict`), `open-pr` opens the Draft Code PR, `openspec-implement-flow` runs `apply-change` ↔ `code-review-flow` (`openspec-verify` + `code-quality-review` + `security-sast-review`) + `openspec archive`, and `ci-and-fix` waits for green CI and marks the Code PR ready (`PR Review` in Linear).
+3. **Automated `specs-and-tasks` → `open-pr` → `openspec-implement-flow` (`code-review-flow`) → `ci-and-fix`:**
+   - No human action needed while `specs-and-tasks` generates `specs/**` + `tasks.md` (`openspec validate --strict`), `open-pr` opens the Draft Code PR, `openspec-implement-flow` runs `apply-change` ↔ `code-review-flow` (`openspec-verify` + `code-quality-review` + `security-sast-review`) keeping `openspec/changes/<change-id>/` active on the Code PR branch, and `ci-and-fix` waits for green CI and marks the Code PR ready (`PR Review` in Linear).
    - If the run escalates to `Needs Human` (e.g. expired `agy` OAuth token), report immediately to the user (`./deploy/sync-agy-oauth.sh` + `/resume auth`).
-4. **Code PR Gate (`pr-review`) → `conclude` → `Done`:**
-   - Inspect the ready Code PR diff (implementation, tests, synced `openspec/specs/`, and `openspec/changes/archive/YYYY-MM-DD-<change-id>/`).
-   - Unless steered to pause for manual approval, submit `APPROVED` on the Code PR, confirm Hatchery auto-merges it, and wait for `conclude` to finish the compound loop on `BaseBranch` and move the Linear issue to **`Done`**.
+4. **Code PR Gate (`pr-review`) → `archive-change` → `conclude` → `Done`:**
+   - Inspect the ready Code PR diff (implementation, tests, and active unarchived `openspec/changes/<change-id>/{specs,tasks.md}`).
+   - Unless steered to pause for manual approval, submit `APPROVED` on the Code PR, confirm Hatchery auto-merges it, and wait for `archive-change` (syncing `openspec/specs/` and moving `openspec/changes/<change-id>/` into `openspec/changes/archive/YYYY-MM-DD-<change-id>/` on `BaseBranch`) and `conclude` (compound loop on `BaseBranch`) to finish and move the Linear issue to **`Done`**.
 
 ### 4. Final Report to User
 Present a concise, structured walkthrough containing:

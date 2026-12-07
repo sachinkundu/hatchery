@@ -6,7 +6,7 @@ Issue description:
 {{- end }}
 
 Branch: `{{ .Branch }}` (base: `{{ .BaseBranch }}`).
-OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`{{- if .ArchivedChangeDir }}, archived path: `{{ .ArchivedChangeDir }}`{{- end }}).
+OpenSpec change ID: `{{ .ChangeID }}` (active change directory: `{{ .ChangeDir }}`).
 
 Inspect `git status`, `git diff {{ .BaseBranch }}...HEAD`, repository conventions (`AGENTS.md`, `architecture.md`), and the implementation + tests on branch `{{ .Branch }}`:
 1. Verify logic correctness, edge-case handling, concurrency/resource cleanup, error handling, and adherence to repository idioms and complexity limits.

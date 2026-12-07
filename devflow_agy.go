@@ -300,7 +300,7 @@ func buildOpenPRPushCommand(baseBranch, branch, issueID, title string) string {
 	return strings.Join(lines, "\n")
 }
 
-func buildPushPRCommand(branch, issueID, title, changeID string) string {
+func buildPushPRCommand(branch, issueID, title string) string {
 	msg := fmt.Sprintf("feat(%s): %s", issueID, title)
 	lines := []string{
 		"set -eu",
@@ -308,8 +308,6 @@ func buildPushPRCommand(branch, issueID, title, changeID string) string {
 		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
 		fmt.Sprintf("git push origin %s", shellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-		fmt.Sprintf(`arch_dir=$(ls -d openspec/changes/archive/*-%s 2>/dev/null | tail -n 1 || true)`, shellQuote(changeID)),
-		`if [ -n "$arch_dir" ]; then printf 'ARCHIVED_DIR=%s\n' "$arch_dir"; fi`,
 	}
 	return strings.Join(lines, "\n")
 }
@@ -334,6 +332,39 @@ func buildPushPRFeedbackCommand(branch, issueID string, cycle int) string {
 		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
 		fmt.Sprintf("git push origin %s", shellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildArchiveCheckoutCommand(baseBranch string) string {
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf("git fetch origin %s", shellQuote(baseBranch)),
+		"git reset --hard",
+		"git clean -fd",
+		fmt.Sprintf("git checkout -B %s %s", shellQuote(baseBranch), shellQuote("origin/"+baseBranch)),
+		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildArchivePushCommand(baseBranch, issueID, changeID string) string {
+	changeDir := openSpecChangeDir(changeID)
+	msg := fmt.Sprintf("chore(openspec): archive %s (%s)", changeID, issueID)
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf("git checkout %s", shellQuote(baseBranch)),
+		fmt.Sprintf(`if [ -d %s ] && command -v openspec >/dev/null 2>&1; then openspec archive %s --yes; fi`,
+			shellQuote(changeDir), shellQuote(changeID)),
+		fmt.Sprintf(`if [ -d %s ]; then echo "active change directory %s still exists after archive" >&2; exit 1; fi`,
+			shellQuote(changeDir), changeDir),
+		`if [ -d openspec ]; then git add -A -- openspec; fi`,
+		fmt.Sprintf(`if ! git diff --cached --quiet; then git commit -m %s; fi`, shellQuote(msg)),
+		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -gt 0 ]; then git push origin %s && printf 'ARCHIVE_PUSHED=true\n'; else printf 'ARCHIVE_PUSHED=false\n'; fi`,
+			shellQuote("origin/"+baseBranch), shellQuote(baseBranch)),
+		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+		fmt.Sprintf(`arch_dir=$(ls -d openspec/changes/archive/*-%s 2>/dev/null | tail -n 1 || true)`, shellQuote(changeID)),
+		`if [ -n "$arch_dir" ]; then printf 'ARCHIVED_DIR=%s\n' "$arch_dir"; fi`,
 	}
 	return strings.Join(lines, "\n")
 }
@@ -722,91 +753,86 @@ func (s devFlowState) implementerPromptData(feedback string) prompts.Implementer
 func (s devFlowState) openSpecVerifierPromptData() prompts.OpenSpecVerifierData {
 	s.ensureOpenSpecDefaults()
 	return prompts.OpenSpecVerifierData{
-		IssueID:           s.IssueID,
-		Title:             s.Title,
-		IssueDescription:  s.IssueDescription,
-		ChangeID:          s.ChangeID,
-		ChangeDir:         s.ChangeDir,
-		ArchivedChangeDir: s.ArchivedChangeDir,
-		Branch:            s.Branch,
-		BaseBranch:        s.BaseBranch,
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
+		Branch:           s.Branch,
+		BaseBranch:       s.BaseBranch,
 	}
 }
 
 func (s devFlowState) codeReviewerPromptData() prompts.CodeReviewerData {
 	s.ensureOpenSpecDefaults()
 	return prompts.CodeReviewerData{
-		IssueID:           s.IssueID,
-		Title:             s.Title,
-		IssueDescription:  s.IssueDescription,
-		ChangeID:          s.ChangeID,
-		ChangeDir:         s.ChangeDir,
-		ArchivedChangeDir: s.ArchivedChangeDir,
-		Branch:            s.Branch,
-		BaseBranch:        s.BaseBranch,
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
+		Branch:           s.Branch,
+		BaseBranch:       s.BaseBranch,
 	}
 }
 
 func (s devFlowState) securityReviewerPromptData() prompts.SecurityReviewerData {
 	s.ensureOpenSpecDefaults()
 	return prompts.SecurityReviewerData{
-		IssueID:           s.IssueID,
-		Title:             s.Title,
-		IssueDescription:  s.IssueDescription,
-		ChangeID:          s.ChangeID,
-		ChangeDir:         s.ChangeDir,
-		ArchivedChangeDir: s.ArchivedChangeDir,
-		Branch:            s.Branch,
-		BaseBranch:        s.BaseBranch,
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
+		Branch:           s.Branch,
+		BaseBranch:       s.BaseBranch,
 	}
 }
 
 func (s devFlowState) archiverPromptData() prompts.ArchiverData {
 	s.ensureOpenSpecDefaults()
 	return prompts.ArchiverData{
-		IssueID:       s.IssueID,
-		Title:         s.Title,
-		ChangeID:      s.ChangeID,
-		ChangeDir:     s.ChangeDir,
-		Branch:        s.Branch,
-		BaseBranch:    s.BaseBranch,
-		VerifyCommand: s.VerifyCommand,
+		IssueID:    s.IssueID,
+		Title:      s.Title,
+		Repo:       s.Repo,
+		PRURL:      s.PRURL,
+		ChangeID:   s.ChangeID,
+		ChangeDir:  s.ChangeDir,
+		BaseBranch: s.BaseBranch,
 	}
 }
 
 func (s devFlowState) ciFixerPromptData(summary, failingLogs, humanGuidance string) prompts.CIFixerData {
 	s.ensureOpenSpecDefaults()
 	return prompts.CIFixerData{
-		IssueID:           s.IssueID,
-		Title:             s.Title,
-		ChangeID:          s.ChangeID,
-		ChangeDir:         s.ChangeDir,
-		ArchivedChangeDir: s.ArchivedChangeDir,
-		Branch:            s.Branch,
-		BaseBranch:        s.BaseBranch,
-		HeadSHA:           s.HeadSHA,
-		Summary:           summary,
-		FailingLogs:       failingLogs,
-		HumanGuidance:     humanGuidance,
-		VerifyCommand:     s.VerifyCommand,
+		IssueID:       s.IssueID,
+		Title:         s.Title,
+		ChangeID:      s.ChangeID,
+		ChangeDir:     s.ChangeDir,
+		Branch:        s.Branch,
+		BaseBranch:    s.BaseBranch,
+		HeadSHA:       s.HeadSHA,
+		Summary:       summary,
+		FailingLogs:   failingLogs,
+		HumanGuidance: humanGuidance,
+		VerifyCommand: s.VerifyCommand,
 	}
 }
 
 func (s devFlowState) prFeedbackPromptData(prFeedback, reviewFeedback string) prompts.PRFeedbackData {
 	s.ensureOpenSpecDefaults()
 	return prompts.PRFeedbackData{
-		IssueID:           s.IssueID,
-		Title:             s.Title,
-		IssueDescription:  s.IssueDescription,
-		ChangeID:          s.ChangeID,
-		ChangeDir:         s.ChangeDir,
-		ArchivedChangeDir: s.ArchivedChangeDir,
-		PRURL:             s.PRURL,
-		Branch:            s.Branch,
-		BaseBranch:        s.BaseBranch,
-		PRFeedback:        prFeedback,
-		ReviewFeedback:    reviewFeedback,
-		VerifyCommand:     s.VerifyCommand,
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
+		PRURL:            s.PRURL,
+		Branch:           s.Branch,
+		BaseBranch:       s.BaseBranch,
+		PRFeedback:       prFeedback,
+		ReviewFeedback:   reviewFeedback,
+		VerifyCommand:    s.VerifyCommand,
 	}
 }
 

@@ -20,5 +20,5 @@ Project verification command: `{{ .VerifyCommand }}`
 Execute the OpenSpec `apply-change` workflow (`openspec-apply-change` skill / `openspec instructions apply --change {{ .ChangeID }} --json`):
 1. Read `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, `{{ .ChangeDir }}/specs/`, and `{{ .ChangeDir }}/tasks.md`.
 2. Work systematically through every unchecked `- [ ]` task in `{{ .ChangeDir }}/tasks.md` (and any items flagged in review feedback), writing clean implementation code, unit tests, and docs, and verifying each task's completion check before marking it `- [x]` in `{{ .ChangeDir }}/tasks.md`.
-3. Run the repository's local tests, linters, and verification command to confirm everything passes. Do NOT run `openspec archive` yet (archiving runs in a dedicated step after code review passes).
+3. Run the repository's local tests, linters, and verification command to confirm everything passes. Do NOT run `openspec archive` (keep `{{ .ChangeDir }}/` active on `{{ .Branch }}` so human reviewers see active specs and tasks on the Code PR; archiving runs internally on `{{ .BaseBranch }}` after PR approval).
 4. Commit your changes on `{{ .Branch }}` (or leave clean changes ready to commit) and summarize what was implemented.

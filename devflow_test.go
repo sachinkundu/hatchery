@@ -436,17 +436,11 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 					State:  "completed",
 					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, verdict)}),
 				}, nil
-			case "openspec-archive":
-				return microvm.Result{
-					ID:     id,
-					State:  "completed",
-					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Archived sac-299"}),
-				}, nil
 			case "push-pr":
 				return microvm.Result{
 					ID:     id,
 					State:  "completed",
-					Stdout: "HEAD_SHA=cccc3333\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-sac-299\n",
+					Stdout: "HEAD_SHA=cccc3333\n",
 				}, nil
 			default:
 				t.Fatalf("unexpected stage %q", call.stage)
@@ -530,11 +524,11 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handleImplementAndReview: %v", err)
 	}
-	if state.ImplCycles != 2 || state.HeadSHA != "cccc3333" || state.ArchivedChangeDir != "openspec/changes/archive/2026-12-07-sac-299" || state.WorkspaceJobID != "job-push-pr-1" {
+	if state.ImplCycles != 2 || state.HeadSHA != "cccc3333" || state.ArchivedChangeDir != "" || state.WorkspaceJobID != "job-push-pr-1" {
 		t.Fatalf("unexpected impl state: %+v", state)
 	}
-	if !slices.Contains(state.Trace, "openspec:archive") || !slices.Contains(state.Trace, "code-review-flow:approve") {
-		t.Fatalf("expected openspec:archive and code-review-flow:approve in trace: %v", state.Trace)
+	if slices.Contains(state.Trace, "openspec:archive") || !slices.Contains(state.Trace, "code-review-flow:approve") {
+		t.Fatalf("expected active unarchived change before PR review and code-review-flow:approve in trace: %v", state.Trace)
 	}
 
 	// Verify resume_from chaining across every sandbox step after intake.
@@ -1334,6 +1328,112 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 	}
 }
 
+func TestDevFlowArchiveChangePostPRApproval(t *testing.T) {
+	lin := &fakeLinearClient{}
+	fg := &fakeForgeProvider{}
+	var archivePrompts []string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "archive-checkout":
+				if !strings.Contains(call.req.Command, "git checkout -B 'main' 'origin/main'") {
+					t.Fatalf("unexpected archive-checkout command: %s", call.req.Command)
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=merged01\n"}, nil
+			case "openspec-archive":
+				archivePrompts = append(archivePrompts, call.req.Command)
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Synced specs and archived sac-300"}),
+				}, nil
+			case "archive-push":
+				if !strings.Contains(call.req.Command, "openspec/changes/sac-300") {
+					t.Fatalf("unexpected archive-push command: %s", call.req.Command)
+				}
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: "ARCHIVE_PUSHED=true\nHEAD_SHA=arch0001\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-sac-300\n",
+				}, nil
+			case "conclude-checkout":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=arch0001\n"}, nil
+			case "conclude":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "## Final Report\nArchived post-approval and compounded."}),
+				}, nil
+			case "conclude-push":
+				return microvm.Result{ID: id, State: "completed", Stdout: "COMPOUND_PUSHED=false\nHEAD_SHA=arch0001\n"}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox: sb,
+		linear:  lin,
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		prompts: mustTestPrompts(t),
+	}
+	in := devFlowInput{IssueID: "SAC-300", WaitForHuman: false}
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-300",
+			Title:          "Post-PR archive test",
+			GitProvider:    "forgejo",
+			GitRemote:      "https://forgejo.local/sachin/hatchery-test.git",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-300",
+			WorkspaceJobID: "job-ci-1",
+			PRNumber:       12,
+			PRURL:          "https://forgejo.local/sachin/hatchery-test/pulls/12",
+		},
+	}
+
+	state, err := handlePRReview(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handlePRReview(wait_for_human=false): %v", err)
+	}
+	if !state.PRApproved || !slices.Equal(fg.mergedPRs, []int{12}) {
+		t.Fatalf("expected auto-approved PR #12 to be merged before archive-change, got state=%+v merged=%v", state, fg.mergedPRs)
+	}
+
+	ctx.parentState = state
+	state, err = handleArchiveChange(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleArchiveChange: %v", err)
+	}
+	if state.ArchivedChangeDir != "openspec/changes/archive/2026-12-07-sac-300" || !slices.Contains(state.Trace, "openspec:archive") {
+		t.Fatalf("unexpected archive-change state: %+v", state)
+	}
+	if len(archivePrompts) != 1 {
+		t.Fatalf("expected 1 openspec-archive invocation, got %d", len(archivePrompts))
+	}
+
+	ctx.parentState = state
+	state, err = handleConclude(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleConclude after handleArchiveChange: %v", err)
+	}
+	gotStates := make([]string, 0, len(lin.moves))
+	for _, m := range lin.moves {
+		gotStates = append(gotStates, m.state)
+	}
+	if !slices.Equal(gotStates, []string{"PR Review", "Concluding", "Done"}) {
+		t.Fatalf("linear moves = %v, want [PR Review Concluding Done]", gotStates)
+	}
+
+	if _, err := handleArchiveChange(ctx, in, nil, devFlowRuntime{}); err == nil {
+		t.Fatal("expected error when sandbox runner is nil")
+	}
+}
+
 func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 	lin := &fakeLinearClient{}
 	fg := &fakeForgeProvider{}
@@ -1356,11 +1456,20 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=plan001\n"}, nil
 			case "open-pr":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=open001\n"}, nil
-			case "conclude-checkout":
+			case "archive-checkout":
 				if call.req.ResumeFrom != "linux-open-pr-1" {
-					t.Fatalf("conclude-checkout ResumeFrom = %q, want linux-open-pr-1", call.req.ResumeFrom)
+					t.Fatalf("archive-checkout ResumeFrom = %q, want linux-open-pr-1", call.req.ResumeFrom)
 				}
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=main001\n"}, nil
+			case "openspec-archive":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "archived ios-1 on main"})}, nil
+			case "archive-push":
+				return microvm.Result{ID: id, State: "completed", Stdout: "ARCHIVE_PUSHED=true\nHEAD_SHA=arch001\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-ios-1\n"}, nil
+			case "conclude-checkout":
+				if call.req.ResumeFrom != "linux-archive-push-1" {
+					t.Fatalf("conclude-checkout ResumeFrom = %q, want linux-archive-push-1", call.req.ResumeFrom)
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=arch001\n"}, nil
 			case "conclude":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "iOS done"})}, nil
 			case "conclude-push":
@@ -1382,12 +1491,12 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 					t.Fatalf("unexpected macos-checkout command: %s", call.req.Command)
 				}
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=open001\n"}, nil
-			case "implement", "openspec-archive":
+			case "implement":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "implemented swift code"})}, nil
 			case "openspec-verify", "code-review", "security-review":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"swift ok"}`)})}, nil
 			case "push-pr":
-				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=impl001\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-ios-1\n"}, nil
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=impl001\n"}, nil
 			case "verify-ci":
 				verifyAttempts++
 				if verifyAttempts == 1 {
@@ -1458,6 +1567,11 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		t.Fatalf("pr-review: %v", err)
 	}
 	ctx.parentState = state
+	state, err = handleArchiveChange(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("archive-change: %v", err)
+	}
+	ctx.parentState = state
 	state, err = handleConclude(ctx, in, nil, rt)
 	if err != nil {
 		t.Fatalf("conclude: %v", err)
@@ -1469,11 +1583,12 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		"design-sync-base", "design", "design-review", "push-design",
 		"specs-sync-base", "specs-tasks", "openspec-validate", "specs-tasks-review",
 		"open-pr",
+		"archive-checkout", "openspec-archive", "archive-push",
 		"conclude-checkout", "conclude", "conclude-push",
 	}
 	wantMac := []string{
 		"macos-checkout",
-		"implement", "openspec-verify", "code-review", "security-review", "openspec-archive", "push-pr",
+		"implement", "openspec-verify", "code-review", "security-review", "push-pr",
 		"verify-ci", "fix-ci", "push-ci-fix", "verify-ci",
 	}
 	if !slices.Equal(linuxStages, wantLinux) {

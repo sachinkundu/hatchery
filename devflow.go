@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
@@ -396,9 +397,13 @@ func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 		return handlePRReview(ctx, raw, ciAndFix, rt)
 	}, hatchet.WithParents(ciAndFix), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
 
-	wf.NewDurableTask("conclude", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleConclude(ctx, raw, prReview, rt)
+	archiveChange := wf.NewDurableTask("archive-change", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleArchiveChange(ctx, raw, prReview, rt)
 	}, hatchet.WithParents(prReview), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+
+	wf.NewDurableTask("conclude", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleConclude(ctx, raw, archiveChange, rt)
+	}, hatchet.WithParents(archiveChange), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
 
 	return wf
 }
@@ -898,9 +903,12 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	state.Trace = append(state.Trace, "linear:PR Review")
 
 	if !in.WaitForHuman {
-		ctx.Log("[gate:pr] wait_for_human=false; auto-approving")
+		ctx.Log("[gate:pr] wait_for_human=false; auto-approving and merging PR")
+		if err := provider.MergePR(ctx, state.Repo, state.PRNumber); err != nil {
+			return state, fmt.Errorf("pr-review: auto-merge PR #%d: %w", state.PRNumber, err)
+		}
 		state.PRApproved = true
-		state.Trace = append(state.Trace, "gate:pr:auto-approve")
+		state.Trace = append(state.Trace, "gate:pr:auto-approve", "pr:merged")
 		return state, nil
 	}
 
@@ -942,7 +950,7 @@ func observePRSurface(
 				}
 				state.Trace = append(state.Trace, "pr:merged")
 			}
-			ctx.Log(fmt.Sprintf("[pr-review] %s; proceeding to conclude", decision.Summary))
+			ctx.Log(fmt.Sprintf("[pr-review] %s; proceeding to archive-change", decision.Summary))
 			return state, nil
 		case prActionFeedback:
 			if err := handlePRFeedbackRound(ctx, rt, in, provider, &state, decision); err != nil {
@@ -950,6 +958,66 @@ func observePRSurface(
 			}
 		}
 	}
+}
+
+func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if rt.sandbox == nil {
+		return devFlowState{}, errors.New("archive-change: sandbox runner is not configured")
+	}
+	in := raw.withDefaults()
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	state.ensureOpenSpecDefaults()
+
+	if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {
+		return state, fmt.Errorf("archive-change: move issue to Concluding: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Concluding")
+
+	checkoutRes, err := rt.sandbox.RunStep(ctx, "archive-checkout", 1, microvm.Request{
+		Command:     buildArchiveCheckoutCommand(state.BaseBranch),
+		ResumeFrom:  state.WorkspaceJobID,
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return state, fmt.Errorf("archive-change: checkout %s: %w", state.BaseBranch, err)
+	}
+	state.WorkspaceJobID = checkoutRes.ID
+
+	archivePrompt, err := rt.renderPrompt(prompts.Archiver, state.archiverPromptData())
+	if err != nil {
+		return state, err
+	}
+	archRes, _, err := runAgyStepWithAuthEscalation(ctx, rt, in, &state, agyStepSpec{
+		Stage:        "openspec-archive",
+		Cycle:        1,
+		Model:        in.Models.Archiver,
+		Mode:         agyModeAuto,
+		Prompt:       archivePrompt,
+		ResumeFrom:   state.WorkspaceJobID,
+		RestoreState: "Concluding",
+	})
+	if err != nil {
+		return state, err
+	}
+	state.WorkspaceJobID = archRes.ID
+
+	pushRes, err := rt.sandbox.RunStep(ctx, "archive-push", 1, microvm.Request{
+		Command:     buildArchivePushCommand(state.BaseBranch, state.IssueID, state.ChangeID),
+		ResumeFrom:  state.WorkspaceJobID,
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return state, fmt.Errorf("archive-change: push archived OpenSpec change to %s: %w", state.BaseBranch, err)
+	}
+	state.WorkspaceJobID = pushRes.ID
+	if archivedDir := parseArchivedDir(pushRes.Stdout); archivedDir != "" {
+		state.ArchivedChangeDir = archivedDir
+	}
+	state.Trace = append(state.Trace, "openspec:archive")
+	return state, nil
 }
 
 func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
@@ -962,10 +1030,12 @@ func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		return devFlowState{}, err
 	}
 
-	if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {
-		return state, fmt.Errorf("conclude: move issue to Concluding: %w", err)
+	if !slices.Contains(state.Trace, "linear:Concluding") {
+		if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {
+			return state, fmt.Errorf("conclude: move issue to Concluding: %w", err)
+		}
+		state.Trace = append(state.Trace, "linear:Concluding")
 	}
-	state.Trace = append(state.Trace, "linear:Concluding")
 
 	checkoutRes, err := rt.sandbox.RunStep(ctx, "conclude-checkout", 1, microvm.Request{
 		Command:     buildConcludeCheckoutCommand(state.BaseBranch),
