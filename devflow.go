@@ -30,37 +30,11 @@ type linearClient interface {
 type forgeFactory func(gitProvider, gitRemote string) (forge.Provider, error)
 
 type subflowRunner interface {
-	RunPlanFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input subFlowInput) (devFlowState, error)
-	RunImplementFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input subFlowInput) (devFlowState, error)
 	RunCodeReviewFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input codeReviewInput) (codeReviewOutput, error)
 }
 
 type hatchetSubflowRunner struct {
 	client *hatchet.Client
-}
-
-func (r hatchetSubflowRunner) RunPlanFlow(ctx hatchet.DurableContext, _ devFlowRuntime, input subFlowInput) (devFlowState, error) {
-	wr, err := r.client.Run(ctx, openSpecPlanWorkflowName, input)
-	if err != nil {
-		return devFlowState{}, fmt.Errorf("run %s child workflow: %w", openSpecPlanWorkflowName, err)
-	}
-	var out devFlowState
-	if err := wr.TaskOutput(openSpecPlanTerminalTaskName).Into(&out); err != nil {
-		return devFlowState{}, fmt.Errorf("decode %s output: %w", openSpecPlanWorkflowName, err)
-	}
-	return out, nil
-}
-
-func (r hatchetSubflowRunner) RunImplementFlow(ctx hatchet.DurableContext, _ devFlowRuntime, input subFlowInput) (devFlowState, error) {
-	wr, err := r.client.Run(ctx, openSpecImplementWorkflowName, input)
-	if err != nil {
-		return devFlowState{}, fmt.Errorf("run %s child workflow: %w", openSpecImplementWorkflowName, err)
-	}
-	var out devFlowState
-	if err := wr.TaskOutput(openSpecImplementTerminalTaskName).Into(&out); err != nil {
-		return devFlowState{}, fmt.Errorf("decode %s output: %w", openSpecImplementWorkflowName, err)
-	}
-	return out, nil
 }
 
 func (r hatchetSubflowRunner) RunCodeReviewFlow(ctx hatchet.DurableContext, _ devFlowRuntime, input codeReviewInput) (codeReviewOutput, error) {
@@ -82,20 +56,6 @@ type devFlowRuntime struct {
 	forge        forgeFactory
 	prompts      prompts.Store
 	subflows     subflowRunner
-}
-
-func (rt devFlowRuntime) runPlanSubflow(ctx hatchet.DurableContext, input subFlowInput) (devFlowState, error) {
-	if rt.subflows != nil {
-		return rt.subflows.RunPlanFlow(ctx, rt, input)
-	}
-	return runInlineOpenSpecPlanFlow(ctx, rt, input)
-}
-
-func (rt devFlowRuntime) runImplementSubflow(ctx hatchet.DurableContext, input subFlowInput) (devFlowState, error) {
-	if rt.subflows != nil {
-		return rt.subflows.RunImplementFlow(ctx, rt, input)
-	}
-	return runInlineOpenSpecImplementFlow(ctx, rt, input)
 }
 
 func (rt devFlowRuntime) runCodeReviewSubflow(ctx hatchet.DurableContext, input codeReviewInput) (codeReviewOutput, error) {
@@ -227,6 +187,9 @@ type devFlowState struct {
 	HeadSHA                string   `json:"head_sha,omitempty"`
 	Diff                   string   `json:"diff,omitempty"`
 	ImplCycles             int      `json:"impl_cycles,omitempty"`
+	ReviewVerdict          string   `json:"review_verdict,omitempty"`
+	ReviewFeedback         string   `json:"review_feedback,omitempty"`
+	ReviewAction           string   `json:"review_action,omitempty"`
 	CIPassed               bool     `json:"ci_passed,omitempty"`
 	CICycles               int      `json:"ci_cycles,omitempty"`
 	PRApproved             bool     `json:"pr_approved,omitempty"`
@@ -357,8 +320,6 @@ func defaultModelFallback(value, fallback string) string {
 func registerDevFlowWorkflows(client *hatchet.Client, rt devFlowRuntime) []hatchet.WorkflowBase {
 	return []hatchet.WorkflowBase{
 		registerDevFlow(client, rt),
-		registerOpenSpecPlanFlow(client, rt),
-		registerOpenSpecImplementFlow(client, rt),
 		registerCodeReviewFlow(client, rt),
 	}
 }
@@ -370,40 +331,87 @@ func defaultModel(value string) string {
 	return value
 }
 
+func sandboxTaskOpts(parents ...*hatchet.Task) []hatchet.TaskOption {
+	opts := []hatchet.TaskOption{
+		hatchet.WithExecutionTimeout(sandboxTaskLimit),
+		hatchet.WithScheduleTimeout(sandboxScheduleLimit),
+	}
+	if len(parents) > 0 {
+		opts = append(opts, hatchet.WithParents(parents...))
+	}
+	return opts
+}
+
 func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.WorkflowBase {
 	wf := client.NewWorkflow("dev-flow")
 
 	intake := wf.NewTask("intake", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
 		return handleIntake(ctx, raw, rt)
-	}, hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+	}, sandboxTaskOpts()...)
 
-	planAndReview := wf.NewDurableTask("plan-and-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handlePlanAndReview(ctx, raw, intake, rt)
-	}, hatchet.WithParents(intake), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+	proposeAndReview := wf.NewDurableTask("propose-and-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleProposeAndReview(ctx, raw, intake, rt)
+	}, sandboxTaskOpts(intake)...)
+
+	designAndReview := wf.NewDurableTask("design-and-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleDesignAndReview(ctx, raw, proposeAndReview, rt)
+	}, sandboxTaskOpts(proposeAndReview)...)
+
+	specsAndTasks := wf.NewDurableTask("specs-and-tasks", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleSpecsAndTasks(ctx, raw, designAndReview, rt)
+	}, sandboxTaskOpts(designAndReview)...)
 
 	openPR := wf.NewTask("open-pr", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
-		return handleOpenPR(ctx, raw, planAndReview, rt)
-	}, hatchet.WithParents(planAndReview), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+		return handleOpenPR(ctx, raw, specsAndTasks, rt)
+	}, sandboxTaskOpts(specsAndTasks)...)
 
-	implementAndReview := wf.NewDurableTask("implement-and-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleImplementAndReview(ctx, raw, openPR, rt)
-	}, hatchet.WithParents(openPR), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+	applyChange := wf.NewDurableTask("apply-change", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleApplyChange(ctx, raw, openPR, rt)
+	}, sandboxTaskOpts(openPR)...)
+
+	openspecVerify := wf.NewDurableTask("openspec-verify", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowReviewCheckState, error) {
+		return handleOpenSpecVerify(ctx, raw, applyChange, rt)
+	}, sandboxTaskOpts(applyChange)...)
+
+	codeQualityReview := wf.NewDurableTask("code-quality-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowReviewCheckState, error) {
+		return handleCodeQualityReview(ctx, raw, applyChange, rt)
+	}, sandboxTaskOpts(applyChange)...)
+
+	securitySASTReview := wf.NewDurableTask("security-sast-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowReviewCheckState, error) {
+		return handleSecuritySASTReview(ctx, raw, applyChange, rt)
+	}, sandboxTaskOpts(applyChange)...)
+
+	reviewVerdict := wf.NewTask("review-verdict", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
+		return handleReviewVerdict(ctx, raw, openspecVerify, codeQualityReview, securitySASTReview)
+	}, hatchet.WithParents(openspecVerify, codeQualityReview, securitySASTReview))
+
+	reviseOpts := append(
+		sandboxTaskOpts(reviewVerdict),
+		hatchet.WithSkipIf(hatchet.ParentCondition(reviewVerdict, "output.review_action != 'revise'")),
+	)
+	reviseIfNeeded := wf.NewDurableTask("revise-if-needed", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleReviseIfNeeded(ctx, raw, reviewVerdict, rt)
+	}, reviseOpts...)
+
+	pushPR := wf.NewTask("push-pr", func(ctx hatchet.Context, _ devFlowInput) (devFlowState, error) {
+		return handlePushPR(ctx, reviewVerdict, reviseIfNeeded, rt)
+	}, sandboxTaskOpts(reviewVerdict, reviseIfNeeded)...)
 
 	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleCIAndFix(ctx, raw, implementAndReview, rt)
-	}, hatchet.WithParents(implementAndReview), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+		return handleCIAndFix(ctx, raw, pushPR, rt)
+	}, sandboxTaskOpts(pushPR)...)
 
 	prReview := wf.NewDurableTask("pr-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handlePRReview(ctx, raw, ciAndFix, rt)
-	}, hatchet.WithParents(ciAndFix), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+	}, sandboxTaskOpts(ciAndFix)...)
 
 	archiveChange := wf.NewDurableTask("archive-change", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handleArchiveChange(ctx, raw, prReview, rt)
-	}, hatchet.WithParents(prReview), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+	}, sandboxTaskOpts(prReview)...)
 
 	wf.NewDurableTask("conclude", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handleConclude(ctx, raw, archiveChange, rt)
-	}, hatchet.WithParents(archiveChange), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
+	}, sandboxTaskOpts(archiveChange)...)
 
 	return wf
 }
@@ -411,7 +419,11 @@ func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 func readParentState(ctx hatchet.Context, parent *hatchet.Task) (devFlowState, error) {
 	var state devFlowState
 	if err := ctx.ParentOutput(parent, &state); err != nil {
-		return devFlowState{}, fmt.Errorf("read %s output: %w", parent.GetName(), err)
+		name := "parent"
+		if parent != nil && parent.GetName() != "" {
+			name = parent.GetName()
+		}
+		return devFlowState{}, fmt.Errorf("read %s output: %w", name, err)
 	}
 	return state, nil
 }
@@ -482,26 +494,6 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 	return state, nil
 }
 
-func handlePlanAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
-	if err := validatePlanningRuntime(rt, "plan-and-review"); err != nil {
-		return devFlowState{}, err
-	}
-	in := raw.withDefaults()
-	state, err := readParentState(ctx, parent)
-	if err != nil {
-		return devFlowState{}, err
-	}
-	state.ensureOpenSpecDefaults()
-	if _, err := rt.forge(state.GitProvider, state.GitRemote); err != nil {
-		return state, fmt.Errorf("plan-and-review: init forge provider: %w", err)
-	}
-
-	return rt.runPlanSubflow(ctx, subFlowInput{
-		FlowInput: in,
-		State:     state,
-	})
-}
-
 func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
 	if rt.sandbox == nil {
 		return devFlowState{}, errors.New("open-pr: sandbox runner is not configured")
@@ -551,23 +543,6 @@ func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt 
 	}
 	state.Trace = append(state.Trace, "open-pr:"+state.PRURL, "linear:In Progress")
 	return state, nil
-}
-
-func handleImplementAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
-	in := raw.withDefaults()
-	state, err := readParentState(ctx, parent)
-	if err != nil {
-		return devFlowState{}, err
-	}
-	state.ensureOpenSpecDefaults()
-	if _, err := rt.withCodeRunner(state); err != nil {
-		return state, fmt.Errorf("implement-and-review: %w", err)
-	}
-
-	return rt.runImplementSubflow(ctx, subFlowInput{
-		FlowInput: in,
-		State:     state,
-	})
 }
 
 func ensureCodeWorkspace(ctx hatchet.Context, codeRT devFlowRuntime, in devFlowInput, state *devFlowState) error {

@@ -34,6 +34,87 @@ type codeReviewOutput struct {
 	Trace   []string            `json:"trace,omitempty"`
 }
 
+type devFlowReviewCheckState struct {
+	State devFlowState      `json:"state"`
+	Check reviewCheckOutput `json:"check"`
+}
+
+func handleOpenSpecVerify(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowReviewCheckState, error) {
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowReviewCheckState{}, err
+	}
+	out, err := runOpenSpecVerifyCheck(ctx, rt, codeReviewInput{
+		FlowInput:    raw,
+		State:        state,
+		Cycle:        max(state.ImplCycles, 1),
+		RestoreState: "In Progress",
+	})
+	if err != nil {
+		return devFlowReviewCheckState{}, err
+	}
+	return devFlowReviewCheckState{State: state, Check: out}, nil
+}
+
+func handleCodeQualityReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowReviewCheckState, error) {
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowReviewCheckState{}, err
+	}
+	out, err := runCodeQualityCheck(ctx, rt, codeReviewInput{
+		FlowInput:    raw,
+		State:        state,
+		Cycle:        max(state.ImplCycles, 1),
+		RestoreState: "In Progress",
+	})
+	if err != nil {
+		return devFlowReviewCheckState{}, err
+	}
+	return devFlowReviewCheckState{State: state, Check: out}, nil
+}
+
+func handleSecuritySASTReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowReviewCheckState, error) {
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowReviewCheckState{}, err
+	}
+	out, err := runSecuritySASTCheck(ctx, rt, codeReviewInput{
+		FlowInput:    raw,
+		State:        state,
+		Cycle:        max(state.ImplCycles, 1),
+		RestoreState: "In Progress",
+	})
+	if err != nil {
+		return devFlowReviewCheckState{}, err
+	}
+	return devFlowReviewCheckState{State: state, Check: out}, nil
+}
+
+func handleReviewVerdict(ctx hatchet.Context, raw devFlowInput, verifyTask, qualityTask, securityTask *hatchet.Task) (devFlowState, error) {
+	var verifyRes, qualityRes, securityRes devFlowReviewCheckState
+	if err := ctx.ParentOutput(verifyTask, &verifyRes); err != nil {
+		return devFlowState{}, fmt.Errorf("read openspec-verify output: %w", err)
+	}
+	if err := ctx.ParentOutput(qualityTask, &qualityRes); err != nil {
+		return devFlowState{}, fmt.Errorf("read code-quality-review output: %w", err)
+	}
+	if err := ctx.ParentOutput(securityTask, &securityRes); err != nil {
+		return devFlowState{}, fmt.Errorf("read security-sast-review output: %w", err)
+	}
+	in := raw.withDefaults()
+	state := verifyRes.State
+	agg := aggregateCodeReviewVerdicts([]reviewCheckOutput{verifyRes.Check, qualityRes.Check, securityRes.Check})
+	state.Trace = append(state.Trace, agg.Trace...)
+	state.ReviewVerdict = agg.Verdict.Verdict
+	state.ReviewFeedback = agg.Verdict.Feedback
+	if agg.Verdict.Verdict != "approve" && state.ImplCycles < in.MaxImplCycles {
+		state.ReviewAction = "revise"
+	} else {
+		state.ReviewAction = "proceed"
+	}
+	return state, nil
+}
+
 func registerCodeReviewFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.WorkflowBase {
 	wf := client.NewWorkflow(codeReviewWorkflowName)
 

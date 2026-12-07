@@ -1,13 +1,14 @@
 ---
 name: run-e2e
 description: >-
-  Run a live end-to-end (E2E) verification of Hatchery's OpenSpec multi-subflow
-  pipeline (Linear -> openspec-plan-flow [Proposal PR + Design PR + specs/tasks]
-  -> open-pr -> openspec-implement-flow [apply-change <-> code-review-flow] ->
-  ci-and-fix -> pr-review -> archive-change -> conclude -> Linear Done) and
-  report all live run/PR/artifact outputs. Use whenever the user invokes
-  /run-e2e (with or without an optional steering prompt) or asks to run a live
-  end-to-end test of Hatchery dev-flow.
+  Run a live end-to-end (E2E) verification of Hatchery's unified 16-node
+  OpenSpec dev-flow DAG (Linear -> propose-and-review [Proposal PR] ->
+  design-and-review [Design PR] -> specs-and-tasks -> open-pr -> apply-change
+  -> [openspec-verify | code-quality-review | security-sast-review] ->
+  review-verdict -> [revise-if-needed] -> push-pr -> ci-and-fix -> pr-review ->
+  archive-change -> conclude -> Linear Done) and report all live run/PR/artifact
+  outputs. Use whenever the user invokes /run-e2e (with or without an optional
+  steering prompt) or asks to run a live end-to-end test of Hatchery dev-flow.
 ---
 
 # Run Hatchery Live End-to-End Test (`/run-e2e`)
@@ -43,16 +44,16 @@ Inspect the target repository on Forgejo (`https://homedesktop.tailde98db.ts.net
 Agent steps inside Firecracker typically take 30–90 seconds per stage. Use the `schedule` tool (`DurationSeconds: 45`–`60`) between checks instead of shell `sleep`.
 
 At each human PR gate (`WaitForHuman: true`):
-1. **`[Proposal]` PR Gate (`openspec-plan-flow` → `propose-and-review`):**
+1. **`[Proposal]` PR Gate (`dev-flow` → `propose-and-review`):**
    - Wait until Linear moves to `Plan Review` and `[Proposal] <ISSUE-ID>: ...` opens on Forgejo.
    - Fetch and inspect `openspec/changes/<change-id>/proposal.md` on the PR branch.
    - Submit the review via Forgejo API (`POST /api/v1/repos/<owner>/<repo>/pulls/<num>/reviews` with `{"event":"APPROVED","body":"LGTM — proposal approved."}`, or `"REQUEST_CHANGES"` first if steered to test revisions) and confirm Hatchery auto-merges `[Proposal]` into `BaseBranch`.
-2. **`[Design]` PR Gate (`openspec-plan-flow` → `design-and-review`):**
+2. **`[Design]` PR Gate (`dev-flow` → `design-and-review`):**
    - Wait until `[Design] <ISSUE-ID>: ...` opens and Linear returns to `Plan Review`.
    - Fetch and inspect `openspec/changes/<change-id>/design.md` on the PR branch.
    - Submit `APPROVED` (or steered feedback) and confirm Hatchery auto-merges `[Design]` into `BaseBranch`.
-3. **Automated `specs-and-tasks` → `open-pr` → `openspec-implement-flow` (`code-review-flow`) → `ci-and-fix`:**
-   - No human action needed while `specs-and-tasks` generates `specs/**` + `tasks.md` (`openspec validate --strict`), `open-pr` opens the Draft Code PR, `openspec-implement-flow` runs `apply-change` ↔ `code-review-flow` (`openspec-verify` + `code-quality-review` + `security-sast-review`) keeping `openspec/changes/<change-id>/` active on the Code PR branch, and `ci-and-fix` waits for green CI and marks the Code PR ready (`PR Review` in Linear).
+3. **Automated `specs-and-tasks` → `open-pr` → `apply-change` → 3-way review diamond → `push-pr` → `ci-and-fix`:**
+   - No human action needed while `specs-and-tasks` generates `specs/**` + `tasks.md` (`openspec validate --strict`), `open-pr` opens the Draft Code PR, `apply-change` fans out into `openspec-verify` + `code-quality-review` + `security-sast-review` → `review-verdict` (skipping `revise-if-needed` when approved) → `push-pr` keeping `openspec/changes/<change-id>/` active on the Code PR branch, and `ci-and-fix` waits for green CI and marks the Code PR ready (`PR Review` in Linear).
    - If the run escalates to `Needs Human` (e.g. expired `agy` OAuth token), report immediately to the user (`./deploy/sync-agy-oauth.sh` + `/resume auth`).
 4. **Code PR Gate (`pr-review`) → `archive-change` → `conclude` → `Done`:**
    - Inspect the ready Code PR diff (implementation, tests, and active unarchived `openspec/changes/<change-id>/{specs,tasks.md}`).
@@ -60,5 +61,5 @@ At each human PR gate (`WaitForHuman: true`):
 
 ### 4. Final Report to User
 Present a concise, structured walkthrough containing:
-- **Links table**: Linear issue, Hatchet parent `dev-flow` run URL (`https://homedesktop.tailde98db.ts.net:8450/tenants/707d0855-80ab-4e1f-a156-f1c4546cbf52/runs/<run-id>`) + child sub-flow run IDs (`openspec-plan-flow`, `openspec-implement-flow`, `code-review-flow`), `[Proposal]` PR URL, `[Design]` PR URL, and Code PR URL.
+- **Links table**: Linear issue, Hatchet `dev-flow` run URL (`https://homedesktop.tailde98db.ts.net:8450/tenants/707d0855-80ab-4e1f-a156-f1c4546cbf52/runs/<run-id>`) (+ any `code-review-flow` child run IDs if revision/feedback rounds occurred), `[Proposal]` PR URL, `[Design]` PR URL, and Code PR URL.
 - **Artifact excerpts / highlights**: Key sections generated in `proposal.md`, `design.md`, delta/synced `openspec/specs/<capability>/spec.md`, checked-off `tasks.md`, the 3 `code-review-flow` verdicts, CI outcome, and the final `conclude` report posted to Linear.

@@ -226,6 +226,8 @@ func (f *fakeForgeProvider) GetFailingJobLogs(_ context.Context, _, _ string) (s
 type fakeDurableContext struct {
 	hatchet.DurableContext
 	parentState      devFlowState
+	parentQueue      []any
+	wasSkipped       bool
 	parentErr        error
 	waitErr          error
 	waitEvents       []string
@@ -262,11 +264,72 @@ func (f *fakeDurableContext) ParentOutput(_ create.NamedTask, output any) error 
 	if f.parentErr != nil {
 		return f.parentErr
 	}
-	raw, err := json.Marshal(f.parentState)
+	var src any = f.parentState
+	if len(f.parentQueue) > 0 {
+		src = f.parentQueue[0]
+		f.parentQueue = f.parentQueue[1:]
+	}
+	raw, err := json.Marshal(src)
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(raw, output)
+}
+
+func (f *fakeDurableContext) WasSkipped(_ create.NamedTask) bool {
+	return f.wasSkipped
+}
+
+func runTestPlanningDAG(ctx *fakeDurableContext, in devFlowInput, rt devFlowRuntime) (devFlowState, error) {
+	state, err := handleProposeAndReview(ctx, in, nil, rt)
+	if err != nil {
+		return state, err
+	}
+	ctx.parentState = state
+	state, err = handleDesignAndReview(ctx, in, nil, rt)
+	if err != nil {
+		return state, err
+	}
+	ctx.parentState = state
+	return handleSpecsAndTasks(ctx, in, nil, rt)
+}
+
+func runTestImplementationDAG(ctx *fakeDurableContext, in devFlowInput, rt devFlowRuntime) (devFlowState, error) {
+	state, err := handleApplyChange(ctx, in, nil, rt)
+	if err != nil {
+		return state, err
+	}
+	ctx.parentState = state
+	vRes, err := handleOpenSpecVerify(ctx, in, nil, rt)
+	if err != nil {
+		return state, err
+	}
+	qRes, err := handleCodeQualityReview(ctx, in, nil, rt)
+	if err != nil {
+		return state, err
+	}
+	sRes, err := handleSecuritySASTReview(ctx, in, nil, rt)
+	if err != nil {
+		return state, err
+	}
+	ctx.parentQueue = []any{vRes, qRes, sRes}
+	state, err = handleReviewVerdict(ctx, in, nil, nil, nil)
+	if err != nil {
+		return state, err
+	}
+	ctx.parentState = state
+	reviseTask := &hatchet.Task{}
+	if state.ReviewAction == "revise" {
+		ctx.wasSkipped = false
+		state, err = handleReviseIfNeeded(ctx, in, nil, rt)
+		if err != nil {
+			return state, err
+		}
+		ctx.parentState = state
+	} else {
+		ctx.wasSkipped = true
+	}
+	return handlePushPR(ctx, nil, reviseTask, rt)
 }
 
 func (f *fakeDurableContext) WaitForGate(eventKey, expr string, out *humanGateResponse) error {
@@ -493,9 +556,9 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	}
 
 	ctx.parentState = state
-	state, err = handlePlanAndReview(ctx, in, nil, rt)
+	state, err = runTestPlanningDAG(ctx, in, rt)
 	if err != nil {
-		t.Fatalf("handlePlanAndReview: %v", err)
+		t.Fatalf("planning DAG: %v", err)
 	}
 	if state.ProposalCycles != 2 || state.DesignCycles != 1 || state.SpecTasksCycles != 2 || state.ProposalPRNumber != 42 || state.DesignPRNumber != 43 {
 		t.Fatalf("unexpected OpenSpec plan state: %+v", state)
@@ -520,9 +583,9 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	}
 
 	ctx.parentState = state
-	state, err = handleImplementAndReview(ctx, in, nil, rt)
+	state, err = runTestImplementationDAG(ctx, in, rt)
 	if err != nil {
-		t.Fatalf("handleImplementAndReview: %v", err)
+		t.Fatalf("implementation DAG: %v", err)
 	}
 	if state.ImplCycles != 2 || state.HeadSHA != "cccc3333" || state.ArchivedChangeDir != "" || state.WorkspaceJobID != "job-push-pr-1" {
 		t.Fatalf("unexpected impl state: %+v", state)
@@ -662,9 +725,9 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 				prompts: mustTestPrompts(t),
 			}
 
-			state, err := handlePlanAndReview(ctx, in, nil, rt)
+			state, err := runTestPlanningDAG(ctx, in, rt)
 			if err != nil {
-				t.Fatalf("handlePlanAndReview: %v", err)
+				t.Fatalf("planning DAG: %v", err)
 			}
 			if state.ProposalPRNumber != 42 || state.DesignPRNumber != 43 {
 				t.Fatalf("unexpected plan state: %+v", state)
@@ -794,9 +857,9 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
 			prompts: mustTestPrompts(t),
 		}
-		state, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 1}, nil, rt)
+		state, err := runTestPlanningDAG(ctx, devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 1}, rt)
 		if err != nil {
-			t.Fatalf("handlePlanAndReview: %v", err)
+			t.Fatalf("planning DAG: %v", err)
 		}
 		if state.ProposalFeedbackCycles != 1 || state.ProposalCycles != 2 || len(proposerPrompts) != 2 {
 			t.Fatalf("unexpected proposal feedback state: cycles=%d fb=%d prompts=%d", state.ProposalCycles, state.ProposalFeedbackCycles, len(proposerPrompts))
@@ -854,7 +917,7 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
 			prompts: mustTestPrompts(t),
 		}
-		_, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 1}, nil, rt)
+		_, err := handleProposeAndReview(ctx, devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 1}, nil, rt)
 		if err == nil || !strings.Contains(err.Error(), "proposal PR #42 closed without merging") {
 			t.Fatalf("got err=%v, want proposal PR closed abort", err)
 		}
@@ -867,13 +930,13 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 		ctx := &fakeDurableContext{
 			parentState: devFlowState{IssueID: "SAC-299", Title: "Errs", Repo: "sachin/hatchery-test", BaseBranch: "main"},
 		}
-		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299"}, nil, devFlowRuntime{}); err == nil {
+		if _, err := handleProposeAndReview(ctx, devFlowInput{IssueID: "SAC-299"}, nil, devFlowRuntime{}); err == nil {
 			t.Fatal("expected error when sandbox is nil")
 		}
-		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299"}, nil, devFlowRuntime{sandbox: &fakeSandboxRunner{}}); err == nil {
+		if _, err := handleProposeAndReview(ctx, devFlowInput{IssueID: "SAC-299"}, nil, devFlowRuntime{sandbox: &fakeSandboxRunner{}}); err == nil {
 			t.Fatal("expected error when forge is nil")
 		}
-		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299"}, nil, devFlowRuntime{
+		if _, err := handleProposeAndReview(ctx, devFlowInput{IssueID: "SAC-299"}, nil, devFlowRuntime{
 			sandbox: &fakeSandboxRunner{},
 			forge:   func(_, _ string) (forge.Provider, error) { return nil, errors.New("forge init boom") },
 		}); err == nil || !strings.Contains(err.Error(), "init forge provider") {
@@ -895,7 +958,7 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 				}
 			},
 		}
-		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", MaxPlanCycles: 1}, nil, devFlowRuntime{
+		if _, err := handleProposeAndReview(ctx, devFlowInput{IssueID: "SAC-299", MaxPlanCycles: 1}, nil, devFlowRuntime{
 			sandbox: sbPushFail,
 			forge:   func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
 			prompts: mustTestPrompts(t),
@@ -918,7 +981,7 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 				}
 			},
 		}
-		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", MaxPlanCycles: 1}, nil, devFlowRuntime{
+		if _, err := handleProposeAndReview(ctx, devFlowInput{IssueID: "SAC-299", MaxPlanCycles: 1}, nil, devFlowRuntime{
 			sandbox: sbOK,
 			prompts: mustTestPrompts(t),
 			forge: func(_, _ string) (forge.Provider, error) {
@@ -1542,9 +1605,9 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		t.Fatalf("intake: %v", err)
 	}
 	ctx.parentState = state
-	state, err = handlePlanAndReview(ctx, in, nil, rt)
+	state, err = runTestPlanningDAG(ctx, in, rt)
 	if err != nil {
-		t.Fatalf("plan-and-review: %v", err)
+		t.Fatalf("planning DAG: %v", err)
 	}
 	ctx.parentState = state
 	state, err = handleOpenPR(ctx, in, nil, rt)
@@ -1552,9 +1615,9 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		t.Fatalf("open-pr: %v", err)
 	}
 	ctx.parentState = state
-	state, err = handleImplementAndReview(ctx, in, nil, rt)
+	state, err = runTestImplementationDAG(ctx, in, rt)
 	if err != nil {
-		t.Fatalf("implement-and-review: %v", err)
+		t.Fatalf("implementation DAG: %v", err)
 	}
 	ctx.parentState = state
 	state, err = handleCIAndFix(ctx, in, nil, rt)
@@ -1603,19 +1666,7 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 }
 
 type recordingSubflowRunner struct {
-	planCalls   int
-	implCalls   int
 	reviewCalls int
-}
-
-func (r *recordingSubflowRunner) RunPlanFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input subFlowInput) (devFlowState, error) {
-	r.planCalls++
-	return runInlineOpenSpecPlanFlow(ctx, rt, input)
-}
-
-func (r *recordingSubflowRunner) RunImplementFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input subFlowInput) (devFlowState, error) {
-	r.implCalls++
-	return runInlineOpenSpecImplementFlow(ctx, rt, input)
 }
 
 func (r *recordingSubflowRunner) RunCodeReviewFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input codeReviewInput) (codeReviewOutput, error) {
@@ -1640,13 +1691,16 @@ func TestSubflowDelegationAndAggregation(t *testing.T) {
 	sb := &fakeSandboxRunner{
 		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
 			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			if call.stage == "security-review" && call.cycle == 1 {
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"revise","summary":"fix issue"}`})}, nil
+			}
 			if strings.HasSuffix(call.stage, "-review") || call.stage == "openspec-verify" {
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
 			}
-			if call.stage == "propose" || call.stage == "design" || call.stage == "specs-tasks" || call.stage == "implement" || call.stage == "openspec-archive" {
+			if call.stage == "propose" || call.stage == "design" || call.stage == "specs-tasks" || call.stage == "implement" {
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"})}, nil
 			}
-			return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=sha1\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-sac-1\n"}, nil
+			return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=sha1\n"}, nil
 		},
 	}
 	rt := devFlowRuntime{
@@ -1656,19 +1710,20 @@ func TestSubflowDelegationAndAggregation(t *testing.T) {
 		subflows: subRec,
 	}
 	ctx := &fakeDurableContext{
-		parentState: devFlowState{IssueID: "SAC-1", Title: "Subflow test", Repo: "sachin/hatchery-test", BaseBranch: "main", WorkspaceJobID: "job-init"},
+		parentState: devFlowState{IssueID: "SAC-1", Title: "Unified DAG test", Repo: "sachin/hatchery-test", BaseBranch: "main", WorkspaceJobID: "job-init"},
 	}
-	in := devFlowInput{IssueID: "SAC-1", MaxPlanCycles: 1, MaxImplCycles: 1}
-	state, err := handlePlanAndReview(ctx, in, nil, rt)
+	in := devFlowInput{IssueID: "SAC-1", MaxPlanCycles: 1, MaxImplCycles: 2}
+	state, err := runTestPlanningDAG(ctx, in, rt)
 	if err != nil {
-		t.Fatalf("handlePlanAndReview via subflowRunner: %v", err)
+		t.Fatalf("runTestPlanningDAG: %v", err)
 	}
 	ctx.parentState = state
-	if _, err := handleImplementAndReview(ctx, in, nil, rt); err != nil {
-		t.Fatalf("handleImplementAndReview via subflowRunner: %v", err)
+	state, err = runTestImplementationDAG(ctx, in, rt)
+	if err != nil {
+		t.Fatalf("runTestImplementationDAG: %v", err)
 	}
-	if subRec.planCalls != 1 || subRec.implCalls != 1 || subRec.reviewCalls != 1 {
-		t.Fatalf("unexpected subflow calls: %+v", subRec)
+	if state.ImplCycles != 2 || state.ReviewAction != "proceed" || subRec.reviewCalls != 1 {
+		t.Fatalf("expected cycle 1 inline diamond + 1 code-review-flow subflow call in revise-if-needed, got state=%+v subRec=%+v", state, subRec)
 	}
 
 	bootCmd := buildBootstrapOpenSpecCommand("main", "hatchery/sac-1-proposal", "sac-1")

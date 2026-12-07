@@ -12,52 +12,37 @@ import (
 	"hatchery/internal/prompts"
 )
 
-const (
-	openSpecPlanWorkflowName     = "openspec-plan-flow"
-	openSpecPlanTerminalTaskName = "specs-and-tasks"
-)
-
-type subFlowInput struct {
-	FlowInput devFlowInput `json:"flow_input"`
-	State     devFlowState `json:"state"`
+func handleProposeAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if err := validatePlanningRuntime(rt, "propose-and-review"); err != nil {
+		return devFlowState{}, err
+	}
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	return runProposeAndReview(ctx, rt, raw, state)
 }
 
-func registerOpenSpecPlanFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.WorkflowBase {
-	wf := client.NewWorkflow(openSpecPlanWorkflowName)
-
-	propose := wf.NewDurableTask("propose-and-review", func(ctx hatchet.DurableContext, in subFlowInput) (devFlowState, error) {
-		return runProposeAndReview(ctx, rt, in.FlowInput, in.State)
-	}, hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
-
-	design := wf.NewDurableTask("design-and-review", func(ctx hatchet.DurableContext, in subFlowInput) (devFlowState, error) {
-		state, err := readParentState(ctx, propose)
-		if err != nil {
-			return devFlowState{}, err
-		}
-		return runDesignAndReview(ctx, rt, in.FlowInput, state)
-	}, hatchet.WithParents(propose), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
-
-	wf.NewDurableTask(openSpecPlanTerminalTaskName, func(ctx hatchet.DurableContext, in subFlowInput) (devFlowState, error) {
-		state, err := readParentState(ctx, design)
-		if err != nil {
-			return devFlowState{}, err
-		}
-		return runSpecsAndTasks(ctx, rt, in.FlowInput, state)
-	}, hatchet.WithParents(design), hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit))
-
-	return wf
+func handleDesignAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if err := validatePlanningRuntime(rt, "design-and-review"); err != nil {
+		return devFlowState{}, err
+	}
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	return runDesignAndReview(ctx, rt, raw, state)
 }
 
-func runInlineOpenSpecPlanFlow(ctx hatchet.DurableContext, rt devFlowRuntime, in subFlowInput) (devFlowState, error) {
-	state, err := runProposeAndReview(ctx, rt, in.FlowInput, in.State)
-	if err != nil {
-		return state, err
+func handleSpecsAndTasks(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if rt.sandbox == nil {
+		return devFlowState{}, errors.New("specs-and-tasks: sandbox runner is not configured")
 	}
-	state, err = runDesignAndReview(ctx, rt, in.FlowInput, state)
+	state, err := readParentState(ctx, parent)
 	if err != nil {
-		return state, err
+		return devFlowState{}, err
 	}
-	return runSpecsAndTasks(ctx, rt, in.FlowInput, state)
+	return runSpecsAndTasks(ctx, rt, raw, state)
 }
 
 type artifactStageConfig struct {
