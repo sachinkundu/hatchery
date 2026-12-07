@@ -51,13 +51,10 @@ func waitForgeEvent(ctx hatchet.DurableContext, eventKey, expr string, out any) 
 	return nil
 }
 
-func waitForgePREvent(ctx hatchet.DurableContext, repo string, prNumber int) (forge.PRWebhookEvent, error) {
+func waitForgePREvent(ctx hatchet.DurableContext, repo string, prNumber int) error {
 	expr := fmt.Sprintf("input.repo == '%s' && input.pr_number == %d", repo, prNumber)
 	var evt forge.PRWebhookEvent
-	if err := waitForgeEvent(ctx, forge.PREventKey, expr, &evt); err != nil {
-		return forge.PRWebhookEvent{}, err
-	}
-	return evt, nil
+	return waitForgeEvent(ctx, forge.PREventKey, expr, &evt)
 }
 
 const ciWebhookSafetyInterval = 20 * time.Second
@@ -468,6 +465,134 @@ func formatPRFeedbackReply(round int, kindsSummary, agentSummary, headSHA string
 		fmt.Fprintf(&b, "Updated commit `%s` pushed and CI is green. Ready for re-review.", headSHA)
 	} else {
 		b.WriteString("No additional code changes were needed.")
+	}
+	return b.String()
+}
+
+func pushPlanFile(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState, round int) (string, bool, error) {
+	prevSHA := state.HeadSHA
+	pushCmd := buildPushPlanCommand(
+		state.BaseBranch,
+		state.PlanBranch,
+		state.PlanFile,
+		state.Plan,
+		state.IssueID,
+		state.Title,
+		round,
+	)
+	stage := "push-plan"
+	cycle := 1
+	if round > 0 {
+		stage = "push-plan-feedback"
+		cycle = round
+	}
+	pushRes, err := rt.sandbox.RunStep(ctx, stage, cycle, microvm.Request{
+		Command:     pushCmd,
+		ResumeFrom:  state.WorkspaceJobID,
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return "", false, err
+	}
+	state.WorkspaceJobID = pushRes.ID
+	sha := parseHeadSHA(pushRes.Stdout)
+	if sha != "" {
+		state.HeadSHA = sha
+	}
+	return state.HeadSHA, sha != "" && sha != prevSHA, nil
+}
+
+func observePlanPRSurface(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	provider forge.Provider,
+	state devFlowState,
+	botUser string,
+) (devFlowState, error) {
+	seenReviews := make(map[int64]bool)
+	seenComments := make(map[int64]bool)
+
+	for {
+		activity, err := fetchPRActivity(ctx, provider, state.Repo, state.PlanPRNumber)
+		if err != nil {
+			return state, fmt.Errorf("plan-and-review: %w", err)
+		}
+		decision := evaluatePRActivity(activity, botUser, seenReviews, seenComments)
+		switch decision.Action {
+		case prActionWait:
+			if err := waitForgePREvent(ctx, state.Repo, state.PlanPRNumber); err != nil {
+				return state, fmt.Errorf("plan-and-review: wait for plan PR event: %w", err)
+			}
+		case prActionClosed:
+			state.Trace = append(state.Trace, "plan-pr:closed")
+			_ = rt.moveLinear(ctx, state.IssueID, "Canceled", "", "")
+			return state, fmt.Errorf("dev-flow aborted: plan PR #%d closed without merging", state.PlanPRNumber)
+		case prActionApproved:
+			state.Trace = append(state.Trace, "plan-pr:approved")
+			ctx.Log(fmt.Sprintf("[plan-review] %s; proceeding to open-pr", decision.Summary))
+			return state, nil
+		case prActionFeedback:
+			if err := handlePlanPRFeedbackRound(ctx, rt, in, provider, &state, decision); err != nil {
+				return state, err
+			}
+		}
+	}
+}
+
+func handlePlanPRFeedbackRound(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	provider forge.Provider,
+	state *devFlowState,
+	decision prSurfaceDecision,
+) error {
+	state.PlanFeedbackCycles++
+	round := state.PlanFeedbackCycles
+	state.Trace = append(state.Trace, fmt.Sprintf("plan-pr:feedback:%d:%s", round, decision.Summary))
+	ctx.Log(fmt.Sprintf("[plan-review] round %d (%s); revising plan", round, decision.Summary))
+
+	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
+		return fmt.Errorf("plan-and-review: move issue back to Planning: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Planning")
+
+	lastVerdict, err := runPlanReviewLoop(ctx, rt, in, state, decision.Feedback)
+	if err != nil {
+		return err
+	}
+
+	headSHA, pushedNewCommit, err := pushPlanFile(ctx, rt, state, round)
+	if err != nil {
+		return fmt.Errorf("plan-and-review: push revised plan (round %d): %w", round, err)
+	}
+	if pushedNewCommit {
+		state.Trace = append(state.Trace, fmt.Sprintf("plan-pr:feedback-push:%d", round))
+	}
+
+	reply := formatPlanPRFeedbackReply(round, decision.Summary, lastVerdict, state.PlanFile, headSHA, pushedNewCommit)
+	if _, err := provider.CreatePRComment(ctx, state.Repo, state.PlanPRNumber, reply); err != nil {
+		return fmt.Errorf("plan-and-review: post reply comment on plan PR #%d: %w", state.PlanPRNumber, err)
+	}
+
+	if err := rt.moveLinear(ctx, state.IssueID, "Plan Review", "", ""); err != nil {
+		return fmt.Errorf("plan-and-review: move issue back to Plan Review: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Plan Review")
+	return nil
+}
+
+func formatPlanPRFeedbackReply(round int, kindsSummary string, lastVerdict reviewVerdict, planFile, headSHA string, pushedNewCommit bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Updated implementation plan (round %d: `%s`).\n\n", round, kindsSummary)
+	if lastVerdict.Summary != "" {
+		fmt.Fprintf(&b, "**Plan Reviewer (%s):** %s\n\n", lastVerdict.Verdict, truncateText(lastVerdict.Summary, 2000))
+	}
+	if pushedNewCommit {
+		fmt.Fprintf(&b, "Updated `%s` in commit `%s`. Ready for re-review.", planFile, headSHA)
+	} else {
+		fmt.Fprintf(&b, "No changes were needed to `%s`.", planFile)
 	}
 	return b.String()
 }

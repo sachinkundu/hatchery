@@ -175,11 +175,52 @@ func buildCodeCheckoutCommand(cloneURL, branch, authorName, authorEmail, setupCm
 	return strings.Join(lines, "\n")
 }
 
+func planBranchName(issueID string) string {
+	return "hatchery/" + strings.ToLower(strings.TrimSpace(issueID)) + "-plan"
+}
+
+func planFilePath(issueID string) string {
+	return "docs/plans/" + strings.ToLower(strings.TrimSpace(issueID)) + ".md"
+}
+
+func buildPushPlanCommand(baseBranch, planBranch, planFile, planContent, issueID, title string, round int) string {
+	content := strings.TrimSpace(planContent) + "\n"
+	contentB64 := base64.StdEncoding.EncodeToString([]byte(content))
+	msg := fmt.Sprintf("docs(%s): add implementation plan for %s", issueID, title)
+	if round > 0 {
+		msg = fmt.Sprintf("docs(%s): revise implementation plan (round %d)", issueID, round)
+	}
+	lines := []string{"set -eu"}
+	if round == 0 {
+		lines = append(lines, fmt.Sprintf("git checkout -B %s", shellQuote(planBranch)))
+	} else {
+		lines = append(lines, fmt.Sprintf("git checkout %s", shellQuote(planBranch)))
+	}
+	lines = append(lines,
+		fmt.Sprintf("mkdir -p \"$(dirname %s)\"", shellQuote(planFile)),
+		fmt.Sprintf("printf '%%s' %s | base64 -d > %s", shellQuote(contentB64), shellQuote(planFile)),
+		fmt.Sprintf("git add %s", shellQuote(planFile)),
+		fmt.Sprintf(`if [ -n "$(git status --porcelain -- %s)" ]; then git commit -m %s; fi`, shellQuote(planFile), shellQuote(msg)),
+	)
+	if round == 0 {
+		lines = append(lines,
+			fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then git commit --allow-empty -m %s; fi`,
+				shellQuote("origin/"+baseBranch), shellQuote(msg)),
+			fmt.Sprintf("git push -u origin %s", shellQuote(planBranch)),
+		)
+	} else {
+		lines = append(lines, fmt.Sprintf("git push origin %s", shellQuote(planBranch)))
+	}
+	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
+	return strings.Join(lines, "\n")
+}
+
 func buildOpenPRPushCommand(baseBranch, branch, issueID, title string) string {
 	msg := fmt.Sprintf("chore(%s): open draft PR for %s", issueID, title)
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf("git checkout %s", shellQuote(branch)),
+		fmt.Sprintf("git fetch origin %s", shellQuote(baseBranch)),
+		fmt.Sprintf("git checkout -B %s %s", shellQuote(branch), shellQuote("origin/"+baseBranch)),
 		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then git commit --allow-empty -m %s; fi`,
 			shellQuote("origin/"+baseBranch), shellQuote(msg)),
 		fmt.Sprintf("git push -u origin %s", shellQuote(branch)),
@@ -507,7 +548,7 @@ func buildPlannerPrompt(state devFlowState, feedback string) string {
 	if feedback != "" {
 		fmt.Fprintf(&b, "\nFeedback to address:\n%s\n", feedback)
 	}
-	b.WriteString("\nInspect the codebase in the current working directory and produce a clear, concrete, actionable implementation plan in Markdown. Include files to change, design decisions, edge cases, and verification/test steps. Do not modify files.")
+	b.WriteString("\nInspect the codebase in the current working directory and produce a clear, concrete, actionable implementation plan in Markdown (which will be committed as a Plan PR for human review). Include files to change, design decisions, edge cases, and verification/test steps. Do not modify files.")
 	return b.String()
 }
 

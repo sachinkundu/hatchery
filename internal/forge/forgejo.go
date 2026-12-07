@@ -105,7 +105,8 @@ func (p forgejoPR) toPullRequest() PullRequest {
 	}
 }
 
-// CreateDraftPR opens a draft pull request on Forgejo.
+// CreateDraftPR opens a pull request on Forgejo. When input.Draft is true, it
+// ensures the Forgejo WIP title prefix is present.
 func (c *ForgejoClient) CreateDraftPR(ctx context.Context, input CreatePRInput) (PullRequest, error) {
 	owner, name, err := splitRepo(input.Repo)
 	if err != nil {
@@ -118,7 +119,7 @@ func (c *ForgejoClient) CreateDraftPR(ctx context.Context, input CreatePRInput) 
 		return PullRequest{}, errors.New("forge: head, base, and title are required")
 	}
 
-	if !hasWIPPrefix(title) {
+	if input.Draft && !hasWIPPrefix(title) {
 		title = wipTitlePrefix + title
 	}
 

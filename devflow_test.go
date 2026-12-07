@@ -110,18 +110,23 @@ func (f *fakeForgeProvider) CreateDraftPR(_ context.Context, input forge.CreateP
 	if f.createErr != nil {
 		return forge.PullRequest{}, f.createErr
 	}
-	if f.prResp.HTMLURL == "" {
-		f.prResp = forge.PullRequest{
-			Number:  42,
-			Title:   "WIP: " + input.Title,
-			HTMLURL: "https://forgejo.local/" + input.Repo + "/pulls/42",
-			Head:    input.Head,
-			Base:    input.Base,
-			Draft:   true,
-			State:   "open",
-		}
+	if f.prResp.HTMLURL != "" && len(f.createdPRs) == 1 {
+		return f.prResp, nil
 	}
-	return f.prResp, nil
+	num := 41 + len(f.createdPRs)
+	title := input.Title
+	if input.Draft && !strings.HasPrefix(title, "WIP: ") {
+		title = "WIP: " + title
+	}
+	return forge.PullRequest{
+		Number:  num,
+		Title:   title,
+		HTMLURL: fmt.Sprintf("https://forgejo.local/%s/pulls/%d", input.Repo, num),
+		Head:    input.Head,
+		Base:    input.Base,
+		Draft:   input.Draft,
+		State:   "open",
+	}, nil
 }
 
 func (f *fakeForgeProvider) currentActivity() forge.PRActivity {
@@ -348,6 +353,8 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 					State:  "completed",
 					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, verdict)}),
 				}, nil
+			case "push-plan":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=plan1111\n"}, nil
 			case "open-pr":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=bbbb2222\n"}, nil
 			case "implement":
@@ -422,8 +429,8 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handlePlanAndReview: %v", err)
 	}
-	if state.PlanCycles != 2 || state.WorkspaceJobID != "job-plan-review-2" {
-		t.Fatalf("unexpected plan state: cycles=%d job=%q", state.PlanCycles, state.WorkspaceJobID)
+	if state.PlanCycles != 2 || state.WorkspaceJobID != "job-push-plan-1" || state.PlanPRNumber != 42 || state.PlanBranch != "hatchery/sac-299-plan" || state.PlanFile != "docs/plans/sac-299.md" {
+		t.Fatalf("unexpected plan state: %+v", state)
 	}
 
 	ctx.parentState = state
@@ -431,11 +438,14 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handleOpenPR: %v", err)
 	}
-	if state.PRNumber != 42 || !strings.Contains(state.PRURL, "/pulls/42") || state.HeadSHA != "bbbb2222" {
+	if state.PRNumber != 43 || !strings.Contains(state.PRURL, "/pulls/43") || state.HeadSHA != "bbbb2222" {
 		t.Fatalf("unexpected open-pr state: %+v", state)
 	}
-	if len(fg.createdPRs) != 1 || !fg.createdPRs[0].Draft || fg.createdPRs[0].Head != "hatchery/sac-299" {
-		t.Fatalf("unexpected CreateDraftPR call: %+v", fg.createdPRs)
+	if len(fg.createdPRs) != 2 || fg.createdPRs[0].Draft || fg.createdPRs[0].Head != "hatchery/sac-299-plan" || !fg.createdPRs[1].Draft || fg.createdPRs[1].Head != "hatchery/sac-299" {
+		t.Fatalf("unexpected CreateDraftPR calls: %+v", fg.createdPRs)
+	}
+	if !strings.Contains(fg.createdPRs[1].Body, state.PlanPRURL) {
+		t.Fatalf("draft PR body missing Plan PR URL %q: %s", state.PlanPRURL, fg.createdPRs[1].Body)
 	}
 
 	ctx.parentState = state
@@ -519,6 +529,13 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 						attempts++
 						return tc.fail(call)
 					}
+					if call.stage == "push-plan" {
+						return microvm.Result{
+							ID:     "job-push-plan-ok",
+							State:  "completed",
+							Stdout: "HEAD_SHA=planok1\n",
+						}, nil
+					}
 					if strings.HasPrefix(call.stage, "plan-review") {
 						return microvm.Result{
 							ID:     "job-review-ok",
@@ -534,6 +551,17 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 				},
 			}
 
+			fg := &fakeForgeProvider{
+				activitySteps: []forge.PRActivity{
+					{
+						PR: forge.PullRequest{Number: 42, State: "open"},
+						Reviews: []forge.PRReview{
+							{ID: 1, Author: "sachin", State: forge.ReviewStateApproved, SubmittedAt: time.Now()},
+						},
+					},
+				},
+			}
+
 			ctx := &fakeDurableContext{
 				parentState: devFlowState{
 					IssueID:        "SAC-299",
@@ -545,21 +573,24 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 				},
 				waitResults: []humanGateResponse{
 					{IssueID: "SAC-299", Gate: "auth", Action: "resume"},
-					{IssueID: "SAC-299", Gate: "plan", Action: "approve"},
 				},
 			}
 			in := devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 2}
-			rt := devFlowRuntime{sandbox: sb, linear: lin}
+			rt := devFlowRuntime{
+				sandbox: sb,
+				linear:  lin,
+				forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			}
 
 			state, err := handlePlanAndReview(ctx, in, nil, rt)
 			if err != nil {
 				t.Fatalf("handlePlanAndReview: %v", err)
 			}
-			if state.Plan != "Recovered plan" {
-				t.Fatalf("Plan = %q, want Recovered plan", state.Plan)
+			if state.Plan != "Recovered plan" || state.PlanPRNumber != 42 {
+				t.Fatalf("unexpected plan state: %+v", state)
 			}
 			// Verify durable wait expression for auth gate.
-			if len(ctx.waitExprs) < 2 || ctx.waitExprs[0] != "input.issue_id == 'SAC-299' && input.gate == 'auth'" {
+			if len(ctx.waitExprs) < 1 || ctx.waitExprs[0] != "input.issue_id == 'SAC-299' && input.gate == 'auth'" {
 				t.Fatalf("waitExprs = %v", ctx.waitExprs)
 			}
 			// Verify retry used a fresh attempt stage and preserved the last saved resume_from workspace disk.
@@ -577,39 +608,158 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 	}
 }
 
-func TestDevFlowPlanGateReviseAndAbort(t *testing.T) {
-	lin := &fakeLinearClient{}
-	sb := &fakeSandboxRunner{
-		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
-			if strings.HasPrefix(call.stage, "plan-review") {
-				return microvm.Result{
-					ID:     fmt.Sprintf("job-pr-%d", call.cycle),
-					State:  "completed",
-					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`}),
-				}, nil
-			}
-			return microvm.Result{
-				ID:     fmt.Sprintf("job-p-%d", call.cycle),
-				State:  "completed",
-				Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("Plan cycle %d", call.cycle)}),
-			}, nil
-		},
-	}
+func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
+	t.Run("revise on REQUEST_CHANGES with inline diff comment then approve", func(t *testing.T) {
+		lin := &fakeLinearClient{}
+		var capturedPrompts []string
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				switch call.stage {
+				case "push-plan":
+					return microvm.Result{ID: "job-push-plan-1", State: "completed", Stdout: "HEAD_SHA=plan001\n"}, nil
+				case "push-plan-feedback":
+					return microvm.Result{ID: fmt.Sprintf("job-push-plan-fb-%d", call.cycle), State: "completed", Stdout: "HEAD_SHA=plan002\n"}, nil
+				case "plan-review":
+					return microvm.Result{
+						ID:     fmt.Sprintf("job-pr-%d", call.cycle),
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"plan looks good"}`}),
+					}, nil
+				default:
+					capturedPrompts = append(capturedPrompts, call.req.Command)
+					return microvm.Result{
+						ID:     fmt.Sprintf("job-p-%d", call.cycle),
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("# Plan cycle %d", call.cycle)}),
+					}, nil
+				}
+			},
+		}
 
-	ctx := &fakeDurableContext{
-		parentState: devFlowState{IssueID: "SAC-299", Branch: "hatchery/sac-299", WorkspaceJobID: "job-intake-1"},
-		waitResults: []humanGateResponse{
-			{IssueID: "SAC-299", Gate: "plan", Action: "revise", Feedback: "Include rollback steps"},
-			{IssueID: "SAC-299", Gate: "plan", Action: "abort", Feedback: "No longer needed"},
-		},
-	}
-	_, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 2}, nil, devFlowRuntime{sandbox: sb, linear: lin})
-	if err == nil || !strings.Contains(err.Error(), "aborted at plan gate") {
-		t.Fatalf("got err=%v, want plan gate abort", err)
-	}
-	if !slices.ContainsFunc(lin.moves, func(m recordedLinearMove) bool { return m.state == "Planning" }) {
-		t.Fatalf("expected move back to Planning on revise, got: %+v", lin.moves)
-	}
+		t0 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+		fg := &fakeForgeProvider{
+			activitySteps: []forge.PRActivity{
+				// Step 1: standalone comment accumulates silently without waking planner.
+				{
+					PR: forge.PullRequest{Number: 42, State: "open"},
+					Comments: []forge.PRComment{
+						{ID: 10, Author: "sachin", Body: "Also mention rollback steps", CreatedAt: t0},
+					},
+				},
+				// Step 2: formal REQUEST_CHANGES with inline diff comment wakes planner with batched feedback.
+				{
+					PR: forge.PullRequest{Number: 42, State: "open"},
+					Comments: []forge.PRComment{
+						{ID: 10, Author: "sachin", Body: "Also mention rollback steps", CreatedAt: t0},
+					},
+					Reviews: []forge.PRReview{
+						{
+							ID:          20,
+							Author:      "sachin",
+							State:       forge.ReviewStateRequestChanges,
+							Body:        "Please address the inline note.",
+							SubmittedAt: t0.Add(time.Minute),
+							Comments: []forge.PRReviewComment{
+								{ID: 21, Author: "sachin", Path: "docs/plans/sac-299.md", Line: 12, Body: "Add edge case for empty repo"},
+							},
+						},
+					},
+				},
+				// Step 3: human approves the revised Plan PR.
+				{
+					PR: forge.PullRequest{Number: 42, State: "open"},
+					Comments: []forge.PRComment{
+						{ID: 10, Author: "sachin", Body: "Also mention rollback steps", CreatedAt: t0},
+					},
+					Reviews: []forge.PRReview{
+						{ID: 20, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "Please address the inline note.", SubmittedAt: t0.Add(time.Minute)},
+						{ID: 30, Author: "sachin", State: forge.ReviewStateApproved, SubmittedAt: t0.Add(2 * time.Minute)},
+					},
+				},
+			},
+		}
+
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-299",
+				Title:          "Plan PR test",
+				Repo:           "sachin/hatchery-test",
+				BaseBranch:     "main",
+				Branch:         "hatchery/sac-299",
+				BotUsername:    "hatchery-bot",
+				WorkspaceJobID: "job-intake-1",
+			},
+			forgeWaitResults: []any{
+				forge.PRWebhookEvent{Repo: "sachin/hatchery-test", PRNumber: 42, Action: "review_submitted"},
+			},
+		}
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  lin,
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		state, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 1}, nil, rt)
+		if err != nil {
+			t.Fatalf("handlePlanAndReview: %v", err)
+		}
+		if state.PlanFeedbackCycles != 1 || state.PlanCycles != 2 || len(capturedPrompts) != 2 {
+			t.Fatalf("unexpected plan feedback state: cycles=%d fb=%d prompts=%d", state.PlanCycles, state.PlanFeedbackCycles, len(capturedPrompts))
+		}
+		if len(fg.prComments) != 1 || !strings.Contains(fg.prComments[0], "plan002") {
+			t.Fatalf("expected reply comment on plan PR with updated SHA, got: %+v", fg.prComments)
+		}
+		gotStates := make([]string, 0, len(lin.moves))
+		for _, m := range lin.moves {
+			gotStates = append(gotStates, m.state)
+		}
+		wantStates := []string{"Plan Review", "Planning", "Plan Review"}
+		if !slices.Equal(gotStates, wantStates) {
+			t.Fatalf("linear moves = %v, want %v", gotStates, wantStates)
+		}
+	})
+
+	t.Run("close plan PR without merging aborts and cancels Linear issue", func(t *testing.T) {
+		lin := &fakeLinearClient{}
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				switch call.stage {
+				case "push-plan":
+					return microvm.Result{ID: "job-push-plan-1", State: "completed", Stdout: "HEAD_SHA=plan001\n"}, nil
+				case "plan-review":
+					return microvm.Result{ID: "job-pr-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
+				default:
+					return microvm.Result{ID: "job-p-1", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "# Plan"})}, nil
+				}
+			},
+		}
+		fg := &fakeForgeProvider{
+			activitySteps: []forge.PRActivity{
+				{PR: forge.PullRequest{Number: 42, State: "closed", Merged: false}},
+			},
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-299",
+				Title:          "Plan PR abort test",
+				Repo:           "sachin/hatchery-test",
+				BaseBranch:     "main",
+				Branch:         "hatchery/sac-299",
+				WorkspaceJobID: "job-intake-1",
+			},
+		}
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  lin,
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		_, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 1}, nil, rt)
+		if err == nil || !strings.Contains(err.Error(), "plan PR #42 closed without merging") {
+			t.Fatalf("got err=%v, want plan PR closed abort", err)
+		}
+		if !slices.ContainsFunc(lin.moves, func(m recordedLinearMove) bool { return m.state == "Canceled" }) {
+			t.Fatalf("expected move to Canceled on closed plan PR, got: %+v", lin.moves)
+		}
+	})
 }
 
 func TestParseAgyOutputAndFullLogFallback(t *testing.T) {
@@ -1007,6 +1157,8 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "iOS plan"})}, nil
 			case "plan-review":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"ok"}`)})}, nil
+			case "push-plan":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=plan001\n"}, nil
 			case "open-pr":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=open001\n"}, nil
 			case "conclude-checkout":
@@ -1115,7 +1267,7 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		t.Fatalf("conclude: %v", err)
 	}
 
-	wantLinux := []string{"intake", "plan", "plan-review", "open-pr", "conclude-checkout", "conclude", "conclude-push"}
+	wantLinux := []string{"intake", "plan", "plan-review", "push-plan", "open-pr", "conclude-checkout", "conclude", "conclude-push"}
 	wantMac := []string{"macos-checkout", "implement", "code-review", "push-pr", "verify-ci", "fix-ci", "push-ci-fix", "verify-ci"}
 	if !slices.Equal(linuxStages, wantLinux) {
 		t.Fatalf("linux stages = %v, want %v", linuxStages, wantLinux)

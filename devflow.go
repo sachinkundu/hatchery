@@ -124,7 +124,12 @@ type devFlowState struct {
 	WorkspaceJobID     string   `json:"workspace_job_id,omitempty"`
 	CodeWorkspaceJobID string   `json:"code_workspace_job_id,omitempty"`
 	Plan               string   `json:"plan,omitempty"`
+	PlanBranch         string   `json:"plan_branch,omitempty"`
+	PlanFile           string   `json:"plan_file,omitempty"`
+	PlanPRNumber       int      `json:"plan_pr_number,omitempty"`
+	PlanPRURL          string   `json:"plan_pr_url,omitempty"`
 	PlanCycles         int      `json:"plan_cycles,omitempty"`
+	PlanFeedbackCycles int      `json:"plan_feedback_cycles,omitempty"`
 	PRNumber           int      `json:"pr_number,omitempty"`
 	PRURL              string   `json:"pr_url,omitempty"`
 	HeadSHA            string   `json:"head_sha,omitempty"`
@@ -334,42 +339,63 @@ func handlePlanAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 	if rt.sandbox == nil {
 		return devFlowState{}, errors.New("plan-and-review: sandbox runner is not configured")
 	}
+	if rt.forge == nil {
+		return devFlowState{}, errors.New("plan-and-review: forge provider is not configured")
+	}
 	in := raw.withDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
 	}
 
-	var feedback string
-	for {
-		lastVerdict, err := runPlanReviewLoop(ctx, rt, in, &state, feedback)
-		if err != nil {
-			return state, err
-		}
+	provider, err := rt.forge(state.GitProvider, state.GitRemote)
+	if err != nil {
+		return state, fmt.Errorf("plan-and-review: init forge provider: %w", err)
+	}
+	if strings.TrimSpace(state.PlanBranch) == "" {
+		state.PlanBranch = planBranchName(state.IssueID)
+	}
+	if strings.TrimSpace(state.PlanFile) == "" {
+		state.PlanFile = planFilePath(state.IssueID)
+	}
 
-		reviewComment := formatPlanReviewComment(state, lastVerdict)
-		if err := rt.moveLinear(ctx, state.IssueID, "Plan Review", "Hatchery Planner", reviewComment); err != nil {
-			return state, fmt.Errorf("plan-and-review: move issue to Plan Review: %w", err)
-		}
-		state.Trace = append(state.Trace, "linear:Plan Review")
+	lastVerdict, err := runPlanReviewLoop(ctx, rt, in, &state, "")
+	if err != nil {
+		return state, err
+	}
 
-		gate, err := waitHumanGate(ctx, in, state.IssueID, "plan", &state.Trace)
-		if err != nil {
-			return state, err
-		}
-		if gate.Action == "abort" {
-			return state, fmt.Errorf("dev-flow aborted at plan gate: %s", gate.Feedback)
-		}
-		if gate.Action == "revise" {
-			feedback = gate.Feedback
-			if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
-				return state, fmt.Errorf("plan-and-review: move issue back to Planning: %w", err)
-			}
-			state.Trace = append(state.Trace, "linear:Planning")
-			continue
-		}
+	if _, _, err := pushPlanFile(ctx, rt, &state, 0); err != nil {
+		return state, fmt.Errorf("plan-and-review: push plan branch %s: %w", state.PlanBranch, err)
+	}
+
+	pr, err := provider.CreateDraftPR(ctx, forge.CreatePRInput{
+		Repo:  state.Repo,
+		Head:  state.PlanBranch,
+		Base:  state.BaseBranch,
+		Title: fmt.Sprintf("[Plan] %s: %s", state.IssueID, state.Title),
+		Body:  buildPlanPRBody(state, lastVerdict),
+		Draft: false,
+	})
+	if err != nil {
+		return state, fmt.Errorf("plan-and-review: create plan PR: %w", err)
+	}
+	state.PlanPRNumber = pr.Number
+	state.PlanPRURL = pr.HTMLURL
+	state.Trace = append(state.Trace, "plan-pr:"+state.PlanPRURL)
+
+	reviewComment := formatPlanReviewComment(state, lastVerdict)
+	if err := rt.moveLinear(ctx, state.IssueID, "Plan Review", "Hatchery Planner", reviewComment); err != nil {
+		return state, fmt.Errorf("plan-and-review: move issue to Plan Review: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Plan Review")
+
+	if !in.WaitForHuman {
+		ctx.Log("[gate:plan] wait_for_human=false; auto-approving")
+		state.Trace = append(state.Trace, "gate:plan:auto-approve")
 		return state, nil
 	}
+
+	return observePlanPRSurface(ctx, rt, in, provider, state, resolveBotUsername(in, state))
 }
 
 func runPlanReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState, feedback string) (reviewVerdict, error) {
@@ -581,11 +607,31 @@ func runImplementReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in de
 
 func formatPlanReviewComment(state devFlowState, lastVerdict reviewVerdict) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Implementation Plan (cycle %d)\n\n%s\n", state.PlanCycles, state.Plan)
+	fmt.Fprintf(&b, "Plan PR #%d ready for review: %s\n", state.PlanPRNumber, state.PlanPRURL)
+	if state.PlanFile != "" {
+		fmt.Fprintf(&b, "\nPlan file: `%s` (cycle %d).\n", state.PlanFile, state.PlanCycles)
+	}
+	if lastVerdict.Summary != "" {
+		fmt.Fprintf(&b, "\n**Plan Reviewer (%s):** %s\n", lastVerdict.Verdict, lastVerdict.Summary)
+	}
+	b.WriteString("\nReview and comment directly on the Plan PR: submit **Request Changes** (or mention `@hatchery-bot`) to revise, **Approve** or **Merge** to start implementation, or **Close** to abort.")
+	return b.String()
+}
+
+func buildPlanPRBody(state devFlowState, lastVerdict reviewVerdict) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Implementation plan for **%s**", state.IssueID)
+	if state.IssueURL != "" {
+		fmt.Fprintf(&b, " ([Linear](%s))", state.IssueURL)
+	}
+	b.WriteString(".\n")
+	if state.PlanFile != "" {
+		fmt.Fprintf(&b, "\nPlan file: `%s`\n", state.PlanFile)
+	}
 	if lastVerdict.Summary != "" {
 		fmt.Fprintf(&b, "\n### Plan Reviewer (%s)\n\n%s\n", lastVerdict.Verdict, lastVerdict.Summary)
 	}
-	b.WriteString("\n---\nLeave any feedback comments and move this issue back to **Planning** to revise, move to **In Progress** to approve and open the draft PR, or move to **Canceled** to abort. (Slash commands `/approve`, `/revise <feedback>`, `/abort` also work.)")
+	b.WriteString("\n---\nLeave inline or general comments on the plan and submit **Request Changes** (or mention the bot) to revise, **Approve** or **Merge** to proceed to implementation, or **Close** to abort.")
 	return b.String()
 }
 
@@ -595,11 +641,21 @@ func buildDraftPRBody(state devFlowState) string {
 	if state.IssueURL != "" {
 		fmt.Fprintf(&b, " ([Linear](%s))", state.IssueURL)
 	}
+	if state.PlanPRURL != "" {
+		fmt.Fprintf(&b, " — Plan PR: %s", state.PlanPRURL)
+	}
 	b.WriteString(".\n")
 	if state.Plan != "" {
 		fmt.Fprintf(&b, "\n## Approved Plan\n\n%s\n", state.Plan)
 	}
 	return b.String()
+}
+
+func resolveBotUsername(in devFlowInput, state devFlowState) string {
+	if botUser := strings.TrimSpace(in.BotUsername); botUser != "" {
+		return botUser
+	}
+	return strings.TrimSpace(state.BotUsername)
 }
 
 func forgeBaseURLFromRemote(gitRemote string) (string, error) {
@@ -887,11 +943,7 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		return state, nil
 	}
 
-	botUser := strings.TrimSpace(in.BotUsername)
-	if botUser == "" {
-		botUser = strings.TrimSpace(state.BotUsername)
-	}
-	return observePRSurface(ctx, codeRT, in, provider, state, botUser)
+	return observePRSurface(ctx, codeRT, in, provider, state, resolveBotUsername(in, state))
 }
 
 func observePRSurface(
@@ -913,7 +965,7 @@ func observePRSurface(
 		decision := evaluatePRActivity(activity, botUser, seenReviews, seenComments)
 		switch decision.Action {
 		case prActionWait:
-			if _, err := waitForgePREvent(ctx, state.Repo, state.PRNumber); err != nil {
+			if err := waitForgePREvent(ctx, state.Repo, state.PRNumber); err != nil {
 				return state, fmt.Errorf("pr-review: wait for PR event: %w", err)
 			}
 		case prActionClosed:

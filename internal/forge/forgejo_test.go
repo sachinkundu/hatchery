@@ -84,6 +84,43 @@ func TestForgejoClient_DraftPRAndReadyToggle(t *testing.T) {
 	}
 }
 
+func TestForgejoClient_CreateNonDraftPR(t *testing.T) {
+	var createdTitle string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		createdTitle, _ = body["title"].(string)
+		_, _ = w.Write([]byte(`{"number":8,"title":"` + createdTitle + `","html_url":"https://forgejo.local/sachin/hatchery-test/pulls/8","draft":false,"state":"open","head":{"ref":"hatchery/sac-298-plan"},"base":{"ref":"main"}}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewForgejoClient(ForgejoConfig{
+		BaseURL:    srv.URL,
+		Token:      "sec-tok",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewForgejoClient: %v", err)
+	}
+
+	pr, err := client.CreateDraftPR(context.Background(), CreatePRInput{
+		Repo:  "sachin/hatchery-test",
+		Head:  "hatchery/sac-298-plan",
+		Base:  "main",
+		Title: "[Plan] SAC-298: Add feature",
+		Body:  "Plan body",
+		Draft: false,
+	})
+	if err != nil {
+		t.Fatalf("CreateDraftPR(Draft=false): %v", err)
+	}
+	if pr.Draft || createdTitle != "[Plan] SAC-298: Add feature" {
+		t.Fatalf("unexpected non-draft PR: %+v (createdTitle=%q)", pr, createdTitle)
+	}
+}
+
 func TestForgejoClient_WaitForCIAndFailingLogs(t *testing.T) {
 	var pollCount atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
