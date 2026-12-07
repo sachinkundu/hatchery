@@ -1,0 +1,25 @@
+You are the Hatchery CI Fixer for issue {{ .IssueID }}: {{ .Title }}.
+
+Branch: {{ .Branch }} (base: {{ .BaseBranch }}, HEAD: {{ .HeadSHA }}).
+{{- if .Summary }}
+
+CI status summary: {{ .Summary }}
+{{- end }}
+{{- if .FailingLogs }}
+
+Failing CI logs:
+```
+{{ truncate .FailingLogs 16000 }}
+```
+{{- end }}
+{{- if .HumanGuidance }}
+
+Human guidance:
+{{ .HumanGuidance }}
+{{- end }}
+{{- if .VerifyCommand }}
+
+Project verification command: `{{ .VerifyCommand }}`
+{{- end }}
+
+Diagnose the CI failure, fix the root cause in the repository, run the local tests/checks to confirm they pass, and commit your fix (or leave clean changes ready to commit). Summarize the root cause and fix.

@@ -13,6 +13,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/microvm"
+	"hatchery/internal/prompts"
 )
 
 const (
@@ -535,122 +536,100 @@ func truncateText(s string, maxLen int) string {
 	return s[:maxLen] + "..."
 }
 
-func buildPlannerPrompt(state devFlowState, feedback string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "You are the Hatchery Planner for issue %s: %s.\n\n", state.IssueID, state.Title)
-	if state.IssueDescription != "" {
-		fmt.Fprintf(&b, "Issue description:\n%s\n\n", state.IssueDescription)
+func (rt devFlowRuntime) renderPrompt(name prompts.Name, data any) (string, error) {
+	if rt.prompts == nil {
+		return "", fmt.Errorf("prompt renderer is not configured (needed for %q)", name)
 	}
-	fmt.Fprintf(&b, "Repository: %s (branch: %s, base: %s).\n", state.Repo, state.Branch, state.BaseBranch)
-	if state.Plan != "" {
-		fmt.Fprintf(&b, "\nPrevious plan:\n%s\n", state.Plan)
-	}
-	if feedback != "" {
-		fmt.Fprintf(&b, "\nFeedback to address:\n%s\n", feedback)
-	}
-	b.WriteString("\nInspect the codebase in the current working directory and produce a clear, concrete, actionable implementation plan in Markdown (which will be committed as a Plan PR for human review). Include files to change, design decisions, edge cases, and verification/test steps. Do not modify files.")
-	return b.String()
+	return rt.prompts.Render(name, data)
 }
 
-func buildPlanReviewerPrompt(state devFlowState) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "You are the Hatchery Plan Reviewer for issue %s: %s.\n\n", state.IssueID, state.Title)
-	if state.IssueDescription != "" {
-		fmt.Fprintf(&b, "Issue description:\n%s\n\n", state.IssueDescription)
+func (s devFlowState) plannerPromptData(feedback string) prompts.PlannerData {
+	return prompts.PlannerData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		Repo:             s.Repo,
+		Branch:           s.Branch,
+		BaseBranch:       s.BaseBranch,
+		Plan:             s.Plan,
+		Feedback:         feedback,
 	}
-	fmt.Fprintf(&b, "Proposed implementation plan:\n%s\n\n", state.Plan)
-	b.WriteString("Inspect the codebase to verify that the plan is complete, accurate, safe, and aligned with repository conventions. Return a JSON object matching the required schema with verdict \"approve\" or \"revise\", a concise summary, and concrete feedback/issues if revisions are needed.")
-	return b.String()
 }
 
-func buildImplementerPrompt(state devFlowState, feedback string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "You are the Hatchery Implementer for issue %s: %s.\n\n", state.IssueID, state.Title)
-	if state.IssueDescription != "" {
-		fmt.Fprintf(&b, "Issue description:\n%s\n\n", state.IssueDescription)
+func (s devFlowState) planReviewerPromptData() prompts.PlanReviewerData {
+	return prompts.PlanReviewerData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		Plan:             s.Plan,
 	}
-	fmt.Fprintf(&b, "Approved implementation plan:\n%s\n\n", state.Plan)
-	if feedback != "" {
-		fmt.Fprintf(&b, "Code review feedback to address:\n%s\n\n", feedback)
-	}
-	if state.VerifyCommand != "" {
-		fmt.Fprintf(&b, "Project verification command: `%s`\n\n", state.VerifyCommand)
-	}
-	fmt.Fprintf(&b, "You are on git branch %s (base %s). Implement the plan, write or update tests, and run the repository's local checks/tests to verify everything passes. Commit your changes with a clear commit message (or leave clean staged/working changes ready to commit) and summarize what you changed.", state.Branch, state.BaseBranch)
-	return b.String()
 }
 
-func buildCodeReviewerPrompt(state devFlowState) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "You are the Hatchery Code Reviewer for issue %s: %s.\n\n", state.IssueID, state.Title)
-	if state.IssueDescription != "" {
-		fmt.Fprintf(&b, "Issue description:\n%s\n\n", state.IssueDescription)
+func (s devFlowState) implementerPromptData(feedback string) prompts.ImplementerData {
+	return prompts.ImplementerData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		Plan:             s.Plan,
+		Feedback:         feedback,
+		VerifyCommand:    s.VerifyCommand,
+		Branch:           s.Branch,
+		BaseBranch:       s.BaseBranch,
 	}
-	fmt.Fprintf(&b, "Approved implementation plan:\n%s\n\n", state.Plan)
-	fmt.Fprintf(&b, "Inspect git status, git diff %s...HEAD, and any uncommitted changes on branch %s. Verify correctness, tests, error handling, security, and adherence to the plan. Return a JSON object matching the required schema with verdict \"approve\" or \"revise\", a concise summary, and actionable feedback/issues if revisions are needed.", state.BaseBranch, state.Branch)
-	return b.String()
 }
 
-func buildCIFixerPrompt(state devFlowState, summary, failingLogs, humanGuidance string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "You are the Hatchery CI Fixer for issue %s: %s.\n\n", state.IssueID, state.Title)
-	fmt.Fprintf(&b, "Branch: %s (base: %s, HEAD: %s).\n", state.Branch, state.BaseBranch, state.HeadSHA)
-	if summary != "" {
-		fmt.Fprintf(&b, "CI status summary: %s\n\n", summary)
+func (s devFlowState) codeReviewerPromptData() prompts.CodeReviewerData {
+	return prompts.CodeReviewerData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		Plan:             s.Plan,
+		Branch:           s.Branch,
+		BaseBranch:       s.BaseBranch,
 	}
-	if failingLogs != "" {
-		fmt.Fprintf(&b, "Failing CI logs:\n```\n%s\n```\n\n", truncateText(failingLogs, 16000))
-	}
-	if humanGuidance != "" {
-		fmt.Fprintf(&b, "Human guidance:\n%s\n\n", humanGuidance)
-	}
-	if state.VerifyCommand != "" {
-		fmt.Fprintf(&b, "Project verification command: `%s`\n\n", state.VerifyCommand)
-	}
-	b.WriteString("Diagnose the CI failure, fix the root cause in the repository, run the local tests/checks to confirm they pass, and commit your fix (or leave clean changes ready to commit). Summarize the root cause and fix.")
-	return b.String()
 }
 
-func buildPRFeedbackPrompt(state devFlowState, prFeedback, reviewFeedback string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "You are the Hatchery PR Feedback Implementer for issue %s: %s.\n\n", state.IssueID, state.Title)
-	if state.IssueDescription != "" {
-		fmt.Fprintf(&b, "Issue description:\n%s\n\n", state.IssueDescription)
+func (s devFlowState) ciFixerPromptData(summary, failingLogs, humanGuidance string) prompts.CIFixerData {
+	return prompts.CIFixerData{
+		IssueID:       s.IssueID,
+		Title:         s.Title,
+		Branch:        s.Branch,
+		BaseBranch:    s.BaseBranch,
+		HeadSHA:       s.HeadSHA,
+		Summary:       summary,
+		FailingLogs:   failingLogs,
+		HumanGuidance: humanGuidance,
+		VerifyCommand: s.VerifyCommand,
 	}
-	if state.Plan != "" {
-		fmt.Fprintf(&b, "Approved implementation plan:\n%s\n\n", state.Plan)
-	}
-	fmt.Fprintf(&b, "Human PR review feedback on %s (branch %s):\n%s\n\n", state.PRURL, state.Branch, prFeedback)
-	if reviewFeedback != "" {
-		fmt.Fprintf(&b, "Internal code reviewer feedback to address:\n%s\n\n", reviewFeedback)
-	}
-	if state.VerifyCommand != "" {
-		fmt.Fprintf(&b, "Project verification command: `%s`\n\n", state.VerifyCommand)
-	}
-	b.WriteString("Address every human review comment, inline diff comment, and change request carefully. If code changes are needed, edit the files, update tests, run local checks/tests, and commit your changes (or leave clean changes ready to commit). If the human only asked a question and no code changes are required, do not make unnecessary edits. Provide a concise Markdown reply summarizing what you changed or answering their questions.")
-	return b.String()
 }
 
-func buildConcluderPrompt(state devFlowState) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "You are the Hatchery Concluder for issue %s: %s.\n\n", state.IssueID, state.Title)
-	if state.IssueDescription != "" {
-		fmt.Fprintf(&b, "Issue description:\n%s\n\n", state.IssueDescription)
+func (s devFlowState) prFeedbackPromptData(prFeedback, reviewFeedback string) prompts.PRFeedbackData {
+	return prompts.PRFeedbackData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		Plan:             s.Plan,
+		PRURL:            s.PRURL,
+		Branch:           s.Branch,
+		PRFeedback:       prFeedback,
+		ReviewFeedback:   reviewFeedback,
+		VerifyCommand:    s.VerifyCommand,
 	}
-	fmt.Fprintf(&b, "Repository: %s (base branch: %s, PR: %s).\n", state.Repo, state.BaseBranch, state.PRURL)
-	fmt.Fprintf(&b, "Workflow summary: plan_cycles=%d, impl_cycles=%d, ci_cycles=%d, pr_feedback_cycles=%d.\n\n",
-		state.PlanCycles, state.ImplCycles, state.CICycles, state.PRFeedbackCycles)
-	if state.Plan != "" {
-		fmt.Fprintf(&b, "Approved plan:\n%s\n\n", truncateText(state.Plan, 4000))
+}
+
+func (s devFlowState) concluderPromptData() prompts.ConcluderData {
+	return prompts.ConcluderData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		Repo:             s.Repo,
+		BaseBranch:       s.BaseBranch,
+		PRURL:            s.PRURL,
+		PlanCycles:       s.PlanCycles,
+		ImplCycles:       s.ImplCycles,
+		CICycles:         s.CICycles,
+		PRFeedbackCycles: s.PRFeedbackCycles,
+		Plan:             s.Plan,
+		Diff:             s.Diff,
 	}
-	if state.Diff != "" {
-		fmt.Fprintf(&b, "Implementation summary:\n%s\n\n", truncateText(state.Diff, 4000))
-	}
-	fmt.Fprintf(&b, "You are currently checked out on `%s` (NOT the feature branch). "+
-		"Your job is the agent-owned compound step:\n"+
-		"1. Inspect existing project instructions (`AGENTS.md`, skills, hooks, or rules if present).\n"+
-		"2. Only if this task revealed durable repository conventions, pitfalls, or workflows worth preserving, update `AGENTS.md`, skills, hooks, or rules directly on `%s`. Do NOT edit application source code.\n"+
-		"3. Return a concise Markdown final report for Linear covering: what was delivered, PR link, CI & PR review summary, and what (if anything) was compounded to `%s`.",
-		state.BaseBranch, state.BaseBranch, state.BaseBranch)
-	return b.String()
 }

@@ -17,7 +17,17 @@ import (
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/prompts"
 )
+
+func mustTestPrompts(t *testing.T) prompts.Store {
+	t.Helper()
+	store, err := prompts.NewDirRenderer("prompts")
+	if err != nil {
+		t.Fatalf("load test prompts: %v", err)
+	}
+	return store
+}
 
 type recordedSandboxCall struct {
 	stage string
@@ -385,6 +395,7 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	rt := devFlowRuntime{
 		sandbox: sb,
 		linear:  lin,
+		prompts: mustTestPrompts(t),
 		forge: func(provider, remote string) (forge.Provider, error) {
 			if provider != "forgejo" || !strings.Contains(remote, "forgejo.local") {
 				t.Errorf("unexpected forge args: provider=%q remote=%q", provider, remote)
@@ -580,6 +591,7 @@ func TestDevFlowAuthEscalationAndDurableRetry(t *testing.T) {
 				sandbox: sb,
 				linear:  lin,
 				forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+				prompts: mustTestPrompts(t),
 			}
 
 			state, err := handlePlanAndReview(ctx, in, nil, rt)
@@ -697,6 +709,7 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 			sandbox: sb,
 			linear:  lin,
 			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			prompts: mustTestPrompts(t),
 		}
 		state, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 1}, nil, rt)
 		if err != nil {
@@ -751,6 +764,7 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 			sandbox: sb,
 			linear:  lin,
 			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			prompts: mustTestPrompts(t),
 		}
 		_, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", WaitForHuman: true, MaxPlanCycles: 1}, nil, rt)
 		if err == nil || !strings.Contains(err.Error(), "plan PR #42 closed without merging") {
@@ -794,6 +808,7 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", MaxPlanCycles: 1}, nil, devFlowRuntime{
 			sandbox: sbPushFail,
 			forge:   func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+			prompts: mustTestPrompts(t),
 		}); err == nil || !strings.Contains(err.Error(), "push plan branch") {
 			t.Fatalf("got err=%v, want push plan branch error", err)
 		}
@@ -813,6 +828,7 @@ func TestDevFlowPlanPRReviseApproveAndAbort(t *testing.T) {
 		}
 		if _, err := handlePlanAndReview(ctx, devFlowInput{IssueID: "SAC-299", MaxPlanCycles: 1}, nil, devFlowRuntime{
 			sandbox: sbOK,
+			prompts: mustTestPrompts(t),
 			forge: func(_, _ string) (forge.Provider, error) {
 				return &fakeForgeProvider{createErr: errors.New("pr boom")}, nil
 			},
@@ -918,6 +934,7 @@ func TestDevFlowCIAndFixEscalationAndRecovery(t *testing.T) {
 		sandbox: sb,
 		linear:  lin,
 		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		prompts: mustTestPrompts(t),
 	}
 	in := devFlowInput{
 		IssueID:      "SAC-300",
@@ -1060,6 +1077,7 @@ func TestDevFlowPRReviewSurfaceAllInputTypes(t *testing.T) {
 		sandbox: sb,
 		linear:  lin,
 		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		prompts: mustTestPrompts(t),
 	}
 	in := devFlowInput{
 		IssueID:       "SAC-300",
@@ -1167,7 +1185,7 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 		},
 	}
 
-	rt := devFlowRuntime{sandbox: sb, linear: lin}
+	rt := devFlowRuntime{sandbox: sb, linear: lin, prompts: mustTestPrompts(t)}
 	ctx := &fakeDurableContext{
 		parentState: devFlowState{
 			IssueID:        "SAC-300",
@@ -1290,6 +1308,7 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		macosSandbox: macSB,
 		linear:       lin,
 		forge:        func(_, _ string) (forge.Provider, error) { return fg, nil },
+		prompts:      mustTestPrompts(t),
 	}
 	in := devFlowInput{
 		IssueID:       "IOS-1",

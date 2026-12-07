@@ -19,6 +19,7 @@ Environment=HATCHET_CLIENT_SERVER_URL=http://127.0.0.1:8091
 Environment=HATCHET_CLIENT_HOST_PORT=127.0.0.1:8092
 Environment=HATCHET_CLIENT_TLS_STRATEGY=none
 Environment=OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4317
+Environment=HATCHERY_PROMPTS_DIR=/opt/hatchery/prompts
 ExecStart=/bin/sh -ec 'HATCHET_CLIENT_TOKEN=$$(cat "$${CREDENTIALS_DIRECTORY}/hatchet-token"); export HATCHET_CLIENT_TOKEN; exec /opt/hatchery/hatchery'
 Restart=always
 RestartSec=5s

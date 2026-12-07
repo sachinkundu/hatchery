@@ -12,6 +12,7 @@ import (
 
 	"hatchery/internal/forge"
 	"hatchery/internal/microvm"
+	"hatchery/internal/prompts"
 )
 
 type prAction string
@@ -412,12 +413,16 @@ func runPRFeedbackLoop(
 	var summary string
 	for cycle := 1; cycle <= in.MaxImplCycles; cycle++ {
 		stepCycle := (round-1)*in.MaxImplCycles + cycle
+		fbPrompt, err := rt.renderPrompt(prompts.PRFeedback, state.prFeedbackPromptData(prFeedback, reviewFeedback))
+		if err != nil {
+			return "", err
+		}
 		implRes, implOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
 			Stage:        "pr-feedback",
 			Cycle:        stepCycle,
 			Model:        in.Models.Implementer,
 			Mode:         agyModeAuto,
-			Prompt:       buildPRFeedbackPrompt(*state, prFeedback, reviewFeedback),
+			Prompt:       fbPrompt,
 			ResumeFrom:   state.codeWorkspaceID(),
 			RestoreState: "PR Review",
 		})
@@ -428,12 +433,16 @@ func runPRFeedbackLoop(
 		summary = strings.TrimSpace(implOut.Response)
 		state.Diff = summary
 
+		reviewPrompt, err := rt.renderPrompt(prompts.CodeReviewer, state.codeReviewerPromptData())
+		if err != nil {
+			return "", err
+		}
 		reviewRes, reviewOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
 			Stage:        "pr-feedback-review",
 			Cycle:        stepCycle,
 			Model:        in.Models.CodeReviewer,
 			Mode:         agyModePlan,
-			Prompt:       buildCodeReviewerPrompt(*state),
+			Prompt:       reviewPrompt,
 			JSONSchema:   reviewVerdictSchema,
 			ResumeFrom:   state.codeWorkspaceID(),
 			RestoreState: "PR Review",

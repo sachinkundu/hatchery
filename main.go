@@ -16,6 +16,7 @@ import (
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/otel"
+	"hatchery/internal/prompts"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 )
@@ -93,9 +94,19 @@ func runWorker(ctx context.Context) error {
 }
 
 func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client) (devFlowRuntime, error) {
+	promptsDir := strings.TrimSpace(os.Getenv("HATCHERY_PROMPTS_DIR"))
+	if promptsDir == "" {
+		promptsDir = "prompts"
+	}
+	promptStore, err := prompts.NewDirRenderer(promptsDir)
+	if err != nil {
+		return devFlowRuntime{}, fmt.Errorf("load prompt templates from %q: %w", promptsDir, err)
+	}
+
 	rt := devFlowRuntime{
 		sandbox:      httpSandboxRunner{client: sandbox},
 		macosSandbox: hatchetMacSandboxRunner{client: client},
+		prompts:      promptStore,
 	}
 
 	clientID := loadOptionalSecret("LINEAR_CLIENT_ID", "linear-client-id")

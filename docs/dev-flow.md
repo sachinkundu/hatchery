@@ -42,7 +42,7 @@ flowchart LR
 
 ## Current Status
 
-The full 7-node DAG, state handoff (`devFlowState`), configurable cycle loops, event-driven Forgejo webhook bridge (`POST /webhooks/forgejo`), and durable human gates are implemented in [`devflow.go`](../devflow.go), [`devflow_agy.go`](../devflow_agy.go), and [`devflow_pr.go`](../devflow_pr.go). All seven nodes (`intake`, `plan-and-review`, `open-pr`, `implement-and-review`, `ci-and-fix`, `pr-review`, and `conclude`) run live against Firecracker `agy` sandboxes, Linear, and Forgejo. Example payload: [`deploy/dev-flow-input.json`](../deploy/dev-flow-input.json).
+The full 7-node DAG, state handoff (`devFlowState`), configurable cycle loops, event-driven Forgejo webhook bridge (`POST /webhooks/forgejo`), and durable human gates are implemented in [`devflow.go`](../devflow.go), [`devflow_agy.go`](../devflow_agy.go), and [`devflow_pr.go`](../devflow_pr.go), with externalized Go `text/template` agent prompts in [`prompts/`](../prompts/README.md) loaded via [`internal/prompts`](../internal/prompts/prompts.go) (`HATCHERY_PROMPTS_DIR`). All seven nodes (`intake`, `plan-and-review`, `open-pr`, `implement-and-review`, `ci-and-fix`, `pr-review`, and `conclude`) run live against Firecracker `agy` sandboxes, Linear, and Forgejo. Example payload: [`deploy/dev-flow-input.json`](../deploy/dev-flow-input.json).
 
 ### Implementation Roadmap
 

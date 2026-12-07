@@ -12,6 +12,7 @@ import (
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/prompts"
 )
 
 const (
@@ -32,6 +33,7 @@ type devFlowRuntime struct {
 	macosSandbox sandboxRunner
 	linear       linearClient
 	forge        forgeFactory
+	prompts      prompts.Store
 }
 
 func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, error) {
@@ -402,12 +404,16 @@ func runPlanReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlow
 	var lastVerdict reviewVerdict
 	for cycle := 1; cycle <= in.MaxPlanCycles; cycle++ {
 		state.PlanCycles++
+		planPrompt, err := rt.renderPrompt(prompts.Planner, state.plannerPromptData(feedback))
+		if err != nil {
+			return lastVerdict, err
+		}
 		planRes, planOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
 			Stage:        "plan",
 			Cycle:        state.PlanCycles,
 			Model:        in.Models.Planner,
 			Mode:         agyModePlan,
-			Prompt:       buildPlannerPrompt(*state, feedback),
+			Prompt:       planPrompt,
 			ResumeFrom:   state.WorkspaceJobID,
 			RestoreState: "Planning",
 		})
@@ -418,12 +424,16 @@ func runPlanReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlow
 		state.Plan = strings.TrimSpace(planOut.Response)
 		state.Trace = append(state.Trace, fmt.Sprintf("plan:%d", state.PlanCycles))
 
+		reviewPrompt, err := rt.renderPrompt(prompts.PlanReviewer, state.planReviewerPromptData())
+		if err != nil {
+			return lastVerdict, err
+		}
 		reviewRes, reviewOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
 			Stage:        "plan-review",
 			Cycle:        state.PlanCycles,
 			Model:        in.Models.PlanReviewer,
 			Mode:         agyModePlan,
-			Prompt:       buildPlanReviewerPrompt(*state),
+			Prompt:       reviewPrompt,
 			JSONSchema:   reviewVerdictSchema,
 			ResumeFrom:   state.WorkspaceJobID,
 			RestoreState: "Planning",
@@ -561,12 +571,16 @@ func runImplementReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in de
 	var feedback string
 	for cycle := 1; cycle <= in.MaxImplCycles; cycle++ {
 		state.ImplCycles++
+		implPrompt, err := rt.renderPrompt(prompts.Implementer, state.implementerPromptData(feedback))
+		if err != nil {
+			return err
+		}
 		implRes, implOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
 			Stage:        "implement",
 			Cycle:        state.ImplCycles,
 			Model:        in.Models.Implementer,
 			Mode:         agyModeAuto,
-			Prompt:       buildImplementerPrompt(*state, feedback),
+			Prompt:       implPrompt,
 			ResumeFrom:   state.codeWorkspaceID(),
 			RestoreState: "In Progress",
 		})
@@ -577,12 +591,16 @@ func runImplementReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in de
 		state.Diff = strings.TrimSpace(implOut.Response)
 		state.Trace = append(state.Trace, fmt.Sprintf("implement:%d", state.ImplCycles))
 
+		reviewPrompt, err := rt.renderPrompt(prompts.CodeReviewer, state.codeReviewerPromptData())
+		if err != nil {
+			return err
+		}
 		reviewRes, reviewOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
 			Stage:        "code-review",
 			Cycle:        state.ImplCycles,
 			Model:        in.Models.CodeReviewer,
 			Mode:         agyModePlan,
-			Prompt:       buildCodeReviewerPrompt(*state),
+			Prompt:       reviewPrompt,
 			JSONSchema:   reviewVerdictSchema,
 			ResumeFrom:   state.codeWorkspaceID(),
 			RestoreState: "In Progress",
@@ -855,12 +873,16 @@ func runCIFixStep(
 	state *devFlowState,
 	restoreState, summary, logs, humanGuidance string,
 ) error {
+	fixPrompt, err := rt.renderPrompt(prompts.CIFixer, state.ciFixerPromptData(summary, logs, humanGuidance))
+	if err != nil {
+		return err
+	}
 	fixRes, _, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
 		Stage:        "fix-ci",
 		Cycle:        state.CICycles,
 		Model:        in.Models.CIFixer,
 		Mode:         agyModeAuto,
-		Prompt:       buildCIFixerPrompt(*state, summary, logs, humanGuidance),
+		Prompt:       fixPrompt,
 		ResumeFrom:   state.codeWorkspaceID(),
 		RestoreState: restoreState,
 	})
@@ -1010,12 +1032,16 @@ func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	}
 	state.WorkspaceJobID = checkoutRes.ID
 
+	concludePrompt, err := rt.renderPrompt(prompts.Concluder, state.concluderPromptData())
+	if err != nil {
+		return state, err
+	}
 	concludeRes, concludeOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, &state, agyStepSpec{
 		Stage:        "conclude",
 		Cycle:        1,
 		Model:        in.Models.Concluder,
 		Mode:         agyModeAuto,
-		Prompt:       buildConcluderPrompt(state),
+		Prompt:       concludePrompt,
 		ResumeFrom:   state.WorkspaceJobID,
 		RestoreState: "Concluding",
 	})
