@@ -34,12 +34,11 @@ flowchart LR
 - **Bot identity:** Authenticates as the **Hatchery** Linear OAuth Application (`actor=app`, `client_credentials` 30-day tokens) so comments and state transitions appear from **Hatchery** (or per-stage `<Role> (via Hatchery)` personas via `createAsUser`), and self-authored webhooks are ignored by actor ID.
 - **Fail-closed project registry (`hosts` + `projects`):** `/etc/hatchery/projects.json` (`deploy/projects.example.json`) defines reusable Git host connections (`provider`, `url`, `vm_url`, native bot `auth`, `git_author`) and binds each Linear project to a host + `repo` (currently `hatchery-test` → `local-forgejo` / `sachin/hatchery-test` as `hatchery-bot`); webhooks for any unlisted project are ignored.
 - **Triggering:** Moving a tracked issue into `HATCHERY_TRIGGER_STATES` (default `Ready,Todo`) triggers `dev-flow` with `wait_for_human: true`.
-- **Human gate comments:** Commenting on the issue with a command on the first non-empty line emits `linear:human:response`:
-  - `/approve [plan|pr|ci|auth] [notes]` (aliases: `approve`, `lgtm`)
-  - `/revise [plan|pr] <feedback>` (aliases: `revise`, `/changes`)
+- **Linear escalation gate commands (`Needs Human`):** Commenting on the issue with a command on the first non-empty line emits `linear:human:response` for `auth` and `ci-escalation` gates:
   - `/resume [auth|ci] [notes]` (aliases: `/retry`, `resume`, `retry`)
-  - `/abort [ci|plan|pr|auth] [reason]` (aliases: `abort`, `/cancel`)
-  - When the gate name is omitted, it is inferred from the issue's current Linear state (`Plan Review` → `plan`, `PR Review`/`Human Review` → `pr`, `Needs Human` → `auth` if comment mentions auth/oauth/token else `ci-escalation`).
+  - `/abort [auth|ci] [reason]` (aliases: `abort`, `/cancel`)
+  - When the gate name is omitted, it is inferred from the comment (`auth` if it mentions auth/oauth/token, otherwise `ci-escalation`).
+  - Plan Review and PR Review happen natively on the Git host PRs (`forge:pr:event`), not via Linear comments.
 
 ## Current Status
 

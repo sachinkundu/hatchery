@@ -23,20 +23,20 @@ See [architecture.md](architecture.md) for the full design, disk IPC protocol, r
 
 | Binary / Path | Target OS | Role |
 | --- | --- | --- |
-| `.` (`main.go`, `sandbox.go`, `devflow.go`, `devflow_agy.go`) | Linux | Hatchet worker (`software-factory-worker`) that registers `dev-flow` and `sandbox-job`, invokes sandboxed `agy` CLI steps with durable OAuth escalation, updates Linear/Forgejo, and talks to the local runner over `/run/hatchery-runner.sock`. |
+| `.` (`main.go`, `sandbox.go`, `devflow.go`, `devflow_agy.go`, `devflow_pr.go`) | Linux | Hatchet worker (`software-factory-worker`) that registers `dev-flow` and `sandbox-job`, invokes sandboxed `agy` CLI steps with durable OAuth escalation, drives Plan PR & Code PR review on Forgejo/GitHub, mirrors status in Linear, and talks to the local runner over `/run/hatchery-runner.sock`. |
 | `cmd/hatchery-runner` | Linux | Hardened, socket-activated systemd service that owns VM admission, Firecracker `jailer` lifecycle, incremental log collection, artifact storage, cancellation, and startup recovery. |
 | `cmd/hatchery-guest` | Linux (VM) | Static Go binary compiled as `/init` (PID 1) inside a minimal read-only ext4 rootfs (BusyBox, Go, `git`, `agy` CLI, CA bundle). Configures `eth0`, mounts `/work` and RAM-only `/run` `tmpfs` for ephemeral secrets, runs commands as UID `1000`, redacts secrets from logs, publishes heartbeats/logs over raw virtio block devices, and exports workspace archives. |
 | `cmd/hatchery-macos` | macOS | Persistent `launchd` Hatchet worker (`software-factory-worker-ios`) that registers `ios-sandbox-job` for Xcode and iOS Simulator workloads. |
-| `cmd/hatchery-linear` | Linux | Lightweight Go webhook receiver exposed via Tailscale Funnel (`POST /webhooks/linear`) that verifies `Linear-Signature`, filters self-authored app events, triggers `dev-flow`, and emits `linear:human:response` Hatchet events. |
+| `cmd/hatchery-linear` | Linux | Lightweight Go webhook receiver exposing `POST /webhooks/linear` (Tailscale Funnel), `POST /webhooks/forgejo`, and `POST /webhooks/github`; verifies HMAC signatures, filters self-authored bot events, triggers `dev-flow`, and emits `linear:human:response`, `forge:pr:event`, and `forge:ci:status` Hatchet events. |
 | `internal/linear` | Shared | Linear GraphQL API client with `client_credentials` OAuth App (`actor=app`) auth, per-stage `createAsUser` comment personas, project registry loader, and HMAC-SHA256 webhook verification/routing. |
-| `internal/forge` | Shared | Git-host-agnostic `Provider` interface and Forgejo API v1 client for draft PRs, ready-for-review toggles, CI status/run polling, and failing job stdout extraction. |
+| `internal/forge` | Shared | Git-host-agnostic `Provider` interface with Forgejo API v1 and GitHub REST/GraphQL (GitHub App) clients and webhook classifiers for Plan PRs, draft/ready code PRs, PR reviews/comments, CI status polling, and failing job stdout extraction. |
 | `internal/microvm` | Shared | Block-device framing, progress/heartbeat records, request validation, and size/timeout constants shared between worker, runner, and guest. |
 
 ## Workflows
 
 | Workflow | Worker | Description |
 | --- | --- | --- |
-| `dev-flow` | `software-factory-worker` | 7-node Linear/Forgejo software development workflow (`intake` → `plan-and-review` → `open-pr` → `implement-and-review` → `ci-and-fix` → `pr-review` → `conclude`) with durable agent loops and human gates. See [`docs/dev-flow.md`](docs/dev-flow.md) and [`deploy/dev-flow-input.json`](deploy/dev-flow-input.json). |
+| `dev-flow` | `software-factory-worker` | 7-node Linear + Forgejo/GitHub software development workflow (`intake` → `plan-and-review` → `open-pr` → `implement-and-review` → `ci-and-fix` → `pr-review` → `conclude`) with dedicated Plan PR (`docs/plans/<issue-id>.md`) and Code PR review surfaces, durable agent loops, and optional hybrid macOS routing. See [`docs/dev-flow.md`](docs/dev-flow.md) and [`deploy/dev-flow-input.json`](deploy/dev-flow-input.json). |
 | `sandbox-job` | `software-factory-worker` | Runs an arbitrary shell `command` in `/work/workspace` inside a Firecracker microVM. Supports starting empty, unpacking a staged `.tar`/`.tar.gz` `bundle`, or cloning a prior run's saved `workspace.ext4` via `resume_from`. |
 | `ios-sandbox-job` | `software-factory-worker-ios` | Runs shell commands (`xcodebuild`, `swift test`, `xcrun simctl`, etc.) on macOS in a per-run workspace or a local `working_dir` under `$HOME`, saving bounded logs and artifacts locally. |
 
