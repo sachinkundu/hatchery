@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -179,7 +180,7 @@ func mintGitHubAppToken() (string, bool, error) {
 		if err != nil || raw == "" {
 			return "", true, fmt.Errorf("github app private key not found in macOS Keychain (service=%s account=%s)", githubAppKeychainService, appID)
 		}
-		pemBytes = []byte(raw)
+		pemBytes = decodeKeychainPEM(raw)
 	}
 	ts, err := forge.NewGitHubAppTokenSource(forge.GitHubAppConfig{
 		AppID:          appID,
@@ -197,6 +198,18 @@ func mintGitHubAppToken() (string, bool, error) {
 		return "", true, fmt.Errorf("mint github app installation token: %w", err)
 	}
 	return token, true, nil
+}
+
+// decodeKeychainPEM decodes hex-encoded PEM strings returned by macOS `security -w`
+// for multi-line values.
+func decodeKeychainPEM(raw string) []byte {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.Contains(trimmed, "-----BEGIN") && len(trimmed)%2 == 0 {
+		if decoded, err := hex.DecodeString(trimmed); err == nil && strings.Contains(string(decoded), "-----BEGIN") {
+			return decoded
+		}
+	}
+	return []byte(trimmed)
 }
 
 func validateDeveloperDir(dir string) (string, error) {

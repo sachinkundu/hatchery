@@ -20,6 +20,10 @@
         <string>tls</string>
         <key>HATCHET_PROFILE</key>
         <string>default</string>
+        <key>HATCHERY_GITHUB_APP_ID</key>
+        <string>6088597</string>
+        <key>HATCHERY_GITHUB_INSTALLATION_ID</key>
+        <string>189931120</string>
     </dict>
     <key>RunAtLoad</key>
     <true/>
