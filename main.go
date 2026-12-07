@@ -112,7 +112,6 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client) (devFlowRun
 		sandbox:      httpSandboxRunner{client: sandbox},
 		macosSandbox: hatchetMacSandboxRunner{client: client},
 		prompts:      promptStore,
-		subflows:     hatchetSubflowRunner{client: client},
 	}
 
 	clientID := loadOptionalSecret("LINEAR_CLIENT_ID", "linear-client-id")

@@ -15,8 +15,8 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
 	}
 
-	if got := len(AllNames()); got != 14 {
-		t.Fatalf("len(AllNames()) = %d, want 14", got)
+	if got := len(AllNames()); got != 12 {
+		t.Fatalf("len(AllNames()) = %d, want 12", got)
 	}
 
 	t.Run("proposer & proposal_reviewer", func(t *testing.T) {
@@ -108,7 +108,7 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		}
 	})
 
-	t.Run("implementer, review triad & archiver", func(t *testing.T) {
+	t.Run("implementer, multi-agent code_reviewer & archiver", func(t *testing.T) {
 		impl, err := r.Render(Implementer, ImplementerData{
 			IssueID:       "SAC-1",
 			Title:         "Add widget",
@@ -123,40 +123,21 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			t.Fatalf("Implementer = (%q, %v)", impl, err)
 		}
 
-		ver, err := r.Render(OpenSpecVerifier, OpenSpecVerifierData{
-			IssueID:    "SAC-1",
-			Title:      "Add widget",
-			ChangeID:   "sac-1",
-			ChangeDir:  "openspec/changes/sac-1",
-			Branch:     "hatchery/sac-1",
-			BaseBranch: "main",
-		})
-		if err != nil || !strings.Contains(ver, "verify-change") {
-			t.Fatalf("OpenSpecVerifier = (%q, %v)", ver, err)
-		}
-
 		codeRev, err := r.Render(CodeReviewer, CodeReviewerData{
 			IssueID:    "SAC-1",
 			Title:      "Add widget",
+			Repo:       "sachin/hatchery-test",
+			PRNumber:   42,
+			PRURL:      "https://git.local/pr/42",
+			HeadSHA:    "deadbeef",
 			ChangeID:   "sac-1",
 			ChangeDir:  "openspec/changes/sac-1",
 			Branch:     "hatchery/sac-1",
 			BaseBranch: "main",
+			Cycle:      1,
 		})
-		if err != nil || !strings.Contains(codeRev, "git diff main...HEAD") {
+		if err != nil || !strings.Contains(codeRev, "git diff main...HEAD") || !strings.Contains(codeRev, "sub-agents") || !strings.Contains(codeRev, "PR #42") {
 			t.Fatalf("CodeReviewer = (%q, %v)", codeRev, err)
-		}
-
-		secRev, err := r.Render(SecurityReviewer, SecurityReviewerData{
-			IssueID:    "SAC-1",
-			Title:      "Add widget",
-			ChangeID:   "sac-1",
-			ChangeDir:  "openspec/changes/sac-1",
-			Branch:     "hatchery/sac-1",
-			BaseBranch: "main",
-		})
-		if err != nil || !strings.Contains(secRev, "SAST") {
-			t.Fatalf("SecurityReviewer = (%q, %v)", secRev, err)
 		}
 
 		arch, err := r.Render(Archiver, ArchiverData{

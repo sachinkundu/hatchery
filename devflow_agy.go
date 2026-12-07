@@ -20,7 +20,7 @@ const (
 	agyModePlan = "plan"
 	agyModeAuto = "auto"
 
-	reviewVerdictSchema = `{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","revise"]},"summary":{"type":"string"},"feedback":{"type":"string"},"issues":{"type":"array","items":{"type":"string"}}},"required":["verdict","summary"]}`
+	reviewVerdictSchema = `{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","revise"]},"summary":{"type":"string"},"feedback":{"type":"string"},"issues":{"type":"array","items":{"type":"string"}},"findings":{"type":"array","items":{"type":"object","properties":{"category":{"type":"string"},"severity":{"type":"string"},"path":{"type":"string"},"line":{"type":"integer"},"title":{"type":"string"},"message":{"type":"string"}},"required":["message"]}}},"required":["verdict","summary"]}`
 
 	authEscalationComment = "Sandboxed `agy` invocation failed due to missing or expired OAuth credentials.\n\n" +
 		"To refresh the token from macOS, run:\n" +
@@ -114,11 +114,21 @@ type agyJSONOutput struct {
 	Error            string          `json:"error,omitempty"`
 }
 
+type reviewFinding struct {
+	Category string `json:"category,omitempty"`
+	Severity string `json:"severity,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Message  string `json:"message"`
+}
+
 type reviewVerdict struct {
-	Verdict  string   `json:"verdict"`
-	Summary  string   `json:"summary"`
-	Feedback string   `json:"feedback,omitempty"`
-	Issues   []string `json:"issues,omitempty"`
+	Verdict  string          `json:"verdict"`
+	Summary  string          `json:"summary"`
+	Feedback string          `json:"feedback,omitempty"`
+	Issues   []string        `json:"issues,omitempty"`
+	Findings []reviewFinding `json:"findings,omitempty"`
 }
 
 func buildAgyCommand(prompt, mode, jsonSchema string) string {
@@ -474,6 +484,9 @@ func parseReviewVerdict(raw string) (reviewVerdict, error) {
 	}
 	verdict.Summary = strings.TrimSpace(verdict.Summary)
 	verdict.Feedback = strings.TrimSpace(verdict.Feedback)
+	if verdict.Feedback == "" && len(verdict.Findings) > 0 {
+		verdict.Feedback = formatFindingsAsFeedback(verdict.Findings)
+	}
 	if verdict.Feedback == "" && len(verdict.Issues) > 0 {
 		verdict.Feedback = strings.Join(verdict.Issues, "\n- ")
 	}
@@ -750,42 +763,21 @@ func (s devFlowState) implementerPromptData(feedback string) prompts.Implementer
 	}
 }
 
-func (s devFlowState) openSpecVerifierPromptData() prompts.OpenSpecVerifierData {
-	s.ensureOpenSpecDefaults()
-	return prompts.OpenSpecVerifierData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
-		Branch:           s.Branch,
-		BaseBranch:       s.BaseBranch,
-	}
-}
-
-func (s devFlowState) codeReviewerPromptData() prompts.CodeReviewerData {
+func (s devFlowState) codeReviewerPromptData(cycle int) prompts.CodeReviewerData {
 	s.ensureOpenSpecDefaults()
 	return prompts.CodeReviewerData{
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,
+		Repo:             s.Repo,
+		PRNumber:         s.PRNumber,
+		PRURL:            s.PRURL,
+		HeadSHA:          s.HeadSHA,
 		ChangeID:         s.ChangeID,
 		ChangeDir:        s.ChangeDir,
 		Branch:           s.Branch,
 		BaseBranch:       s.BaseBranch,
-	}
-}
-
-func (s devFlowState) securityReviewerPromptData() prompts.SecurityReviewerData {
-	s.ensureOpenSpecDefaults()
-	return prompts.SecurityReviewerData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
-		Branch:           s.Branch,
-		BaseBranch:       s.BaseBranch,
+		Cycle:            cycle,
 	}
 }
 

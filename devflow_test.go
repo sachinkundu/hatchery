@@ -112,9 +112,11 @@ type fakeForgeProvider struct {
 	ciCall      int
 	failingLogs string
 
-	activitySteps []forge.PRActivity
-	activityIdx   int
-	prComments    []string
+	activitySteps    []forge.PRActivity
+	activityIdx      int
+	prComments       []string
+	submittedReviews []forge.SubmitPRReviewInput
+	submitReviewErrs []error
 }
 
 func (f *fakeForgeProvider) CreateDraftPR(_ context.Context, input forge.CreatePRInput) (forge.PullRequest, error) {
@@ -180,6 +182,21 @@ func (f *fakeForgeProvider) MergePR(_ context.Context, _ string, number int) err
 
 func (f *fakeForgeProvider) ListPRReviews(_ context.Context, _ string, _ int) ([]forge.PRReview, error) {
 	return f.currentActivity().Reviews, nil
+}
+
+func (f *fakeForgeProvider) SubmitPRReview(_ context.Context, input forge.SubmitPRReviewInput) (forge.PRReview, error) {
+	idx := len(f.submittedReviews)
+	f.submittedReviews = append(f.submittedReviews, input)
+	if idx < len(f.submitReviewErrs) && f.submitReviewErrs[idx] != nil {
+		return forge.PRReview{}, f.submitReviewErrs[idx]
+	}
+	return forge.PRReview{
+		ID:       int64(800 + len(f.submittedReviews)),
+		Author:   "hatchery-bot",
+		State:    forge.ReviewStateComment,
+		Body:     input.Body,
+		CommitID: input.CommitID,
+	}, nil
 }
 
 func (f *fakeForgeProvider) ListPRComments(_ context.Context, _ string, _ int) ([]forge.PRComment, error) {
@@ -300,36 +317,7 @@ func runTestImplementationDAG(ctx *fakeDurableContext, in devFlowInput, rt devFl
 		return state, err
 	}
 	ctx.parentState = state
-	vRes, err := handleOpenSpecVerify(ctx, in, nil, rt)
-	if err != nil {
-		return state, err
-	}
-	qRes, err := handleCodeQualityReview(ctx, in, nil, rt)
-	if err != nil {
-		return state, err
-	}
-	sRes, err := handleSecuritySASTReview(ctx, in, nil, rt)
-	if err != nil {
-		return state, err
-	}
-	ctx.parentQueue = []any{vRes, qRes, sRes}
-	state, err = handleReviewVerdict(ctx, in, nil, nil, nil)
-	if err != nil {
-		return state, err
-	}
-	ctx.parentState = state
-	reviseTask := &hatchet.Task{}
-	if state.ReviewAction == "revise" {
-		ctx.wasSkipped = false
-		state, err = handleReviseIfNeeded(ctx, in, nil, rt)
-		if err != nil {
-			return state, err
-		}
-		ctx.parentState = state
-	} else {
-		ctx.wasSkipped = true
-	}
-	return handlePushPR(ctx, nil, reviseTask, rt)
+	return handleCodeReview(ctx, in, nil, rt)
 }
 
 func (f *fakeDurableContext) WaitForGate(eventKey, expr string, out *humanGateResponse) error {
@@ -404,7 +392,7 @@ func TestDevFlowInputPreservesOverrides(t *testing.T) {
 	if got.Models.ProposalReviewer != "gemini-flash-custom" || got.Models.DesignReviewer != "gemini-flash-custom" || got.Models.SpecTasksReviewer != "gemini-flash-custom" {
 		t.Fatalf("expected planning reviewers to inherit PlanReviewer override: %+v", got.Models)
 	}
-	if got.Models.Implementer != defaultDevFlowModel || got.Models.OpenSpecVerifier != defaultDevFlowModel || got.Models.SecurityReviewer != defaultDevFlowModel || got.Models.Archiver != defaultDevFlowModel {
+	if got.Models.Implementer != defaultDevFlowModel || got.Models.CodeReviewer != defaultDevFlowModel || got.Models.Archiver != defaultDevFlowModel {
 		t.Fatalf("unexpected default code models: %+v", got.Models)
 	}
 }
@@ -483,16 +471,23 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 					State:  "completed",
 					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("Applied tasks v%d", call.cycle)}),
 				}, nil
-			case "openspec-verify", "code-review":
-				return microvm.Result{
-					ID:     id,
-					State:  "completed",
-					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`}),
-				}, nil
-			case "security-review":
-				verdict := reviewVerdict{Verdict: "approve", Summary: "SAST clean"}
+			case "code-review":
+				verdict := reviewVerdict{Verdict: "approve", Summary: "All OpenSpec, quality, and SAST checks clean"}
 				if call.cycle == 1 {
-					verdict = reviewVerdict{Verdict: "revise", Summary: "Path traversal check needed", Issues: []string{"Validate path under root"}}
+					verdict = reviewVerdict{
+						Verdict: "revise",
+						Summary: "Path traversal check needed",
+						Findings: []reviewFinding{
+							{
+								Category: "security",
+								Severity: "high",
+								Path:     "calc.go",
+								Line:     14,
+								Title:    "Path traversal",
+								Message:  "Validate path under root",
+							},
+						},
+					}
 				}
 				return microvm.Result{
 					ID:     id,
@@ -587,11 +582,14 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("implementation DAG: %v", err)
 	}
-	if state.ImplCycles != 2 || state.HeadSHA != "cccc3333" || state.ArchivedChangeDir != "" || state.WorkspaceJobID != "job-push-pr-1" {
+	if state.ImplCycles != 2 || state.HeadSHA != "cccc3333" || state.ArchivedChangeDir != "" || state.WorkspaceJobID != "job-push-pr-2" {
 		t.Fatalf("unexpected impl state: %+v", state)
 	}
-	if slices.Contains(state.Trace, "openspec:archive") || !slices.Contains(state.Trace, "code-review-flow:approve") {
-		t.Fatalf("expected active unarchived change before PR review and code-review-flow:approve in trace: %v", state.Trace)
+	if slices.Contains(state.Trace, "openspec:archive") || !slices.Contains(state.Trace, "code-review:2:approve") {
+		t.Fatalf("expected active unarchived change before PR review and code-review:2:approve in trace: %v", state.Trace)
+	}
+	if len(fg.submittedReviews) != 2 || len(fg.submittedReviews[0].Comments) != 1 || fg.submittedReviews[0].Comments[0].Path != "calc.go" || fg.submittedReviews[0].Comments[0].Line != 14 {
+		t.Fatalf("expected 2 automated PR reviews posted with inline calc.go:14 finding, got: %+v", fg.submittedReviews)
 	}
 
 	// Verify resume_from chaining across every sandbox step after intake.
@@ -1210,7 +1208,7 @@ func TestDevFlowPRReviewSurfaceAllInputTypes(t *testing.T) {
 					State:  "completed",
 					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf("Addressed feedback round %d", call.cycle)}),
 				}, nil
-			case "openspec-verify", "code-review", "security-review":
+			case "code-review":
 				return microvm.Result{
 					ID:     id,
 					State:  "completed",
@@ -1556,7 +1554,7 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=open001\n"}, nil
 			case "implement":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "implemented swift code"})}, nil
-			case "openspec-verify", "code-review", "security-review":
+			case "code-review":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"swift ok"}`)})}, nil
 			case "push-pr":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=impl001\n"}, nil
@@ -1651,7 +1649,7 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 	}
 	wantMac := []string{
 		"macos-checkout",
-		"implement", "openspec-verify", "code-review", "security-review", "push-pr",
+		"implement", "push-pr", "code-review",
 		"verify-ci", "fix-ci", "push-ci-fix", "verify-ci",
 	}
 	if !slices.Equal(linuxStages, wantLinux) {
@@ -1665,65 +1663,43 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 	}
 }
 
-type recordingSubflowRunner struct {
-	reviewCalls int
-}
-
-func (r *recordingSubflowRunner) RunCodeReviewFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input codeReviewInput) (codeReviewOutput, error) {
-	r.reviewCalls++
-	return runInlineCodeReviewFlow(ctx, rt, input)
-}
-
-func TestSubflowDelegationAndAggregation(t *testing.T) {
-	agg := aggregateCodeReviewVerdicts([]reviewCheckOutput{
-		{Name: "openspec-verify", Label: "OpenSpec Verify", Verdict: reviewVerdict{Verdict: "approve", Summary: "All specs satisfied"}, Trace: []string{"openspec-verify:1:approve"}},
-		{Name: "code-review", Label: "Code Quality", Verdict: reviewVerdict{Verdict: "revise", Summary: "Nil pointer risk", Feedback: "Check err before deref", Issues: []string{"foo.go:12"}}, Trace: []string{"code-review:1:revise"}},
-		{Name: "security-review", Label: "Security & SAST", Verdict: reviewVerdict{Verdict: "revise", Summary: "G304 path join", Issues: []string{"bar.go:44"}}, Trace: []string{"security-review:1:revise"}},
-	})
-	if agg.Verdict.Verdict != "revise" || len(agg.Verdict.Issues) != 2 {
-		t.Fatalf("unexpected aggregated verdict: %+v", agg)
-	}
-	if !strings.Contains(agg.Verdict.Feedback, "### Code Quality") || !strings.Contains(agg.Verdict.Feedback, "### Security & SAST") {
-		t.Fatalf("expected categorized feedback blocks, got:\n%s", agg.Verdict.Feedback)
-	}
-
-	subRec := &recordingSubflowRunner{}
-	sb := &fakeSandboxRunner{
-		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
-			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
-			if call.stage == "security-review" && call.cycle == 1 {
-				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"revise","summary":"fix issue"}`})}, nil
-			}
-			if strings.HasSuffix(call.stage, "-review") || call.stage == "openspec-verify" {
-				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
-			}
-			if call.stage == "propose" || call.stage == "design" || call.stage == "specs-tasks" || call.stage == "implement" {
-				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"})}, nil
-			}
-			return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=sha1\n"}, nil
-		},
-	}
-	rt := devFlowRuntime{
-		sandbox:  sb,
-		forge:    func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
-		prompts:  mustTestPrompts(t),
-		subflows: subRec,
-	}
-	ctx := &fakeDurableContext{
-		parentState: devFlowState{IssueID: "SAC-1", Title: "Unified DAG test", Repo: "sachin/hatchery-test", BaseBranch: "main", WorkspaceJobID: "job-init"},
-	}
-	in := devFlowInput{IssueID: "SAC-1", MaxPlanCycles: 1, MaxImplCycles: 2}
-	state, err := runTestPlanningDAG(ctx, in, rt)
+func TestMultiAgentCodeReviewPRPostingAndFallbacks(t *testing.T) {
+	verdict, err := parseReviewVerdict(`{
+		"verdict": "revise",
+		"summary": "Found 2 issues across OpenSpec and SAST passes",
+		"findings": [
+			{"category": "security", "severity": "high", "path": "handler.go", "line": 27, "title": "Unbounded body", "message": "Wrap r.Body with http.MaxBytesReader"},
+			{"category": "openspec", "severity": "medium", "path": "openspec/changes/sac-1/tasks.md", "message": "Task 2.1 checkbox still unchecked"}
+		]
+	}`)
 	if err != nil {
-		t.Fatalf("runTestPlanningDAG: %v", err)
+		t.Fatalf("parseReviewVerdict: %v", err)
 	}
-	ctx.parentState = state
-	state, err = runTestImplementationDAG(ctx, in, rt)
-	if err != nil {
-		t.Fatalf("runTestImplementationDAG: %v", err)
+	if verdict.Verdict != "revise" || len(verdict.Findings) != 2 || !strings.Contains(verdict.Feedback, "handler.go:27") {
+		t.Fatalf("unexpected parsed verdict: %+v", verdict)
 	}
-	if state.ImplCycles != 2 || state.ReviewAction != "proceed" || subRec.reviewCalls != 1 {
-		t.Fatalf("expected cycle 1 inline diamond + 1 code-review-flow subflow call in revise-if-needed, got state=%+v subRec=%+v", state, subRec)
+
+	// Fallback 1: inline comment rejected (422) -> retries body-only SubmitPRReview.
+	fgInlineFail := &fakeForgeProvider{
+		submitReviewErrs: []error{errors.New("422 line outside diff hunk")},
+	}
+	st := devFlowState{Repo: "sachin/hatchery-test", PRNumber: 9, HeadSHA: "abcdef123456"}
+	if err := postAutomatedCodeReviewToPR(context.Background(), fgInlineFail, st, 1, verdict); err != nil {
+		t.Fatalf("postAutomatedCodeReviewToPR inline fallback: %v", err)
+	}
+	if len(fgInlineFail.submittedReviews) != 2 || len(fgInlineFail.submittedReviews[0].Comments) != 1 || len(fgInlineFail.submittedReviews[1].Comments) != 0 {
+		t.Fatalf("expected retry without inline comments, got: %+v", fgInlineFail.submittedReviews)
+	}
+
+	// Fallback 2: SubmitPRReview fails completely -> falls back to CreatePRComment.
+	fgReviewFail := &fakeForgeProvider{
+		submitReviewErrs: []error{errors.New("reviews endpoint unavailable"), errors.New("reviews endpoint unavailable")},
+	}
+	if err := postAutomatedCodeReviewToPR(context.Background(), fgReviewFail, st, 1, verdict); err != nil {
+		t.Fatalf("postAutomatedCodeReviewToPR comment fallback: %v", err)
+	}
+	if len(fgReviewFail.prComments) != 1 || !strings.Contains(fgReviewFail.prComments[0], "REVISIONS NEEDED") {
+		t.Fatalf("expected fallback PR comment, got: %+v", fgReviewFail.prComments)
 	}
 
 	bootCmd := buildBootstrapOpenSpecCommand("main", "hatchery/sac-1-proposal", "sac-1")

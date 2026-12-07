@@ -11,16 +11,8 @@ flowchart LR
     B2 --> B3["specs-and-tasks"]
     B3 --> C["open-pr"]
     C --> D["apply-change"]
-    D --> R1["openspec-verify"]
-    D --> R2["code-quality-review"]
-    D --> R3["security-sast-review"]
-    R1 --> RV["review-verdict"]
-    R2 --> RV
-    R3 --> RV
-    RV --> REV["revise-if-needed (SkipIf approved)"]
-    RV --> P["push-pr"]
-    REV --> P
-    P --> E["ci-and-fix"]
+    D --> CR["code-review"]
+    CR --> E["ci-and-fix"]
     E --> F["pr-review"]
     F --> G["archive-change"]
     G --> H["conclude"]
@@ -34,7 +26,7 @@ flowchart LR
 - **Expired OAuth handling:** If any sandboxed `agy` step fails due to missing/expired OAuth credentials (HTTP `412` from the runner or `agy` returning `"authentication failed or timed out"`), the durable task moves the Linear issue to **Needs Human**, posts a comment with the one-command refresh (`./deploy/sync-agy-oauth.sh`), waits durably on `linear:human:response` (`gate == 'auth'`), and retries the step from the last saved `resume_from` workspace once the human refreshes the token and replies.
 - **Agent DAG stages & bounded loops (all adjustable, default 3 cycles):**
   - OpenSpec planning (`propose-and-review`, `design-and-review`, `specs-and-tasks`): Proposer ↔ Proposal Reviewer (`[Proposal]` PR) → Designer ↔ Design Reviewer (`[Design]` PR) → Spec/Tasks Generator ↔ `openspec validate --strict` + Spec/Tasks Reviewer.
-  - Implementation & parallel 3-way review diamond (`apply-change` → `openspec-verify` + `code-quality-review` + `security-sast-review` → `review-verdict` → conditional `revise-if-needed` → `push-pr`): Runs directly on `dev-flow` so the parallel review fan-out/fan-in renders on the main Hatchet graph; `revise-if-needed` uses `WithSkipIf` when cycle 1 approves (marking it **Skipped** in Hatchet) and invokes `code-review-flow` for cycles `2..MaxImplCycles` only when revisions are needed, keeping `openspec/changes/<change-id>/` active on the Code PR branch until human PR approval.
+  - Implementation & sandboxed multi-agent code review (`apply-change` → `code-review`): `apply-change` implements `tasks.md` and pushes the initial patch to the Draft Code PR (keeping `openspec/changes/<change-id>/` active). `code-review` launches a single sandboxed multi-agent review orchestrator (`code_reviewer.tmpl`) over the PR patch — spawning sub-agents inside the sandbox for OpenSpec compliance, code quality, and security/SAST, deduplicating findings, and returning structured JSON (`verdict`, `summary`, `path:line` `findings`) that Hatchery posts directly onto the PR via `Provider.SubmitPRReview`. When issues are flagged, `code-review` loops `implement → push → code-review` up to `MaxImplCycles` before advancing to `ci-and-fix`.
   - `ci-and-fix`: CI observer ↔ CI Fixer agent until green or cap (escalates to **Needs Human** after 3 consecutive failures).
 - **Internal post-PR-approval archive (`archive-change`):** After the Code PR is approved and merged into `BaseBranch`, checks out `BaseBranch`, syncs delta specs into `openspec/specs/<capability>/spec.md`, moves `openspec/changes/<change-id>/` to `openspec/changes/archive/YYYY-MM-DD-<change-id>/` (`openspec archive <change-id> --yes` + `openspec validate --all --strict`), and pushes `chore(openspec): archive <change-id>` directly to `BaseBranch`.
 - **Agent-owned compound step (`conclude`):** Reserved strictly for the compound loop — updates project `AGENTS.md`, `openspec/config.yaml` guidance, skills, hooks, and rules directly on `BaseBranch` and posts the final report to Linear.
@@ -55,7 +47,7 @@ flowchart LR
 
 ## Current Status
 
-The full 16-node unified `dev-flow` DAG (plus `code-review-flow` for multi-cycle / PR-feedback re-reviews), state handoff (`devFlowState`), configurable cycle loops, event-driven Forgejo/GitHub webhook bridge, and durable human gates are implemented in [`devflow.go`](../devflow.go), [`devflow_plan.go`](../devflow_plan.go), [`devflow_implement.go`](../devflow_implement.go), [`devflow_review.go`](../devflow_review.go), [`devflow_agy.go`](../devflow_agy.go), and [`devflow_pr.go`](../devflow_pr.go), with 14 externalized Go `text/template` agent prompts in [`prompts/`](../prompts/README.md) loaded via [`internal/prompts`](../internal/prompts/prompts.go) (`HATCHERY_PROMPTS_DIR`). Example payload: [`deploy/dev-flow-input.json`](../deploy/dev-flow-input.json).
+The full 11-node linear `dev-flow` DAG, state handoff (`devFlowState`), configurable cycle loops, event-driven Forgejo/GitHub webhook bridge, and durable human gates are implemented in [`devflow.go`](../devflow.go), [`devflow_plan.go`](../devflow_plan.go), [`devflow_implement.go`](../devflow_implement.go), [`devflow_review.go`](../devflow_review.go), [`devflow_agy.go`](../devflow_agy.go), and [`devflow_pr.go`](../devflow_pr.go), with 12 externalized Go `text/template` agent prompts in [`prompts/`](../prompts/README.md) loaded via [`internal/prompts`](../internal/prompts/prompts.go) (`HATCHERY_PROMPTS_DIR`). Example payload: [`deploy/dev-flow-input.json`](../deploy/dev-flow-input.json).
 
 ### Implementation Roadmap
 

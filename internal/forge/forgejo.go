@@ -346,6 +346,60 @@ func (c *ForgejoClient) listReviewComments(ctx context.Context, owner, name stri
 	return out, nil
 }
 
+// SubmitPRReview posts a formal review (with optional inline file/line diff comments) on a Forgejo pull request.
+func (c *ForgejoClient) SubmitPRReview(ctx context.Context, input SubmitPRReviewInput) (PRReview, error) {
+	owner, name, err := splitRepo(input.Repo)
+	if err != nil {
+		return PRReview{}, err
+	}
+	if input.Number <= 0 {
+		return PRReview{}, errors.New("forge: pull request number must be positive")
+	}
+	event := input.Event
+	if strings.TrimSpace(string(event)) == "" {
+		event = ReviewStateComment
+	}
+	payload := map[string]any{
+		"event": string(event),
+		"body":  input.Body,
+	}
+	if cid := strings.TrimSpace(input.CommitID); cid != "" {
+		payload["commit_id"] = cid
+	}
+	if len(input.Comments) > 0 {
+		comments := make([]map[string]any, 0, len(input.Comments))
+		for _, cm := range input.Comments {
+			if strings.TrimSpace(cm.Path) == "" || cm.Line <= 0 || strings.TrimSpace(cm.Body) == "" {
+				continue
+			}
+			comments = append(comments, map[string]any{
+				"path":         strings.TrimSpace(cm.Path),
+				"new_position": cm.Line,
+				"body":         cm.Body,
+			})
+		}
+		if len(comments) > 0 {
+			payload["comments"] = comments
+		}
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d/reviews",
+		c.baseURL, url.PathEscape(owner), url.PathEscape(name), input.Number)
+	var rr forgejoPRReview
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, payload, &rr); err != nil {
+		return PRReview{}, fmt.Errorf("forge: submit review for PR #%d: %w", input.Number, err)
+	}
+	return PRReview{
+		ID:          rr.ID,
+		Author:      forgejoLogin(rr.User),
+		State:       normalizeReviewState(rr.State),
+		Body:        rr.Body,
+		CommitID:    rr.CommitID,
+		SubmittedAt: rr.SubmittedAt,
+		HTMLURL:     rr.HTMLURL,
+	}, nil
+}
+
 // ListPRComments lists general conversation comments on a pull request.
 func (c *ForgejoClient) ListPRComments(ctx context.Context, repo string, number int) ([]PRComment, error) {
 	owner, name, err := splitRepo(repo)

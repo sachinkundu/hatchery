@@ -433,20 +433,14 @@ func runPRFeedbackLoop(
 		summary = strings.TrimSpace(implOut.Response)
 		state.Diff = summary
 
-		reviewOut, err := rt.runCodeReviewSubflow(ctx, codeReviewInput{
-			FlowInput:    in,
-			State:        *state,
-			Cycle:        stepCycle,
-			RestoreState: "PR Review",
-		})
+		verdict, err := runSandboxedCodeReview(ctx, rt, in, state, stepCycle, "PR Review")
 		if err != nil {
 			return "", fmt.Errorf("pr-feedback-review round %d cycle %d: %w", round, cycle, err)
 		}
-		state.Trace = append(state.Trace, reviewOut.Trace...)
-		if reviewOut.Verdict.Verdict == "approve" {
+		if verdict.Verdict == "approve" {
 			return summary, nil
 		}
-		reviewFeedback = reviewOut.Verdict.Feedback
+		reviewFeedback = verdict.Feedback
 	}
 	return summary, nil
 }

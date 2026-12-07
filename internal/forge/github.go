@@ -293,6 +293,73 @@ func normalizeGitHubReviewState(raw string) ReviewState {
 	}
 }
 
+func (c *GitHubClient) SubmitPRReview(ctx context.Context, input SubmitPRReviewInput) (PRReview, error) {
+	owner, name, err := splitRepo(input.Repo)
+	if err != nil {
+		return PRReview{}, err
+	}
+	if input.Number <= 0 {
+		return PRReview{}, errors.New("forge: pull request number must be positive")
+	}
+	event := input.Event
+	if strings.TrimSpace(string(event)) == "" {
+		event = ReviewStateComment
+	}
+	payload := map[string]any{
+		"event": string(event),
+		"body":  input.Body,
+	}
+	if cid := strings.TrimSpace(input.CommitID); cid != "" {
+		payload["commit_id"] = cid
+	}
+	if len(input.Comments) > 0 {
+		comments := make([]map[string]any, 0, len(input.Comments))
+		for _, cm := range input.Comments {
+			if strings.TrimSpace(cm.Path) == "" || cm.Line <= 0 || strings.TrimSpace(cm.Body) == "" {
+				continue
+			}
+			comments = append(comments, map[string]any{
+				"path": strings.TrimSpace(cm.Path),
+				"line": cm.Line,
+				"side": "RIGHT",
+				"body": cm.Body,
+			})
+		}
+		if len(comments) > 0 {
+			payload["comments"] = comments
+		}
+	}
+
+	var out struct {
+		ID          int64     `json:"id"`
+		State       string    `json:"state"`
+		Body        string    `json:"body"`
+		CommitID    string    `json:"commit_id"`
+		SubmittedAt time.Time `json:"submitted_at"`
+		HTMLURL     string    `json:"html_url"`
+		User        *struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", owner, name, input.Number)
+	if err := c.doJSON(ctx, http.MethodPost, path, payload, &out); err != nil {
+		return PRReview{}, fmt.Errorf("forge: github submit PR #%d review: %w", input.Number, err)
+	}
+	var author string
+	if out.User != nil {
+		author = out.User.Login
+	}
+	return PRReview{
+		ID:          out.ID,
+		Author:      author,
+		State:       normalizeGitHubReviewState(out.State),
+		Body:        out.Body,
+		CommitID:    out.CommitID,
+		SubmittedAt: out.SubmittedAt,
+		HTMLURL:     out.HTMLURL,
+	}, nil
+}
+
 func (c *GitHubClient) ListPRComments(ctx context.Context, repo string, number int) ([]PRComment, error) {
 	owner, name, err := splitRepo(repo)
 	if err != nil {

@@ -14,10 +14,8 @@ Templates are executed with `missingkey=error` and provide the helper function `
 | `design_reviewer.tmpl` | `dev-flow` (`design-and-review`) | Design Reviewer | `IssueID`, `Title`, `IssueDescription`, `BaseBranch`, `ChangeID`, `ChangeDir` |
 | `spec_tasks.tmpl` | `dev-flow` (`specs-and-tasks`) | Spec & Task Generator (`specs/**` + `tasks.md`) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ChangeID`, `ChangeDir`, `Feedback` |
 | `spec_tasks_reviewer.tmpl` | `dev-flow` (`specs-and-tasks`) | Spec & Task Reviewer | `IssueID`, `Title`, `IssueDescription`, `BaseBranch`, `ChangeID`, `ChangeDir` |
-| `implementer.tmpl` | `dev-flow` (`apply-change` / `revise-if-needed`) | Implementer (`apply-change`) | `IssueID`, `Title`, `IssueDescription`, `ChangeID`, `ChangeDir`, `Feedback`, `VerifyCommand`, `Branch`, `BaseBranch` |
-| `openspec_verifier.tmpl` | `dev-flow` / `code-review-flow` | OpenSpec Verifier (`verify-change`) | `IssueID`, `Title`, `IssueDescription`, `ChangeID`, `ChangeDir`, `Branch`, `BaseBranch` |
-| `code_reviewer.tmpl` | `dev-flow` / `code-review-flow` | Code Quality Reviewer | `IssueID`, `Title`, `IssueDescription`, `ChangeID`, `ChangeDir`, `Branch`, `BaseBranch` |
-| `security_reviewer.tmpl` | `dev-flow` / `code-review-flow` | Security & SAST Reviewer | `IssueID`, `Title`, `IssueDescription`, `ChangeID`, `ChangeDir`, `Branch`, `BaseBranch` |
+| `implementer.tmpl` | `dev-flow` (`apply-change` / `code-review` revise loop) | Implementer (`apply-change`) | `IssueID`, `Title`, `IssueDescription`, `ChangeID`, `ChangeDir`, `Feedback`, `VerifyCommand`, `Branch`, `BaseBranch` |
+| `code_reviewer.tmpl` | `dev-flow` (`code-review` / `pr-review`) | Multi-Agent Code Review Orchestrator (OpenSpec + Quality + Security/SAST → PR Review) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `PRNumber`, `PRURL`, `HeadSHA`, `ChangeID`, `ChangeDir`, `Branch`, `BaseBranch`, `Cycle` |
 | `ci_fixer.tmpl` | `dev-flow` (`ci-and-fix`) | CI Fixer | `IssueID`, `Title`, `ChangeID`, `ChangeDir`, `Branch`, `BaseBranch`, `HeadSHA`, `Summary`, `FailingLogs`, `HumanGuidance`, `VerifyCommand` |
 | `pr_feedback.tmpl` | `dev-flow` (`pr-review`) | PR Feedback Implementer | `IssueID`, `Title`, `IssueDescription`, `ChangeID`, `ChangeDir`, `PRURL`, `Branch`, `BaseBranch`, `PRFeedback`, `ReviewFeedback`, `VerifyCommand` |
 | `archiver.tmpl` | `dev-flow` (`archive-change`) | Post-PR-Approval Archiver (`archive-change` on `BaseBranch`) | `IssueID`, `Title`, `Repo`, `PRURL`, `ChangeID`, `ChangeDir`, `BaseBranch` |

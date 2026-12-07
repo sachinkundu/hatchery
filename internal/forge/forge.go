@@ -96,6 +96,23 @@ type CreatePRInput struct {
 	Draft bool
 }
 
+// DraftReviewComment describes an inline file/line comment to submit as part of a PR review.
+type DraftReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Body string `json:"body"`
+}
+
+// SubmitPRReviewInput configures posting a formal PR review (with optional inline diff comments).
+type SubmitPRReviewInput struct {
+	Repo     string
+	Number   int
+	CommitID string
+	Event    ReviewState
+	Body     string
+	Comments []DraftReviewComment
+}
+
 // CheckJob describes an individual CI job or commit status check.
 type CheckJob struct {
 	ID          int64  `json:"id,omitempty"`
@@ -129,6 +146,7 @@ type Provider interface {
 	MarkPRReady(ctx context.Context, repo string, number int) (PullRequest, error)
 	MergePR(ctx context.Context, repo string, number int) error
 	ListPRReviews(ctx context.Context, repo string, number int) ([]PRReview, error)
+	SubmitPRReview(ctx context.Context, input SubmitPRReviewInput) (PRReview, error)
 	ListPRComments(ctx context.Context, repo string, number int) ([]PRComment, error)
 	CreatePRComment(ctx context.Context, repo string, number int, body string) (PRComment, error)
 	GetCIStatus(ctx context.Context, repo, sha string) (CIStatus, error)

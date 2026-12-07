@@ -404,3 +404,47 @@ func TestForgejoClient_MergePR(t *testing.T) {
 		t.Fatalf("idempotent MergePR: %v", err)
 	}
 }
+
+func TestForgejoClient_SubmitPRReview(t *testing.T) {
+	var gotPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/repos/sachin/hatchery-test/pulls/12/reviews" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotPayload); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":        77,
+			"state":     "COMMENT",
+			"body":      gotPayload["body"],
+			"commit_id": gotPayload["commit_id"],
+			"user":      map[string]any{"login": "hatchery-bot"},
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewForgejoClient(ForgejoConfig{BaseURL: srv.URL, Token: "tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, err := client.SubmitPRReview(context.Background(), SubmitPRReviewInput{
+		Repo:     "sachin/hatchery-test",
+		Number:   12,
+		CommitID: "sha123",
+		Body:     "Automated review summary",
+		Comments: []DraftReviewComment{
+			{Path: "calc.go", Line: 18, Body: "**[security/high]** Check bounds"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitPRReview: %v", err)
+	}
+	if rev.ID != 77 || rev.State != ReviewStateComment || rev.Author != "hatchery-bot" {
+		t.Fatalf("unexpected PRReview: %+v", rev)
+	}
+	comments, ok := gotPayload["comments"].([]any)
+	if !ok || len(comments) != 1 {
+		t.Fatalf("expected 1 inline comment in payload, got %+v", gotPayload)
+	}
+}

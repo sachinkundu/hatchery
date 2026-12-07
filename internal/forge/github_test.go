@@ -280,3 +280,47 @@ func TestGitHubClient_MergePR(t *testing.T) {
 		t.Fatalf("idempotent MergePR: %v", err)
 	}
 }
+
+func TestGitHubClient_SubmitPRReview(t *testing.T) {
+	var gotPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/repos/acme/app/pulls/5/reviews" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotPayload); err != nil {
+			t.Fatalf("decode payload: %v", err)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":        88,
+			"state":     "COMMENTED",
+			"body":      gotPayload["body"],
+			"commit_id": gotPayload["commit_id"],
+			"user":      map[string]any{"login": "hatchery[bot]"},
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewGitHubClient(GitHubConfig{BaseURL: srv.URL, Token: "tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, err := client.SubmitPRReview(context.Background(), SubmitPRReviewInput{
+		Repo:     "acme/app",
+		Number:   5,
+		CommitID: "sha999",
+		Body:     "GitHub review summary",
+		Comments: []DraftReviewComment{
+			{Path: "main.go", Line: 42, Body: "Check nil"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SubmitPRReview: %v", err)
+	}
+	if rev.ID != 88 || rev.State != ReviewStateComment || rev.Author != "hatchery[bot]" {
+		t.Fatalf("unexpected PRReview: %+v", rev)
+	}
+	comments, ok := gotPayload["comments"].([]any)
+	if !ok || len(comments) != 1 {
+		t.Fatalf("expected 1 inline comment in payload, got %+v", gotPayload)
+	}
+}

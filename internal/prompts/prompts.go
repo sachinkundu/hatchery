@@ -21,9 +21,7 @@ const (
 	SpecTasks         Name = "spec_tasks"
 	SpecTasksReviewer Name = "spec_tasks_reviewer"
 	Implementer       Name = "implementer"
-	OpenSpecVerifier  Name = "openspec_verifier"
 	CodeReviewer      Name = "code_reviewer"
-	SecurityReviewer  Name = "security_reviewer"
 	Archiver          Name = "archiver"
 	CIFixer           Name = "ci_fixer"
 	PRFeedback        Name = "pr_feedback"
@@ -40,9 +38,7 @@ func AllNames() []Name {
 		SpecTasks,
 		SpecTasksReviewer,
 		Implementer,
-		OpenSpecVerifier,
 		CodeReviewer,
-		SecurityReviewer,
 		Archiver,
 		CIFixer,
 		PRFeedback,
@@ -58,9 +54,7 @@ var knownNames = map[Name]any{
 	SpecTasks:         SpecTasksData{},
 	SpecTasksReviewer: SpecTasksReviewerData{},
 	Implementer:       ImplementerData{},
-	OpenSpecVerifier:  OpenSpecVerifierData{},
 	CodeReviewer:      CodeReviewerData{},
-	SecurityReviewer:  SecurityReviewerData{},
 	Archiver:          ArchiverData{},
 	CIFixer:           CIFixerData{},
 	PRFeedback:        PRFeedbackData{},
@@ -159,37 +153,20 @@ type ImplementerData struct {
 	BaseBranch       string
 }
 
-// OpenSpecVerifierData holds variables for openspec_verifier.tmpl (verify-change).
-type OpenSpecVerifierData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	ChangeID         string
-	ChangeDir        string
-	Branch           string
-	BaseBranch       string
-}
-
-// CodeReviewerData holds variables for code_reviewer.tmpl (code quality & architecture).
+// CodeReviewerData holds variables for code_reviewer.tmpl (multi-agent review subsystem over PR patch).
 type CodeReviewerData struct {
 	IssueID          string
 	Title            string
 	IssueDescription string
+	Repo             string
+	PRNumber         int
+	PRURL            string
+	HeadSHA          string
 	ChangeID         string
 	ChangeDir        string
 	Branch           string
 	BaseBranch       string
-}
-
-// SecurityReviewerData holds variables for security_reviewer.tmpl (SAST & security review).
-type SecurityReviewerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	ChangeID         string
-	ChangeDir        string
-	Branch           string
-	BaseBranch       string
+	Cycle            int
 }
 
 // ArchiverData holds variables for archiver.tmpl (post-PR-approval openspec archive-change on BaseBranch).

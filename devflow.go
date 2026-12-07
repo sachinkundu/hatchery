@@ -29,40 +29,12 @@ type linearClient interface {
 
 type forgeFactory func(gitProvider, gitRemote string) (forge.Provider, error)
 
-type subflowRunner interface {
-	RunCodeReviewFlow(ctx hatchet.DurableContext, rt devFlowRuntime, input codeReviewInput) (codeReviewOutput, error)
-}
-
-type hatchetSubflowRunner struct {
-	client *hatchet.Client
-}
-
-func (r hatchetSubflowRunner) RunCodeReviewFlow(ctx hatchet.DurableContext, _ devFlowRuntime, input codeReviewInput) (codeReviewOutput, error) {
-	wr, err := r.client.Run(ctx, codeReviewWorkflowName, input)
-	if err != nil {
-		return codeReviewOutput{}, fmt.Errorf("run %s child workflow: %w", codeReviewWorkflowName, err)
-	}
-	var out codeReviewOutput
-	if err := wr.TaskOutput(codeReviewTerminalTaskName).Into(&out); err != nil {
-		return codeReviewOutput{}, fmt.Errorf("decode %s output: %w", codeReviewWorkflowName, err)
-	}
-	return out, nil
-}
-
 type devFlowRuntime struct {
 	sandbox      sandboxRunner
 	macosSandbox sandboxRunner
 	linear       linearClient
 	forge        forgeFactory
 	prompts      prompts.Store
-	subflows     subflowRunner
-}
-
-func (rt devFlowRuntime) runCodeReviewSubflow(ctx hatchet.DurableContext, input codeReviewInput) (codeReviewOutput, error) {
-	if rt.subflows != nil {
-		return rt.subflows.RunCodeReviewFlow(ctx, rt, input)
-	}
-	return runInlineCodeReviewFlow(ctx, rt, input)
 }
 
 func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, error) {
@@ -110,9 +82,7 @@ type devFlowModels struct {
 	SpecTasks         string `json:"spec_tasks,omitempty"`
 	SpecTasksReviewer string `json:"spec_tasks_reviewer,omitempty"`
 	Implementer       string `json:"implementer,omitempty"`
-	OpenSpecVerifier  string `json:"openspec_verifier,omitempty"`
 	CodeReviewer      string `json:"code_reviewer,omitempty"`
-	SecurityReviewer  string `json:"security_reviewer,omitempty"`
 	Archiver          string `json:"archiver,omitempty"`
 	CIFixer           string `json:"ci_fixer,omitempty"`
 	Concluder         string `json:"concluder,omitempty"`
@@ -189,7 +159,6 @@ type devFlowState struct {
 	ImplCycles             int      `json:"impl_cycles,omitempty"`
 	ReviewVerdict          string   `json:"review_verdict,omitempty"`
 	ReviewFeedback         string   `json:"review_feedback,omitempty"`
-	ReviewAction           string   `json:"review_action,omitempty"`
 	CIPassed               bool     `json:"ci_passed,omitempty"`
 	CICycles               int      `json:"ci_cycles,omitempty"`
 	PRApproved             bool     `json:"pr_approved,omitempty"`
@@ -302,8 +271,6 @@ func (m devFlowModels) withDefaults() devFlowModels {
 	m.SpecTasksReviewer = defaultModelFallback(m.SpecTasksReviewer, m.PlanReviewer)
 	m.Implementer = defaultModel(m.Implementer)
 	m.CodeReviewer = defaultModel(m.CodeReviewer)
-	m.OpenSpecVerifier = defaultModelFallback(m.OpenSpecVerifier, m.CodeReviewer)
-	m.SecurityReviewer = defaultModelFallback(m.SecurityReviewer, m.CodeReviewer)
 	m.Archiver = defaultModelFallback(m.Archiver, m.Implementer)
 	m.CIFixer = defaultModel(m.CIFixer)
 	m.Concluder = defaultModel(m.Concluder)
@@ -320,7 +287,6 @@ func defaultModelFallback(value, fallback string) string {
 func registerDevFlowWorkflows(client *hatchet.Client, rt devFlowRuntime) []hatchet.WorkflowBase {
 	return []hatchet.WorkflowBase{
 		registerDevFlow(client, rt),
-		registerCodeReviewFlow(client, rt),
 	}
 }
 
@@ -369,37 +335,13 @@ func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 		return handleApplyChange(ctx, raw, openPR, rt)
 	}, sandboxTaskOpts(openPR)...)
 
-	openspecVerify := wf.NewDurableTask("openspec-verify", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowReviewCheckState, error) {
-		return handleOpenSpecVerify(ctx, raw, applyChange, rt)
+	codeReview := wf.NewDurableTask("code-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleCodeReview(ctx, raw, applyChange, rt)
 	}, sandboxTaskOpts(applyChange)...)
-
-	codeQualityReview := wf.NewDurableTask("code-quality-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowReviewCheckState, error) {
-		return handleCodeQualityReview(ctx, raw, applyChange, rt)
-	}, sandboxTaskOpts(applyChange)...)
-
-	securitySASTReview := wf.NewDurableTask("security-sast-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowReviewCheckState, error) {
-		return handleSecuritySASTReview(ctx, raw, applyChange, rt)
-	}, sandboxTaskOpts(applyChange)...)
-
-	reviewVerdict := wf.NewTask("review-verdict", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
-		return handleReviewVerdict(ctx, raw, openspecVerify, codeQualityReview, securitySASTReview)
-	}, hatchet.WithParents(openspecVerify, codeQualityReview, securitySASTReview))
-
-	reviseOpts := append(
-		sandboxTaskOpts(reviewVerdict),
-		hatchet.WithSkipIf(hatchet.ParentCondition(reviewVerdict, "output.review_action != 'revise'")),
-	)
-	reviseIfNeeded := wf.NewDurableTask("revise-if-needed", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleReviseIfNeeded(ctx, raw, reviewVerdict, rt)
-	}, reviseOpts...)
-
-	pushPR := wf.NewTask("push-pr", func(ctx hatchet.Context, _ devFlowInput) (devFlowState, error) {
-		return handlePushPR(ctx, reviewVerdict, reviseIfNeeded, rt)
-	}, sandboxTaskOpts(reviewVerdict, reviseIfNeeded)...)
 
 	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleCIAndFix(ctx, raw, pushPR, rt)
-	}, sandboxTaskOpts(pushPR)...)
+		return handleCIAndFix(ctx, raw, codeReview, rt)
+	}, sandboxTaskOpts(codeReview)...)
 
 	prReview := wf.NewDurableTask("pr-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handlePRReview(ctx, raw, ciAndFix, rt)
