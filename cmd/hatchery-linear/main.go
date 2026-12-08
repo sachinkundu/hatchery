@@ -39,6 +39,17 @@ func (a hatchetAdapter) TriggerDevFlow(ctx context.Context, payload linear.Trigg
 	return ref.RunId, nil
 }
 
+func (a hatchetAdapter) TriggerBugFlow(ctx context.Context, payload linear.TriggerPayload) (string, error) {
+	ref, err := a.client.RunNoWait(ctx, bugFlowWorkflowName, payload)
+	if err != nil {
+		return "", err
+	}
+	if ref == nil {
+		return "", nil
+	}
+	return ref.RunId, nil
+}
+
 func (a hatchetAdapter) PushHumanResponse(ctx context.Context, payload linear.HumanResponsePayload) error {
 	return a.client.Events().Push(ctx, humanEventKey, payload)
 }

@@ -20,7 +20,12 @@
       "host": "local-forgejo",
       "repo": "sachin/hatchery-test",
       "base_branch": "main",
-      "trigger_states": ["Ready", "Todo"]
+      "trigger_states": ["Ready", "Todo"],
+      "exploratory": {
+        "enabled": true,
+        "max_bugs_per_run": 3,
+        "max_fix_attempts": 2
+      }
     },
     "hatchery-ios-test": {
       "host": "local-forgejo",

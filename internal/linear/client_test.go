@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type rotatingTokenSource struct {
@@ -228,5 +229,371 @@ func TestClientListIssueComments(t *testing.T) {
 	}
 	if len(comments) != 2 || comments[0].BotActor == nil || comments[1].User == nil || comments[1].Body != "Please add edge cases" {
 		t.Fatalf("unexpected comments: %+v", comments)
+	}
+}
+
+func TestClient_GetIssueLabelsAndHasLabel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode req: %v", err)
+		}
+		if !strings.Contains(req.Query, "labels { nodes { id name } }") {
+			t.Fatalf("expected GetIssue query to select labels.nodes, got: %s", req.Query)
+		}
+		_, _ = w.Write([]byte(`{"data":{"issue":{
+			"id":"iss-bug-1",
+			"identifier":"SAC-500",
+			"title":"Crash on nil payload",
+			"description":"panics",
+			"url":"https://linear.app/x/SAC-500",
+			"updatedAt":"2026-12-08T06:00:00Z",
+			"state":{"id":"st-todo","name":"Todo","type":"unstarted"},
+			"team":{"id":"team-1","key":"SAC","name":"Sachin"},
+			"project":{"id":"proj-1","name":"hatchery-test"},
+			"labels":{"nodes":[{"id":"lbl-1","name":"Bug"},{"id":"lbl-2","name":"Exploratory"}]}
+		}}}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		Endpoint:    srv.URL,
+		TokenSource: StaticTokenSource{AccessToken: "tok"},
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	iss, err := client.GetIssue(context.Background(), "SAC-500")
+	if err != nil {
+		t.Fatalf("GetIssue: %v", err)
+	}
+	if iss.UpdatedAt != "2026-12-08T06:00:00Z" || len(iss.Labels) != 2 {
+		t.Fatalf("unexpected issue fields: %+v", iss)
+	}
+	if !iss.HasLabel("bug") || !iss.HasLabel("  EXPLORATORY ") || iss.HasLabel("feature") || iss.HasLabel(" ") {
+		t.Fatalf("unexpected HasLabel behavior on %+v", iss.Labels)
+	}
+
+	// Plain JSON round-trip preserves Issue.Labels as a flat slice.
+	rawJSON, err := json.Marshal(iss)
+	if err != nil {
+		t.Fatalf("json.Marshal(Issue): %v", err)
+	}
+	var roundTrip Issue
+	if err := json.Unmarshal(rawJSON, &roundTrip); err != nil {
+		t.Fatalf("json.Unmarshal(Issue): %v", err)
+	}
+	if !roundTrip.HasLabel("Bug") {
+		t.Fatalf("roundTrip lost Bug label: %+v", roundTrip.Labels)
+	}
+}
+
+func TestClient_EnsureTeamWorkflowStateAndTestingBootstrap(t *testing.T) {
+	var createCalls atomic.Int32
+	var seenCreateInput map[string]any
+	var seenUpdatedStateID string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode req: %v", err)
+		}
+		switch {
+		case strings.Contains(req.Query, "query GetIssue"):
+			_, _ = w.Write([]byte(`{"data":{"issue":{
+				"id":"iss-1",
+				"identifier":"SAC-501",
+				"state":{"id":"st-prog","name":"In Progress","type":"started"},
+				"team":{"id":"team-1","key":"SAC","name":"Sachin"}
+			}}}`))
+		case strings.Contains(req.Query, "query TeamStates"):
+			if req.Variables["id"] == "team-fail-create" {
+				_, _ = w.Write([]byte(`{"data":{"team":{"states":{"nodes":[{"id":"st-todo","name":"Todo","type":"unstarted"}]}}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"team":{"states":{"nodes":[
+				{"id":"st-todo","name":"Todo","type":"unstarted"},
+				{"id":"st-prog","name":"In Progress","type":"started"}
+			]}}}}`))
+		case strings.Contains(req.Query, "mutation CreateWorkflowState"):
+			createCalls.Add(1)
+			seenCreateInput, _ = req.Variables["input"].(map[string]any)
+			if seenCreateInput["teamId"] == "team-fail-create" {
+				_, _ = w.Write([]byte(`{"data":{"workflowStateCreate":{"success":false}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"workflowStateCreate":{"success":true,"workflowState":{"id":"st-testing-new","name":"Testing","type":"started"}}}}`))
+		case strings.Contains(req.Query, "mutation UpdateIssueState"):
+			seenUpdatedStateID, _ = req.Variables["stateId"].(string)
+			_, _ = w.Write([]byte(`{"data":{"issueUpdate":{"success":true}}}`))
+		default:
+			t.Fatalf("unexpected query: %s", req.Query)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		Endpoint:    srv.URL,
+		TokenSource: StaticTokenSource{AccessToken: "tok"},
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Validation errors.
+	if _, err := client.EnsureTeamWorkflowState(context.Background(), "", "Testing", ""); err == nil {
+		t.Fatal("expected error for empty teamID")
+	}
+	if _, err := client.EnsureTeamWorkflowState(context.Background(), "team-1", " ", ""); err == nil {
+		t.Fatal("expected error for empty stateName")
+	}
+
+	// Fast path: existing state returned without mutation.
+	existing, err := client.EnsureTeamWorkflowState(context.Background(), "team-1", " in progress ", "")
+	if err != nil || existing.ID != "st-prog" || createCalls.Load() != 0 {
+		t.Fatalf("existing fast path = (%+v, %v), createCalls=%d", existing, err, createCalls.Load())
+	}
+
+	// Failure handling when workflowStateCreate returns success=false.
+	if _, err := client.EnsureTeamWorkflowState(context.Background(), "team-fail-create", "Testing", ""); err == nil {
+		t.Fatal("expected error when workflowStateCreate fails")
+	}
+
+	// UpdateIssueState(..., "Testing") auto-bootstraps missing Testing state and moves the issue.
+	createCalls.Store(0)
+	if err := client.UpdateIssueState(context.Background(), "SAC-501", "testing"); err != nil {
+		t.Fatalf("UpdateIssueState(Testing): %v", err)
+	}
+	if createCalls.Load() != 1 {
+		t.Fatalf("createCalls = %d, want 1", createCalls.Load())
+	}
+	if seenCreateInput["name"] != "Testing" || seenCreateInput["type"] != "started" || seenCreateInput["color"] != "#26b5ce" {
+		t.Fatalf("unexpected workflowStateCreate input: %+v", seenCreateInput)
+	}
+	if seenUpdatedStateID != "st-testing-new" {
+		t.Fatalf("seenUpdatedStateID = %q, want st-testing-new", seenUpdatedStateID)
+	}
+}
+
+func TestClient_ResolveProjectTargetAndListProjectIssues(t *testing.T) {
+	var lastVars map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode req: %v", err)
+		}
+		lastVars = req.Variables
+
+		switch {
+		case strings.Contains(req.Query, "query ResolveProjectTarget"):
+			switch req.Variables["name"] {
+			case "missing":
+				_, _ = w.Write([]byte(`{"data":{"projects":{"nodes":[]}}}`))
+			case "teamless":
+				_, _ = w.Write([]byte(`{"data":{"projects":{"nodes":[{"id":"p-2","name":"teamless","teams":{"nodes":[]}}]}}}`))
+			default:
+				_, _ = w.Write([]byte(`{"data":{"projects":{"nodes":[{"id":"p-1","name":"hatchery-test","teams":{"nodes":[{"id":"team-1","key":"SAC","name":"Sachin"}]}}]}}}`))
+			}
+		case strings.Contains(req.Query, "query ListProjectIssues"):
+			_, _ = w.Write([]byte(`{"data":{"issues":{"nodes":[{
+				"id":"iss-10",
+				"identifier":"SAC-510",
+				"title":"Verify fix",
+				"description":"steps",
+				"url":"https://linear.app/x/SAC-510",
+				"updatedAt":"2026-12-08T05:00:00Z",
+				"state":{"id":"st-testing","name":"Testing","type":"started"},
+				"team":{"id":"team-1","key":"SAC","name":"Sachin"},
+				"project":{"id":"p-1","name":"hatchery-test"},
+				"labels":{"nodes":[{"id":"lbl-bug","name":"Bug"}]}
+			}]}}}`))
+		default:
+			t.Fatalf("unexpected query: %s", req.Query)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		Endpoint:    srv.URL,
+		TokenSource: StaticTokenSource{AccessToken: "tok"},
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	if _, err := client.ResolveProjectTarget(context.Background(), " "); err == nil {
+		t.Fatal("expected error for empty project name")
+	}
+	if _, err := client.ResolveProjectTarget(context.Background(), "missing"); err == nil {
+		t.Fatal("expected error for missing project")
+	}
+	if _, err := client.ResolveProjectTarget(context.Background(), "teamless"); err == nil {
+		t.Fatal("expected error for project without team")
+	}
+	target, err := client.ResolveProjectTarget(context.Background(), "hatchery-test")
+	if err != nil {
+		t.Fatalf("ResolveProjectTarget: %v", err)
+	}
+	if target.ProjectID != "p-1" || target.ProjectName != "hatchery-test" || target.TeamID != "team-1" || target.TeamKey != "SAC" {
+		t.Fatalf("unexpected ProjectTarget: %+v", target)
+	}
+
+	if _, err := client.ListProjectIssues(context.Background(), ListProjectIssuesFilter{}); err == nil {
+		t.Fatal("expected error for empty ProjectName")
+	}
+
+	// 1. StateNames-only filter + default Limit = 50.
+	issues, err := client.ListProjectIssues(context.Background(), ListProjectIssuesFilter{
+		ProjectName: "hatchery-test",
+		StateNames:  []string{"Testing"},
+	})
+	if err != nil || len(issues) != 1 || !issues[0].HasLabel("bug") {
+		t.Fatalf("ListProjectIssues(Testing) = (%+v, %v)", issues, err)
+	}
+	if first, _ := lastVars["first"].(float64); first != 50 {
+		t.Fatalf("default first = %v, want 50", lastVars["first"])
+	}
+	filterMap, _ := lastVars["filter"].(map[string]any)
+	if filterMap["state"] == nil || filterMap["or"] != nil || filterMap["updatedAt"] != nil {
+		t.Fatalf("expected state-only filter, got: %+v", filterMap)
+	}
+
+	// 2. IncludeCompletedSince-only filter.
+	since := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
+	if _, err := client.ListProjectIssues(context.Background(), ListProjectIssuesFilter{
+		ProjectName:           "hatchery-test",
+		IncludeCompletedSince: &since,
+		Limit:                 25,
+	}); err != nil {
+		t.Fatalf("ListProjectIssues(since): %v", err)
+	}
+	filterMap, _ = lastVars["filter"].(map[string]any)
+	if filterMap["updatedAt"] == nil || filterMap["state"] != nil || filterMap["or"] != nil {
+		t.Fatalf("expected updatedAt-only filter, got: %+v", filterMap)
+	}
+
+	// 3. Combined StateNames + IncludeCompletedSince -> OR filter + Limit capped at 100.
+	if _, err := client.ListProjectIssues(context.Background(), ListProjectIssuesFilter{
+		ProjectName:           "hatchery-test",
+		StateNames:            []string{"Todo", "In Progress", "Testing"},
+		IncludeCompletedSince: &since,
+		Limit:                 250,
+	}); err != nil {
+		t.Fatalf("ListProjectIssues(combined): %v", err)
+	}
+	if first, _ := lastVars["first"].(float64); first != 100 {
+		t.Fatalf("capped first = %v, want 100", lastVars["first"])
+	}
+	filterMap, _ = lastVars["filter"].(map[string]any)
+	orSlice, _ := filterMap["or"].([]any)
+	if len(orSlice) != 2 || filterMap["state"] != nil || filterMap["updatedAt"] != nil {
+		t.Fatalf("expected 2-clause OR filter alongside project, got: %+v", filterMap)
+	}
+}
+
+func TestClient_ListIssueLabelsAndCreateIssue(t *testing.T) {
+	var seenCreateInput map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode req: %v", err)
+		}
+		switch {
+		case strings.Contains(req.Query, "query TeamStates"):
+			_, _ = w.Write([]byte(`{"data":{"team":{"states":{"nodes":[
+				{"id":"st-todo","name":"Todo","type":"unstarted"},
+				{"id":"st-ready","name":"Ready","type":"unstarted"}
+			]}}}}`))
+		case strings.Contains(req.Query, "query ListTeamAndWorkspaceIssueLabels"):
+			_, _ = w.Write([]byte(`{"data":{
+				"team":{"labels":{"nodes":[{"id":"lbl-team-qa","name":"Exploratory"},{"id":"lbl-shared","name":"Bug"}]}},
+				"issueLabels":{"nodes":[{"id":"lbl-shared","name":"Bug"},{"id":"lbl-ws","name":"Regression"}]}
+			}}`))
+		case strings.Contains(req.Query, "query ListWorkspaceIssueLabels"):
+			_, _ = w.Write([]byte(`{"data":{"issueLabels":{"nodes":[{"id":"lbl-shared","name":"Bug"}]}}}`))
+		case strings.Contains(req.Query, "mutation CreateIssue"):
+			seenCreateInput, _ = req.Variables["input"].(map[string]any)
+			_, _ = w.Write([]byte(`{"data":{"issueCreate":{
+				"success":true,
+				"issue":{
+					"id":"iss-created-1",
+					"identifier":"SAC-520",
+					"title":"Nil pointer in handler",
+					"description":"Repro steps",
+					"url":"https://linear.app/x/SAC-520",
+					"updatedAt":"2026-12-08T06:30:00Z",
+					"state":{"id":"st-todo","name":"Todo","type":"unstarted"},
+					"team":{"id":"team-1","key":"SAC","name":"Sachin"},
+					"project":{"id":"proj-1","name":"hatchery-test"},
+					"labels":{"nodes":[]}
+				}
+			}}}`))
+		default:
+			t.Fatalf("unexpected query: %s", req.Query)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		Endpoint:    srv.URL,
+		TokenSource: StaticTokenSource{AccessToken: "tok"},
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Team + workspace deduplication by label ID.
+	labels, err := client.ListIssueLabels(context.Background(), "team-1")
+	if err != nil || len(labels) != 3 {
+		t.Fatalf("ListIssueLabels(team-1) = (%+v, %v), want 3 deduplicated labels", labels, err)
+	}
+	wsLabels, err := client.ListIssueLabels(context.Background(), "")
+	if err != nil || len(wsLabels) != 1 || wsLabels[0].Name != "Bug" {
+		t.Fatalf("ListIssueLabels('') = (%+v, %v), want [Bug]", wsLabels, err)
+	}
+
+	// Validation errors.
+	if _, err := client.CreateIssue(context.Background(), CreateIssueInput{Title: "x"}); err == nil {
+		t.Fatal("expected error for missing TeamID")
+	}
+	if _, err := client.CreateIssue(context.Background(), CreateIssueInput{TeamID: "team-1"}); err == nil {
+		t.Fatal("expected error for missing Title")
+	}
+	if _, err := client.CreateIssue(context.Background(), CreateIssueInput{
+		TeamID:     "team-1",
+		Title:      "Missing label test",
+		LabelNames: []string{"NonExistentLabel"},
+	}); err == nil || !strings.Contains(err.Error(), "NonExistentLabel") {
+		t.Fatalf("expected missing label error, got: %v", err)
+	}
+
+	// Happy path: default state Todo, case-insensitive + deduplicated label resolution, fallback labels populated.
+	created, err := client.CreateIssue(context.Background(), CreateIssueInput{
+		TeamID:      "team-1",
+		ProjectID:   "proj-1",
+		Title:       "Nil pointer in handler",
+		Description: "Repro steps",
+		LabelNames:  []string{"bug", "BUG", "regression"},
+		Priority:    2,
+	})
+	if err != nil {
+		t.Fatalf("CreateIssue: %v", err)
+	}
+	if created.Identifier != "SAC-520" || !created.HasLabel("Bug") || !created.HasLabel("Regression") || len(created.Labels) != 2 {
+		t.Fatalf("unexpected created issue: %+v", created)
+	}
+	if seenCreateInput["stateId"] != "st-todo" || seenCreateInput["projectId"] != "proj-1" || seenCreateInput["priority"] != float64(2) {
+		t.Fatalf("unexpected CreateIssue gql input: %+v", seenCreateInput)
+	}
+	gotLabelIDs, _ := seenCreateInput["labelIds"].([]any)
+	if len(gotLabelIDs) != 2 || gotLabelIDs[0] != "lbl-shared" || gotLabelIDs[1] != "lbl-ws" {
+		t.Fatalf("unexpected labelIds: %+v", seenCreateInput["labelIds"])
 	}
 }

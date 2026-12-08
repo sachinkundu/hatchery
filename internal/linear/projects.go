@@ -32,6 +32,31 @@ type GitHostConfig struct {
 	GitAuthor GitAuthorConfig `json:"git_author,omitzero"`
 }
 
+// ExploratoryConfig configures daily exploratory QA & Testing verification for a project.
+type ExploratoryConfig struct {
+	Enabled        bool   `json:"enabled,omitempty"`
+	MaxBugsPerRun  int    `json:"max_bugs_per_run,omitempty"` // default 3 when <= 0
+	MaxFixAttempts int    `json:"max_fix_attempts,omitempty"` // default 2 when <= 0 (before Needs Human escalation)
+	ExploreCommand string `json:"explore_command,omitempty"`  // optional command/harness hint for exploratory_tester.tmpl
+	FocusHints     string `json:"focus_hints,omitempty"`      // optional domain focus areas for exploratory_tester.tmpl
+}
+
+// EffectiveMaxBugs returns the maximum number of bugs an exploratory run may file (default 3).
+func (e ExploratoryConfig) EffectiveMaxBugs() int {
+	if e.MaxBugsPerRun <= 0 {
+		return 3
+	}
+	return e.MaxBugsPerRun
+}
+
+// EffectiveMaxFixAttempts returns the maximum automated fix attempts before Needs Human escalation (default 2).
+func (e ExploratoryConfig) EffectiveMaxFixAttempts() int {
+	if e.MaxFixAttempts <= 0 {
+		return 2
+	}
+	return e.MaxFixAttempts
+}
+
 // ProjectConfig maps a Linear project to a Git-host-agnostic repository target and workflow settings.
 type ProjectConfig struct {
 	Host          string            `json:"host,omitempty"`
@@ -49,6 +74,7 @@ type ProjectConfig struct {
 	SetupCommand  string            `json:"setup_command,omitempty"`  // optional command run once after checkout on code_runner
 	VerifyCommand string            `json:"verify_command,omitempty"` // verification command used by ci_mode=local and agent prompts
 	DeveloperDir  string            `json:"developer_dir,omitempty"`  // optional Xcode DEVELOPER_DIR for code_runner=macos
+	Exploratory   ExploratoryConfig `json:"exploratory,omitzero"`
 }
 
 type projectRegistryFile struct {
@@ -127,7 +153,24 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 	cfg.SetupCommand = strings.TrimSpace(cfg.SetupCommand)
 	cfg.VerifyCommand = strings.TrimSpace(cfg.VerifyCommand)
 	cfg.DeveloperDir = strings.TrimSpace(cfg.DeveloperDir)
+	exploratory, err := resolveExploratoryConfig(name, cfg.Exploratory)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg.Exploratory = exploratory
 	return cfg, nil
+}
+
+func resolveExploratoryConfig(name string, exp ExploratoryConfig) (ExploratoryConfig, error) {
+	exp.ExploreCommand = strings.TrimSpace(exp.ExploreCommand)
+	exp.FocusHints = strings.TrimSpace(exp.FocusHints)
+	if exp.MaxBugsPerRun < 0 {
+		return ExploratoryConfig{}, fmt.Errorf("linear: project %q has negative exploratory.max_bugs_per_run %d", name, exp.MaxBugsPerRun)
+	}
+	if exp.MaxFixAttempts < 0 {
+		return ExploratoryConfig{}, fmt.Errorf("linear: project %q has negative exploratory.max_fix_attempts %d", name, exp.MaxFixAttempts)
+	}
+	return exp, nil
 }
 
 func applyHostDefaults(cfg *ProjectConfig, host GitHostConfig) {

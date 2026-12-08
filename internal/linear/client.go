@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,12 @@ type Project struct {
 	Name string `json:"name"`
 }
 
+// IssueLabel identifies a Linear workspace or team issue label.
+type IssueLabel struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 // Issue contains the core fields Hatchery needs from Linear.
 type Issue struct {
 	ID          string        `json:"id"`
@@ -52,9 +59,82 @@ type Issue struct {
 	Title       string        `json:"title"`
 	Description string        `json:"description"`
 	URL         string        `json:"url"`
+	UpdatedAt   string        `json:"updatedAt,omitempty"`
 	State       WorkflowState `json:"state"`
 	Team        Team          `json:"team"`
 	Project     *Project      `json:"project,omitempty"`
+	Labels      []IssueLabel  `json:"labels,omitempty"`
+}
+
+// HasLabel reports whether the issue carries a label matching target (case-insensitive, trimmed).
+func (i Issue) HasLabel(target string) bool {
+	want := strings.TrimSpace(target)
+	if want == "" {
+		return false
+	}
+	return slices.ContainsFunc(i.Labels, func(l IssueLabel) bool {
+		return strings.EqualFold(strings.TrimSpace(l.Name), want)
+	})
+}
+
+type gqlIssue struct {
+	ID          string        `json:"id"`
+	Identifier  string        `json:"identifier"`
+	Title       string        `json:"title"`
+	Description string        `json:"description"`
+	URL         string        `json:"url"`
+	UpdatedAt   string        `json:"updatedAt"`
+	State       WorkflowState `json:"state"`
+	Team        Team          `json:"team"`
+	Project     *Project      `json:"project"`
+	Labels      *struct {
+		Nodes []IssueLabel `json:"nodes"`
+	} `json:"labels"`
+}
+
+func (g gqlIssue) toIssue() Issue {
+	iss := Issue{
+		ID:          g.ID,
+		Identifier:  g.Identifier,
+		Title:       g.Title,
+		Description: g.Description,
+		URL:         g.URL,
+		UpdatedAt:   g.UpdatedAt,
+		State:       g.State,
+		Team:        g.Team,
+		Project:     g.Project,
+	}
+	if g.Labels != nil && len(g.Labels.Nodes) > 0 {
+		iss.Labels = g.Labels.Nodes
+	}
+	return iss
+}
+
+// ProjectTarget identifies a resolved Linear project and its primary team.
+type ProjectTarget struct {
+	ProjectID   string
+	ProjectName string
+	TeamID      string
+	TeamKey     string
+}
+
+// ListProjectIssuesFilter scopes project issue queries for exploratory QA and verification.
+type ListProjectIssuesFilter struct {
+	ProjectName           string
+	StateNames            []string
+	IncludeCompletedSince *time.Time
+	Limit                 int
+}
+
+// CreateIssueInput configures a new Linear issue created by Hatchery.
+type CreateIssueInput struct {
+	TeamID      string
+	ProjectID   string
+	Title       string
+	Description string
+	StateName   string
+	LabelNames  []string
+	Priority    int
 }
 
 // Comment represents a Linear issue comment.
@@ -167,13 +247,15 @@ func (c *Client) GetIssue(ctx context.Context, idOrIdentifier string) (Issue, er
 			title
 			description
 			url
+			updatedAt
 			state { id name type }
 			team { id key name }
 			project { id name }
+			labels { nodes { id name } }
 		}
 	}`
 	var resp struct {
-		Issue *Issue `json:"issue"`
+		Issue *gqlIssue `json:"issue"`
 	}
 	if err := c.doGraphQL(ctx, query, map[string]any{"id": idOrIdentifier}, &resp); err != nil {
 		return Issue{}, err
@@ -181,7 +263,7 @@ func (c *Client) GetIssue(ctx context.Context, idOrIdentifier string) (Issue, er
 	if resp.Issue == nil || resp.Issue.ID == "" {
 		return Issue{}, fmt.Errorf("linear: issue %q not found", idOrIdentifier)
 	}
-	return *resp.Issue, nil
+	return resp.Issue.toIssue(), nil
 }
 
 // ListTeamStates returns the workflow states configured for a team.
@@ -236,10 +318,17 @@ func (c *Client) UpdateIssueState(ctx context.Context, issueIDOrIdentifier, stat
 
 	var targetID string
 	for _, st := range states {
-		if strings.EqualFold(st.Name, stateName) {
+		if strings.EqualFold(strings.TrimSpace(st.Name), stateName) {
 			targetID = st.ID
 			break
 		}
+	}
+	if targetID == "" && strings.EqualFold(stateName, "Testing") && strings.TrimSpace(issue.Team.ID) != "" {
+		created, ensureErr := c.EnsureTeamWorkflowState(ctx, issue.Team.ID, "Testing", "started")
+		if ensureErr != nil {
+			return ensureErr
+		}
+		targetID = created.ID
 	}
 	if targetID == "" {
 		return fmt.Errorf("linear: state %q not found on team %s", stateName, issue.Team.Key)
@@ -356,6 +445,379 @@ func (c *Client) MoveAndComment(ctx context.Context, issueIDOrIdentifier, stateN
 	}
 	_, err := c.CreateComment(ctx, comment)
 	return err
+}
+
+// EnsureTeamWorkflowState returns the matching workflow state on teamID, creating it if absent.
+func (c *Client) EnsureTeamWorkflowState(ctx context.Context, teamID, stateName, stateType string) (WorkflowState, error) {
+	teamID = strings.TrimSpace(teamID)
+	if teamID == "" {
+		return WorkflowState{}, errors.New("linear: team id is required")
+	}
+	stateName = strings.TrimSpace(stateName)
+	if stateName == "" {
+		return WorkflowState{}, errors.New("linear: state name is required")
+	}
+	stateType = strings.TrimSpace(stateType)
+	if stateType == "" {
+		stateType = "started"
+	}
+
+	states, err := c.ListTeamStates(ctx, teamID)
+	if err != nil {
+		return WorkflowState{}, err
+	}
+	for _, st := range states {
+		if strings.EqualFold(strings.TrimSpace(st.Name), stateName) {
+			return st, nil
+		}
+	}
+
+	const mutation = `mutation CreateWorkflowState($input: WorkflowStateCreateInput!) {
+		workflowStateCreate(input: $input) {
+			success
+			workflowState { id name type }
+		}
+	}`
+	input := map[string]any{
+		"teamId": teamID,
+		"name":   stateName,
+		"type":   stateType,
+		"color":  "#26b5ce",
+	}
+	var resp struct {
+		WorkflowStateCreate struct {
+			Success       bool          `json:"success"`
+			WorkflowState WorkflowState `json:"workflowState"`
+		} `json:"workflowStateCreate"`
+	}
+	if err := c.doGraphQL(ctx, mutation, map[string]any{"input": input}, &resp); err != nil {
+		return WorkflowState{}, err
+	}
+	if !resp.WorkflowStateCreate.Success || strings.TrimSpace(resp.WorkflowStateCreate.WorkflowState.ID) == "" {
+		return WorkflowState{}, fmt.Errorf("linear: workflowStateCreate failed for state %q on team %s", stateName, teamID)
+	}
+	return resp.WorkflowStateCreate.WorkflowState, nil
+}
+
+// ResolveProjectTarget resolves a Linear project by name (case-insensitive) along with its primary team.
+func (c *Client) ResolveProjectTarget(ctx context.Context, projectName string) (ProjectTarget, error) {
+	projectName = strings.TrimSpace(projectName)
+	if projectName == "" {
+		return ProjectTarget{}, errors.New("linear: project name is required")
+	}
+
+	const query = `query ResolveProjectTarget($name: String!) {
+		projects(filter: { name: { eqIgnoreCase: $name } }) {
+			nodes {
+				id
+				name
+				teams(first: 5) {
+					nodes { id key name }
+				}
+			}
+		}
+	}`
+	var resp struct {
+		Projects struct {
+			Nodes []struct {
+				ID    string `json:"id"`
+				Name  string `json:"name"`
+				Teams struct {
+					Nodes []Team `json:"nodes"`
+				} `json:"teams"`
+			} `json:"nodes"`
+		} `json:"projects"`
+	}
+	if err := c.doGraphQL(ctx, query, map[string]any{"name": projectName}, &resp); err != nil {
+		return ProjectTarget{}, err
+	}
+	if len(resp.Projects.Nodes) == 0 || strings.TrimSpace(resp.Projects.Nodes[0].ID) == "" {
+		return ProjectTarget{}, fmt.Errorf("linear: project %q not found", projectName)
+	}
+	proj := resp.Projects.Nodes[0]
+	for _, candidate := range resp.Projects.Nodes {
+		if strings.EqualFold(strings.TrimSpace(candidate.Name), projectName) && strings.TrimSpace(candidate.ID) != "" {
+			proj = candidate
+			break
+		}
+	}
+	if len(proj.Teams.Nodes) == 0 || strings.TrimSpace(proj.Teams.Nodes[0].ID) == "" {
+		return ProjectTarget{}, fmt.Errorf("linear: project %q has no associated team", projectName)
+	}
+	team := proj.Teams.Nodes[0]
+	return ProjectTarget{
+		ProjectID:   proj.ID,
+		ProjectName: proj.Name,
+		TeamID:      team.ID,
+		TeamKey:     team.Key,
+	}, nil
+}
+
+// ListProjectIssues lists issues belonging to a project, optionally filtered by workflow state names
+// and/or recently updated timestamp (combining both with an OR clause when both are set).
+func (c *Client) ListProjectIssues(ctx context.Context, filter ListProjectIssuesFilter) ([]Issue, error) {
+	projectName := strings.TrimSpace(filter.ProjectName)
+	if projectName == "" {
+		return nil, errors.New("linear: project name is required")
+	}
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 100 {
+		limit = 100
+	}
+
+	gqlFilter := buildProjectIssuesFilter(projectName, filter.StateNames, filter.IncludeCompletedSince)
+	const query = `query ListProjectIssues($first: Int!, $filter: IssueFilter!) {
+		issues(first: $first, filter: $filter) {
+			nodes {
+				id
+				identifier
+				title
+				description
+				url
+				updatedAt
+				state { id name type }
+				team { id key name }
+				project { id name }
+				labels { nodes { id name } }
+			}
+		}
+	}`
+	var resp struct {
+		Issues struct {
+			Nodes []gqlIssue `json:"nodes"`
+		} `json:"issues"`
+	}
+	if err := c.doGraphQL(ctx, query, map[string]any{"first": limit, "filter": gqlFilter}, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]Issue, 0, len(resp.Issues.Nodes))
+	for _, node := range resp.Issues.Nodes {
+		out = append(out, node.toIssue())
+	}
+	return out, nil
+}
+
+func buildProjectIssuesFilter(projectName string, rawStates []string, since *time.Time) map[string]any {
+	gqlFilter := map[string]any{
+		"project": map[string]any{
+			"name": map[string]any{"eqIgnoreCase": projectName},
+		},
+	}
+	var stateNames []string
+	for _, s := range rawStates {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			stateNames = append(stateNames, trimmed)
+		}
+	}
+	hasStates := len(stateNames) > 0
+	hasSince := since != nil
+	switch {
+	case hasStates && hasSince:
+		gqlFilter["or"] = []map[string]any{
+			{"state": map[string]any{"name": map[string]any{"in": stateNames}}},
+			{"updatedAt": map[string]any{"gte": since.UTC().Format(time.RFC3339)}},
+		}
+	case hasStates:
+		gqlFilter["state"] = map[string]any{"name": map[string]any{"in": stateNames}}
+	case hasSince:
+		gqlFilter["updatedAt"] = map[string]any{"gte": since.UTC().Format(time.RFC3339)}
+	}
+	return gqlFilter
+}
+
+// ListIssueLabels returns available issue labels for teamID (when non-empty) merged with
+// workspace-level labels, deduplicated by label ID.
+func (c *Client) ListIssueLabels(ctx context.Context, teamID string) ([]IssueLabel, error) {
+	teamID = strings.TrimSpace(teamID)
+	var resp struct {
+		Team *struct {
+			Labels struct {
+				Nodes []IssueLabel `json:"nodes"`
+			} `json:"labels"`
+		} `json:"team"`
+		IssueLabels struct {
+			Nodes []IssueLabel `json:"nodes"`
+		} `json:"issueLabels"`
+	}
+	if teamID != "" {
+		const query = `query ListTeamAndWorkspaceIssueLabels($teamId: String!) {
+			team(id: $teamId) {
+				labels(first: 100) {
+					nodes { id name }
+				}
+			}
+			issueLabels(first: 100) {
+				nodes { id name }
+			}
+		}`
+		if err := c.doGraphQL(ctx, query, map[string]any{"teamId": teamID}, &resp); err != nil {
+			return nil, err
+		}
+	} else {
+		const query = `query ListWorkspaceIssueLabels {
+			issueLabels(first: 100) {
+				nodes { id name }
+			}
+		}`
+		if err := c.doGraphQL(ctx, query, nil, &resp); err != nil {
+			return nil, err
+		}
+	}
+
+	seen := make(map[string]struct{})
+	var out []IssueLabel
+	appendDedup := func(nodes []IssueLabel) {
+		for _, lbl := range nodes {
+			id := strings.TrimSpace(lbl.ID)
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, lbl)
+		}
+	}
+	if resp.Team != nil {
+		appendDedup(resp.Team.Labels.Nodes)
+	}
+	appendDedup(resp.IssueLabels.Nodes)
+	return out, nil
+}
+
+// CreateIssue creates a new Linear issue, resolving state and label names case-insensitively.
+func (c *Client) CreateIssue(ctx context.Context, in CreateIssueInput) (Issue, error) {
+	teamID := strings.TrimSpace(in.TeamID)
+	if teamID == "" {
+		return Issue{}, errors.New("linear: create issue team_id is required")
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		return Issue{}, errors.New("linear: create issue title is required")
+	}
+	stateName := strings.TrimSpace(in.StateName)
+	if stateName == "" {
+		stateName = "Todo"
+	}
+
+	stateID, err := c.resolveTeamStateID(ctx, teamID, stateName)
+	if err != nil {
+		return Issue{}, err
+	}
+	labelIDs, resolvedLabels, err := c.resolveIssueLabels(ctx, teamID, in.LabelNames)
+	if err != nil {
+		return Issue{}, err
+	}
+
+	gqlInput := buildCreateIssueGQLInput(teamID, title, stateID, in, labelIDs)
+	const mutation = `mutation CreateIssue($input: IssueCreateInput!) {
+		issueCreate(input: $input) {
+			success
+			issue {
+				id
+				identifier
+				title
+				description
+				url
+				updatedAt
+				state { id name type }
+				team { id key name }
+				project { id name }
+				labels { nodes { id name } }
+			}
+		}
+	}`
+	var resp struct {
+		IssueCreate struct {
+			Success bool      `json:"success"`
+			Issue   *gqlIssue `json:"issue"`
+		} `json:"issueCreate"`
+	}
+	if err := c.doGraphQL(ctx, mutation, map[string]any{"input": gqlInput}, &resp); err != nil {
+		return Issue{}, err
+	}
+	if !resp.IssueCreate.Success || resp.IssueCreate.Issue == nil || strings.TrimSpace(resp.IssueCreate.Issue.ID) == "" {
+		return Issue{}, fmt.Errorf("linear: issueCreate failed for %q", title)
+	}
+	created := resp.IssueCreate.Issue.toIssue()
+	if len(created.Labels) == 0 && len(resolvedLabels) > 0 {
+		created.Labels = resolvedLabels
+	}
+	return created, nil
+}
+
+func (c *Client) resolveTeamStateID(ctx context.Context, teamID, stateName string) (string, error) {
+	states, err := c.ListTeamStates(ctx, teamID)
+	if err != nil {
+		return "", err
+	}
+	for _, st := range states {
+		if strings.EqualFold(strings.TrimSpace(st.Name), stateName) {
+			return st.ID, nil
+		}
+	}
+	return "", fmt.Errorf("linear: state %q not found on team %s", stateName, teamID)
+}
+
+func (c *Client) resolveIssueLabels(ctx context.Context, teamID string, requested []string) ([]string, []IssueLabel, error) {
+	var wanted []string
+	for _, name := range requested {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			wanted = append(wanted, trimmed)
+		}
+	}
+	if len(wanted) == 0 {
+		return nil, nil, nil
+	}
+
+	available, err := c.ListIssueLabels(ctx, teamID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	seenIDs := make(map[string]struct{}, len(wanted))
+	ids := make([]string, 0, len(wanted))
+	labels := make([]IssueLabel, 0, len(wanted))
+	for _, want := range wanted {
+		idx := slices.IndexFunc(available, func(lbl IssueLabel) bool {
+			return strings.EqualFold(strings.TrimSpace(lbl.Name), want)
+		})
+		if idx < 0 {
+			return nil, nil, fmt.Errorf("linear: issue label %q not found", want)
+		}
+		matched := available[idx]
+		if _, dup := seenIDs[matched.ID]; dup {
+			continue
+		}
+		seenIDs[matched.ID] = struct{}{}
+		ids = append(ids, matched.ID)
+		labels = append(labels, matched)
+	}
+	return ids, labels, nil
+}
+
+func buildCreateIssueGQLInput(teamID, title, stateID string, in CreateIssueInput, labelIDs []string) map[string]any {
+	gqlInput := map[string]any{
+		"teamId":  teamID,
+		"title":   title,
+		"stateId": stateID,
+	}
+	if projID := strings.TrimSpace(in.ProjectID); projID != "" {
+		gqlInput["projectId"] = projID
+	}
+	if in.Description != "" {
+		gqlInput["description"] = in.Description
+	}
+	if len(labelIDs) > 0 {
+		gqlInput["labelIds"] = labelIDs
+	}
+	if in.Priority > 0 {
+		gqlInput["priority"] = in.Priority
+	}
+	return gqlInput
 }
 
 func (c *Client) doGraphQL(ctx context.Context, query string, variables map[string]any, out any) error {

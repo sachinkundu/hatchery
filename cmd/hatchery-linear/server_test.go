@@ -20,12 +20,13 @@ import (
 )
 
 type fakeDispatcher struct {
-	triggered   []linear.TriggerPayload
-	pushed      []linear.HumanResponsePayload
-	forgePREvts []forge.PRWebhookEvent
-	forgeCIEvts []forge.CIWebhookEvent
-	runID       string
-	err         error
+	triggered     []linear.TriggerPayload
+	triggeredBugs []linear.TriggerPayload
+	pushed        []linear.HumanResponsePayload
+	forgePREvts   []forge.PRWebhookEvent
+	forgeCIEvts   []forge.CIWebhookEvent
+	runID         string
+	err           error
 }
 
 func (f *fakeDispatcher) TriggerDevFlow(_ context.Context, payload linear.TriggerPayload) (string, error) {
@@ -33,6 +34,14 @@ func (f *fakeDispatcher) TriggerDevFlow(_ context.Context, payload linear.Trigge
 		return "", f.err
 	}
 	f.triggered = append(f.triggered, payload)
+	return f.runID, nil
+}
+
+func (f *fakeDispatcher) TriggerBugFlow(_ context.Context, payload linear.TriggerPayload) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	f.triggeredBugs = append(f.triggeredBugs, payload)
 	return f.runID, nil
 }
 
@@ -545,5 +554,124 @@ func TestBridge_ForgejoWebhooks(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || len(disp.forgePREvts) != 1 || disp.forgePREvts[0].Action != "approved" || disp.forgePREvts[0].PRNumber != 9 {
 		t.Fatalf("pr webhook: code=%d body=%s events=%+v", rec.Code, rec.Body.String(), disp.forgePREvts)
+	}
+}
+
+func TestBridge_TriggersBugFlowWithLabelHydrationAndReproGate(t *testing.T) {
+	now := time.Date(2026, 12, 8, 6, 30, 0, 0, time.UTC)
+	secret := []byte("secret")
+	disp := &fakeDispatcher{runID: "bug-run-42"}
+	fetcher := &fakeIssueFetcher{
+		issue: linear.Issue{
+			ID:         "uuid-bug-1",
+			Identifier: "SAC-601",
+			Title:      "Panic when webhook body truncated",
+			State:      linear.WorkflowState{ID: "st-todo", Name: "Todo"},
+			Team:       linear.Team{ID: "t1", Key: "SAC"},
+			Project:    &linear.Project{ID: "p1", Name: "hatchery-test"},
+			Labels:     []linear.IssueLabel{{ID: "lbl-bug", Name: "Bug"}},
+		},
+	}
+	b := &bridge{
+		webhookSecret: secret,
+		router: linear.RouterConfig{
+			AppActorID:    "app-1",
+			TriggerStates: []string{"Ready", "Todo"},
+			ProjectNames:  []string{"hatchery-test"},
+			DefaultRepo:   "sachin/hatchery-test",
+		},
+		issues:     fetcher,
+		dispatcher: disp,
+		now:        func() time.Time { return now },
+	}
+	h := b.handler()
+
+	// 1. Webhook omits data.labels (sending only labelIds) -> hydrated via GetIssue -> TriggerBugFlow.
+	hydratedPayload, _ := json.Marshal(map[string]any{
+		"action":           "update",
+		"type":             "Issue",
+		"webhookTimestamp": now.UnixMilli(),
+		"actor":            map[string]any{"id": "human-1", "type": "user"},
+		"updatedFrom":      map[string]any{"stateId": "st-backlog"},
+		"data": map[string]any{
+			"id":         "uuid-bug-1",
+			"identifier": "SAC-601",
+			"title":      "Panic when webhook body truncated",
+			"state":      map[string]any{"id": "st-todo", "name": "Todo"},
+			"team":       map[string]any{"id": "t1", "key": "SAC"},
+			"project":    map[string]any{"id": "p1", "name": "hatchery-test"},
+			"labelIds":   []string{"lbl-bug"},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(hydratedPayload))
+	req.Header.Set(linear.SignatureHeader, sign(hydratedPayload, secret))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bug webhook status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if len(disp.triggeredBugs) != 1 || len(disp.triggered) != 0 {
+		t.Fatalf("triggeredBugs=%+v triggered=%+v, want 1 bug-flow and 0 dev-flow", disp.triggeredBugs, disp.triggered)
+	}
+	gotBug := disp.triggeredBugs[0]
+	if gotBug.IssueID != "SAC-601" || !gotBug.WaitForHuman || gotBug.AutoMerge == nil || !*gotBug.AutoMerge {
+		t.Fatalf("unexpected bug trigger payload: %+v", gotBug)
+	}
+
+	// 2. Self-authored application update on Bug issue is ignored.
+	selfPayload, _ := json.Marshal(map[string]any{
+		"action":           "update",
+		"type":             "Issue",
+		"webhookTimestamp": now.UnixMilli(),
+		"actor":            map[string]any{"id": "app-1", "type": "application"},
+		"updatedFrom":      map[string]any{"stateId": "st-backlog"},
+		"data": map[string]any{
+			"id":    "uuid-bug-1",
+			"state": map[string]any{"id": "st-todo", "name": "Todo"},
+		},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(selfPayload))
+	req.Header.Set(linear.SignatureHeader, sign(selfPayload, secret))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || len(disp.triggeredBugs) != 1 {
+		t.Fatalf("self-authored event should be ignored: code=%d bugs=%d", rec.Code, len(disp.triggeredBugs))
+	}
+
+	// 3. Repro human gate comment (/resume repro & /abort repro) in Needs Human.
+	fetcher.issue.State = linear.WorkflowState{ID: "st-nh", Name: "Needs Human"}
+	for _, commentText := range []string{"/resume repro trigger with curl -d '{}'", "/abort repro"} {
+		cBody, _ := json.Marshal(map[string]any{
+			"action":           "create",
+			"type":             "Comment",
+			"webhookTimestamp": now.UnixMilli(),
+			"actor":            map[string]any{"id": "human-1", "type": "user"},
+			"data": map[string]any{
+				"id":      "c-repro",
+				"issueId": "uuid-bug-1",
+				"userId":  "human-1",
+				"body":    commentText,
+			},
+		})
+		req = httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(cBody))
+		req.Header.Set(linear.SignatureHeader, sign(cBody, secret))
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("comment %q status = %d body=%s", commentText, rec.Code, rec.Body.String())
+		}
+	}
+	if len(disp.pushed) != 2 || disp.pushed[0].Gate != "repro" || disp.pushed[0].Action != "resume" || disp.pushed[1].Gate != "repro" || disp.pushed[1].Action != "abort" {
+		t.Fatalf("unexpected repro gate events: %+v", disp.pushed)
+	}
+
+	// 4. TriggerBugFlow failure returns 502 Bad Gateway.
+	disp.err = errors.New("hatchet unavailable")
+	req = httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(hydratedPayload))
+	req.Header.Set(linear.SignatureHeader, sign(hydratedPayload, secret))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on TriggerBugFlow error, got %d", rec.Code)
 	}
 }

@@ -45,6 +45,19 @@ type WebhookIssueData struct {
 	State      *WorkflowState `json:"state,omitempty"`
 	Team       *Team          `json:"team,omitempty"`
 	Project    *Project       `json:"project,omitempty"`
+	Labels     []IssueLabel   `json:"labels,omitempty"`
+	LabelIDs   []string       `json:"labelIds,omitempty"`
+}
+
+// HasLabel reports whether the webhook issue payload carries a label matching name (case-insensitive, trimmed).
+func (d WebhookIssueData) HasLabel(name string) bool {
+	want := strings.TrimSpace(name)
+	if want == "" {
+		return false
+	}
+	return slices.ContainsFunc(d.Labels, func(l IssueLabel) bool {
+		return strings.EqualFold(strings.TrimSpace(l.Name), want)
+	})
 }
 
 // WebhookCommentData captures the fields of a Linear Comment webhook payload.
@@ -60,12 +73,13 @@ type WebhookCommentData struct {
 type ActionKind string
 
 const (
-	ActionIgnore        ActionKind = "ignore"
-	ActionTriggerFlow   ActionKind = "trigger_dev_flow"
-	ActionHumanResponse ActionKind = "human_response"
+	ActionIgnore         ActionKind = "ignore"
+	ActionTriggerFlow    ActionKind = "trigger_dev_flow"
+	ActionTriggerBugFlow ActionKind = "trigger_bug_flow"
+	ActionHumanResponse  ActionKind = "human_response"
 )
 
-// TriggerPayload is the input sent to Hatchet when triggering dev-flow.
+// TriggerPayload is the input sent to Hatchet when triggering dev-flow or bug-flow.
 type TriggerPayload struct {
 	IssueID        string            `json:"issue_id"`
 	Title          string            `json:"title"`
@@ -78,6 +92,7 @@ type TriggerPayload struct {
 	GitAuthorName  string            `json:"git_author_name,omitempty"`
 	GitAuthorEmail string            `json:"git_author_email,omitempty"`
 	WaitForHuman   bool              `json:"wait_for_human"`
+	AutoMerge      *bool             `json:"auto_merge,omitempty"`
 	Models         map[string]string `json:"models,omitempty"`
 	CodeRunner     string            `json:"code_runner,omitempty"`
 	CIMode         string            `json:"ci_mode,omitempty"`
@@ -227,10 +242,28 @@ func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, c
 		return ClassifiedAction{Kind: ActionIgnore, Reason: fmt.Sprintf("state %q is not a trigger state", stateName)}
 	}
 
+	trigger := buildTriggerPayload(issueID, issue.Title, cfg.DefaultRepo, projCfg, hasProjCfg)
+	if issue.HasLabel("bug") {
+		autoMerge := true
+		trigger.AutoMerge = &autoMerge
+		return ClassifiedAction{
+			Kind:    ActionTriggerBugFlow,
+			Reason:  fmt.Sprintf("bug issue %s entered trigger state %q", issueID, stateName),
+			Trigger: trigger,
+		}
+	}
+	return ClassifiedAction{
+		Kind:    ActionTriggerFlow,
+		Reason:  fmt.Sprintf("issue %s entered trigger state %q", issueID, stateName),
+		Trigger: trigger,
+	}
+}
+
+func buildTriggerPayload(issueID, title, defaultRepo string, projCfg ProjectConfig, hasProjCfg bool) *TriggerPayload {
 	trigger := &TriggerPayload{
 		IssueID:      issueID,
-		Title:        issue.Title,
-		Repo:         cfg.DefaultRepo,
+		Title:        title,
+		Repo:         defaultRepo,
 		WaitForHuman: true,
 	}
 	if hasProjCfg {
@@ -249,11 +282,7 @@ func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, c
 		trigger.VerifyCommand = projCfg.VerifyCommand
 		trigger.DeveloperDir = projCfg.DeveloperDir
 	}
-	return ClassifiedAction{
-		Kind:    ActionTriggerFlow,
-		Reason:  fmt.Sprintf("issue %s entered trigger state %q", issueID, stateName),
-		Trigger: trigger,
-	}
+	return trigger
 }
 
 func classifyPlanGateTransition(prevStateName, newStateName, issueID, feedback string) (ClassifiedAction, bool) {
@@ -369,12 +398,12 @@ type HumanCommand struct {
 	Feedback string
 }
 
-// ParseHumanCommand extracts a dev-flow gate decision from a Linear comment body.
+// ParseHumanCommand extracts a dev-flow or bug-flow gate decision from a Linear comment body.
 // Supported prefixes on the first non-empty line:
-//   - /approve [plan|pr|ci|auth] [notes]
+//   - /approve [plan|pr|ci|auth|repro] [notes]
 //   - /revise [plan|pr] <feedback>
-//   - /resume [auth|ci] [notes] (alias: /retry)
-//   - /abort [ci|plan|pr|auth] [reason]
+//   - /resume [auth|ci|repro] [notes] (alias: /retry)
+//   - /abort [ci|plan|pr|auth|repro] [reason]
 func ParseHumanCommand(body, currentIssueState string) (HumanCommand, bool) {
 	firstLine, rest := splitFirstNonEmptyLine(body)
 	if firstLine == "" {
@@ -453,6 +482,8 @@ func normalizeGateName(token string) (string, bool) {
 		return "ci-escalation", true
 	case "auth", "oauth":
 		return "auth", true
+	case "repro", "reproduce":
+		return "repro", true
 	default:
 		return "", false
 	}
@@ -466,6 +497,9 @@ func inferGate(stateName, action, feedback string) string {
 		return "pr"
 	case "needs human":
 		lower := strings.ToLower(feedback)
+		if strings.Contains(lower, "repro") {
+			return "repro"
+		}
 		if strings.Contains(lower, "auth") || strings.Contains(lower, "oauth") || strings.Contains(lower, "token") {
 			return "auth"
 		}

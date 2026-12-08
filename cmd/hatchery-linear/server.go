@@ -17,12 +17,14 @@ import (
 
 const (
 	devFlowWorkflowName = "dev-flow"
+	bugFlowWorkflowName = "bug-flow"
 	humanEventKey       = "linear:human:response"
 	maxWebhookBodyBytes = 1 << 20 // 1 MiB
 )
 
 type hatchetDispatcher interface {
 	TriggerDevFlow(ctx context.Context, payload linear.TriggerPayload) (string, error)
+	TriggerBugFlow(ctx context.Context, payload linear.TriggerPayload) (string, error)
 	PushHumanResponse(ctx context.Context, payload linear.HumanResponsePayload) error
 	PushForgePREvent(ctx context.Context, payload forge.PRWebhookEvent) error
 	PushForgeCIEvent(ctx context.Context, payload forge.CIWebhookEvent) error
@@ -245,7 +247,7 @@ func (b *bridge) classifyIssue(ctx context.Context, event linear.WebhookEvent) (
 	if err := json.Unmarshal(event.Data, &issue); err != nil {
 		return linear.ClassifiedAction{}, fmt.Errorf("decode issue webhook data: %w", err)
 	}
-	if b.issues != nil && issue.ID != "" && (issue.State == nil || issue.Team == nil || ((len(b.router.Projects) > 0 || len(b.router.ProjectNames) > 0) && issue.Project == nil)) {
+	if b.issues != nil && issue.ID != "" && needsIssueHydration(issue) {
 		full, err := b.issues.GetIssue(ctx, issue.ID)
 		if err != nil {
 			return linear.ClassifiedAction{}, fmt.Errorf("fetch issue %s: %w", issue.ID, err)
@@ -259,6 +261,17 @@ func (b *bridge) classifyIssue(ctx context.Context, event linear.WebhookEvent) (
 	}
 	return linear.ClassifyIssueEventWithContext(event, issue, b.router, prevStateName, feedback), nil
 }
+
+func needsIssueHydration(issue linear.WebhookIssueData) bool {
+	if hasMissingState(issue.State) || hasMissingTeam(issue.Team) || hasMissingProject(issue.Project) {
+		return true
+	}
+	return issue.Labels == nil || (len(issue.Labels) == 0 && len(issue.LabelIDs) > 0)
+}
+
+func hasMissingState(st *linear.WorkflowState) bool { return st == nil || st.Name == "" }
+func hasMissingTeam(tm *linear.Team) bool           { return tm == nil || tm.ID == "" }
+func hasMissingProject(p *linear.Project) bool      { return p == nil || p.Name == "" }
 
 func (b *bridge) resolvePlanGateContext(ctx context.Context, event linear.WebhookEvent, issue linear.WebhookIssueData) (string, string, error) {
 	if event.Action != "update" || linear.IsSelfAuthored(event, b.router.AppActorID) {
@@ -341,6 +354,20 @@ func (b *bridge) dispatch(ctx context.Context, w http.ResponseWriter, action lin
 			RunID:  runID,
 			Reason: action.Reason,
 		})
+	case linear.ActionTriggerBugFlow:
+		runID, err := b.dispatcher.TriggerBugFlow(ctx, *action.Trigger)
+		if err != nil {
+			log.Printf("hatchet trigger bug-flow failed for %s: %v", action.Trigger.IssueID, err)
+			writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: "failed to trigger bug-flow"})
+			return
+		}
+		log.Printf("triggered bug-flow run=%s issue=%s (%s)", runID, action.Trigger.IssueID, action.Reason)
+		writeJSON(w, http.StatusOK, webhookResponse{
+			Status: "ok",
+			Action: string(action.Kind),
+			RunID:  runID,
+			Reason: action.Reason,
+		})
 	case linear.ActionHumanResponse:
 		if err := b.dispatcher.PushHumanResponse(ctx, *action.HumanResponse); err != nil {
 			log.Printf("hatchet push %s failed for %s: %v", humanEventKey, action.HumanResponse.IssueID, err)
@@ -358,25 +385,28 @@ func (b *bridge) dispatch(ctx context.Context, w http.ResponseWriter, action lin
 	}
 }
 
-func mergeIssueData(raw linear.WebhookIssueData, full linear.Issue) linear.WebhookIssueData {
-	if raw.Identifier == "" {
-		raw.Identifier = full.Identifier
+func mergeIssueData(dst linear.WebhookIssueData, full linear.Issue) linear.WebhookIssueData {
+	if dst.Identifier == "" {
+		dst.Identifier = full.Identifier
 	}
-	if raw.Title == "" {
-		raw.Title = full.Title
+	if dst.Title == "" {
+		dst.Title = full.Title
 	}
-	if raw.State == nil {
+	if hasMissingState(dst.State) && full.State != (linear.WorkflowState{}) {
 		st := full.State
-		raw.State = &st
+		dst.State = &st
 	}
-	if raw.Team == nil {
+	if hasMissingTeam(dst.Team) && full.Team != (linear.Team{}) {
 		tm := full.Team
-		raw.Team = &tm
+		dst.Team = &tm
 	}
-	if raw.Project == nil {
-		raw.Project = full.Project
+	if hasMissingProject(dst.Project) && full.Project != nil {
+		dst.Project = full.Project
 	}
-	return raw
+	if len(dst.Labels) == 0 && len(full.Labels) > 0 {
+		dst.Labels = full.Labels
+	}
+	return dst
 }
 
 func issueFromWebhookData(data linear.WebhookIssueData) linear.Issue {
@@ -385,6 +415,7 @@ func issueFromWebhookData(data linear.WebhookIssueData) linear.Issue {
 		Identifier: data.Identifier,
 		Title:      data.Title,
 		Project:    data.Project,
+		Labels:     data.Labels,
 	}
 	if data.State != nil {
 		out.State = *data.State
