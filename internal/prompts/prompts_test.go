@@ -1,8 +1,10 @@
 package prompts
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -15,8 +17,8 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
 	}
 
-	if got := len(AllNames()); got != 11 {
-		t.Fatalf("len(AllNames()) = %d, want 11", got)
+	if got := len(AllNames()); got != 16 {
+		t.Fatalf("len(AllNames()) = %d, want 16", got)
 	}
 
 	t.Run("proposer & proposal_reviewer", func(t *testing.T) {
@@ -185,13 +187,316 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			t.Fatalf("PRFeedback = (%q, %v)", fbOut, err)
 		}
 	})
+
+	t.Run("bug-flow templates (minimal & populated)", func(t *testing.T) {
+		minRepro, err := r.Render(BugReproducer, BugReproducerData{
+			IssueID:    "SAC-42",
+			Title:      "Crash on empty slice",
+			Repo:       "sachin/hatchery-test",
+			Branch:     "hatchery/bug-sac-42",
+			BaseBranch: "main",
+		})
+		if err != nil {
+			t.Fatalf("Render(BugReproducer minimal) error: %v", err)
+		}
+		for _, unwanted := range []string{"Issue description:", "Project verification command:", "Human guidance:"} {
+			if strings.Contains(minRepro, unwanted) {
+				t.Errorf("minimal BugReproducer unexpectedly contains %q", unwanted)
+			}
+		}
+		for _, want := range []string{"already_fixed", "cannot_reproduce", "reproduced", "git checkout -- . && git clean -fd"} {
+			if !strings.Contains(minRepro, want) {
+				t.Errorf("minimal BugReproducer missing %q", want)
+			}
+		}
+
+		fullRepro, err := r.Render(BugReproducer, BugReproducerData{
+			IssueID:          "SAC-42",
+			Title:            "Crash on empty slice",
+			IssueDescription: "Passing [] causes index out of range",
+			Repo:             "sachin/hatchery-test",
+			Branch:           "hatchery/bug-sac-42",
+			BaseBranch:       "main",
+			VerifyCommand:    "make test",
+			HumanGuidance:    "Check parser.go line 88",
+		})
+		if err != nil {
+			t.Fatalf("Render(BugReproducer populated) error: %v", err)
+		}
+		for _, want := range []string{
+			"Issue description:\nPassing [] causes index out of range",
+			"Project verification command: `make test`",
+			"Human guidance:\nCheck parser.go line 88",
+		} {
+			if !strings.Contains(fullRepro, want) {
+				t.Errorf("populated BugReproducer missing %q\ngot:\n%s", want, fullRepro)
+			}
+		}
+
+		minFixer, err := r.Render(BugFixer, BugFixerData{
+			IssueID:    "SAC-42",
+			Title:      "Crash on empty slice",
+			Repo:       "sachin/hatchery-test",
+			Branch:     "hatchery/bug-sac-42",
+			BaseBranch: "main",
+		})
+		if err != nil {
+			t.Fatalf("Render(BugFixer minimal) error: %v", err)
+		}
+		for _, unwanted := range []string{"Issue description:", "Review feedback to address:", "Project verification command:", "Failing test excerpt:"} {
+			if strings.Contains(minFixer, unwanted) {
+				t.Errorf("minimal BugFixer unexpectedly contains %q", unwanted)
+			}
+		}
+
+		fullFixer, err := r.Render(BugFixer, BugFixerData{
+			IssueID:          "SAC-42",
+			Title:            "Crash on empty slice",
+			IssueDescription: "Passing [] causes index out of range",
+			Repo:             "sachin/hatchery-test",
+			Branch:           "hatchery/bug-sac-42",
+			BaseBranch:       "main",
+			RootCause:        "parser.go:88 indexes items[0] without len check",
+			ReproTestPath:    "parser_test.go",
+			ReproCommand:     "go test -run TestEmptySlice ./...",
+			FailureExcerpt:   "panic: runtime error: index out of range [0] with length 0",
+			Feedback:         "Also guard nil slice explicitly",
+			VerifyCommand:    "make check",
+		})
+		if err != nil {
+			t.Fatalf("Render(BugFixer populated) error: %v", err)
+		}
+		for _, want := range []string{
+			"parser.go:88 indexes items[0] without len check",
+			"`parser_test.go`",
+			"`go test -run TestEmptySlice ./...`",
+			"index out of range [0] with length 0",
+			"Review feedback to address:\nAlso guard nil slice explicitly",
+			"Project verification command: `make check`",
+			"openspec validate --all --strict",
+			"Do **NOT** create `openspec/changes/<id>/`",
+		} {
+			if !strings.Contains(fullFixer, want) {
+				t.Errorf("populated BugFixer missing %q\ngot:\n%s", want, fullFixer)
+			}
+		}
+
+		minRev, err := r.Render(BugReviewer, BugReviewerData{
+			IssueID:    "SAC-42",
+			Title:      "Crash on empty slice",
+			Repo:       "sachin/hatchery-test",
+			Branch:     "hatchery/bug-sac-42",
+			BaseBranch: "main",
+			Cycle:      1,
+		})
+		if err != nil || strings.Contains(minRev, "Issue description:") {
+			t.Fatalf("Render(BugReviewer minimal) = (%q, %v)", minRev, err)
+		}
+
+		fullRev, err := r.Render(BugReviewer, BugReviewerData{
+			IssueID:          "SAC-42",
+			Title:            "Crash on empty slice",
+			IssueDescription: "Passing [] causes panic",
+			Repo:             "sachin/hatchery-test",
+			PRNumber:         99,
+			PRURL:            "https://git.local/pr/99",
+			HeadSHA:          "cafebabe",
+			Branch:           "hatchery/bug-sac-42",
+			BaseBranch:       "main",
+			RootCause:        "parser.go:88 missing bounds check",
+			ReproTestPath:    "parser_test.go",
+			ReproCommand:     "go test -run TestEmptySlice ./...",
+			Cycle:            2,
+		})
+		if err != nil {
+			t.Fatalf("Render(BugReviewer populated) error: %v", err)
+		}
+		for _, want := range []string{
+			"(review cycle 2)",
+			"PR #99: https://git.local/pr/99",
+			"HEAD `cafebabe`",
+			"git diff origin/main...HEAD",
+			"parser.go:88 missing bounds check",
+			"`parser_test.go`",
+			"`verdict` `\"approve\"` or `\"revise\"`",
+		} {
+			if !strings.Contains(fullRev, want) {
+				t.Errorf("populated BugReviewer missing %q\ngot:\n%s", want, fullRev)
+			}
+		}
+	})
+
+	t.Run("exploratory-flow templates (minimal & populated)", func(t *testing.T) {
+		minVer, err := r.Render(BugVerifier, BugVerifierData{
+			Repo:       "sachin/hatchery-test",
+			BaseBranch: "main",
+		})
+		if err != nil {
+			t.Fatalf("Render(BugVerifier minimal) error: %v", err)
+		}
+		for _, unwanted := range []string{"Setup command:", "Verification command:", "Explore / launch command:"} {
+			if strings.Contains(minVer, unwanted) {
+				t.Errorf("minimal BugVerifier unexpectedly contains %q", unwanted)
+			}
+		}
+		if !strings.Contains(minVer, "```json\n[]\n```") || !strings.Contains(minVer, "git reset --hard && git clean -fd") {
+			t.Errorf("minimal BugVerifier missing default empty JSON array or cleanup instruction:\n%s", minVer)
+		}
+
+		fullVer, err := r.Render(BugVerifier, BugVerifierData{
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			HeadSHA:        "1234abcd",
+			SetupCommand:   "npm ci",
+			VerifyCommand:  "npm test",
+			ExploreCommand: "npm run smoke",
+			IssuesJSON:     `[{"issue_id":"SAC-42","title":"Crash on empty slice"}]`,
+		})
+		if err != nil {
+			t.Fatalf("Render(BugVerifier populated) error: %v", err)
+		}
+		for _, want := range []string{
+			"(HEAD `1234abcd`)",
+			"Setup command: `npm ci`",
+			"Verification command: `npm test`",
+			"Explore / launch command: `npm run smoke`",
+			`"issue_id":"SAC-42"`,
+		} {
+			if !strings.Contains(fullVer, want) {
+				t.Errorf("populated BugVerifier missing %q\ngot:\n%s", want, fullVer)
+			}
+		}
+
+		minExp, err := r.Render(ExploratoryTester, ExploratoryTesterData{
+			Repo:       "sachin/hatchery-test",
+			BaseBranch: "main",
+		})
+		if err != nil {
+			t.Fatalf("Render(ExploratoryTester minimal) error: %v", err)
+		}
+		for _, unwanted := range []string{"Setup command:", "Verification command:", "Explore / launch command:", "Focus hints:"} {
+			if strings.Contains(minExp, unwanted) {
+				t.Errorf("minimal ExploratoryTester unexpectedly contains %q", unwanted)
+			}
+		}
+		if !strings.Contains(minExp, "Maximum bugs to report: 5.") || !strings.Contains(minExp, "```json\n[]\n```") {
+			t.Errorf("minimal ExploratoryTester missing default MaxBugs=5 or empty issues JSON:\n%s", minExp)
+		}
+
+		fullExp, err := r.Render(ExploratoryTester, ExploratoryTesterData{
+			Repo:               "sachin/hatchery-test",
+			BaseBranch:         "main",
+			HeadSHA:            "deadbeef",
+			SetupCommand:       "cargo fetch",
+			VerifyCommand:      "cargo test",
+			ExploreCommand:     "cargo run -- --help",
+			FocusHints:         "Probe webhook signature verification and malformed JSON payloads",
+			MaxBugs:            3,
+			ExistingIssuesJSON: `[{"issue_id":"SAC-10","title":"Known webhook bug"}]`,
+		})
+		if err != nil {
+			t.Fatalf("Render(ExploratoryTester populated) error: %v", err)
+		}
+		for _, want := range []string{
+			"(HEAD `deadbeef`)",
+			"Maximum bugs to report: 3.",
+			"Return at most 3 highest-severity bugs",
+			"Setup command: `cargo fetch`",
+			"Verification command: `cargo test`",
+			"Explore / launch command: `cargo run -- --help`",
+			"Focus hints:\nProbe webhook signature verification and malformed JSON payloads",
+			`"issue_id":"SAC-10"`,
+			"deterministically reproduced at least twice",
+		} {
+			if !strings.Contains(fullExp, want) {
+				t.Errorf("populated ExploratoryTester missing %q\ngot:\n%s", want, fullExp)
+			}
+		}
+	})
+
+	t.Run("truncate helper on oversized inputs in new templates", func(t *testing.T) {
+		long16k := strings.Repeat("a", 17000)
+		want16k := strings.Repeat("a", 16000) + "..."
+		long32k := strings.Repeat("b", 33000)
+		want32k := strings.Repeat("b", 32000) + "..."
+
+		reproOut, err := r.Render(BugReproducer, BugReproducerData{
+			IssueID:          "SAC-50",
+			Title:            "Long inputs",
+			IssueDescription: long16k,
+			HumanGuidance:    strings.Repeat("g", 17000),
+			Repo:             "sachin/hatchery-test",
+			Branch:           "hatchery/bug-sac-50",
+			BaseBranch:       "main",
+		})
+		if err != nil {
+			t.Fatalf("BugReproducer truncate error: %v", err)
+		}
+		if !strings.Contains(reproOut, want16k) || strings.Contains(reproOut, strings.Repeat("a", 16001)) {
+			t.Error("BugReproducer did not truncate IssueDescription to 16000")
+		}
+		if !strings.Contains(reproOut, strings.Repeat("g", 16000)+"...") || strings.Contains(reproOut, strings.Repeat("g", 16001)) {
+			t.Error("BugReproducer did not truncate HumanGuidance to 16000")
+		}
+
+		fixerOut, err := r.Render(BugFixer, BugFixerData{
+			IssueID:        "SAC-50",
+			Title:          "Long inputs",
+			Repo:           "sachin/hatchery-test",
+			Branch:         "hatchery/bug-sac-50",
+			BaseBranch:     "main",
+			FailureExcerpt: long16k,
+			Feedback:       strings.Repeat("f", 17000),
+		})
+		if err != nil {
+			t.Fatalf("BugFixer truncate error: %v", err)
+		}
+		if !strings.Contains(fixerOut, want16k) || strings.Contains(fixerOut, strings.Repeat("a", 16001)) {
+			t.Error("BugFixer did not truncate FailureExcerpt to 16000")
+		}
+		if !strings.Contains(fixerOut, strings.Repeat("f", 16000)+"...") || strings.Contains(fixerOut, strings.Repeat("f", 16001)) {
+			t.Error("BugFixer did not truncate Feedback to 16000")
+		}
+
+		verOut, err := r.Render(BugVerifier, BugVerifierData{
+			Repo:       "sachin/hatchery-test",
+			BaseBranch: "main",
+			IssuesJSON: long32k,
+		})
+		if err != nil {
+			t.Fatalf("BugVerifier truncate error: %v", err)
+		}
+		if !strings.Contains(verOut, want32k) || strings.Contains(verOut, strings.Repeat("b", 32001)) {
+			t.Error("BugVerifier did not truncate IssuesJSON to 32000")
+		}
+
+		expOut, err := r.Render(ExploratoryTester, ExploratoryTesterData{
+			Repo:               "sachin/hatchery-test",
+			BaseBranch:         "main",
+			FocusHints:         long16k,
+			ExistingIssuesJSON: long32k,
+		})
+		if err != nil {
+			t.Fatalf("ExploratoryTester truncate error: %v", err)
+		}
+		if !strings.Contains(expOut, want16k) || strings.Contains(expOut, strings.Repeat("a", 16001)) {
+			t.Error("ExploratoryTester did not truncate FocusHints to 16000")
+		}
+		if !strings.Contains(expOut, want32k) || strings.Contains(expOut, strings.Repeat("b", 32001)) {
+			t.Error("ExploratoryTester did not truncate ExistingIssuesJSON to 32000")
+		}
+	})
 }
 
 func TestRenderer_LiveReloadFromDir(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range AllNames() {
 		path := filepath.Join(dir, name.Filename())
-		if err := os.WriteFile(path, []byte("v1 {{ .IssueID }}"), 0o600); err != nil {
+		body := "stub {{ .BaseBranch }}"
+		if name == Proposer {
+			body = "v1 {{ .IssueID }}"
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatalf("write %s: %v", path, err)
 		}
 	}
@@ -309,6 +614,101 @@ func TestRenderer_Errors(t *testing.T) {
 		var nilR *Renderer
 		if _, err := nilR.TemplateSHA256(Proposer); err == nil {
 			t.Fatal("expected nil renderer error from TemplateSHA256")
+		}
+	})
+}
+
+type jsonSchemaNode struct {
+	Type       string                    `json:"type"`
+	Enum       []string                  `json:"enum"`
+	Required   []string                  `json:"required"`
+	Properties map[string]jsonSchemaNode `json:"properties"`
+	Items      *jsonSchemaNode           `json:"items"`
+}
+
+func TestJSONSchemas(t *testing.T) {
+	t.Run("BugReproVerdictSchema", func(t *testing.T) {
+		var s jsonSchemaNode
+		if err := json.Unmarshal([]byte(BugReproVerdictSchema), &s); err != nil {
+			t.Fatalf("unmarshal BugReproVerdictSchema: %v", err)
+		}
+		if s.Type != "object" {
+			t.Fatalf("type = %q, want object", s.Type)
+		}
+		if !slices.Equal(s.Required, []string{"status", "summary"}) {
+			t.Fatalf("required = %v, want [status summary]", s.Required)
+		}
+		for _, prop := range []string{"status", "summary", "root_cause", "repro_test_path", "repro_command", "failure_excerpt"} {
+			p, ok := s.Properties[prop]
+			if !ok || p.Type != "string" {
+				t.Errorf("property %q = %+v (ok=%v), want string property", prop, p, ok)
+			}
+		}
+		if want := []string{"reproduced", "already_fixed", "cannot_reproduce"}; !slices.Equal(s.Properties["status"].Enum, want) {
+			t.Fatalf("status.enum = %v, want %v", s.Properties["status"].Enum, want)
+		}
+	})
+
+	t.Run("BugVerifyBatchSchema", func(t *testing.T) {
+		var s jsonSchemaNode
+		if err := json.Unmarshal([]byte(BugVerifyBatchSchema), &s); err != nil {
+			t.Fatalf("unmarshal BugVerifyBatchSchema: %v", err)
+		}
+		if s.Type != "object" || !slices.Equal(s.Required, []string{"results"}) {
+			t.Fatalf("top-level = (type=%q, required=%v)", s.Type, s.Required)
+		}
+		results := s.Properties["results"]
+		if results.Type != "array" || results.Items == nil || results.Items.Type != "object" {
+			t.Fatalf("results = %+v, want array of objects", results)
+		}
+		wantReq := []string{"issue_id", "status", "summary", "evidence"}
+		if !slices.Equal(results.Items.Required, wantReq) {
+			t.Fatalf("results.items.required = %v, want %v", results.Items.Required, wantReq)
+		}
+		for _, prop := range wantReq {
+			if p, ok := results.Items.Properties[prop]; !ok || p.Type != "string" {
+				t.Errorf("results.items.properties[%q] = %+v (ok=%v)", prop, p, ok)
+			}
+		}
+		if want := []string{"verified", "failed"}; !slices.Equal(results.Items.Properties["status"].Enum, want) {
+			t.Fatalf("status.enum = %v, want %v", results.Items.Properties["status"].Enum, want)
+		}
+	})
+
+	t.Run("ExploratoryReportSchema", func(t *testing.T) {
+		var s jsonSchemaNode
+		if err := json.Unmarshal([]byte(ExploratoryReportSchema), &s); err != nil {
+			t.Fatalf("unmarshal ExploratoryReportSchema: %v", err)
+		}
+		if s.Type != "object" || !slices.Equal(s.Required, []string{"summary", "areas_tested", "bugs"}) {
+			t.Fatalf("top-level = (type=%q, required=%v)", s.Type, s.Required)
+		}
+		if s.Properties["summary"].Type != "string" {
+			t.Fatalf("summary.type = %q, want string", s.Properties["summary"].Type)
+		}
+		areas := s.Properties["areas_tested"]
+		if areas.Type != "array" || areas.Items == nil || areas.Items.Type != "string" {
+			t.Fatalf("areas_tested = %+v, want array of strings", areas)
+		}
+		bugs := s.Properties["bugs"]
+		if bugs.Type != "array" || bugs.Items == nil || bugs.Items.Type != "object" {
+			t.Fatalf("bugs = %+v, want array of objects", bugs)
+		}
+		wantBugReq := []string{"title", "severity", "area", "repro_steps", "expected", "actual", "evidence"}
+		if !slices.Equal(bugs.Items.Required, wantBugReq) {
+			t.Fatalf("bugs.items.required = %v, want %v", bugs.Items.Required, wantBugReq)
+		}
+		for _, prop := range wantBugReq {
+			if p, ok := bugs.Items.Properties[prop]; !ok || p.Type != "string" {
+				t.Errorf("bugs.items.properties[%q] = %+v (ok=%v)", prop, p, ok)
+			}
+		}
+		if want := []string{"critical", "high", "medium", "low"}; !slices.Equal(bugs.Items.Properties["severity"].Enum, want) {
+			t.Fatalf("severity.enum = %v, want %v", bugs.Items.Properties["severity"].Enum, want)
+		}
+		suspected := bugs.Items.Properties["suspected_files"]
+		if suspected.Type != "array" || suspected.Items == nil || suspected.Items.Type != "string" {
+			t.Fatalf("suspected_files = %+v, want array of strings", suspected)
 		}
 	})
 }

@@ -27,6 +27,11 @@ const (
 	Archiver          Name = "archiver"
 	CIFixer           Name = "ci_fixer"
 	PRFeedback        Name = "pr_feedback"
+	BugReproducer     Name = "bug_reproducer"
+	BugFixer          Name = "bug_fixer"
+	BugReviewer       Name = "bug_reviewer"
+	BugVerifier       Name = "bug_verifier"
+	ExploratoryTester Name = "exploratory_tester"
 )
 
 // AllNames returns all required agent prompt template names in canonical order.
@@ -43,6 +48,11 @@ func AllNames() []Name {
 		Archiver,
 		CIFixer,
 		PRFeedback,
+		BugReproducer,
+		BugFixer,
+		BugReviewer,
+		BugVerifier,
+		ExploratoryTester,
 	}
 }
 
@@ -58,6 +68,11 @@ var knownNames = map[Name]any{
 	Archiver:          ArchiverData{},
 	CIFixer:           CIFixerData{},
 	PRFeedback:        PRFeedbackData{},
+	BugReproducer:     BugReproducerData{},
+	BugFixer:          BugFixerData{},
+	BugReviewer:       BugReviewerData{},
+	BugVerifier:       BugVerifierData{},
+	ExploratoryTester: ExploratoryTesterData{},
 }
 
 // IsKnown reports whether name is a recognized prompt identifier.
@@ -207,6 +222,75 @@ type PRFeedbackData struct {
 	PRFeedback       string
 	ReviewFeedback   string
 	VerifyCommand    string
+}
+
+// BugReproducerData holds variables for bug_reproducer.tmpl (OpenSpec-aware TDD red phase).
+type BugReproducerData struct {
+	IssueID          string
+	Title            string
+	IssueDescription string
+	Repo             string
+	Branch           string
+	BaseBranch       string
+	VerifyCommand    string
+	HumanGuidance    string
+}
+
+// BugFixerData holds variables for bug_fixer.tmpl (minimal root-cause green phase).
+type BugFixerData struct {
+	IssueID          string
+	Title            string
+	IssueDescription string
+	Repo             string
+	Branch           string
+	BaseBranch       string
+	RootCause        string
+	ReproTestPath    string
+	ReproCommand     string
+	FailureExcerpt   string
+	Feedback         string
+	VerifyCommand    string
+}
+
+// BugReviewerData holds variables for bug_reviewer.tmpl (multi-agent bug PR review orchestrator).
+type BugReviewerData struct {
+	IssueID          string
+	Title            string
+	IssueDescription string
+	Repo             string
+	PRNumber         int
+	PRURL            string
+	HeadSHA          string
+	Branch           string
+	BaseBranch       string
+	RootCause        string
+	ReproTestPath    string
+	ReproCommand     string
+	Cycle            int
+}
+
+// BugVerifierData holds variables for bug_verifier.tmpl (exploratory-flow Phase 1 Testing verification).
+type BugVerifierData struct {
+	Repo           string
+	BaseBranch     string
+	HeadSHA        string
+	SetupCommand   string
+	VerifyCommand  string
+	ExploreCommand string
+	IssuesJSON     string
+}
+
+// ExploratoryTesterData holds variables for exploratory_tester.tmpl (exploratory-flow Phase 2 adversarial QA).
+type ExploratoryTesterData struct {
+	Repo               string
+	BaseBranch         string
+	HeadSHA            string
+	SetupCommand       string
+	VerifyCommand      string
+	ExploreCommand     string
+	FocusHints         string
+	MaxBugs            int
+	ExistingIssuesJSON string
 }
 
 // Loader fetches raw prompt template text by name.

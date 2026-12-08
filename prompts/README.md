@@ -1,12 +1,12 @@
-# Hatchery Agent Prompt Templates (OpenSpec Flow)
+# Hatchery Agent Prompt Templates
 
-This directory contains the 11 external Go `text/template` files rendered for each `dev-flow` agent role (`conclude` is a pure-Go completion reporting node and requires no prompt template). Prompts are loaded at runtime via `HATCHERY_PROMPTS_DIR` (default: `prompts`, or `/opt/hatchery/prompts` in `deploy/hatchery.service`) through the `prompts.Loader` / `prompts.Store` interfaces in `internal/prompts`.
+This directory contains the 16 external Go `text/template` files rendered for Hatchery's `dev-flow`, `bug-flow`, and `exploratory-flow` agent roles (`conclude` is a pure-Go completion reporting node and requires no prompt template). Prompts are loaded at runtime via `HATCHERY_PROMPTS_DIR` (default: `prompts`, or `/opt/hatchery/prompts` in `deploy/hatchery.service`) through the `prompts.Loader` / `prompts.Store` interfaces in `internal/prompts`.
 
-Templates are executed with `missingkey=error` and provide the helper function `truncate <string> <maxLen>`.
+Templates are executed with `missingkey=error` and provide the helper function `truncate <string> <maxLen>`. Structured JSON output schemas for `bug_reproducer.tmpl` (`BugReproVerdictSchema`), `bug_verifier.tmpl` (`BugVerifyBatchSchema`), and `exploratory_tester.tmpl` (`ExploratoryReportSchema`) are exported from `internal/prompts`.
 
 ## Templates & Variables
 
-| File | Sub-Flow / Stage | Role | Variables |
+| File | Workflow / Stage | Role | Variables |
 | :--- | :--- | :--- | :--- |
 | `proposer.tmpl` | `dev-flow` (`propose-and-review`) | OpenSpec Proposer (Explore + `proposal.md`) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ProposalBranch`, `ChangeID`, `ChangeDir`, `Feedback` |
 | `proposal_reviewer.tmpl` | `dev-flow` (`propose-and-review`) | Proposal Reviewer | `IssueID`, `Title`, `IssueDescription`, `BaseBranch`, `ChangeID`, `ChangeDir` |
@@ -19,3 +19,8 @@ Templates are executed with `missingkey=error` and provide the helper function `
 | `ci_fixer.tmpl` | `dev-flow` (`ci-and-fix`) | CI Fixer | `IssueID`, `Title`, `ChangeID`, `ChangeDir`, `Branch`, `BaseBranch`, `HeadSHA`, `Summary`, `FailingLogs`, `HumanGuidance`, `VerifyCommand` |
 | `pr_feedback.tmpl` | `dev-flow` (`pr-review`) | PR Feedback Implementer | `IssueID`, `Title`, `IssueDescription`, `ChangeID`, `ChangeDir`, `PRURL`, `Branch`, `BaseBranch`, `PRFeedback`, `ReviewFeedback`, `VerifyCommand` |
 | `archiver.tmpl` | `dev-flow` (`archive-change`) | Post-PR-Approval Archiver (`archive-change` on `BaseBranch`) | `IssueID`, `Title`, `Repo`, `PRURL`, `ChangeID`, `ChangeDir`, `BaseBranch` |
+| `bug_reproducer.tmpl` | `bug-flow` (`reproduce-bug`) | OpenSpec-Aware Bug Reproducer (TDD Red Phase) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `Branch`, `BaseBranch`, `VerifyCommand`, `HumanGuidance` |
+| `bug_fixer.tmpl` | `bug-flow` (`fix-bug` / `code-review` revise loop) | Minimal Root-Cause Bug Fixer (TDD Green Phase) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `Branch`, `BaseBranch`, `RootCause`, `ReproTestPath`, `ReproCommand`, `FailureExcerpt`, `Feedback`, `VerifyCommand` |
+| `bug_reviewer.tmpl` | `bug-flow` (`code-review` / `pr-review`) | Multi-Agent Bug PR Review Orchestrator (Root-Cause/Repro + Quality + Security/SAST) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `PRNumber`, `PRURL`, `HeadSHA`, `Branch`, `BaseBranch`, `RootCause`, `ReproTestPath`, `ReproCommand`, `Cycle` |
+| `bug_verifier.tmpl` | `exploratory-flow` (Phase 1: `verify-testing-bugs`) | Adversarial Batch Verifier for Linear `Testing` Issues | `Repo`, `BaseBranch`, `HeadSHA`, `SetupCommand`, `VerifyCommand`, `ExploreCommand`, `IssuesJSON` |
+| `exploratory_tester.tmpl` | `exploratory-flow` (Phase 2: `explore-and-file`) | Project-Agnostic Adversarial Exploratory QA Engineer | `Repo`, `BaseBranch`, `HeadSHA`, `SetupCommand`, `VerifyCommand`, `ExploreCommand`, `FocusHints`, `MaxBugs`, `ExistingIssuesJSON` |
