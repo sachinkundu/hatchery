@@ -89,6 +89,9 @@ type devFlowModels struct {
 	CodeReviewer      string `json:"code_reviewer,omitempty"`
 	Archiver          string `json:"archiver,omitempty"`
 	CIFixer           string `json:"ci_fixer,omitempty"`
+	BugReproducer     string `json:"bug_reproducer,omitempty"`
+	BugFixer          string `json:"bug_fixer,omitempty"`
+	BugReviewer       string `json:"bug_reviewer,omitempty"`
 	// Deprecated: Concluder is retained for backwards-compatible JSON unmarshaling; conclude is pure-Go.
 	Concluder string `json:"concluder,omitempty"`
 }
@@ -101,6 +104,7 @@ type devFlowInput struct {
 	VMGitRemote           string        `json:"vm_git_remote,omitempty"`
 	Repo                  string        `json:"repo,omitempty"`
 	BaseBranch            string        `json:"base_branch,omitempty"`
+	Branch                string        `json:"branch,omitempty"`
 	BotUsername           string        `json:"bot_username,omitempty"`
 	GitAuthorName         string        `json:"git_author_name,omitempty"`
 	GitAuthorEmail        string        `json:"git_author_email,omitempty"`
@@ -108,6 +112,7 @@ type devFlowInput struct {
 	MaxImplCycles         int           `json:"max_impl_cycles,omitempty"`
 	MaxCICycles           int           `json:"max_ci_cycles,omitempty"`
 	WaitForHuman          bool          `json:"wait_for_human,omitempty"`
+	AutoMerge             *bool         `json:"auto_merge,omitempty"`
 	SimulatePlanRevisions int           `json:"simulate_plan_revisions,omitempty"`
 	SimulateImplRevisions int           `json:"simulate_impl_revisions,omitempty"`
 	SimulateCIFailures    int           `json:"simulate_ci_failures,omitempty"`
@@ -168,6 +173,13 @@ type devFlowState struct {
 	CICycles               int      `json:"ci_cycles,omitempty"`
 	PRApproved             bool     `json:"pr_approved,omitempty"`
 	PRFeedbackCycles       int      `json:"pr_feedback_cycles,omitempty"`
+	BugReproStatus         string   `json:"bug_repro_status,omitempty"`
+	RootCause              string   `json:"root_cause,omitempty"`
+	ReproTestPath          string   `json:"repro_test_path,omitempty"`
+	ReproCommand           string   `json:"repro_command,omitempty"`
+	FailureExcerpt         string   `json:"failure_excerpt,omitempty"`
+	AutoMerged             bool     `json:"auto_merged,omitempty"`
+	ShortCircuited         bool     `json:"short_circuited,omitempty"`
 	FinalState             string   `json:"final_state,omitempty"`
 	CompoundLog            string   `json:"compound_log,omitempty"`
 	Report                 string   `json:"report,omitempty"`
@@ -258,6 +270,23 @@ func (in devFlowInput) withDefaults() devFlowInput {
 	return in
 }
 
+func (in devFlowInput) bugAutoMergeEnabled() bool {
+	if in.AutoMerge == nil {
+		return true
+	}
+	return *in.AutoMerge
+}
+
+func (in devFlowInput) withBugDefaults() devFlowInput {
+	in = in.withDefaults()
+	if strings.TrimSpace(in.Branch) == "" {
+		in.Branch = "hatchery/fix-" + openSpecChangeID(in.IssueID)
+	} else {
+		in.Branch = strings.TrimSpace(in.Branch)
+	}
+	return in
+}
+
 func (in devFlowInput) cloneURL() string {
 	if strings.TrimSpace(in.VMGitRemote) != "" {
 		return strings.TrimSpace(in.VMGitRemote)
@@ -278,6 +307,9 @@ func (m devFlowModels) withDefaults() devFlowModels {
 	m.CodeReviewer = defaultModel(m.CodeReviewer)
 	m.Archiver = defaultModelFallback(m.Archiver, m.Implementer)
 	m.CIFixer = defaultModel(m.CIFixer)
+	m.BugReproducer = defaultModelFallback(m.BugReproducer, m.Planner)
+	m.BugFixer = defaultModelFallback(m.BugFixer, m.Implementer)
+	m.BugReviewer = defaultModelFallback(m.BugReviewer, m.CodeReviewer)
 	m.Concluder = defaultModel(m.Concluder)
 	return m
 }
@@ -292,6 +324,7 @@ func defaultModelFallback(value, fallback string) string {
 func registerDevFlowWorkflows(client *hatchet.Client, rt devFlowRuntime) []hatchet.WorkflowBase {
 	return []hatchet.WorkflowBase{
 		registerDevFlow(client, rt),
+		registerBugFlow(client, rt),
 	}
 }
 
@@ -558,19 +591,28 @@ func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if rt.forge == nil {
 		return devFlowState{}, errors.New("ci-and-fix: forge provider is not configured")
 	}
-	in := raw.withDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
 	}
+	return runCIAndFix(ctx, raw.withDefaults(), state, rt)
+}
+
+func runCIAndFix(ctx hatchet.DurableContext, in devFlowInput, state devFlowState, rt devFlowRuntime) (devFlowState, error) {
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: %w", err)
 	}
 
-	provider, err := codeRT.forge(state.GitProvider, state.GitRemote)
-	if err != nil {
-		return state, fmt.Errorf("ci-and-fix: init forge provider: %w", err)
+	var provider forge.Provider
+	if codeRT.forge != nil {
+		provider, err = codeRT.forge(state.GitProvider, state.GitRemote)
+		if err != nil {
+			return state, fmt.Errorf("ci-and-fix: init forge provider: %w", err)
+		}
+	}
+	if provider == nil && !state.usesLocalCI() {
+		return state, errors.New("ci-and-fix: forge provider is not configured")
 	}
 
 	if err := codeRT.moveLinear(ctx, state.IssueID, "CI & Fixing", "", ""); err != nil {
@@ -619,7 +661,7 @@ func ensureCIGreen(
 		}
 		humanGuidance = gate.Feedback
 
-		if state.PRNumber > 0 {
+		if state.PRNumber > 0 && provider != nil {
 			if pr, prErr := provider.GetPR(ctx, state.Repo, state.PRNumber); prErr == nil && pr.HeadSHA != "" {
 				state.HeadSHA = pr.HeadSHA
 			}

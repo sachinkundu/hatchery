@@ -1,0 +1,527 @@
+package main
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
+	"hatchery/internal/forge"
+	"hatchery/internal/microvm"
+	"hatchery/internal/prompts"
+)
+
+const bugFlowRepoConcurrencyExpr = "has(input.repo) && input.repo != '' ? input.repo : 'default-repo'"
+
+func bugFlowConcurrency() hatchet.Concurrency {
+	maxRuns := int32(1)
+	strategy := hatchet.GroupRoundRobin
+	return hatchet.Concurrency{
+		Expression:    bugFlowRepoConcurrencyExpr,
+		MaxRuns:       &maxRuns,
+		LimitStrategy: &strategy,
+	}
+}
+
+func registerBugFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.WorkflowBase {
+	wf := client.NewWorkflow("bug-flow", hatchet.WithWorkflowConcurrency(bugFlowConcurrency()))
+
+	intake := wf.NewTask("intake", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
+		return handleBugIntake(ctx, raw, rt)
+	}, sandboxTaskOpts()...)
+
+	reproduce := wf.NewDurableTask("reproduce", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleBugReproduce(ctx, raw, intake, rt)
+	}, sandboxTaskOpts(intake)...)
+
+	fixBug := wf.NewDurableTask("fix-bug", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleFixBug(ctx, raw, reproduce, rt)
+	}, sandboxTaskOpts(reproduce)...)
+
+	openPR := wf.NewTask("open-pr", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
+		return handleBugOpenPR(ctx, raw, fixBug, rt)
+	}, sandboxTaskOpts(fixBug)...)
+
+	codeReview := wf.NewDurableTask("code-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleBugCodeReview(ctx, raw, openPR, rt)
+	}, sandboxTaskOpts(openPR)...)
+
+	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleBugCIAndFix(ctx, raw, codeReview, rt)
+	}, sandboxTaskOpts(codeReview)...)
+
+	mergePR := wf.NewDurableTask("merge-pr", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handleBugMergePR(ctx, raw, ciAndFix, rt)
+	}, sandboxTaskOpts(ciAndFix)...)
+
+	wf.NewTask("conclude", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
+		return handleBugConclude(ctx, raw, mergePR, rt)
+	}, sandboxTaskOpts(mergePR)...)
+
+	return wf
+}
+
+func handleBugIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (devFlowState, error) {
+	in := raw.withBugDefaults()
+	state := newBugFlowState(in)
+
+	codeRT, err := rt.withCodeRunner(state)
+	if err != nil {
+		return devFlowState{}, fmt.Errorf("intake: %w", err)
+	}
+	cloneURL, err := resolveBugCloneURL(in, state)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	if err := hydrateBugLinearIssue(ctx, codeRT, &state); err != nil {
+		return devFlowState{}, err
+	}
+
+	cmd := buildBugCloneCommand(cloneURL, state.BaseBranch, state.Branch, in.GitAuthorName, in.GitAuthorEmail, state.SetupCommand)
+	res, err := codeRT.sandbox.RunStep(ctx, "intake", 1, microvm.Request{
+		Command:     cmd,
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return devFlowState{}, fmt.Errorf("intake: clone repo %s: %w", state.Repo, err)
+	}
+	state.setCodeWorkspaceID(res.ID)
+	if sha := parseHeadSHA(res.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	state.Trace = append(state.Trace, "intake:clone")
+
+	if err := codeRT.moveLinear(ctx, state.IssueID, "In Progress", "Hatchery Bug Intake", ""); err != nil {
+		return state, fmt.Errorf("intake: move linear issue to In Progress: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:In Progress")
+	return state, nil
+}
+
+func handleBugReproduce(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	in := raw.withBugDefaults()
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	codeRT, err := rt.withCodeRunner(state)
+	if err != nil {
+		return state, fmt.Errorf("reproduce: %w", err)
+	}
+
+	var humanGuidance string
+	for attempt := 1; ; attempt++ {
+		promptText, err := codeRT.renderPrompt(prompts.BugReproducer, state.bugReproducerPromptData(humanGuidance))
+		if err != nil {
+			return state, err
+		}
+		res, out, runErr := runAgyStepWithAuthEscalation(ctx, codeRT, in, &state, agyStepSpec{
+			Stage:        "reproduce",
+			Cycle:        attempt,
+			Model:        in.Models.BugReproducer,
+			Mode:         agyModeAuto,
+			Prompt:       promptText,
+			JSONSchema:   prompts.BugReproVerdictSchema,
+			ResumeFrom:   state.codeWorkspaceID(),
+			RestoreState: "In Progress",
+		})
+		if res.ID != "" {
+			state.setCodeWorkspaceID(res.ID)
+		}
+		if runErr != nil {
+			return state, runErr
+		}
+
+		verdict, err := parseAgyBugReproVerdict(out)
+		if err != nil {
+			return state, fmt.Errorf("reproduce attempt %d: %w", attempt, err)
+		}
+
+		switch verdict.Status {
+		case "reproduced":
+			state.BugReproStatus = "reproduced"
+			state.RootCause = cmp.Or(verdict.RootCause, verdict.Summary)
+			state.ReproTestPath = verdict.ReproTestPath
+			state.ReproCommand = verdict.ReproCommand
+			state.FailureExcerpt = verdict.FailureExcerpt
+			state.Trace = append(state.Trace, "reproduce:reproduced")
+			return state, nil
+		case "already_fixed":
+			state.BugReproStatus = "already_fixed"
+			state.RootCause = cmp.Or(verdict.RootCause, verdict.Summary)
+			state.ShortCircuited = true
+			state.Trace = append(state.Trace, "reproduce:already_fixed")
+			return state, nil
+		case "cannot_reproduce":
+			state.BugReproStatus = "cannot_reproduce"
+			guidance, escErr := escalateBugReproGate(ctx, codeRT, in, &state, verdict, attempt)
+			if escErr != nil {
+				return state, escErr
+			}
+			humanGuidance = guidance
+		}
+	}
+}
+
+func escalateBugReproGate(
+	ctx hatchet.DurableContext,
+	codeRT devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	verdict bugReproVerdict,
+	attempt int,
+) (string, error) {
+	if !in.WaitForHuman && attempt >= max(in.MaxPlanCycles, defaultDevFlowCycles) {
+		return "", fmt.Errorf("reproduce: could not reproduce %s after %d attempt(s): %s", state.IssueID, attempt, verdict.Summary)
+	}
+	comment := formatBugReproEscalationComment(*state, verdict)
+	if err := codeRT.moveLinear(ctx, state.IssueID, "Needs Human", "Hatchery Bug Reproducer", comment); err != nil {
+		return "", fmt.Errorf("reproduce: move issue to Needs Human: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Needs Human")
+
+	gate, err := waitHumanGate(ctx, in, state.IssueID, "repro", &state.Trace)
+	if err != nil {
+		return "", err
+	}
+	if gate.Action == "abort" {
+		_ = codeRT.moveLinear(ctx, state.IssueID, "Canceled", "Hatchery Bug Reproducer", formatBugReproAbortComment(gate.Feedback))
+		state.Trace = append(state.Trace, "linear:Canceled")
+		return "", fmt.Errorf("bug-flow aborted at reproduce gate: %s", cmp.Or(strings.TrimSpace(gate.Feedback), "operator aborted"))
+	}
+	if err := codeRT.moveLinear(ctx, state.IssueID, "In Progress", "Hatchery Bug Reproducer", "Resuming bug reproduction with operator guidance."); err != nil {
+		return "", fmt.Errorf("reproduce: restore issue to In Progress: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:In Progress")
+	return gate.Feedback, nil
+}
+
+func handleFixBug(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	if state.ShortCircuited {
+		return state, nil
+	}
+	in := raw.withBugDefaults()
+	codeRT, err := rt.withCodeRunner(state)
+	if err != nil {
+		return state, fmt.Errorf("fix-bug: %w", err)
+	}
+	state.ImplCycles = 0
+	if err := runSingleBugFixCycle(ctx, codeRT, in, &state, ""); err != nil {
+		return state, err
+	}
+	return state, nil
+}
+
+func runSingleBugFixCycle(
+	ctx hatchet.DurableContext,
+	codeRT devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	feedback string,
+) error {
+	state.ImplCycles++
+	fixPrompt, err := codeRT.renderPrompt(prompts.BugFixer, state.bugFixerPromptData(feedback))
+	if err != nil {
+		return err
+	}
+	res, out, err := runAgyStepWithAuthEscalation(ctx, codeRT, in, state, agyStepSpec{
+		Stage:        "fix-bug",
+		Cycle:        state.ImplCycles,
+		Model:        in.Models.BugFixer,
+		Mode:         agyModeAuto,
+		Prompt:       fixPrompt,
+		ResumeFrom:   state.codeWorkspaceID(),
+		RestoreState: "In Progress",
+	})
+	if err != nil {
+		return err
+	}
+	state.setCodeWorkspaceID(res.ID)
+	state.Diff = strings.TrimSpace(out.Response)
+	state.Trace = append(state.Trace, fmt.Sprintf("fix-bug:%d", state.ImplCycles))
+	return nil
+}
+
+func handleBugOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	if state.ShortCircuited {
+		return state, nil
+	}
+	codeRT, err := rt.withCodeRunner(state)
+	if err != nil {
+		return state, fmt.Errorf("open-pr: %w", err)
+	}
+	provider, hasForge, err := resolveBugForgeProvider(codeRT, state)
+	if err != nil {
+		return state, fmt.Errorf("open-pr: init forge provider: %w", err)
+	}
+
+	pushCmd := buildBugOpenPRPushCommand(state.Branch, state.BaseBranch, state.IssueID, state.Title)
+	pushRes, err := codeRT.sandbox.RunStep(ctx, "open-pr", 1, microvm.Request{
+		Command:     pushCmd,
+		ResumeFrom:  state.codeWorkspaceID(),
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return state, fmt.Errorf("open-pr: push branch %s: %w", state.Branch, err)
+	}
+	state.setCodeWorkspaceID(pushRes.ID)
+	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	state.Trace = append(state.Trace, "git:push")
+
+	if hasForge {
+		pr, err := provider.CreateDraftPR(ctx, forge.CreatePRInput{
+			Repo:  state.Repo,
+			Head:  state.Branch,
+			Base:  state.BaseBranch,
+			Title: fmt.Sprintf("[Bug] %s: %s", state.IssueID, state.Title),
+			Body:  buildBugDraftPRBody(state),
+			Draft: true,
+		})
+		if err != nil {
+			return state, fmt.Errorf("open-pr: create draft PR: %w", err)
+		}
+		state.PRNumber = pr.Number
+		state.PRURL = pr.HTMLURL
+		if pr.HeadSHA != "" {
+			state.HeadSHA = pr.HeadSHA
+		}
+		state.Trace = append(state.Trace, "pr:draft")
+	}
+	return state, nil
+}
+
+func handleBugCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	if state.ShortCircuited {
+		return state, nil
+	}
+	in := raw.withBugDefaults()
+	codeRT, err := rt.withCodeRunner(state)
+	if err != nil {
+		return state, fmt.Errorf("code-review: %w", err)
+	}
+	provider, hasForge, err := resolveBugForgeProvider(codeRT, state)
+	if err != nil {
+		return state, fmt.Errorf("code-review: init forge provider: %w", err)
+	}
+	if state.ImplCycles <= 0 {
+		state.ImplCycles = 1
+	}
+	if err := runBugReviewAndReviseLoop(ctx, codeRT, provider, hasForge, in, &state); err != nil {
+		return state, err
+	}
+	return state, nil
+}
+
+func runBugReviewAndReviseLoop(
+	ctx hatchet.DurableContext,
+	codeRT devFlowRuntime,
+	provider forge.Provider,
+	hasForge bool,
+	in devFlowInput,
+	state *devFlowState,
+) error {
+	for {
+		reviewCycle := state.ImplCycles
+		verdict, err := runSandboxedBugReview(ctx, codeRT, in, state, reviewCycle)
+		if err != nil {
+			return err
+		}
+		state.ReviewVerdict = verdict.Verdict
+		state.ReviewFeedback = verdict.Feedback
+
+		if hasForge && state.PRNumber > 0 {
+			if err := postAutomatedCodeReviewToPR(ctx, provider, *state, reviewCycle, verdict); err != nil {
+				return fmt.Errorf("code-review: post review to PR #%d: %w", state.PRNumber, err)
+			}
+			state.Trace = append(state.Trace, fmt.Sprintf("pr:code-review:%d:%s", reviewCycle, verdict.Verdict))
+		}
+
+		if verdict.Verdict == "approve" || state.ImplCycles >= in.MaxImplCycles {
+			return nil
+		}
+
+		if err := runSingleBugFixCycle(ctx, codeRT, in, state, verdict.Feedback); err != nil {
+			return err
+		}
+		if err := pushBugReviewPatch(ctx, codeRT, state); err != nil {
+			return err
+		}
+	}
+}
+
+func runSandboxedBugReview(
+	ctx hatchet.DurableContext,
+	codeRT devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	reviewCycle int,
+) (reviewVerdict, error) {
+	promptText, err := codeRT.renderPrompt(prompts.BugReviewer, state.bugReviewerPromptData(reviewCycle))
+	if err != nil {
+		return reviewVerdict{}, err
+	}
+	res, out, err := runAgyStepWithAuthEscalation(ctx, codeRT, in, state, agyStepSpec{
+		Stage:        "code-review",
+		Cycle:        reviewCycle,
+		Model:        in.Models.BugReviewer,
+		Mode:         agyModePlan,
+		Prompt:       promptText,
+		JSONSchema:   reviewVerdictSchema,
+		ResumeFrom:   state.codeWorkspaceID(),
+		RestoreState: "In Progress",
+	})
+	if res.ID != "" {
+		state.setCodeWorkspaceID(res.ID)
+	}
+	if err != nil {
+		return reviewVerdict{}, err
+	}
+	verdict, err := parseAgyReviewVerdict(out)
+	if err != nil {
+		return reviewVerdict{}, fmt.Errorf("code-review cycle %d: %w", reviewCycle, err)
+	}
+	state.Trace = append(state.Trace, fmt.Sprintf("code-review:%d:%s", reviewCycle, verdict.Verdict))
+	return verdict, nil
+}
+
+func pushBugReviewPatch(ctx hatchet.Context, codeRT devFlowRuntime, state *devFlowState) error {
+	cycle := max(state.ImplCycles, 1)
+	pushCmd := buildBugReviewFixPushCommand(state.Branch, state.IssueID, cycle)
+	pushRes, err := codeRT.sandbox.RunStep(ctx, "push-bug-fix", cycle, microvm.Request{
+		Command:     pushCmd,
+		ResumeFrom:  state.codeWorkspaceID(),
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return fmt.Errorf("code-review: push bug fix cycle %d to %s: %w", cycle, state.Branch, err)
+	}
+	state.setCodeWorkspaceID(pushRes.ID)
+	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	state.Trace = append(state.Trace, "git:push")
+	return nil
+}
+
+func handleBugCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	if state.ShortCircuited {
+		return state, nil
+	}
+	return runCIAndFix(ctx, raw.withBugDefaults(), state, rt)
+}
+
+func handleBugMergePR(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	if state.ShortCircuited {
+		return state, nil
+	}
+	in := raw.withBugDefaults()
+	codeRT, err := rt.withCodeRunner(state)
+	if err != nil {
+		return state, fmt.Errorf("merge-pr: %w", err)
+	}
+	provider, hasForge, err := resolveBugForgeProvider(codeRT, state)
+	if err != nil {
+		return state, fmt.Errorf("merge-pr: init forge provider: %w", err)
+	}
+
+	if err := markBugPRReady(ctx, provider, hasForge, &state); err != nil {
+		return state, err
+	}
+
+	if in.bugAutoMergeEnabled() && state.ReviewVerdict == "approve" && state.CIPassed {
+		if err := autoMergeBugPR(ctx, provider, hasForge, &state); err != nil {
+			return state, err
+		}
+		return state, nil
+	}
+
+	if !hasForge || state.PRNumber <= 0 {
+		return state, errors.New("merge-pr: forge PR is required for human PR review fallback")
+	}
+
+	reviewBody := formatBugPRReviewComment(in, state)
+	if err := codeRT.moveLinear(ctx, state.IssueID, "PR Review", "Hatchery PR Review", reviewBody); err != nil {
+		return state, fmt.Errorf("merge-pr: move issue to PR Review: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:PR Review")
+	return observePRSurface(ctx, codeRT, in, provider, state, resolveBotUsername(in, state))
+}
+
+func markBugPRReady(ctx hatchet.Context, provider forge.Provider, hasForge bool, state *devFlowState) error {
+	if !hasForge || state.PRNumber <= 0 {
+		return nil
+	}
+	pr, err := provider.MarkPRReady(ctx, state.Repo, state.PRNumber)
+	if err != nil {
+		return fmt.Errorf("merge-pr: mark PR #%d ready: %w", state.PRNumber, err)
+	}
+	if pr.HTMLURL != "" {
+		state.PRURL = pr.HTMLURL
+	}
+	if pr.HeadSHA != "" {
+		state.HeadSHA = pr.HeadSHA
+	}
+	state.Trace = append(state.Trace, "pr:ready")
+	return nil
+}
+
+func autoMergeBugPR(ctx hatchet.Context, provider forge.Provider, hasForge bool, state *devFlowState) error {
+	if !hasForge || state.PRNumber <= 0 {
+		return nil
+	}
+	if err := provider.MergePR(ctx, state.Repo, state.PRNumber); err != nil {
+		return fmt.Errorf("merge-pr: auto-merge PR #%d: %w", state.PRNumber, err)
+	}
+	state.PRApproved = true
+	state.AutoMerged = true
+	state.Trace = append(state.Trace, "pr:auto-merged")
+	return nil
+}
+
+func handleBugConclude(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+
+	if !slices.Contains(state.Trace, "linear:Concluding") {
+		if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {
+			return state, fmt.Errorf("conclude: move issue to Concluding: %w", err)
+		}
+		state.Trace = append(state.Trace, "linear:Concluding")
+	}
+
+	state.Report = formatBugFlowCompletionReport(state)
+	state.FinalState = "Testing"
+	state.Trace = append(state.Trace, "conclude", "linear:Testing")
+
+	if err := rt.moveLinear(ctx, state.IssueID, "Testing", "Hatchery Concluder", state.Report); err != nil {
+		return state, fmt.Errorf("conclude: move issue to Testing: %w", err)
+	}
+	return state, nil
+}
