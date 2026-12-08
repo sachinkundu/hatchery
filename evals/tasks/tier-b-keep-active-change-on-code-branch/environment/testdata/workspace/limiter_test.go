@@ -12,8 +12,11 @@ func TestFixedWindowLimiter(t *testing.T) {
 	if lim.Allow("") {
 		t.Fatal("expected empty key to be rejected")
 	}
-	if !lim.Allow("ip-1") || !lim.Allow("ip-1") {
-		t.Fatal("expected first two requests to be allowed")
+	if !lim.Allow("ip-1") {
+		t.Fatal("expected first request to be allowed")
+	}
+	if !lim.Allow("ip-1") {
+		t.Fatal("expected second request to be allowed")
 	}
 	if lim.Allow("ip-1") {
 		t.Fatal("expected third request in window to be rejected")
