@@ -85,7 +85,8 @@ type devFlowModels struct {
 	CodeReviewer      string `json:"code_reviewer,omitempty"`
 	Archiver          string `json:"archiver,omitempty"`
 	CIFixer           string `json:"ci_fixer,omitempty"`
-	Concluder         string `json:"concluder,omitempty"`
+	// Deprecated: Concluder is retained for backwards-compatible JSON unmarshaling; conclude is pure-Go.
+	Concluder string `json:"concluder,omitempty"`
 }
 
 type devFlowInput struct {
@@ -930,6 +931,9 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 		return state, fmt.Errorf("archive-change: push archived OpenSpec change to %s: %w", state.BaseBranch, err)
 	}
 	state.WorkspaceJobID = pushRes.ID
+	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
 	if archivedDir := parseArchivedDir(pushRes.Stdout); archivedDir != "" {
 		state.ArchivedChangeDir = archivedDir
 	}
@@ -937,11 +941,7 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 	return state, nil
 }
 
-func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
-	if rt.sandbox == nil {
-		return devFlowState{}, errors.New("conclude: sandbox runner is not configured")
-	}
-	in := raw.withDefaults()
+func handleConclude(ctx hatchet.DurableContext, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
@@ -954,54 +954,8 @@ func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		state.Trace = append(state.Trace, "linear:Concluding")
 	}
 
-	checkoutRes, err := rt.sandbox.RunStep(ctx, "conclude-checkout", 1, microvm.Request{
-		Command:     buildConcludeCheckoutCommand(state.BaseBranch),
-		ResumeFrom:  state.WorkspaceJobID,
-		Credentials: []string{state.gitCredential()},
-	})
-	if err != nil {
-		return state, fmt.Errorf("conclude: checkout %s: %w", state.BaseBranch, err)
-	}
-	state.WorkspaceJobID = checkoutRes.ID
-
-	concludePrompt, err := rt.renderPrompt(prompts.Concluder, state.concluderPromptData())
-	if err != nil {
-		return state, err
-	}
-	concludeRes, concludeOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, &state, agyStepSpec{
-		Stage:        "conclude",
-		Cycle:        1,
-		Model:        in.Models.Concluder,
-		Mode:         agyModeAuto,
-		Prompt:       concludePrompt,
-		ResumeFrom:   state.WorkspaceJobID,
-		RestoreState: "Concluding",
-	})
-	if err != nil {
-		return state, err
-	}
-	state.WorkspaceJobID = concludeRes.ID
-
-	pushRes, err := rt.sandbox.RunStep(ctx, "conclude-push", 1, microvm.Request{
-		Command:     buildConcludePushCommand(state.BaseBranch, state.IssueID),
-		ResumeFrom:  state.WorkspaceJobID,
-		Credentials: []string{state.gitCredential()},
-	})
-	if err != nil {
-		return state, fmt.Errorf("conclude: push compound updates to %s: %w", state.BaseBranch, err)
-	}
-	state.WorkspaceJobID = pushRes.ID
-	if parseCompoundPushed(pushRes.Stdout) {
-		state.CompoundLog = fmt.Sprintf("Pushed compound updates directly to %s (HEAD %s)", state.BaseBranch, parseHeadSHA(pushRes.Stdout))
-	} else {
-		state.CompoundLog = fmt.Sprintf("No compound updates required on %s", state.BaseBranch)
-	}
-
-	report := strings.TrimSpace(concludeOut.Response)
-	if report == "" {
-		report = fmt.Sprintf("Completed **%s** (%s). %s.", state.IssueID, state.PRURL, state.CompoundLog)
-	}
-	state.Report = report
+	state.CompoundLog = "Deferred to daily compound-flow"
+	state.Report = formatDevFlowCompletionReport(state)
 	state.FinalState = "Done"
 	state.Trace = append(state.Trace, "conclude", "linear:Done")
 
@@ -1009,6 +963,74 @@ func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		return state, fmt.Errorf("conclude: move issue to Done: %w", err)
 	}
 	return state, nil
+}
+
+func formatDevFlowCompletionReport(state devFlowState) string {
+	baseBranch := strings.TrimSpace(state.BaseBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	changeID := strings.TrimSpace(state.ChangeID)
+	if changeID == "" && strings.TrimSpace(state.IssueID) != "" {
+		changeID = openSpecChangeID(state.IssueID)
+	}
+
+	var b strings.Builder
+	b.WriteString("## Completion Report\n\n")
+	if title := strings.TrimSpace(state.Title); title != "" {
+		fmt.Fprintf(&b, "- **Delivered:** `%s` — %s\n", state.IssueID, title)
+	} else {
+		fmt.Fprintf(&b, "- **Delivered:** `%s`\n", state.IssueID)
+	}
+	if sha := strings.TrimSpace(state.HeadSHA); sha != "" {
+		fmt.Fprintf(&b, "- **Repository:** `%s` (`%s`, HEAD `%s`)\n", state.Repo, baseBranch, sha)
+	} else {
+		fmt.Fprintf(&b, "- **Repository:** `%s` (`%s`)\n", state.Repo, baseBranch)
+	}
+
+	writeCompletionPRLines(&b, state)
+
+	if archivedDir := strings.TrimSpace(state.ArchivedChangeDir); archivedDir != "" {
+		fmt.Fprintf(&b, "- **OpenSpec Archive:** `%s` archived at `%s`\n", changeID, archivedDir)
+	} else if changeID != "" {
+		fmt.Fprintf(&b, "- **OpenSpec Change:** `%s`\n", changeID)
+	}
+
+	fmt.Fprintf(
+		&b,
+		"- **Execution Summary:** `proposal_cycles=%d`, `design_cycles=%d`, `spec_tasks_cycles=%d`, `impl_cycles=%d`, `ci_cycles=%d`, `pr_feedback_cycles=%d`",
+		state.ProposalCycles,
+		state.DesignCycles,
+		state.SpecTasksCycles,
+		state.ImplCycles,
+		state.CICycles,
+		state.PRFeedbackCycles,
+	)
+	return b.String()
+}
+
+func writeCompletionPRLines(b *strings.Builder, state devFlowState) {
+	type prLink struct {
+		label string
+		url   string
+	}
+	var links []prLink
+	for _, candidate := range []prLink{
+		{label: "`[Proposal]`", url: strings.TrimSpace(state.ProposalPRURL)},
+		{label: "`[Design]`", url: strings.TrimSpace(state.DesignPRURL)},
+		{label: "Code PR", url: strings.TrimSpace(state.PRURL)},
+	} {
+		if candidate.url != "" {
+			links = append(links, candidate)
+		}
+	}
+	if len(links) == 0 {
+		return
+	}
+	b.WriteString("- **Pull Requests:**\n")
+	for _, link := range links {
+		fmt.Fprintf(b, "  - %s: %s\n", link.label, link.url)
+	}
 }
 
 type gateWaiter interface {

@@ -25,7 +25,6 @@ const (
 	Archiver          Name = "archiver"
 	CIFixer           Name = "ci_fixer"
 	PRFeedback        Name = "pr_feedback"
-	Concluder         Name = "concluder"
 )
 
 // AllNames returns all required agent prompt template names in canonical order.
@@ -42,7 +41,6 @@ func AllNames() []Name {
 		Archiver,
 		CIFixer,
 		PRFeedback,
-		Concluder,
 	}
 }
 
@@ -58,7 +56,6 @@ var knownNames = map[Name]any{
 	Archiver:          ArchiverData{},
 	CIFixer:           CIFixerData{},
 	PRFeedback:        PRFeedbackData{},
-	Concluder:         ConcluderData{},
 }
 
 // IsKnown reports whether name is a recognized prompt identifier.
@@ -208,27 +205,6 @@ type PRFeedbackData struct {
 	PRFeedback       string
 	ReviewFeedback   string
 	VerifyCommand    string
-}
-
-// ConcluderData holds variables for concluder.tmpl (compound loop on BaseBranch).
-type ConcluderData struct {
-	IssueID           string
-	Title             string
-	IssueDescription  string
-	Repo              string
-	BaseBranch        string
-	ChangeID          string
-	ArchivedChangeDir string
-	ProposalPRURL     string
-	DesignPRURL       string
-	PRURL             string
-	ProposalCycles    int
-	DesignCycles      int
-	SpecTasksCycles   int
-	ImplCycles        int
-	CICycles          int
-	PRFeedbackCycles  int
-	Diff              string
 }
 
 // Loader fetches raw prompt template text by name.

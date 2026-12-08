@@ -15,8 +15,8 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
 	}
 
-	if got := len(AllNames()); got != 12 {
-		t.Fatalf("len(AllNames()) = %d, want 12", got)
+	if got := len(AllNames()); got != 11 {
+		t.Fatalf("len(AllNames()) = %d, want 11", got)
 	}
 
 	t.Run("proposer & proposal_reviewer", func(t *testing.T) {
@@ -154,7 +154,7 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		}
 	})
 
-	t.Run("ci_fixer, pr_feedback & concluder", func(t *testing.T) {
+	t.Run("ci_fixer & pr_feedback", func(t *testing.T) {
 		longLogs := strings.Repeat("x", 17000)
 		ciOut, err := r.Render(CIFixer, CIFixerData{
 			IssueID:       "SAC-1",
@@ -183,28 +183,6 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		})
 		if err != nil || !strings.Contains(fbOut, "openspec/changes/sac-1") || !strings.Contains(fbOut, "Do NOT run `openspec archive`") {
 			t.Fatalf("PRFeedback = (%q, %v)", fbOut, err)
-		}
-
-		longDiff := strings.Repeat("d", 4500)
-		concOut, err := r.Render(Concluder, ConcluderData{
-			IssueID:          "SAC-1",
-			Title:            "Add widget",
-			Repo:             "sachin/hatchery-test",
-			BaseBranch:       "main",
-			ChangeID:         "sac-1",
-			ProposalPRURL:    "https://git.local/pr/40",
-			DesignPRURL:      "https://git.local/pr/41",
-			PRURL:            "https://git.local/pr/42",
-			ProposalCycles:   1,
-			DesignCycles:     2,
-			SpecTasksCycles:  1,
-			ImplCycles:       1,
-			CICycles:         1,
-			PRFeedbackCycles: 1,
-			Diff:             longDiff,
-		})
-		if err != nil || !strings.Contains(concOut, "compound loop") || !strings.Contains(concOut, strings.Repeat("d", 4000)+"...") {
-			t.Fatalf("Concluder = (%q, %v)", concOut, err)
 		}
 	})
 }

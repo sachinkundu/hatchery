@@ -379,38 +379,6 @@ func buildArchivePushCommand(baseBranch, issueID, changeID string) string {
 	return strings.Join(lines, "\n")
 }
 
-func buildConcludeCheckoutCommand(baseBranch string) string {
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git fetch origin %s", shellQuote(baseBranch)),
-		fmt.Sprintf("git checkout -B %s %s", shellQuote(baseBranch), shellQuote("origin/"+baseBranch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	}
-	return strings.Join(lines, "\n")
-}
-
-func buildConcludePushCommand(baseBranch, issueID string) string {
-	msg := fmt.Sprintf("chore(compound): record learnings from %s", issueID)
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git checkout %s", shellQuote(baseBranch)),
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
-		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -gt 0 ]; then git push origin %s && printf 'COMPOUND_PUSHED=true\n'; else printf 'COMPOUND_PUSHED=false\n'; fi`,
-			shellQuote("origin/"+baseBranch), shellQuote(baseBranch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	}
-	return strings.Join(lines, "\n")
-}
-
-func parseCompoundPushed(stdout string) bool {
-	for line := range strings.SplitSeq(stdout, "\n") {
-		if strings.TrimSpace(line) == "COMPOUND_PUSHED=true" {
-			return true
-		}
-	}
-	return false
-}
-
 func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
@@ -825,28 +793,5 @@ func (s devFlowState) prFeedbackPromptData(prFeedback, reviewFeedback string) pr
 		PRFeedback:       prFeedback,
 		ReviewFeedback:   reviewFeedback,
 		VerifyCommand:    s.VerifyCommand,
-	}
-}
-
-func (s devFlowState) concluderPromptData() prompts.ConcluderData {
-	s.ensureOpenSpecDefaults()
-	return prompts.ConcluderData{
-		IssueID:           s.IssueID,
-		Title:             s.Title,
-		IssueDescription:  s.IssueDescription,
-		Repo:              s.Repo,
-		BaseBranch:        s.BaseBranch,
-		ChangeID:          s.ChangeID,
-		ArchivedChangeDir: s.ArchivedChangeDir,
-		ProposalPRURL:     s.ProposalPRURL,
-		DesignPRURL:       s.DesignPRURL,
-		PRURL:             s.PRURL,
-		ProposalCycles:    s.ProposalCycles,
-		DesignCycles:      s.DesignCycles,
-		SpecTasksCycles:   s.SpecTasksCycles,
-		ImplCycles:        s.ImplCycles,
-		CICycles:          s.CICycles,
-		PRFeedbackCycles:  s.PRFeedbackCycles,
-		Diff:              s.Diff,
 	}
 }

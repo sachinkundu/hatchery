@@ -57,7 +57,7 @@ At each human PR gate (`WaitForHuman: true`):
    - If the run escalates to `Needs Human` (e.g. expired `agy` OAuth token), report immediately to the user (`./deploy/sync-agy-oauth.sh` + `/resume auth`).
 4. **Code PR Gate (`pr-review`) → `archive-change` → `conclude` → `Done`:**
    - Inspect the ready Code PR diff (implementation, tests, and active unarchived `openspec/changes/<change-id>/{specs,tasks.md}`).
-   - Unless steered to pause for manual approval, submit `APPROVED` on the Code PR, confirm Hatchery auto-merges it, and wait for `archive-change` (syncing `openspec/specs/` and moving `openspec/changes/<change-id>/` into `openspec/changes/archive/YYYY-MM-DD-<change-id>/` on `BaseBranch`) and `conclude` (compound loop on `BaseBranch`) to finish and move the Linear issue to **`Done`**.
+   - Unless steered to pause for manual approval, submit `APPROVED` on the Code PR, confirm Hatchery auto-merges it, and wait for `archive-change` (syncing `openspec/specs/` and moving `openspec/changes/<change-id>/` into `openspec/changes/archive/YYYY-MM-DD-<change-id>/` on `BaseBranch`) and `conclude` (zero-VM pure-Go completion report, with repository compounding decoupled to `compound-flow`) to finish and move the Linear issue to **`Done`**.
 
 ### 4. Final Report to User
 Present a concise, structured walkthrough containing:

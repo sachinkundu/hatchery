@@ -1323,35 +1323,32 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 	lin := &fakeLinearClient{}
 	sb := &fakeSandboxRunner{
 		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
-			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
-			switch call.stage {
-			case "conclude-checkout":
-				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=main0001\n"}, nil
-			case "conclude":
-				return microvm.Result{
-					ID:     id,
-					State:  "completed",
-					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "## Final Report\nAll done and compounded."}),
-				}, nil
-			case "conclude-push":
-				return microvm.Result{ID: id, State: "completed", Stdout: "COMPOUND_PUSHED=true\nHEAD_SHA=main0002\n"}, nil
-			default:
-				t.Fatalf("unexpected stage %q", call.stage)
-				return microvm.Result{}, nil
-			}
+			t.Fatalf("handleConclude must not invoke sandboxRunner.RunStep, got stage %q", call.stage)
+			return microvm.Result{}, nil
 		},
 	}
 
-	rt := devFlowRuntime{sandbox: sb, linear: lin, prompts: mustTestPrompts(t)}
+	rt := devFlowRuntime{sandbox: sb, linear: lin}
 	ctx := &fakeDurableContext{
 		parentState: devFlowState{
-			IssueID:        "SAC-300",
-			Title:          "Conclude test",
-			Repo:           "sachin/hatchery-test",
-			BaseBranch:     "main",
-			Branch:         "hatchery/sac-300",
-			WorkspaceJobID: "job-pr-1",
-			PRURL:          "https://forgejo.local/sachin/hatchery-test/pulls/12",
+			IssueID:           "SAC-300",
+			Title:             "Conclude test",
+			Repo:              "sachin/hatchery-test",
+			BaseBranch:        "main",
+			Branch:            "hatchery/sac-300",
+			ChangeID:          "sac-300",
+			ArchivedChangeDir: "openspec/changes/archive/2026-12-08-sac-300",
+			HeadSHA:           "arch0001",
+			WorkspaceJobID:    "job-pr-1",
+			ProposalPRURL:     "https://forgejo.local/sachin/hatchery-test/pulls/10",
+			DesignPRURL:       "https://forgejo.local/sachin/hatchery-test/pulls/11",
+			PRURL:             "https://forgejo.local/sachin/hatchery-test/pulls/12",
+			ProposalCycles:    1,
+			DesignCycles:      2,
+			SpecTasksCycles:   1,
+			ImplCycles:        3,
+			CICycles:          1,
+			PRFeedbackCycles:  2,
 		},
 	}
 
@@ -1359,8 +1356,28 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handleConclude: %v", err)
 	}
-	if state.FinalState != "Done" || !strings.Contains(state.CompoundLog, "main0002") || !strings.Contains(state.Report, "Final Report") {
+	if len(sb.calls) != 0 {
+		t.Fatalf("expected zero sandbox calls in handleConclude, got %d", len(sb.calls))
+	}
+	if state.FinalState != "Done" || state.CompoundLog != "Deferred to daily compound-flow" {
 		t.Fatalf("unexpected conclude state: %+v", state)
+	}
+	if !slices.Equal(state.Trace, []string{"linear:Concluding", "conclude", "linear:Done"}) {
+		t.Fatalf("unexpected conclude trace: %v", state.Trace)
+	}
+	for _, want := range []string{
+		"## Completion Report",
+		"`SAC-300` — Conclude test",
+		"`sachin/hatchery-test` (`main`, HEAD `arch0001`)",
+		"`[Proposal]`: https://forgejo.local/sachin/hatchery-test/pulls/10",
+		"`[Design]`: https://forgejo.local/sachin/hatchery-test/pulls/11",
+		"Code PR: https://forgejo.local/sachin/hatchery-test/pulls/12",
+		"`sac-300` archived at `openspec/changes/archive/2026-12-08-sac-300`",
+		"`proposal_cycles=1`, `design_cycles=2`, `spec_tasks_cycles=1`, `impl_cycles=3`, `ci_cycles=1`, `pr_feedback_cycles=2`",
+	} {
+		if !strings.Contains(state.Report, want) {
+			t.Fatalf("completion report missing %q:\n%s", want, state.Report)
+		}
 	}
 	gotStates := make([]string, 0, len(lin.moves))
 	for _, m := range lin.moves {
@@ -1368,6 +1385,51 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 	}
 	if !slices.Equal(gotStates, []string{"Concluding", "Done"}) {
 		t.Fatalf("linear moves = %v, want [Concluding Done]", gotStates)
+	}
+	if lin.moves[1].comment.CreateAsUser != "Hatchery Concluder" || lin.moves[1].comment.Body != state.Report {
+		t.Fatalf("unexpected Done Linear move comment: %+v", lin.moves[1].comment)
+	}
+
+	// Verify pure-Go conclude also works with nil sandbox and minimal state fields.
+	minCtx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID: "SAC-301",
+			Repo:    "sachin/hatchery-test",
+			Trace:   []string{"linear:Concluding"},
+		},
+	}
+	minState, err := handleConclude(minCtx, devFlowInput{}, nil, devFlowRuntime{})
+	if err != nil {
+		t.Fatalf("handleConclude minimal: %v", err)
+	}
+	if !strings.Contains(minState.Report, "- **Delivered:** `SAC-301`\n") ||
+		!strings.Contains(minState.Report, "- **Repository:** `sachin/hatchery-test` (`main`)\n") ||
+		!strings.Contains(minState.Report, "- **OpenSpec Change:** `sac-301`\n") ||
+		strings.Contains(minState.Report, "Pull Requests") {
+		t.Fatalf("unexpected minimal completion report:\n%s", minState.Report)
+	}
+	emptyIDReport := formatDevFlowCompletionReport(devFlowState{Repo: "sachin/hatchery-test"})
+	if strings.Contains(emptyIDReport, "OpenSpec") {
+		t.Fatalf("expected no OpenSpec line when IssueID/ChangeID/ArchivedChangeDir empty:\n%s", emptyIDReport)
+	}
+
+	// Verify Linear error propagation on Concluding and Done transitions.
+	linErr := errors.New("linear API unavailable")
+	if _, err := handleConclude(
+		&fakeDurableContext{parentState: devFlowState{IssueID: "SAC-302"}},
+		devFlowInput{},
+		nil,
+		devFlowRuntime{linear: &fakeLinearClient{moveErr: linErr}},
+	); !errors.Is(err, linErr) {
+		t.Fatalf("handleConclude Concluding move err = %v, want %v", err, linErr)
+	}
+	if _, err := handleConclude(
+		&fakeDurableContext{parentState: devFlowState{IssueID: "SAC-302", Trace: []string{"linear:Concluding"}}},
+		devFlowInput{},
+		nil,
+		devFlowRuntime{linear: &fakeLinearClient{moveErr: linErr}},
+	); !errors.Is(err, linErr) {
+		t.Fatalf("handleConclude Done move err = %v, want %v", err, linErr)
 	}
 
 	baseURL, err := forgeBaseURLFromRemote("https://homedesktop.tailde98db.ts.net:8460/sachin/hatchery-test.git")
@@ -1384,7 +1446,7 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 	if _, err := handleOpenPR(errCtx, devFlowInput{}, &hatchet.Task{}, devFlowRuntime{sandbox: &fakeSandboxRunner{}, forge: func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil }}); !errors.Is(err, wantErr) {
 		t.Fatalf("handleOpenPR parent err = %v, want %v", err, wantErr)
 	}
-	if _, err := handleConclude(errCtx, devFlowInput{}, &hatchet.Task{}, devFlowRuntime{sandbox: &fakeSandboxRunner{}}); !errors.Is(err, wantErr) {
+	if _, err := handleConclude(errCtx, devFlowInput{}, &hatchet.Task{}, devFlowRuntime{}); !errors.Is(err, wantErr) {
 		t.Fatalf("handleConclude parent err = %v, want %v", err, wantErr)
 	}
 }
@@ -1418,16 +1480,6 @@ func TestDevFlowArchiveChangePostPRApproval(t *testing.T) {
 					State:  "completed",
 					Stdout: "ARCHIVE_PUSHED=true\nHEAD_SHA=arch0001\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-sac-300\n",
 				}, nil
-			case "conclude-checkout":
-				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=arch0001\n"}, nil
-			case "conclude":
-				return microvm.Result{
-					ID:     id,
-					State:  "completed",
-					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "## Final Report\nArchived post-approval and compounded."}),
-				}, nil
-			case "conclude-push":
-				return microvm.Result{ID: id, State: "completed", Stdout: "COMPOUND_PUSHED=false\nHEAD_SHA=arch0001\n"}, nil
 			default:
 				t.Fatalf("unexpected stage %q", call.stage)
 				return microvm.Result{}, nil
@@ -1478,9 +1530,16 @@ func TestDevFlowArchiveChangePostPRApproval(t *testing.T) {
 	}
 
 	ctx.parentState = state
+	callsBeforeConclude := len(sb.calls)
 	state, err = handleConclude(ctx, in, nil, rt)
 	if err != nil {
 		t.Fatalf("handleConclude after handleArchiveChange: %v", err)
+	}
+	if len(sb.calls) != callsBeforeConclude {
+		t.Fatalf("expected zero sandbox calls during handleConclude, got %d new calls", len(sb.calls)-callsBeforeConclude)
+	}
+	if state.HeadSHA != "arch0001" || state.CompoundLog != "Deferred to daily compound-flow" || !strings.Contains(state.Report, "openspec/changes/archive/2026-12-07-sac-300") {
+		t.Fatalf("unexpected state after archive+conclude: %+v", state)
 	}
 	gotStates := make([]string, 0, len(lin.moves))
 	for _, m := range lin.moves {
@@ -1526,15 +1585,6 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "archived ios-1 on main"})}, nil
 			case "archive-push":
 				return microvm.Result{ID: id, State: "completed", Stdout: "ARCHIVE_PUSHED=true\nHEAD_SHA=arch001\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-ios-1\n"}, nil
-			case "conclude-checkout":
-				if call.req.ResumeFrom != "linux-archive-push-1" {
-					t.Fatalf("conclude-checkout ResumeFrom = %q, want linux-archive-push-1", call.req.ResumeFrom)
-				}
-				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=arch001\n"}, nil
-			case "conclude":
-				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "iOS done"})}, nil
-			case "conclude-push":
-				return microvm.Result{ID: id, State: "completed", Stdout: "COMPOUND_PUSHED=false\nHEAD_SHA=main001\n"}, nil
 			default:
 				t.Fatalf("unexpected linux stage %q", call.stage)
 				return microvm.Result{}, nil
@@ -1645,7 +1695,6 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		"specs-sync-base", "specs-tasks", "openspec-validate", "specs-tasks-review",
 		"open-pr",
 		"archive-checkout", "openspec-archive", "archive-push",
-		"conclude-checkout", "conclude", "conclude-push",
 	}
 	wantMac := []string{
 		"macos-checkout",

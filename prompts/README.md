@@ -1,6 +1,6 @@
 # Hatchery Agent Prompt Templates (OpenSpec Flow)
 
-This directory contains the external Go `text/template` files rendered for each `dev-flow` and sub-flow agent role. Prompts are loaded at runtime via `HATCHERY_PROMPTS_DIR` (default: `prompts`, or `/opt/hatchery/prompts` in `deploy/hatchery.service`) through the `prompts.Loader` / `prompts.Store` interfaces in `internal/prompts`.
+This directory contains the 11 external Go `text/template` files rendered for each `dev-flow` agent role (`conclude` is a pure-Go completion reporting node and requires no prompt template). Prompts are loaded at runtime via `HATCHERY_PROMPTS_DIR` (default: `prompts`, or `/opt/hatchery/prompts` in `deploy/hatchery.service`) through the `prompts.Loader` / `prompts.Store` interfaces in `internal/prompts`.
 
 Templates are executed with `missingkey=error` and provide the helper function `truncate <string> <maxLen>`.
 
@@ -19,4 +19,3 @@ Templates are executed with `missingkey=error` and provide the helper function `
 | `ci_fixer.tmpl` | `dev-flow` (`ci-and-fix`) | CI Fixer | `IssueID`, `Title`, `ChangeID`, `ChangeDir`, `Branch`, `BaseBranch`, `HeadSHA`, `Summary`, `FailingLogs`, `HumanGuidance`, `VerifyCommand` |
 | `pr_feedback.tmpl` | `dev-flow` (`pr-review`) | PR Feedback Implementer | `IssueID`, `Title`, `IssueDescription`, `ChangeID`, `ChangeDir`, `PRURL`, `Branch`, `BaseBranch`, `PRFeedback`, `ReviewFeedback`, `VerifyCommand` |
 | `archiver.tmpl` | `dev-flow` (`archive-change`) | Post-PR-Approval Archiver (`archive-change` on `BaseBranch`) | `IssueID`, `Title`, `Repo`, `PRURL`, `ChangeID`, `ChangeDir`, `BaseBranch` |
-| `concluder.tmpl` | `dev-flow` (`conclude`) | Concluder (Compound Loop on `BaseBranch`) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ChangeID`, `ArchivedChangeDir`, `ProposalPRURL`, `DesignPRURL`, `PRURL`, `ProposalCycles`, `DesignCycles`, `SpecTasksCycles`, `ImplCycles`, `CICycles`, `PRFeedbackCycles`, `Diff` |
