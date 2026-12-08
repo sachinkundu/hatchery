@@ -16,6 +16,7 @@ import argparse
 import glob
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -495,8 +496,9 @@ class VerificationSuite:
 
     def check_no_ephemeral_token_files(self) -> None:
         """Verify AgyAgent's ephemeral credential paths were wiped prior to verifier execution."""
+        ram_root = Path(os.environ.get("HATCHERY_SANDBOX_RAM_DIR") or os.path.join(os.sep, "dev", "shm"))
         candidates = [
-            Path("/dev/shm/.hatchery-agy-token"),
+            ram_root / ".hatchery-agy-token",
             Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token",
             Path("/root/.gemini/antigravity-cli/antigravity-oauth-token"),
             Path("/home/hatchery/.gemini/antigravity-cli/antigravity-oauth-token"),

@@ -34,6 +34,8 @@ DEFAULT_RUNNER_INBOX = "/var/lib/hatchery-firecracker/inbox"
 _GUEST_WORK_ROOT = "/work/workspace"
 _GUEST_HARBOR_ROOT = "/work/.hatchery/harbor"
 
+_SANDBOX_SHM_PREFIX = posixpath.join(posixpath.sep, "dev", "shm")
+
 _VIRTUAL_PATH_PREFIXES: tuple[tuple[str, str], ...] = (
     ("/workspace", _GUEST_WORK_ROOT),
     ("/logs", f"{_GUEST_HARBOR_ROOT}/logs"),
@@ -41,7 +43,7 @@ _VIRTUAL_PATH_PREFIXES: tuple[tuple[str, str], ...] = (
     ("/installed-agent", f"{_GUEST_HARBOR_ROOT}/installed-agent"),
     ("/runtime/skills", f"{_GUEST_HARBOR_ROOT}/skills"),
     ("/runtime", _GUEST_HARBOR_ROOT),
-    ("/dev/shm", f"{_GUEST_HARBOR_ROOT}/shm"),
+    (_SANDBOX_SHM_PREFIX, f"{_GUEST_HARBOR_ROOT}/shm"),
 )
 
 

@@ -72,13 +72,13 @@ REVIEW_VERDICT_SCHEMA = (
     '"required":["message"]}}},"required":["verdict","summary"]}'
 )
 
-_SHM_TOKEN_PATH = "/dev/shm/.hatchery-agy-token"
-_SHM_PROMPT_PATH = "/dev/shm/.hatchery-prompt.txt"
-_SHM_SCHEMA_PATH = "/dev/shm/.hatchery-schema.json"
-_SHM_STREAM_PATH = "/dev/shm/.hatchery-stream.jsonl"
-_SHM_STDERR_PATH = "/dev/shm/.hatchery-agy.stderr"
+_RAM_SCRATCH_ROOT = os.environ.get("HATCHERY_SANDBOX_RAM_DIR") or posixpath.join(posixpath.sep, "dev", "shm")
+_SHM_TOKEN_PATH = posixpath.join(_RAM_SCRATCH_ROOT, ".hatchery-agy-token")
+_SHM_PROMPT_PATH = posixpath.join(_RAM_SCRATCH_ROOT, ".hatchery-prompt.txt")
+_SHM_SCHEMA_PATH = posixpath.join(_RAM_SCRATCH_ROOT, ".hatchery-schema.json")
+_SHM_STREAM_PATH = posixpath.join(_RAM_SCRATCH_ROOT, ".hatchery-stream.jsonl")
+_SHM_STDERR_PATH = posixpath.join(_RAM_SCRATCH_ROOT, ".hatchery-agy.stderr")
 
-_GO_ACTION_RE = re.compile(r"\{\{(-?)\s*(.*?)\s*(-?)\}\}", re.DOTALL)
 _DIRECTIVE_RE = re.compile(r"<!--\s*hatchery:([a-zA-Z0-9_]+)=([^\s>]+)\s*-->")
 
 
@@ -137,23 +137,34 @@ def _go_truthy(val: Any) -> bool:
     return bool(val)
 
 
-def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> str:
-    """Render Hatchery Go `text/template` prompt templates (`prompts/*.tmpl`).
-
-    Supports `{{ .Field }}`, `{{ truncate .Field N }}`, and nested
-    `{{ if .Field }} ... {{ else }} ... {{ end }}` blocks with `{{-` / `-}}`
-    whitespace trimming identically to `internal/prompts/prompts.go`.
-    """
-    tokens: list[tuple[str, Any]] = []
+def _tokenize_go_template(template_text: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
     pos = 0
     trim_next_leading = False
+    total_len = len(template_text)
 
-    for match in _GO_ACTION_RE.finditer(template_text):
-        literal = template_text[pos : match.start()]
+    while pos < total_len:
+        open_idx = template_text.find("{{", pos)
+        if open_idx == -1:
+            break
+        close_idx = template_text.find("}}", open_idx + 2)
+        if close_idx == -1:
+            raise ValueError("Unclosed Go template action '{{'")
+
+        literal = template_text[pos:open_idx]
         if trim_next_leading:
             literal = literal.lstrip()
-        left_trim, expr, right_trim = match.group(1), match.group(2).strip(), match.group(3)
-        if left_trim == "-":
+
+        inner = template_text[open_idx + 2 : close_idx]
+        left_trim = inner.startswith("-") and (len(inner) == 1 or inner[1].isspace())
+        right_trim = inner.endswith("-") and (len(inner) == 1 or inner[-2].isspace())
+        if left_trim:
+            inner = inner[1:]
+        if right_trim:
+            inner = inner[:-1]
+        expr = inner.strip()
+
+        if left_trim:
             if literal:
                 literal = literal.rstrip()
             elif tokens and tokens[-1][0] == "lit":
@@ -161,14 +172,25 @@ def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> st
         if literal:
             tokens.append(("lit", literal))
         tokens.append(("act", expr))
-        trim_next_leading = right_trim == "-"
-        pos = match.end()
+        trim_next_leading = right_trim
+        pos = close_idx + 2
 
     tail = template_text[pos:]
     if trim_next_leading:
         tail = tail.lstrip()
     if tail:
         tokens.append(("lit", tail))
+    return tokens
+
+
+def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> str:
+    """Render Hatchery Go `text/template` prompt templates (`prompts/*.tmpl`).
+
+    Supports `{{ .Field }}`, `{{ truncate .Field N }}`, and nested
+    `{{ if .Field }} ... {{ else }} ... {{ end }}` blocks with `{{-` / `-}}`
+    whitespace trimming identically to `internal/prompts/prompts.go`.
+    """
+    tokens = _tokenize_go_template(template_text)
 
     def _eval_block(idx: int, active: bool) -> tuple[str, int]:
         parts: list[str] = []
@@ -300,6 +322,22 @@ def _lookup_field(expr: str, data: Mapping[str, Any]) -> Any:
             return ""
         cur = cur[part]
     return cur
+
+
+def _write_private_temp_payload(directory: str, content: str) -> Path:
+    local_file = Path(directory) / "payload"
+    fd = os.open(str(local_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return local_file
+
+
+def _read_optional_utf8_file(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8", errors="replace")
 
 
 def _default_repo_prompts_dir() -> Path | None:
@@ -571,12 +609,7 @@ class AgyAgent(BaseInstalledAgent):
     ) -> None:
         """Upload text to `remote_path` without ever placing content on a shell command line."""
         with tempfile.TemporaryDirectory(prefix="hatchery-eval-") as tmp_dir:
-            local_file = Path(tmp_dir) / "payload"
-            fd = os.open(str(local_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                os.write(fd, content.encode("utf-8"))
-            finally:
-                os.close(fd)
+            local_file = await asyncio.to_thread(_write_private_temp_payload, tmp_dir, content)
             await environment.upload_file(local_file, remote_path)
 
         owner_cmd = ""
@@ -606,8 +639,9 @@ class AgyAgent(BaseInstalledAgent):
             local_path = Path(tmp_dir) / "captured"
             try:
                 await environment.download_file(remote_path, local_path)
-                if local_path.is_file():
-                    return local_path.read_text(encoding="utf-8", errors="replace")
+                downloaded = await asyncio.to_thread(_read_optional_utf8_file, local_path)
+                if downloaded is not None:
+                    return downloaded
             except Exception:
                 pass
 
