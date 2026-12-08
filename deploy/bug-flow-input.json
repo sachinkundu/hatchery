@@ -8,9 +8,9 @@
   "wait_for_human": true,
   "auto_merge": true,
   "models": {
-    "bug_reproducer": "gemini-4-neon-medium",
-    "bug_fixer": "gemini-4-neon-medium",
-    "bug_reviewer": "gemini-4-neon-medium",
-    "ci_fixer": "gemini-4-neon-medium"
+    "bug_reproducer": "gemini-4-neon-high",
+    "bug_fixer": "gemini-4-neon-high",
+    "bug_reviewer": "claude-sonnet-5-5-high",
+    "ci_fixer": "gemini-4-neon-high"
   }
 }

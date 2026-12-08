@@ -25,14 +25,14 @@ flowchart LR
 ```
 
 1. **`intake`**: Hydrates the Linear issue, clones `BaseBranch` onto branch `hatchery/fix-<issue-id>` on the configured runner (`firecracker` or `macos`), and moves Linear **`Todo` → `In Progress`** (skipping `Planning` and `Plan Review`).
-2. **`reproduce` (`bug_reproducer.tmpl`)**: Investigates the defect against `AGENTS.md`, `architecture.md`, and `openspec/specs/**` (`openspec list --specs` when installed) and emits a structured verdict (`BugReproVerdictSchema`):
+2. **`reproduce` (`bug_reproducer.tmpl`, default `gemini-4-neon-high`)**: Investigates the defect against `AGENTS.md`, `architecture.md`, and `openspec/specs/**` (`openspec list --specs` when installed) and emits a structured verdict (`BugReproVerdictSchema`):
    - `reproduced`: Writes a deterministic failing regression test (`repro_test_path`, `repro_command`, `failure_excerpt`) without fixing production code yet.
    - `already_fixed`: Sets `ShortCircuited = true`; `fix-bug`, `open-pr`, `code-review`, `ci-and-fix`, and `merge-pr` become no-ops (zero PR opened), jumping straight to pure-Go `conclude` → **`Testing`**.
    - `cannot_reproduce`: Escalates to **`Needs Human`** (`waitHumanGate`, `/resume repro ...` or `/abort repro`) when `wait_for_human: true`.
-3. **`fix-bug` (`bug_fixer.tmpl`)**: Implements the minimal root-cause fix turning the failing regression test green without `openspec/changes/` ceremony (updating `openspec/specs/<capability>/spec.md` in-place only if an existing spec lacked an invariant).
+3. **`fix-bug` (`bug_fixer.tmpl`, default `gemini-4-neon-high`)**: Implements the minimal root-cause fix turning the failing regression test green without `openspec/changes/` ceremony (updating `openspec/specs/<capability>/spec.md` in-place only if an existing spec lacked an invariant).
 4. **`open-pr`**: Commits `fix(<ISSUE-ID>): <title>`, pushes `hatchery/fix-<issue-id>`, and creates a Draft PR titled `[Bug] <ISSUE-ID>: <title>`.
-5. **`code-review` (`bug_reviewer.tmpl`)**: Runs the multi-agent review orchestrator (root-cause & regression-test integrity, code quality, security/SAST), posts the review summary + inline `path:line` comments onto the PR (`SubmitPRReview`), and loops `fix-bug → push → code-review` up to `MaxImplCycles` (default `3`) until `"approve"`.
-6. **`ci-and-fix`**: Moves Linear to **`CI & Fixing`**, observes Forgejo/GitHub Actions CI (`ci_mode: "forge"`) or executes `verify_command` on the target runner (`ci_mode: "local"`, e.g. `swift test` on `software-factory-worker-ios`), and runs `ci_fixer.tmpl` up to `MaxCICycles` (escalating to `Needs Human` if exceeded).
+5. **`code-review` (`bug_reviewer.tmpl`, default `claude-sonnet-5-5-high`)**: Runs the multi-agent review orchestrator (root-cause & regression-test integrity, code quality, security/SAST), posts the review summary + inline `path:line` comments onto the PR (`SubmitPRReview`), and loops `fix-bug → push → code-review` up to `MaxImplCycles` (default `3`) until `"approve"`.
+6. **`ci-and-fix` (`ci_fixer.tmpl`, default `gemini-4-neon-high`)**: Moves Linear to **`CI & Fixing`**, observes Forgejo/GitHub Actions CI (`ci_mode: "forge"`) or executes `verify_command` on the target runner (`ci_mode: "local"`, e.g. `swift test` on `software-factory-worker-ios`), and runs `ci_fixer.tmpl` up to `MaxCICycles` (escalating to `Needs Human` if exceeded).
 7. **`merge-pr`**: Marks the Draft PR ready and branches on the `AutoMerge` / `WaitForHuman` contract (see below).
 8. **`conclude`**: Zero-VM, zero-LLM pure-Go completion node (`Concluding` → **`Testing`**) that posts the structured `## Bug Fix Completion Report` (commit SHA, root cause, regression test, PR link, and cycle counts) to Linear.
 

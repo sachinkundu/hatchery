@@ -10,11 +10,10 @@
   "simulate_impl_revisions": 1,
   "simulate_ci_failures": 1,
   "models": {
-    "planner": "gemini-4-neon-medium",
-    "plan_reviewer": "gemini-4-neon-medium",
-    "implementer": "gemini-4-neon-medium",
-    "code_reviewer": "gemini-4-neon-medium",
-    "ci_fixer": "gemini-4-neon-medium",
-    "concluder": "gemini-4-neon-medium"
+    "planner": "gemini-4-carbon-high",
+    "plan_reviewer": "claude-opus-5-5-high",
+    "implementer": "gemini-4-neon-high",
+    "code_reviewer": "claude-sonnet-5-5-high",
+    "ci_fixer": "gemini-4-neon-high"
   }
 }

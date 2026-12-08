@@ -80,13 +80,14 @@ func TestBugFlowDefaultsAndAutoMergeContract(t *testing.T) {
 	if !def.bugAutoMergeEnabled() {
 		t.Fatal("expected nil AutoMerge to enable bug auto-merge by default")
 	}
-	if def.Models.BugReproducer != defaultDevFlowModel ||
-		def.Models.BugFixer != defaultDevFlowModel ||
-		def.Models.BugReviewer != defaultDevFlowModel {
+	if def.Models.BugReproducer != defaultImplModel ||
+		def.Models.BugFixer != defaultImplModel ||
+		def.Models.BugReviewer != defaultCodeReviewModel {
 		t.Fatalf("unexpected default bug models: %+v", def.Models)
 	}
 
-	// Bug models fall back to Planner / Implementer / CodeReviewer when unset.
+	// Bug models fall back to Implementer (workhorse) / CodeReviewer when unset;
+	// BugReproducer intentionally avoids inheriting Planner (Carbon).
 	inherited := (devFlowInput{
 		IssueID:   "SAC-401",
 		Branch:    "  custom/bug-401  ",
@@ -103,7 +104,7 @@ func TestBugFlowDefaultsAndAutoMergeContract(t *testing.T) {
 	if inherited.bugAutoMergeEnabled() {
 		t.Fatal("expected AutoMerge=false to disable bug auto-merge")
 	}
-	if inherited.Models.BugReproducer != "planner-custom" ||
+	if inherited.Models.BugReproducer != "impl-custom" ||
 		inherited.Models.BugFixer != "impl-custom" ||
 		inherited.Models.BugReviewer != "review-custom" {
 		t.Fatalf("expected bug models to fall back to role models, got %+v", inherited.Models)

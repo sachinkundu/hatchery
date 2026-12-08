@@ -19,9 +19,13 @@ import (
 )
 
 const (
-	defaultDevFlowCycles = 3
-	defaultDevFlowModel  = "gemini-4-neon-medium"
-	humanEventKey        = "linear:human:response"
+	defaultDevFlowCycles   = 3
+	defaultPlanModel       = "gemini-4-carbon-high"
+	defaultPlanReviewModel = "claude-opus-5-5-high"
+	defaultImplModel       = "gemini-4-neon-high"
+	defaultCodeReviewModel = "claude-sonnet-5-5-high"
+	defaultDevFlowModel    = defaultImplModel
+	humanEventKey          = "linear:human:response"
 )
 
 type linearClient interface {
@@ -315,19 +319,19 @@ func (in devFlowInput) cloneURL() string {
 }
 
 func (m devFlowModels) withDefaults() devFlowModels {
-	m.Planner = defaultModel(m.Planner)
-	m.PlanReviewer = defaultModel(m.PlanReviewer)
+	m.Planner = defaultModelFallback(m.Planner, defaultPlanModel)
+	m.PlanReviewer = defaultModelFallback(m.PlanReviewer, defaultPlanReviewModel)
 	m.Proposer = defaultModelFallback(m.Proposer, m.Planner)
 	m.ProposalReviewer = defaultModelFallback(m.ProposalReviewer, m.PlanReviewer)
 	m.Designer = defaultModelFallback(m.Designer, m.Planner)
 	m.DesignReviewer = defaultModelFallback(m.DesignReviewer, m.PlanReviewer)
 	m.SpecTasks = defaultModelFallback(m.SpecTasks, m.Planner)
 	m.SpecTasksReviewer = defaultModelFallback(m.SpecTasksReviewer, m.PlanReviewer)
-	m.Implementer = defaultModel(m.Implementer)
-	m.CodeReviewer = defaultModel(m.CodeReviewer)
+	m.Implementer = defaultModelFallback(m.Implementer, defaultImplModel)
+	m.CodeReviewer = defaultModelFallback(m.CodeReviewer, defaultCodeReviewModel)
 	m.Archiver = defaultModelFallback(m.Archiver, m.Implementer)
-	m.CIFixer = defaultModel(m.CIFixer)
-	m.BugReproducer = defaultModelFallback(m.BugReproducer, m.Planner)
+	m.CIFixer = defaultModelFallback(m.CIFixer, m.Implementer)
+	m.BugReproducer = defaultModelFallback(m.BugReproducer, m.Implementer)
 	m.BugFixer = defaultModelFallback(m.BugFixer, m.Implementer)
 	m.BugReviewer = defaultModelFallback(m.BugReviewer, m.CodeReviewer)
 	m.Concluder = defaultModel(m.Concluder)

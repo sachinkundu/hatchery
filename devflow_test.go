@@ -472,8 +472,31 @@ func TestDevFlowInputDefaults(t *testing.T) {
 	if got.MaxPlanCycles != 3 || got.MaxImplCycles != 3 || got.MaxCICycles != 3 {
 		t.Fatalf("cycles = (%d, %d, %d), want (3, 3, 3)", got.MaxPlanCycles, got.MaxImplCycles, got.MaxCICycles)
 	}
-	if got.Models.Planner != defaultDevFlowModel || got.Models.Concluder != defaultDevFlowModel {
-		t.Fatalf("unexpected default models: %+v", got.Models)
+	if got.Models.Planner != defaultPlanModel ||
+		got.Models.Proposer != defaultPlanModel ||
+		got.Models.Designer != defaultPlanModel ||
+		got.Models.SpecTasks != defaultPlanModel {
+		t.Fatalf("unexpected default planning models: %+v", got.Models)
+	}
+	if got.Models.PlanReviewer != defaultPlanReviewModel ||
+		got.Models.ProposalReviewer != defaultPlanReviewModel ||
+		got.Models.DesignReviewer != defaultPlanReviewModel ||
+		got.Models.SpecTasksReviewer != defaultPlanReviewModel {
+		t.Fatalf("unexpected default planning review models: %+v", got.Models)
+	}
+	if got.Models.Implementer != defaultImplModel ||
+		got.Models.Archiver != defaultImplModel ||
+		got.Models.CIFixer != defaultImplModel ||
+		got.Models.BugReproducer != defaultImplModel ||
+		got.Models.BugFixer != defaultImplModel {
+		t.Fatalf("unexpected default implementation models: %+v", got.Models)
+	}
+	if got.Models.CodeReviewer != defaultCodeReviewModel ||
+		got.Models.BugReviewer != defaultCodeReviewModel {
+		t.Fatalf("unexpected default code review models: %+v", got.Models)
+	}
+	if got.Models.Concluder != defaultDevFlowModel {
+		t.Fatalf("unexpected default concluder model: %+v", got.Models)
 	}
 }
 
@@ -506,8 +529,27 @@ func TestDevFlowInputPreservesOverrides(t *testing.T) {
 	if got.Models.ProposalReviewer != "gemini-flash-custom" || got.Models.DesignReviewer != "gemini-flash-custom" || got.Models.SpecTasksReviewer != "gemini-flash-custom" {
 		t.Fatalf("expected planning reviewers to inherit PlanReviewer override: %+v", got.Models)
 	}
-	if got.Models.Implementer != defaultDevFlowModel || got.Models.CodeReviewer != defaultDevFlowModel || got.Models.Archiver != defaultDevFlowModel {
+	if got.Models.Implementer != defaultImplModel ||
+		got.Models.CodeReviewer != defaultCodeReviewModel ||
+		got.Models.Archiver != defaultImplModel ||
+		got.Models.CIFixer != defaultImplModel {
 		t.Fatalf("unexpected default code models: %+v", got.Models)
+	}
+
+	// Explicit overrides (even when author and reviewer intentionally match) are honored.
+	sameModel := (devFlowInput{
+		Models: devFlowModels{
+			Implementer:  "same-custom-model",
+			CodeReviewer: "same-custom-model",
+		},
+	}).withDefaults()
+	if sameModel.Models.Implementer != "same-custom-model" ||
+		sameModel.Models.CodeReviewer != "same-custom-model" ||
+		sameModel.Models.Archiver != "same-custom-model" ||
+		sameModel.Models.CIFixer != "same-custom-model" ||
+		sameModel.Models.BugReproducer != "same-custom-model" ||
+		sameModel.Models.BugFixer != "same-custom-model" {
+		t.Fatalf("expected explicit matching overrides and workhorse fallbacks to be preserved: %+v", sameModel.Models)
 	}
 }
 

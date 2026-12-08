@@ -3,6 +3,6 @@
   "skip_verify": false,
   "skip_explore": false,
   "max_bugs_override": 3,
-  "model": "gemini-4-neon-medium",
+  "model": "gemini-4-neon-high",
   "dry_run": false
 }
