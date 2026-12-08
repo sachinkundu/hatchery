@@ -1,6 +1,7 @@
 package trajectory
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -18,9 +19,12 @@ func TestSanitizeAndTruncate(t *testing.T) {
 	lfPk := "pk-lf-" + "testPublicKey12345"
 	linAPI := "lin_api_" + "testLinearKey12345"
 	linOAuth := "lin_oauth_" + "testLinearOAuth123"
-	bearer := "Bearer " + "ya29.testAccessTokenValue999"
-	basic := "Basic " + "dXNlcjpwYXNzd29yZA=="
+	bearerVal := "ya29." + strings.Repeat("t", 16)
+	b64Creds := base64.StdEncoding.EncodeToString([]byte("user:pass"))
+	bearer := "Bearer " + bearerVal
+	basic := "Basic " + b64Creds
 
+	urlSecret := "testUrlPass99"
 	input := strings.Join([]string{
 		"hdr1=" + bearer,
 		"hdr2=" + basic,
@@ -28,7 +32,7 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		"gh2=" + ghPat,
 		"lf=" + lfSk + "," + lfPk,
 		"lin=" + linAPI + "," + linOAuth,
-		`url=https://gituser:superSecretPass@forgejo.local/owner/repo.git`,
+		"url=https://gituser:" + urlSecret + "@forgejo.local/owner/repo.git",
 		`json={"access_token":"tok123","refresh_token":"ref456","id_token":"id789","client_secret":"sec000","api_key":"key111","password":"pw222"}`,
 		`escaped={\"access_token\":\"escTok\",\"authorization\":\"escAuth\"}`,
 		`query=https://api.example.com/cb?access_token=qtok&client_secret=qsec&ok=keepme`,
@@ -36,15 +40,15 @@ func TestSanitizeAndTruncate(t *testing.T) {
 
 	got := Sanitize(input)
 	for _, forbidden := range []string{
-		"ya29.testAccessTokenValue999",
-		"dXNlcjpwYXNzd29yZA==",
+		bearerVal,
+		b64Creds,
 		ghTok,
 		ghPat,
 		lfSk,
 		lfPk,
 		linAPI,
 		linOAuth,
-		"superSecretPass",
+		urlSecret,
 		"tok123",
 		"ref456",
 		"id789",

@@ -7,3 +7,8 @@ useDefault = true
 description = "Shell variable expansion for SONAR_TOKEN in CI curl commands (not a literal secret)"
 paths = ['^\.forgejo/workflows/ci\.yml$']
 regexes = ['\$\{SONAR_TOKEN\}:']
+
+[[allowlists]]
+description = "Synthetic base64(user:password) redaction unit-test fixture in trajectory_test.go"
+paths = ['^internal/trajectory/trajectory_test\.go$']
+regexes = ['dXNlcjpwYXNzd29yZA==']
