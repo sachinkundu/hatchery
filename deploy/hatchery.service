@@ -18,13 +18,14 @@ LoadCredential=github-installation-id:/etc/hatchery/github-installation-id
 LoadCredential=github-app-private-key:/etc/hatchery/github-app-private-key
 LoadCredential=langfuse-public-key:/etc/hatchery/langfuse-public-key
 LoadCredential=langfuse-secret-key:/etc/hatchery/langfuse-secret-key
+LoadCredential=projects.json:/etc/hatchery/projects.json
 Environment=HATCHET_CLIENT_SERVER_URL=http://127.0.0.1:8091
 Environment=HATCHET_CLIENT_HOST_PORT=127.0.0.1:8092
 Environment=HATCHET_CLIENT_TLS_STRATEGY=none
 Environment=HATCHERY_LANGFUSE_BASE_URL=http://127.0.0.1:8094
 Environment=HATCHERY_TRAJECTORY_DIR=/var/lib/hatchery-trajectories
 Environment=HATCHERY_PROMPTS_DIR=/opt/hatchery/prompts
-ExecStart=/bin/sh -ec 'HATCHET_CLIENT_TOKEN=$$(cat "$${CREDENTIALS_DIRECTORY}/hatchet-token"); export HATCHET_CLIENT_TOKEN; exec /opt/hatchery/hatchery'
+ExecStart=/bin/sh -ec 'HATCHET_CLIENT_TOKEN=$$(cat "$${CREDENTIALS_DIRECTORY}/hatchet-token"); HATCHERY_PROJECTS_FILE="$${CREDENTIALS_DIRECTORY}/projects.json"; export HATCHET_CLIENT_TOKEN HATCHERY_PROJECTS_FILE; exec /opt/hatchery/hatchery'
 Restart=always
 RestartSec=5s
 

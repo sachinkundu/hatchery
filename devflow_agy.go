@@ -98,6 +98,7 @@ func (r hatchetMacSandboxRunner) ReadLog(ctx context.Context, jobID, name string
 }
 
 type agyStepSpec struct {
+	Workflow      string
 	Stage         string
 	Cycle         int
 	Model         string
@@ -595,6 +596,25 @@ func runAgyStepWithAuthEscalation(
 		}
 		return res, parsed, err
 	}
+}
+
+func runExploratoryAgyStep(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	spec agyStepSpec,
+) (microvm.Result, agyJSONOutput, error) {
+	if spec.Workflow == "" {
+		spec.Workflow = exploratoryFlowWorkflowName
+	}
+	if spec.PromptSHA256 == "" {
+		spec.PromptSHA256 = rt.promptTemplateSHA256(spec.PromptName, spec.Prompt)
+	}
+	cmd := buildAgyCommand(spec.Prompt, spec.Mode, spec.JSONSchema)
+	res, parsed, authFailed, err := executeAgyAttempt(ctx, rt, spec, cmd, 0)
+	if authFailed {
+		return res, parsed, fmt.Errorf("agy %s authentication failed (refresh token via ./deploy/sync-agy-oauth.sh)", spec.Stage)
+	}
+	return res, parsed, err
 }
 
 func executeAgyAttempt(

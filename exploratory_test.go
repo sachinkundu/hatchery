@@ -1,0 +1,1111 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
+	"hatchery/internal/linear"
+	"hatchery/internal/microvm"
+)
+
+func runTestExploratoryDAG(
+	ctx *fakeDurableContext,
+	in exploratoryFlowInput,
+	rt devFlowRuntime,
+) (exploratoryFlowState, error) {
+	state, err := handleVerifyTesting(ctx, in, rt)
+	if err != nil {
+		return state, err
+	}
+	ctx.parentQueue = []any{state}
+	return handleExploreAndFile(ctx, in, nil, rt)
+}
+
+func testExploratoryProjectConfig() linear.ProjectConfig {
+	return linear.ProjectConfig{
+		GitProvider:   "forgejo",
+		GitRemote:     "https://forgejo.local/sachin/hatchery-test.git",
+		VMGitRemote:   "http://10.200.0.1:3000/sachin/hatchery-test.git",
+		Repo:          "sachin/hatchery-test",
+		BaseBranch:    "main",
+		BotUsername:   "hatchery-bot",
+		GitAuthor:     linear.GitAuthorConfig{Name: "Hatchery Bot", Email: "bot@hatchery.local"},
+		CodeRunner:    "firecracker",
+		CIMode:        "forge",
+		SetupCommand:  "go mod download",
+		VerifyCommand: "make check",
+		Exploratory: linear.ExploratoryConfig{
+			Enabled:        true,
+			MaxBugsPerRun:  3,
+			MaxFixAttempts: 2,
+			ExploreCommand: "go test ./...",
+			FocusHints:     "CLI flag parsing and webhook handlers",
+		},
+	}
+}
+
+func TestExploratoryCronAndRegistration(t *testing.T) {
+	cases := []struct {
+		raw     string
+		want    string
+		enabled bool
+	}{
+		{raw: "", want: "0 2 * * *", enabled: true},
+		{raw: "   ", want: "0 2 * * *", enabled: true},
+		{raw: "30 4 * * *", want: "30 4 * * *", enabled: true},
+		{raw: "off", want: "", enabled: false},
+		{raw: "OFF", want: "", enabled: false},
+		{raw: "disabled", want: "", enabled: false},
+		{raw: "  Disabled ", want: "", enabled: false},
+		{raw: "none", want: "", enabled: false},
+	}
+	for _, tc := range cases {
+		got, enabled := resolveExploratoryCron(tc.raw)
+		if got != tc.want || enabled != tc.enabled {
+			t.Fatalf("resolveExploratoryCron(%q) = (%q, %v), want (%q, %v)", tc.raw, got, enabled, tc.want, tc.enabled)
+		}
+	}
+
+	conc := exploratoryFlowConcurrency()
+	if conc.Expression != "'exploratory-flow'" {
+		t.Fatalf("Expression = %q, want 'exploratory-flow'", conc.Expression)
+	}
+	if conc.MaxRuns == nil || *conc.MaxRuns != 1 {
+		t.Fatalf("MaxRuns = %v, want 1", conc.MaxRuns)
+	}
+	if conc.LimitStrategy == nil || *conc.LimitStrategy != hatchet.GroupRoundRobin {
+		t.Fatalf("LimitStrategy = %v, want GroupRoundRobin", conc.LimitStrategy)
+	}
+
+	client := newTestHatchetClient(t)
+	t.Setenv(exploratoryCronEnv, "0 2 * * *")
+	if wf := registerExploratoryFlow(client, devFlowRuntime{}); wf == nil {
+		t.Fatal("expected non-nil workflow with cron enabled")
+	}
+	t.Setenv(exploratoryCronEnv, "off")
+	if wf := registerExploratoryFlow(client, devFlowRuntime{}); wf == nil {
+		t.Fatal("expected non-nil workflow with cron disabled")
+	}
+}
+
+func TestExploratoryVerifyZeroTestingIssuesFastPath(t *testing.T) {
+	lin := &fakeLinearClient{
+		projectIssuesFn: func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+			if slices.Equal(filter.StateNames, []string{"Testing"}) {
+				return nil, nil
+			}
+			return nil, nil
+		},
+	}
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			t.Fatalf("expected ZERO sandbox calls on 0-Testing fast path + SkipExplore, got %q", call.stage)
+			return microvm.Result{}, nil
+		},
+	}
+	rt := devFlowRuntime{
+		sandbox:  sb,
+		linear:   lin,
+		prompts:  mustTestPrompts(t),
+		projects: map[string]linear.ProjectConfig{"hatchery-test": testExploratoryProjectConfig()},
+	}
+	ctx := &fakeDurableContext{}
+	state, err := runTestExploratoryDAG(ctx, exploratoryFlowInput{SkipExplore: true}, rt)
+	if err != nil {
+		t.Fatalf("runTestExploratoryDAG: %v", err)
+	}
+	if len(sb.calls) != 0 {
+		t.Fatalf("sandbox calls = %d, want 0", len(sb.calls))
+	}
+	if len(state.Projects) != 1 || state.Projects[0].TestingCount != 0 {
+		t.Fatalf("unexpected project state: %+v", state.Projects)
+	}
+	if !slices.ContainsFunc(ctx.logs, func(msg string) bool {
+		return strings.Contains(msg, "[exploratory] hatchery-test: 0 issues in Testing; skipping verification VM")
+	}) {
+		t.Fatalf("expected 0-Testing fast path log in %v", ctx.logs)
+	}
+}
+
+func TestExploratoryVerifyPassedAndWorkspaceReuse(t *testing.T) {
+	lin := &fakeLinearClient{
+		projectIssuesFn: func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+			if slices.Equal(filter.StateNames, []string{"Testing"}) {
+				return []linear.Issue{{
+					ID:          "uuid-201",
+					Identifier:  "SAC-201",
+					Title:       "Panic on empty config path",
+					Description: "LoadConfig(\"\") panics instead of returning error",
+				}}, nil
+			}
+			return nil, nil
+		},
+		commentsByIssue: map[string][]linear.Comment{
+			"SAC-201": {
+				{ID: "c1", Body: "Initial investigation note", CreatedAt: "2026-12-07T01:00:00Z"},
+				{
+					ID:        "c2",
+					Body:      "## Bug Fix Completion Report\n\n- **Root Cause:** Missing empty path guard in LoadConfig",
+					CreatedAt: "2026-12-07T02:00:00Z",
+					BotActor:  &linear.Actor{ID: "bot-1", Name: "Hatchery Concluder"},
+				},
+			},
+		},
+	}
+
+	var stages []string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			stages = append(stages, call.stage)
+			id := fmt.Sprintf("ws-%s-%d", call.stage, len(stages))
+			switch call.stage {
+			case "exploratory-checkout":
+				if !strings.Contains(call.req.Command, "http://10.200.0.1:3000/sachin/hatchery-test.git") ||
+					!strings.Contains(call.req.Command, "go mod download") {
+					t.Fatalf("unexpected checkout command:\n%s", call.req.Command)
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=abc9999\n"}, nil
+			case "verify-testing":
+				if call.req.ResumeFrom != "ws-exploratory-checkout-1" {
+					t.Fatalf("verify-testing ResumeFrom = %q", call.req.ResumeFrom)
+				}
+				prompt := extractDecodedPromptFromAgyCmd(t, call.req.Command)
+				if !strings.Contains(prompt, "SAC-201") ||
+					!strings.Contains(prompt, `"fix_attempts":1`) ||
+					!strings.Contains(prompt, "Missing empty path guard in LoadConfig") ||
+					!strings.Contains(prompt, "abc9999") {
+					t.Fatalf("verify-testing prompt missing expected context:\n%s", prompt)
+				}
+				batch := bugVerifyBatch{
+					Results: []bugVerifyResult{{
+						IssueID:  "SAC-201",
+						Status:   "verified",
+						Summary:  "Confirmed empty and whitespace paths return clean validation error",
+						Evidence: "go test -run TestLoadConfigEmpty ./... -> PASS",
+					}},
+				}
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(mustJSON(t, batch))}),
+				}, nil
+			case "exploratory-clean":
+				if call.req.ResumeFrom != "ws-verify-testing-2" {
+					t.Fatalf("exploratory-clean must resume verify-testing workspace, got %q", call.req.ResumeFrom)
+				}
+				if !strings.Contains(call.req.Command, "git reset --hard") || !strings.Contains(call.req.Command, "git clean -fd") {
+					t.Fatalf("unexpected clean command:\n%s", call.req.Command)
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=abc9999\n"}, nil
+			case "explore":
+				if call.req.ResumeFrom != "ws-exploratory-clean-3" {
+					t.Fatalf("explore ResumeFrom = %q, want ws-exploratory-clean-3", call.req.ResumeFrom)
+				}
+				rep := exploratoryReport{
+					Summary:     "Repository healthy; no reproducible defects found",
+					AreasTested: []string{"config loader", "CLI flags"},
+					Bugs:        []exploratoryCandidateBug{},
+				}
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "```json\n" + mustJSON(t, rep) + "\n```"}),
+				}, nil
+			default:
+				t.Fatalf("unexpected sandbox stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	var triggered []linear.TriggerPayload
+	rt := devFlowRuntime{
+		sandbox:  sb,
+		linear:   lin,
+		prompts:  mustTestPrompts(t),
+		projects: map[string]linear.ProjectConfig{"hatchery-test": testExploratoryProjectConfig()},
+		triggerBugFlow: func(_ context.Context, payload linear.TriggerPayload) (string, error) {
+			triggered = append(triggered, payload)
+			return "unexpected-run", nil
+		},
+	}
+
+	ctx := &fakeDurableContext{}
+	state, err := runTestExploratoryDAG(ctx, exploratoryFlowInput{}, rt)
+	if err != nil {
+		t.Fatalf("runTestExploratoryDAG: %v", err)
+	}
+	wantStages := []string{"exploratory-checkout", "verify-testing", "exploratory-clean", "explore"}
+	if !slices.Equal(stages, wantStages) {
+		t.Fatalf("stages = %v, want %v", stages, wantStages)
+	}
+	if len(triggered) != 0 {
+		t.Fatalf("expected 0 bug-flow triggers, got %d", len(triggered))
+	}
+	if len(lin.moves) != 1 {
+		t.Fatalf("moves = %+v, want 1 Done move", lin.moves)
+	}
+	mv := lin.moves[0]
+	if mv.issueID != "SAC-201" || mv.state != "Done" || mv.comment.CreateAsUser != "Hatchery QA" {
+		t.Fatalf("unexpected move: %+v", mv)
+	}
+	if !strings.Contains(mv.comment.Body, "`main` @ `abc9999`") ||
+		!strings.Contains(mv.comment.Body, "TestLoadConfigEmpty") {
+		t.Fatalf("Done comment missing SHA or evidence:\n%s", mv.comment.Body)
+	}
+	ps := state.Projects[0]
+	if ps.VerifiedCount != 1 || ps.ReopenedCount != 0 || ps.EscalatedCount != 0 {
+		t.Fatalf("unexpected counts: %+v", ps)
+	}
+	if !slices.Equal(ps.AreasTested, []string{"config loader", "CLI flags"}) {
+		t.Fatalf("AreasTested = %v", ps.AreasTested)
+	}
+}
+
+func TestExploratoryVerifyFailedAttempt1ReopensAndTriggersBugFlow(t *testing.T) {
+	testIssue := linear.Issue{
+		ID:          "uuid-202",
+		Identifier:  "SAC-202",
+		Title:       "Whitespace-only config path bypasses validation",
+		Description: "LoadConfig(\"   \") still panics",
+	}
+	lin := &fakeLinearClient{
+		projectIssuesFn: func(_ linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+			return []linear.Issue{testIssue}, nil
+		},
+		commentsByIssue: map[string][]linear.Comment{
+			"SAC-202": {
+				{ID: "c1", Body: "Root Cause: checked len==0 without TrimSpace; moved to Testing", CreatedAt: "2026-12-07T03:00:00Z"},
+			},
+		},
+	}
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			if call.stage == "exploratory-checkout" {
+				return microvm.Result{ID: "ws-1", State: "completed", Stdout: "HEAD_SHA=def1234\n"}, nil
+			}
+			batch := bugVerifyBatch{
+				Results: []bugVerifyResult{{
+					IssueID:  "SAC-202",
+					Status:   "failed",
+					Summary:  "Whitespace-only string still triggers nil dereference",
+					Evidence: "LoadConfig(\"   \") panicked at config.go:42",
+				}},
+			}
+			return microvm.Result{
+				ID:     "ws-2",
+				State:  "completed",
+				Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, batch)}),
+			}, nil
+		},
+	}
+
+	var triggered []linear.TriggerPayload
+	cfg := testExploratoryProjectConfig()
+	rt := devFlowRuntime{
+		sandbox:  sb,
+		linear:   lin,
+		prompts:  mustTestPrompts(t),
+		projects: map[string]linear.ProjectConfig{"hatchery-test": cfg},
+		triggerBugFlow: func(_ context.Context, payload linear.TriggerPayload) (string, error) {
+			triggered = append(triggered, payload)
+			return "bug-run-202", nil
+		},
+	}
+
+	state, err := runTestExploratoryDAG(&fakeDurableContext{}, exploratoryFlowInput{SkipExplore: true}, rt)
+	if err != nil {
+		t.Fatalf("runTestExploratoryDAG: %v", err)
+	}
+	if len(lin.moves) != 1 {
+		t.Fatalf("moves = %+v, want 1 Todo move", lin.moves)
+	}
+	mv := lin.moves[0]
+	if mv.issueID != "SAC-202" || mv.state != "Todo" || mv.comment.CreateAsUser != "Hatchery QA" {
+		t.Fatalf("unexpected reopen move: %+v", mv)
+	}
+	if !strings.Contains(mv.comment.Body, verifyFailedMarker) ||
+		!strings.Contains(mv.comment.Body, "`main` @ `def1234`") ||
+		!strings.Contains(mv.comment.Body, "config.go:42") {
+		t.Fatalf("reopen comment missing marker or evidence:\n%s", mv.comment.Body)
+	}
+
+	if len(triggered) != 1 {
+		t.Fatalf("triggered = %d, want 1", len(triggered))
+	}
+	got := triggered[0]
+	if got.IssueID != "SAC-202" || got.Title != testIssue.Title || got.Repo != cfg.Repo ||
+		!got.WaitForHuman || got.AutoMerge == nil || !*got.AutoMerge ||
+		got.VMGitRemote != cfg.VMGitRemote || got.VerifyCommand != cfg.VerifyCommand {
+		t.Fatalf("unexpected reopened bug-flow payload: %+v", got)
+	}
+	ps := state.Projects[0]
+	if ps.ReopenedCount != 1 || len(ps.ReopenedIssues) != 1 || ps.ReopenedIssues[0].BugFlowRunID != "bug-run-202" {
+		t.Fatalf("unexpected project reopen state: %+v", ps)
+	}
+}
+
+func TestExploratoryVerifyFailedAttempt2EscalatesNeedsHumanWithoutTrigger(t *testing.T) {
+	lin := &fakeLinearClient{
+		projectIssuesFn: func(_ linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+			return []linear.Issue{{
+				ID:          "uuid-203",
+				Identifier:  "SAC-203",
+				Title:       "Tab character in config path panics",
+				Description: "LoadConfig(\"\\t\") panics",
+			}}, nil
+		},
+		commentsByIssue: map[string][]linear.Comment{
+			"SAC-203": {
+				{
+					ID:        "c1",
+					Body:      verifyFailedMarker + "\n## QA Verification Failed — attempt 1",
+					CreatedAt: "2026-12-06T02:00:00Z",
+				},
+				{
+					ID:        "c2",
+					Body:      "## Bug Fix Completion Report\n\n- **Root Cause:** Added space check in attempt 2",
+					CreatedAt: "2026-12-07T01:00:00Z",
+					User:      &linear.Actor{ID: "app-1", Name: "Hatchery Concluder"},
+				},
+			},
+		},
+	}
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			if call.stage == "exploratory-checkout" {
+				return microvm.Result{ID: "ws-1", State: "completed", Stdout: "HEAD_SHA=fed5678\n"}, nil
+			}
+			prompt := extractDecodedPromptFromAgyCmd(t, call.req.Command)
+			if !strings.Contains(prompt, `"fix_attempts":2`) ||
+				!strings.Contains(prompt, "Added space check in attempt 2") {
+				t.Fatalf("expected fix_attempts=2 and latest Concluder report in prompt:\n%s", prompt)
+			}
+			batch := bugVerifyBatch{
+				Results: []bugVerifyResult{{
+					IssueID:  "SAC-203",
+					Status:   "failed",
+					Summary:  "Tab character still bypasses ASCII space check",
+					Evidence: "LoadConfig(\"\\t\") panicked at config.go:45",
+				}},
+			}
+			return microvm.Result{
+				ID:     "ws-2",
+				State:  "completed",
+				Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, batch)}),
+			}, nil
+		},
+	}
+
+	triggerCalled := false
+	rt := devFlowRuntime{
+		sandbox:  sb,
+		linear:   lin,
+		prompts:  mustTestPrompts(t),
+		projects: map[string]linear.ProjectConfig{"hatchery-test": testExploratoryProjectConfig()},
+		triggerBugFlow: func(_ context.Context, _ linear.TriggerPayload) (string, error) {
+			triggerCalled = true
+			return "should-not-run", nil
+		},
+	}
+
+	state, err := runTestExploratoryDAG(&fakeDurableContext{}, exploratoryFlowInput{SkipExplore: true}, rt)
+	if err != nil {
+		t.Fatalf("runTestExploratoryDAG: %v", err)
+	}
+	if triggerCalled {
+		t.Fatal("expected triggerBugFlow NOT to be called when MaxFixAttempts is reached")
+	}
+	if len(lin.moves) != 1 {
+		t.Fatalf("moves = %+v, want 1 Needs Human move", lin.moves)
+	}
+	mv := lin.moves[0]
+	if mv.issueID != "SAC-203" || mv.state != "Needs Human" || mv.comment.CreateAsUser != "Hatchery QA" {
+		t.Fatalf("unexpected escalation move: %+v", mv)
+	}
+	if !strings.Contains(mv.comment.Body, verifyFailedMarker) ||
+		!strings.Contains(mv.comment.Body, "2 consecutive verification cycles") {
+		t.Fatalf("escalation comment missing marker or attempt count:\n%s", mv.comment.Body)
+	}
+	if state.Projects[0].EscalatedCount != 1 || state.Projects[0].ReopenedCount != 0 {
+		t.Fatalf("unexpected counts: %+v", state.Projects[0])
+	}
+}
+
+func TestExploratoryExploreAndFileFilteringSortingDedupAndDispatch(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
+	existing := []linear.Issue{
+		{
+			ID:          "uuid-100",
+			Identifier:  "SAC-100",
+			Title:       "Nil pointer dereference on empty batch",
+			Description: "Known open bug",
+			State:       linear.WorkflowState{Name: "In Progress"},
+		},
+		{
+			ID:          "uuid-101",
+			Identifier:  "SAC-101",
+			Title:       "Webhook timestamp replay window off by one",
+			Description: "Recently fixed bug",
+			State:       linear.WorkflowState{Name: "Done"},
+		},
+	}
+	lin := &fakeLinearClient{
+		projectIssuesFn: func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+			if slices.Equal(filter.StateNames, []string{"Testing"}) {
+				return nil, nil
+			}
+			return existing, nil
+		},
+	}
+
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "exploratory-checkout":
+				return microvm.Result{ID: "ws-exp-1", State: "completed", Stdout: "HEAD_SHA=9988776\n"}, nil
+			case "explore":
+				if call.req.Model != "qa-custom-model" {
+					t.Fatalf("explore model = %q, want qa-custom-model", call.req.Model)
+				}
+				prompt := extractDecodedPromptFromAgyCmd(t, call.req.Command)
+				if !strings.Contains(prompt, "SAC-100") ||
+					!strings.Contains(prompt, "SAC-101") ||
+					!strings.Contains(prompt, "CLI flag parsing and webhook handlers") ||
+					!strings.Contains(prompt, "Maximum bugs to report: 3.") {
+					t.Fatalf("explore prompt missing expected deduplication/focus context:\n%s", prompt)
+				}
+				rep := exploratoryReport{
+					Summary:     "Probed CLI, stream parser, runner, and webhook verification",
+					AreasTested: []string{"webhook", "trajectory", "runner"},
+					Bugs: []exploratoryCandidateBug{
+						{Title: "   ", Severity: "critical", Area: "cli", ReproSteps: "run app", Expected: "ok", Actual: "crash", Evidence: "log"},
+						{Title: "Missing repro steps bug", Severity: "critical", Area: "cli", ReproSteps: "  \n ", Expected: "ok", Actual: "err", Evidence: "log"},
+						{Title: "  nil-pointer dereference on empty batch! ", Severity: "critical", Area: "worker", ReproSteps: "call ProcessBatch(nil)", Expected: "no panic", Actual: "panic", Evidence: "stack"},
+						{Title: "[Bug] Webhook timestamp replay window off by one in linear/webhook.go", Severity: "critical", Area: "linear", ReproSteps: "send boundary ts", Expected: "accept", Actual: "reject", Evidence: "401"},
+						{Title: "Minor CLI usage alignment glitch", Severity: "low", Area: "cli", ReproSteps: "hatchery --help", Expected: "aligned", Actual: "misaligned", Evidence: "stdout"},
+						{Title: "Timeout duration truncated on sub-second values", Severity: "medium", Area: "config", ReproSteps: "set timeout=500ms", Expected: "500ms", Actual: "0s", Evidence: "parsed=0s"},
+						{Title: "Stream parser drops final line without trailing newline", Severity: "high", Area: "trajectory", ReproSteps: "feed NDJSON without EOF newline", Expected: "parsed", Actual: "dropped", Evidence: "steps=0"},
+						{Title: "stream parser drops final line without trailing newline!", Severity: "medium", Area: "trajectory", ReproSteps: "duplicate in batch", Expected: "parsed", Actual: "dropped", Evidence: "dup"},
+						{
+							Title:          "Sandbox runner leaks file descriptor on failed VM boot",
+							Severity:       "critical",
+							Area:           "microvm",
+							ReproSteps:     "1. Trigger boot error\n2. Check /proc/self/fd",
+							Expected:       "TAP fd closed on error",
+							Actual:         "TAP fd remains open",
+							Evidence:       "lsof showed leaked /dev/net/tun fd 14",
+							SuspectedFiles: []string{"cmd/hatchery-runner/main.go", "internal/microvm/client.go"},
+						},
+					},
+				}
+				return microvm.Result{
+					ID:     "ws-exp-2",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(mustJSON(t, rep))}),
+				}, nil
+			default:
+				t.Fatalf("unexpected sandbox stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	var triggered []linear.TriggerPayload
+	cfg := testExploratoryProjectConfig()
+	cfg.Exploratory.MaxBugsPerRun = 5
+	rt := devFlowRuntime{
+		sandbox:  sb,
+		linear:   lin,
+		prompts:  mustTestPrompts(t),
+		projects: map[string]linear.ProjectConfig{"hatchery-test": cfg},
+		nowFn:    func() time.Time { return fixedNow },
+		triggerBugFlow: func(_ context.Context, payload linear.TriggerPayload) (string, error) {
+			triggered = append(triggered, payload)
+			return fmt.Sprintf("run-%s", strings.ToLower(payload.IssueID)), nil
+		},
+	}
+
+	state, err := runTestExploratoryDAG(&fakeDurableContext{}, exploratoryFlowInput{
+		MaxBugsOverride: 3,
+		Model:           "qa-custom-model",
+	}, rt)
+	if err != nil {
+		t.Fatalf("runTestExploratoryDAG: %v", err)
+	}
+
+	// Check dedup filter passed 10 non-closed states and 14-day window.
+	if len(lin.listFilters) != 2 {
+		t.Fatalf("listFilters len = %d, want 2", len(lin.listFilters))
+	}
+	dedupFilter := lin.listFilters[1]
+	if !slices.Equal(dedupFilter.StateNames, exploratoryDedupStates) {
+		t.Fatalf("dedup StateNames = %v, want %v", dedupFilter.StateNames, exploratoryDedupStates)
+	}
+	wantSince := fixedNow.Add(-14 * 24 * time.Hour)
+	if dedupFilter.IncludeCompletedSince == nil || !dedupFilter.IncludeCompletedSince.Equal(wantSince) {
+		t.Fatalf("IncludeCompletedSince = %v, want %v", dedupFilter.IncludeCompletedSince, wantSince)
+	}
+
+	// Verify Testing state bootstrap was called once for team.
+	if len(lin.ensuredStates) != 1 || lin.ensuredStates[0] != (recordedEnsureState{
+		teamID:    "team-id-1",
+		stateName: "Testing",
+		stateType: "started",
+	}) {
+		t.Fatalf("unexpected ensuredStates: %+v", lin.ensuredStates)
+	}
+
+	// Verify top 3 deduplicated bugs sorted by severity (critical -> high -> medium) were created in Todo with Bug label.
+	if len(lin.createdIssues) != 3 {
+		t.Fatalf("createdIssues len = %d, want 3: %+v", len(lin.createdIssues), lin.createdIssues)
+	}
+	wantTitles := []string{
+		"Sandbox runner leaks file descriptor on failed VM boot",
+		"Stream parser drops final line without trailing newline",
+		"Timeout duration truncated on sub-second values",
+	}
+	wantPriorities := []int{1, 2, 3}
+	for i, created := range lin.createdIssues {
+		if created.Title != wantTitles[i] {
+			t.Fatalf("createdIssues[%d].Title = %q, want %q", i, created.Title, wantTitles[i])
+		}
+		if created.Priority != wantPriorities[i] {
+			t.Fatalf("createdIssues[%d].Priority = %d, want %d", i, created.Priority, wantPriorities[i])
+		}
+		if created.StateName != "Todo" || !slices.Equal(created.LabelNames, []string{"Bug"}) {
+			t.Fatalf("createdIssues[%d] state/labels = (%q, %v)", i, created.StateName, created.LabelNames)
+		}
+	}
+	firstBody := lin.createdIssues[0].Description
+	for _, wantSection := range []string{
+		"- **Severity:** `critical`",
+		"- **Area:** microvm",
+		"`cmd/hatchery-runner/main.go`, `internal/microvm/client.go`",
+		"- **Discovered on:** `main` @ `9988776`",
+		"### Reproduction Steps",
+		"### Expected vs. Actual",
+		"### Sandbox Evidence",
+	} {
+		if !strings.Contains(firstBody, wantSection) {
+			t.Fatalf("formatted issue body missing %q:\n%s", wantSection, firstBody)
+		}
+	}
+
+	// Verify triggerBugFlow dispatched once per filed issue with WaitForHuman=true and AutoMerge=true.
+	if len(triggered) != 3 {
+		t.Fatalf("triggered len = %d, want 3", len(triggered))
+	}
+	for i, trig := range triggered {
+		wantID := fmt.Sprintf("SAC-%d", 501+i)
+		if trig.IssueID != wantID || trig.Title != wantTitles[i] || !trig.WaitForHuman || trig.AutoMerge == nil || !*trig.AutoMerge {
+			t.Fatalf("triggered[%d] = %+v", i, trig)
+		}
+	}
+
+	ps := state.Projects[0]
+	if len(ps.FiledIssues) != 3 || ps.FiledIssues[0].IssueID != "SAC-501" || ps.FiledIssues[0].BugFlowRunID != "run-sac-501" {
+		t.Fatalf("unexpected FiledIssues: %+v", ps.FiledIssues)
+	}
+
+	// Also verify priority mapping for low and default severities.
+	if mapBugSeverityToLinearPriority("low") != 4 || mapBugSeverityToLinearPriority("unknown") != 3 {
+		t.Fatal("unexpected severity priority mapping for low/default")
+	}
+}
+
+func TestExploratoryDryRunZeroMutations(t *testing.T) {
+	lin := &fakeLinearClient{
+		projectIssuesFn: func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+			if slices.Equal(filter.StateNames, []string{"Testing"}) {
+				return []linear.Issue{
+					{ID: "u1", Identifier: "SAC-301", Title: "Verified issue"},
+					{ID: "u2", Identifier: "SAC-302", Title: "Failed issue"},
+				}, nil
+			}
+			return nil, nil
+		},
+	}
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "exploratory-checkout", "exploratory-clean":
+				return microvm.Result{ID: "ws-" + call.stage, State: "completed", Stdout: "HEAD_SHA=dry1111\n"}, nil
+			case "verify-testing":
+				batch := bugVerifyBatch{
+					Results: []bugVerifyResult{
+						{IssueID: "SAC-301", Status: "verified", Summary: "ok", Evidence: "pass"},
+						{IssueID: "SAC-302", Status: "failed", Summary: "still broken", Evidence: "fail"},
+					},
+				}
+				return microvm.Result{
+					ID:     "ws-verify",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, batch)}),
+				}, nil
+			case "explore":
+				rep := exploratoryReport{
+					Summary:     "Dry run found 1 bug",
+					AreasTested: []string{"api"},
+					Bugs: []exploratoryCandidateBug{{
+						Title:      "Unhandled nil body on POST /jobs",
+						Severity:   "high",
+						Area:       "api",
+						ReproSteps: "curl -X POST /jobs",
+						Expected:   "400",
+						Actual:     "500",
+						Evidence:   "HTTP 500",
+					}},
+				}
+				return microvm.Result{
+					ID:     "ws-explore",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, rep)}),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	triggerCalls := 0
+	rt := devFlowRuntime{
+		sandbox:  sb,
+		linear:   lin,
+		prompts:  mustTestPrompts(t),
+		projects: map[string]linear.ProjectConfig{"hatchery-test": testExploratoryProjectConfig()},
+		triggerBugFlow: func(_ context.Context, _ linear.TriggerPayload) (string, error) {
+			triggerCalls++
+			return "dry-run-should-not-trigger", nil
+		},
+	}
+
+	state, err := runTestExploratoryDAG(&fakeDurableContext{}, exploratoryFlowInput{DryRun: true}, rt)
+	if err != nil {
+		t.Fatalf("DryRun DAG failed: %v", err)
+	}
+	if !state.DryRun || len(state.Projects) != 1 {
+		t.Fatalf("unexpected DryRun state: %+v", state)
+	}
+	ps := state.Projects[0]
+	if ps.VerifiedCount != 1 || ps.ReopenedCount != 1 || len(ps.DiscoveredBugs) != 1 || len(ps.FiledIssues) != 0 {
+		t.Fatalf("unexpected DryRun project report: %+v", ps)
+	}
+	if len(lin.moves) != 0 || len(lin.createdIssues) != 0 || len(lin.ensuredStates) != 0 || len(lin.resolvedProjs) != 0 {
+		t.Fatalf("expected ZERO Linear mutations in DryRun, got moves=%d created=%d ensured=%d resolved=%d",
+			len(lin.moves), len(lin.createdIssues), len(lin.ensuredStates), len(lin.resolvedProjs))
+	}
+	if triggerCalls != 0 {
+		t.Fatalf("expected ZERO triggerBugFlow calls in DryRun, got %d", triggerCalls)
+	}
+}
+
+func TestExploratoryProjectSelectionAndMacOSRunnerRouting(t *testing.T) {
+	registry := map[string]linear.ProjectConfig{
+		"zeta-service": func() linear.ProjectConfig {
+			c := testExploratoryProjectConfig()
+			c.Repo = "sachin/zeta"
+			c.Exploratory.Enabled = true
+			return c
+		}(),
+		"alpha-service": func() linear.ProjectConfig {
+			c := testExploratoryProjectConfig()
+			c.Repo = "sachin/alpha"
+			c.Exploratory.Enabled = true
+			return c
+		}(),
+		"ios-disabled": {
+			GitProvider:   "github",
+			GitRemote:     "https://github.com/sachin/ios-app.git",
+			VMGitRemote:   "http://should-not-use-vm-remote.local/ios-app.git",
+			Repo:          "sachin/ios-app",
+			BaseBranch:    "develop",
+			CodeRunner:    "macos",
+			CIMode:        "local",
+			SetupCommand:  "tuist install",
+			VerifyCommand: "xcodebuild test",
+			DeveloperDir:  "/Applications/Xcode.app/Contents/Developer",
+			Models:        map[string]string{"exploratory_tester": "ios-qa-model"},
+			Exploratory:   linear.ExploratoryConfig{Enabled: false},
+		},
+	}
+
+	// 1. Scheduled cron selects only enabled projects in deterministic sorted order.
+	cronSelected, err := selectExploratoryProjects(registry, nil)
+	if err != nil {
+		t.Fatalf("selectExploratoryProjects(nil): %v", err)
+	}
+	if len(cronSelected) != 2 || cronSelected[0].Name != "alpha-service" || cronSelected[1].Name != "zeta-service" {
+		t.Fatalf("unexpected cron selection order: %+v", cronSelected)
+	}
+
+	// 2. Zero enabled projects returns clean no-op in workflow.
+	disabledOnly := map[string]linear.ProjectConfig{"ios-disabled": registry["ios-disabled"]}
+	noopState, err := runTestExploratoryDAG(&fakeDurableContext{}, exploratoryFlowInput{}, devFlowRuntime{projects: disabledOnly})
+	if err != nil || len(noopState.Projects) != 0 || !slices.Contains(noopState.Trace, "exploratory:no-projects") {
+		t.Fatalf("expected clean no-op when 0 projects enabled, got (%+v, %v)", noopState, err)
+	}
+
+	// 3. Unknown manual project and empty registry return clear errors.
+	if _, err := selectExploratoryProjects(nil, []string{"ios-disabled"}); err == nil {
+		t.Fatal("expected error when registry is empty on manual project request")
+	}
+	if _, err := selectExploratoryProjects(registry, []string{"nonexistent"}); err == nil {
+		t.Fatal("expected error for unknown requested project")
+	}
+
+	// 4. Manual trigger runs requested disabled project (case-insensitive, deduplicated) and routes code_runner=macos to macosSandbox.
+	linuxSB := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			t.Fatalf("expected macos project NOT to call Linux firecracker sandbox, got %q", call.stage)
+			return microvm.Result{}, nil
+		},
+	}
+	macSB := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "exploratory-checkout":
+				if !strings.Contains(call.req.Command, "https://github.com/sachin/ios-app.git") ||
+					strings.Contains(call.req.Command, "should-not-use-vm-remote") ||
+					!strings.Contains(call.req.Command, "tuist install") {
+					t.Fatalf("macos checkout must use GitRemote + SetupCommand:\n%s", call.req.Command)
+				}
+				if !slices.Equal(call.req.Credentials, []string{microvm.CredentialGitHub}) {
+					t.Fatalf("expected github credential on macos checkout, got %v", call.req.Credentials)
+				}
+				return microvm.Result{ID: "mac-ws-1", State: "completed", Stdout: "HEAD_SHA=ios1234\n"}, nil
+			case "explore":
+				if call.req.Model != "ios-qa-model" {
+					t.Fatalf("expected project model ios-qa-model, got %q", call.req.Model)
+				}
+				rep := exploratoryReport{Summary: "iOS clean", AreasTested: []string{"SwiftUI"}, Bugs: nil}
+				return microvm.Result{
+					ID:     "mac-ws-2",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, rep)}),
+				}, nil
+			default:
+				t.Fatalf("unexpected macOS stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+	rt := devFlowRuntime{
+		sandbox:      linuxSB,
+		macosSandbox: macSB,
+		linear:       &fakeLinearClient{},
+		prompts:      mustTestPrompts(t),
+		projects:     registry,
+	}
+	macState, err := runTestExploratoryDAG(&fakeDurableContext{}, exploratoryFlowInput{
+		Projects:   []string{"IOS-DISABLED", "ios-disabled"},
+		SkipVerify: true,
+	}, rt)
+	if err != nil {
+		t.Fatalf("macos manual exploratory run failed: %v", err)
+	}
+	if len(macState.Projects) != 1 || macState.Projects[0].Project != "ios-disabled" || len(macSB.calls) != 2 {
+		t.Fatalf("unexpected macos run result: projects=%+v calls=%d", macState.Projects, len(macSB.calls))
+	}
+}
+
+func TestExploratoryRuntimeWiringAndEdgeCases(t *testing.T) {
+	// 1. ExistingIssuesJSON stays valid JSON and <= 64 KiB even with hundreds of large issues.
+	manyIssues := make([]linear.Issue, 350)
+	for i := range manyIssues {
+		manyIssues[i] = linear.Issue{
+			Identifier:  fmt.Sprintf("SAC-%d", 1000+i),
+			Title:       fmt.Sprintf("Issue %d %s", i, strings.Repeat("x", 80)),
+			Description: strings.Repeat("detailed bug context ", 40),
+			State:       linear.WorkflowState{Name: "Todo"},
+		}
+	}
+	encoded := formatExistingIssuesJSON(manyIssues)
+	if len(encoded) > maxExistingIssuesJSONBytes {
+		t.Fatalf("ExistingIssuesJSON size = %d, exceeds 64 KiB (%d)", len(encoded), maxExistingIssuesJSONBytes)
+	}
+	var parsedItems []existingIssueDedupItem
+	if err := json.Unmarshal([]byte(encoded), &parsedItems); err != nil || len(parsedItems) == 0 {
+		t.Fatalf("ExistingIssuesJSON invalid: len=%d err=%v", len(parsedItems), err)
+	}
+
+	// 2. JSON line-fallback parsing and error cases for verifier & exploratory outputs.
+	lineOut := agyJSONOutput{
+		Status:   "SUCCESS",
+		Response: "Agent finished checks\n{\"results\":[{\"issue_id\":\"SAC-1\",\"status\":\"verified\",\"summary\":\"s\",\"evidence\":\"e\"}]}",
+	}
+	if batch, err := parseAgyBugVerifyBatch(lineOut); err != nil || len(batch.Results) != 1 {
+		t.Fatalf("parseAgyBugVerifyBatch line fallback = (%+v, %v)", batch, err)
+	}
+	if _, err := parseBugVerifyBatch(""); err == nil {
+		t.Fatal("expected error on empty verifier batch")
+	}
+	if _, err := parseBugVerifyBatch(`{"results":[{"issue_id":"SAC-1","status":"bogus","summary":"s","evidence":"e"}]}`); err == nil {
+		t.Fatal("expected error on invalid verifier status")
+	}
+	if _, err := parseExploratoryReport(""); err == nil {
+		t.Fatal("expected error on empty exploratory report")
+	}
+	if _, err := parseExploratoryReport("not-json"); err == nil {
+		t.Fatal("expected error on malformed exploratory report")
+	}
+
+	// 3. runExploratoryAgyStep fails fast with actionable message on OAuth auth failure.
+	authRT := devFlowRuntime{
+		sandbox: &fakeSandboxRunner{
+			runFn: func(_ recordedSandboxCall) (microvm.Result, error) {
+				return microvm.Result{
+					ID:     "ws-auth",
+					State:  "completed",
+					Stdout: `{"status":"ERROR","error":"authentication failed or timed out"}`,
+				}, nil
+			},
+		},
+	}
+	if _, _, err := runExploratoryAgyStep(&fakeDurableContext{}, authRT, agyStepSpec{
+		Stage:  "explore",
+		Cycle:  1,
+		Prompt: "test",
+	}); err == nil || !strings.Contains(err.Error(), "sync-agy-oauth.sh") {
+		t.Fatalf("expected fast auth failure error, got %v", err)
+	}
+
+	// 4. Standalone handleExploreAndFile without pre-populated parent Projects + error paths.
+	standaloneRT := devFlowRuntime{
+		sandbox: &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				if call.stage == "exploratory-checkout" {
+					return microvm.Result{ID: "ws-1", State: "completed"}, nil
+				}
+				rep := exploratoryReport{Summary: "ok", AreasTested: []string{"core"}, Bugs: nil}
+				return microvm.Result{ID: "ws-2", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, rep)})}, nil
+			},
+		},
+		linear:   &fakeLinearClient{},
+		prompts:  mustTestPrompts(t),
+		projects: map[string]linear.ProjectConfig{"hatchery-test": testExploratoryProjectConfig()},
+	}
+	standaloneCtx := &fakeDurableContext{parentQueue: []any{exploratoryFlowState{}}}
+	if st, err := handleExploreAndFile(standaloneCtx, exploratoryFlowInput{}, nil, standaloneRT); err != nil || len(st.Projects) != 1 {
+		t.Fatalf("standalone handleExploreAndFile = (%+v, %v)", st, err)
+	}
+
+	// Missing linear client errors when not skipped.
+	noLinRT := devFlowRuntime{projects: map[string]linear.ProjectConfig{"hatchery-test": testExploratoryProjectConfig()}}
+	if _, err := handleVerifyTesting(&fakeDurableContext{}, exploratoryFlowInput{}, noLinRT); err == nil {
+		t.Fatal("expected error when linear client is nil in verify-testing")
+	}
+
+	// 5. newDevFlowRuntime loads HATCHERY_PROJECTS_FILE and fails cleanly on invalid file.
+	projFile := filepath.Join(t.TempDir(), "projects.json")
+	rawRegistry := `{
+		"hosts": {"forgejo": {"provider": "forgejo", "url": "https://forgejo.local"}},
+		"projects": {
+			"hatchery-test": {
+				"host": "forgejo",
+				"repo": "sachin/hatchery-test",
+				"exploratory": {"enabled": true, "max_bugs_per_run": 2}
+			}
+		}
+	}`
+	if err := os.WriteFile(projFile, []byte(rawRegistry), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HATCHERY_PROJECTS_FILE", projFile)
+	t.Setenv("FORGEJO_TOKEN", "test-tok")
+	t.Setenv("LINEAR_CLIENT_ID", "")
+	t.Setenv("LINEAR_CLIENT_SECRET", "")
+	client := newTestHatchetClient(t)
+	loadedRT, err := newDevFlowRuntime(client, &http.Client{}, nil)
+	if err != nil {
+		t.Fatalf("newDevFlowRuntime with HATCHERY_PROJECTS_FILE: %v", err)
+	}
+	if len(loadedRT.projects) != 1 || loadedRT.triggerBugFlow == nil {
+		t.Fatalf("expected loaded project registry and triggerBugFlow, got projects=%d trigger=%v",
+			len(loadedRT.projects), loadedRT.triggerBugFlow != nil)
+	}
+
+	t.Setenv("HATCHERY_PROJECTS_FILE", filepath.Join(t.TempDir(), "missing.json"))
+	if _, err := newDevFlowRuntime(nil, &http.Client{}, nil); err == nil {
+		t.Fatal("expected error when HATCHERY_PROJECTS_FILE points to missing file")
+	}
+
+	// 6. Verify resolveProjectCloneURL error branches.
+	if _, err := resolveProjectCloneURL("p", linear.ProjectConfig{CodeRunner: "macos"}); err == nil {
+		t.Fatal("expected error for macos project without git_remote")
+	}
+	if _, err := resolveProjectCloneURL("p", linear.ProjectConfig{}); err == nil {
+		t.Fatal("expected error for project without git_remote or vm_git_remote")
+	}
+	// Parent state read error branch.
+	errCtx := &fakeDurableContext{parentErr: errors.New("parent boom")}
+	if _, err := handleExploreAndFile(errCtx, exploratoryFlowInput{}, nil, standaloneRT); err == nil {
+		t.Fatal("expected parent output error")
+	}
+}
+
+func TestExploratoryErrorBranchesAndHelpers(t *testing.T) {
+	if formatExistingIssuesJSON(nil) != "[]" {
+		t.Fatal("expected empty JSON array for nil issues")
+	}
+	if formatTestedRef("main", "") != "`main`" {
+		t.Fatalf("unexpected formatTestedRef without sha: %q", formatTestedRef("main", ""))
+	}
+	if bugSeverityRank("unknown") != 4 {
+		t.Fatalf("bugSeverityRank(unknown) = %d, want 4", bugSeverityRank("unknown"))
+	}
+	if _, _, ok := lookupExploratoryProject(map[string]linear.ProjectConfig{"p": {}}, []string{"p"}, "  "); ok {
+		t.Fatal("expected empty project name lookup to fail")
+	}
+
+	projects := map[string]linear.ProjectConfig{"hatchery-test": testExploratoryProjectConfig()}
+	promptsStore := mustTestPrompts(t)
+
+	// 1. verify-testing: ListProjectIssues error & ListIssueComments error.
+	listErrRT := devFlowRuntime{
+		linear: &fakeLinearClient{
+			projectIssuesFn: func(_ linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+				return nil, errors.New("linear api down")
+			},
+		},
+		projects: projects,
+	}
+	if _, err := handleVerifyTesting(&fakeDurableContext{}, exploratoryFlowInput{}, listErrRT); err == nil {
+		t.Fatal("expected ListProjectIssues error")
+	}
+
+	commentErrRT := devFlowRuntime{
+		sandbox: &fakeSandboxRunner{},
+		linear: &fakeLinearClient{
+			projectIssuesFn: func(_ linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+				return []linear.Issue{{ID: "u1", Identifier: "SAC-1"}}, nil
+			},
+			listCommentsErr: errors.New("comments boom"),
+		},
+		projects: projects,
+	}
+	if _, err := handleVerifyTesting(&fakeDurableContext{}, exploratoryFlowInput{}, commentErrRT); err == nil {
+		t.Fatal("expected ListIssueComments error")
+	}
+
+	// 2. verify-testing: unknown/duplicate issue_id in batch + missing triggerBugFlow + moveErr.
+	batchWithDupAndUnknown := bugVerifyBatch{
+		Results: []bugVerifyResult{
+			{IssueID: "", Status: "verified", Summary: "s", Evidence: "e"},
+			{IssueID: "UNKNOWN-99", Status: "verified", Summary: "s", Evidence: "e"},
+			{IssueID: "SAC-1", Status: "failed", Summary: "s", Evidence: "e"},
+			{IssueID: "SAC-1", Status: "verified", Summary: "dup ignored", Evidence: "e"},
+		},
+	}
+	noTriggerRT := devFlowRuntime{
+		sandbox: &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				if call.stage == "exploratory-checkout" {
+					return microvm.Result{ID: "ws-1", State: "completed"}, nil
+				}
+				return microvm.Result{
+					ID:     "ws-2",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, batchWithDupAndUnknown)}),
+				}, nil
+			},
+		},
+		linear: &fakeLinearClient{
+			projectIssuesFn: func(_ linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+				return []linear.Issue{{ID: "u1", Identifier: "SAC-1"}}, nil
+			},
+		},
+		prompts:  promptsStore,
+		projects: projects,
+	}
+	if _, err := handleVerifyTesting(&fakeDurableContext{}, exploratoryFlowInput{}, noTriggerRT); err == nil || !strings.Contains(err.Error(), "bug-flow trigger") {
+		t.Fatalf("expected missing bug-flow trigger error, got %v", err)
+	}
+
+	// 3. explore-and-file: nil linear, unknown parent project, clean failure, resolve/ensure/create/trigger errors.
+	parentWithProj := []any{exploratoryFlowState{
+		Projects: []exploratoryProjectState{{Project: "hatchery-test", BaseBranch: "main", WorkspaceJobID: "ws-prev"}},
+	}}
+	if _, err := handleExploreAndFile(&fakeDurableContext{parentQueue: slices.Clone(parentWithProj)}, exploratoryFlowInput{}, nil, devFlowRuntime{projects: projects}); err == nil {
+		t.Fatal("expected nil linear error in explore-and-file")
+	}
+	badParent := []any{exploratoryFlowState{Projects: []exploratoryProjectState{{Project: "unknown-proj"}}}}
+	if _, err := handleExploreAndFile(&fakeDurableContext{parentQueue: badParent}, exploratoryFlowInput{}, nil, devFlowRuntime{projects: projects}); err == nil {
+		t.Fatal("expected unknown project in parent state error")
+	}
+
+	cleanFailRT := devFlowRuntime{
+		sandbox: &fakeSandboxRunner{
+			runFn: func(_ recordedSandboxCall) (microvm.Result, error) {
+				return microvm.Result{}, errors.New("clean failed")
+			},
+		},
+		linear:   &fakeLinearClient{},
+		prompts:  promptsStore,
+		projects: projects,
+	}
+	if _, err := handleExploreAndFile(&fakeDurableContext{parentQueue: slices.Clone(parentWithProj)}, exploratoryFlowInput{}, nil, cleanFailRT); err == nil {
+		t.Fatal("expected workspace clean failure")
+	}
+
+	oneBugReport := exploratoryReport{
+		Summary:     "found 1 bug",
+		AreasTested: []string{"core"},
+		Bugs: []exploratoryCandidateBug{{
+			Title:      "Crash on malformed header",
+			Severity:   "high",
+			Area:       "http",
+			ReproSteps: "curl -H bad",
+			Expected:   "400",
+			Actual:     "panic",
+			Evidence:   "stacktrace",
+		}},
+	}
+	goodExploreSB := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			if call.stage == "exploratory-clean" || call.stage == "exploratory-checkout" {
+				return microvm.Result{ID: "ws-1", State: "completed"}, nil
+			}
+			return microvm.Result{
+				ID:     "ws-2",
+				State:  "completed",
+				Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, oneBugReport)}),
+			}, nil
+		},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		lin     *fakeLinearClient
+		trigger bugFlowTriggerFunc
+	}{
+		{name: "missing-trigger", lin: &fakeLinearClient{}, trigger: nil},
+		{name: "resolve-err", lin: &fakeLinearClient{resolveProjErr: errors.New("no proj")}, trigger: func(context.Context, linear.TriggerPayload) (string, error) { return "r", nil }},
+		{name: "ensure-err", lin: &fakeLinearClient{ensureStateErr: errors.New("no team")}, trigger: func(context.Context, linear.TriggerPayload) (string, error) { return "r", nil }},
+		{name: "create-err", lin: &fakeLinearClient{createErr: errors.New("create fail")}, trigger: func(context.Context, linear.TriggerPayload) (string, error) { return "r", nil }},
+		{name: "trigger-err", lin: &fakeLinearClient{}, trigger: func(context.Context, linear.TriggerPayload) (string, error) { return "", errors.New("hatchet down") }},
+	} {
+		rt := devFlowRuntime{
+			sandbox:        goodExploreSB,
+			linear:         tc.lin,
+			prompts:        promptsStore,
+			projects:       projects,
+			triggerBugFlow: tc.trigger,
+		}
+		if _, err := handleExploreAndFile(&fakeDurableContext{parentQueue: slices.Clone(parentWithProj)}, exploratoryFlowInput{}, nil, rt); err == nil {
+			t.Fatalf("%s: expected error", tc.name)
+		}
+	}
+}

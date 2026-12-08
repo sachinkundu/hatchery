@@ -68,11 +68,35 @@ type recordedLinearMove struct {
 	comment linear.CommentInput
 }
 
+type recordedEnsureState struct {
+	teamID    string
+	stateName string
+	stateType string
+}
+
 type fakeLinearClient struct {
 	issue   linear.Issue
 	getErr  error
 	moveErr error
 	moves   []recordedLinearMove
+
+	projectIssuesFn func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error)
+	listFilters     []linear.ListProjectIssuesFilter
+
+	commentsByIssue map[string][]linear.Comment
+	listCommentsErr error
+	commentQueries  []string
+
+	projectTargets map[string]linear.ProjectTarget
+	resolveProjErr error
+	resolvedProjs  []string
+
+	ensuredStates  []recordedEnsureState
+	ensureStateErr error
+
+	createdIssues []linear.CreateIssueInput
+	createFn      func(idx int, in linear.CreateIssueInput) (linear.Issue, error)
+	createErr     error
 }
 
 func (f *fakeLinearClient) GetIssue(_ context.Context, idOrIdentifier string) (linear.Issue, error) {
@@ -95,6 +119,74 @@ func (f *fakeLinearClient) MoveAndComment(_ context.Context, issueIDOrIdentifier
 		comment: comment,
 	})
 	return nil
+}
+
+func (f *fakeLinearClient) ListProjectIssues(_ context.Context, filter linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+	f.listFilters = append(f.listFilters, filter)
+	if f.projectIssuesFn != nil {
+		return f.projectIssuesFn(filter)
+	}
+	return nil, nil
+}
+
+func (f *fakeLinearClient) ListIssueComments(_ context.Context, issueIDOrIdentifier string) ([]linear.Comment, error) {
+	f.commentQueries = append(f.commentQueries, issueIDOrIdentifier)
+	if f.listCommentsErr != nil {
+		return nil, f.listCommentsErr
+	}
+	if f.commentsByIssue != nil {
+		return f.commentsByIssue[issueIDOrIdentifier], nil
+	}
+	return nil, nil
+}
+
+func (f *fakeLinearClient) ResolveProjectTarget(_ context.Context, projectName string) (linear.ProjectTarget, error) {
+	f.resolvedProjs = append(f.resolvedProjs, projectName)
+	if f.resolveProjErr != nil {
+		return linear.ProjectTarget{}, f.resolveProjErr
+	}
+	if f.projectTargets != nil {
+		if t, ok := f.projectTargets[projectName]; ok {
+			return t, nil
+		}
+	}
+	return linear.ProjectTarget{
+		ProjectID:   "proj-id-" + strings.ToLower(projectName),
+		ProjectName: projectName,
+		TeamID:      "team-id-1",
+		TeamKey:     "SAC",
+	}, nil
+}
+
+func (f *fakeLinearClient) EnsureTeamWorkflowState(_ context.Context, teamID, stateName, stateType string) (linear.WorkflowState, error) {
+	f.ensuredStates = append(f.ensuredStates, recordedEnsureState{
+		teamID:    teamID,
+		stateName: stateName,
+		stateType: stateType,
+	})
+	if f.ensureStateErr != nil {
+		return linear.WorkflowState{}, f.ensureStateErr
+	}
+	return linear.WorkflowState{ID: "state-" + strings.ToLower(stateName), Name: stateName, Type: stateType}, nil
+}
+
+func (f *fakeLinearClient) CreateIssue(_ context.Context, in linear.CreateIssueInput) (linear.Issue, error) {
+	f.createdIssues = append(f.createdIssues, in)
+	if f.createErr != nil {
+		return linear.Issue{}, f.createErr
+	}
+	idx := len(f.createdIssues)
+	if f.createFn != nil {
+		return f.createFn(idx, in)
+	}
+	ident := fmt.Sprintf("SAC-%d", 500+idx)
+	return linear.Issue{
+		ID:          "uuid-" + strings.ToLower(ident),
+		Identifier:  ident,
+		Title:       in.Title,
+		Description: in.Description,
+		URL:         "https://linear.app/sachin/issue/" + ident,
+	}, nil
 }
 
 type fakeForgeProvider struct {

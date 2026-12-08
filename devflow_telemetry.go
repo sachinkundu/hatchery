@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -293,10 +294,15 @@ func appendTraceContextAttributes(
 			attribute.String("hatchery.repo", repo),
 		)
 	}
+	wfName := cmp.Or(strings.TrimSpace(spec.Workflow), "dev-flow")
 	if issueID := strings.TrimSpace(spec.IssueID); issueID != "" {
 		attrs = append(attrs,
-			attribute.String("langfuse.trace.name", "dev-flow:"+issueID),
+			attribute.String("langfuse.trace.name", wfName+":"+issueID),
 			attribute.String("hatchery.issue_id", issueID),
+		)
+	} else if strings.TrimSpace(spec.Workflow) != "" && strings.TrimSpace(spec.Repo) != "" {
+		attrs = append(attrs,
+			attribute.String("langfuse.trace.name", wfName+":"+strings.TrimSpace(spec.Repo)),
 		)
 	}
 	var tags []string

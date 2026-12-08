@@ -119,10 +119,12 @@ func handleBugReproduce(ctx hatchet.DurableContext, raw devFlowInput, parent *ha
 			return state, err
 		}
 		res, out, runErr := runAgyStepWithAuthEscalation(ctx, codeRT, in, &state, agyStepSpec{
+			Workflow:     "bug-flow",
 			Stage:        "reproduce",
 			Cycle:        attempt,
 			Model:        in.Models.BugReproducer,
 			Mode:         agyModeAuto,
+			PromptName:   prompts.BugReproducer,
 			Prompt:       promptText,
 			JSONSchema:   prompts.BugReproVerdictSchema,
 			ResumeFrom:   state.codeWorkspaceID(),
@@ -232,10 +234,12 @@ func runSingleBugFixCycle(
 		return err
 	}
 	res, out, err := runAgyStepWithAuthEscalation(ctx, codeRT, in, state, agyStepSpec{
+		Workflow:     "bug-flow",
 		Stage:        "fix-bug",
 		Cycle:        state.ImplCycles,
 		Model:        in.Models.BugFixer,
 		Mode:         agyModeAuto,
+		PromptName:   prompts.BugFixer,
 		Prompt:       fixPrompt,
 		ResumeFrom:   state.codeWorkspaceID(),
 		RestoreState: "In Progress",
@@ -354,6 +358,7 @@ func runBugReviewAndReviseLoop(
 		}
 
 		if verdict.Verdict == "approve" || state.ImplCycles >= in.MaxImplCycles {
+			codeRT.recordStageFirstPass(ctx, "code-review", reviewCycle, verdict.Verdict == "approve")
 			return nil
 		}
 
@@ -378,10 +383,12 @@ func runSandboxedBugReview(
 		return reviewVerdict{}, err
 	}
 	res, out, err := runAgyStepWithAuthEscalation(ctx, codeRT, in, state, agyStepSpec{
+		Workflow:     "bug-flow",
 		Stage:        "code-review",
 		Cycle:        reviewCycle,
 		Model:        in.Models.BugReviewer,
 		Mode:         agyModePlan,
+		PromptName:   prompts.BugReviewer,
 		Prompt:       promptText,
 		JSONSchema:   reviewVerdictSchema,
 		ResumeFrom:   state.codeWorkspaceID(),
@@ -457,6 +464,7 @@ func handleBugMergePR(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 		if err := autoMergeBugPR(ctx, provider, hasForge, &state); err != nil {
 			return state, err
 		}
+		codeRT.recordHumanPRRevisions(ctx, state)
 		return state, nil
 	}
 
@@ -469,7 +477,11 @@ func handleBugMergePR(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 		return state, fmt.Errorf("merge-pr: move issue to PR Review: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:PR Review")
-	return observePRSurface(ctx, codeRT, in, provider, state, resolveBotUsername(in, state))
+	outState, err := observePRSurface(ctx, codeRT, in, provider, state, resolveBotUsername(in, state))
+	if err == nil {
+		codeRT.recordHumanPRRevisions(ctx, outState)
+	}
+	return outState, err
 }
 
 func markBugPRReady(ctx hatchet.Context, provider forge.Provider, hasForge bool, state *devFlowState) error {

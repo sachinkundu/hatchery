@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 	"go.opentelemetry.io/otel/trace"
@@ -26,19 +27,36 @@ const (
 type linearClient interface {
 	GetIssue(ctx context.Context, idOrIdentifier string) (linear.Issue, error)
 	MoveAndComment(ctx context.Context, issueIDOrIdentifier, stateName string, comment linear.CommentInput) error
+	ListProjectIssues(ctx context.Context, filter linear.ListProjectIssuesFilter) ([]linear.Issue, error)
+	ListIssueComments(ctx context.Context, issueIDOrIdentifier string) ([]linear.Comment, error)
+	ResolveProjectTarget(ctx context.Context, projectName string) (linear.ProjectTarget, error)
+	EnsureTeamWorkflowState(ctx context.Context, teamID, stateName, stateType string) (linear.WorkflowState, error)
+	CreateIssue(ctx context.Context, in linear.CreateIssueInput) (linear.Issue, error)
 }
+
+type bugFlowTriggerFunc func(ctx context.Context, payload linear.TriggerPayload) (string, error)
 
 type forgeFactory func(gitProvider, gitRemote string) (forge.Provider, error)
 
 type devFlowRuntime struct {
-	sandbox       sandboxRunner
-	macosSandbox  sandboxRunner
-	linear        linearClient
-	forge         forgeFactory
-	prompts       prompts.Store
-	tracer        trace.Tracer
-	langfuse      scorePoster
-	trajectoryDir string
+	sandbox        sandboxRunner
+	macosSandbox   sandboxRunner
+	linear         linearClient
+	forge          forgeFactory
+	prompts        prompts.Store
+	tracer         trace.Tracer
+	langfuse       scorePoster
+	trajectoryDir  string
+	projects       map[string]linear.ProjectConfig
+	triggerBugFlow bugFlowTriggerFunc
+	nowFn          func() time.Time
+}
+
+func (rt devFlowRuntime) now() time.Time {
+	if rt.nowFn != nil {
+		return rt.nowFn()
+	}
+	return time.Now().UTC()
 }
 
 func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, error) {
@@ -325,6 +343,7 @@ func registerDevFlowWorkflows(client *hatchet.Client, rt devFlowRuntime) []hatch
 	return []hatchet.WorkflowBase{
 		registerDevFlow(client, rt),
 		registerBugFlow(client, rt),
+		registerExploratoryFlow(client, rt),
 	}
 }
 

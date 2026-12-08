@@ -173,12 +173,18 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 	}
 
 	rt := devFlowRuntime{
-		sandbox:       httpSandboxRunner{client: sandbox},
-		macosSandbox:  hatchetMacSandboxRunner{client: client},
-		prompts:       promptStore,
-		tracer:        tracer,
-		trajectoryDir: strings.TrimSpace(os.Getenv("HATCHERY_TRAJECTORY_DIR")),
+		sandbox:        httpSandboxRunner{client: sandbox},
+		macosSandbox:   hatchetMacSandboxRunner{client: client},
+		prompts:        promptStore,
+		tracer:         tracer,
+		trajectoryDir:  strings.TrimSpace(os.Getenv("HATCHERY_TRAJECTORY_DIR")),
+		triggerBugFlow: newBugFlowTrigger(client),
 	}
+	projects, err := loadRuntimeProjects()
+	if err != nil {
+		return devFlowRuntime{}, err
+	}
+	rt.projects = projects
 	if lfCfg, ok := langfuse.ConfigFromEnv(); ok {
 		lfClient, lfErr := langfuse.NewClient(lfCfg)
 		if lfErr != nil {
@@ -205,6 +211,35 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 	}
 	rt.forge = forgeFactoryFn
 	return rt, nil
+}
+
+func newBugFlowTrigger(client *hatchet.Client) bugFlowTriggerFunc {
+	if client == nil {
+		return nil
+	}
+	return func(ctx context.Context, payload linear.TriggerPayload) (string, error) {
+		ref, err := client.RunNoWait(ctx, "bug-flow", payload)
+		if err != nil {
+			return "", err
+		}
+		if ref == nil {
+			return "", nil
+		}
+		return ref.RunId, nil
+	}
+}
+
+func loadRuntimeProjects() (map[string]linear.ProjectConfig, error) {
+	projectsFile := strings.TrimSpace(os.Getenv("HATCHERY_PROJECTS_FILE"))
+	if projectsFile == "" {
+		return map[string]linear.ProjectConfig{}, nil
+	}
+	projects, err := linear.LoadProjectRegistry(projectsFile)
+	if err != nil {
+		return nil, fmt.Errorf("load project registry: %w", err)
+	}
+	log.Printf("loaded %d project(s) from HATCHERY_PROJECTS_FILE", len(projects)) //nolint:gosec // logs integer project count only
+	return projects, nil
 }
 
 func newForgeFactory() (forgeFactory, error) {

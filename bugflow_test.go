@@ -165,8 +165,8 @@ func TestBugFlowRegistrationAndConcurrency(t *testing.T) {
 
 	client := newTestHatchetClient(t)
 	wfs := registerDevFlowWorkflows(client, devFlowRuntime{})
-	if len(wfs) != 2 {
-		t.Fatalf("registerDevFlowWorkflows len = %d, want 2 (dev-flow + bug-flow)", len(wfs))
+	if len(wfs) != 3 {
+		t.Fatalf("registerDevFlowWorkflows len = %d, want 3 (dev-flow + bug-flow + exploratory-flow)", len(wfs))
 	}
 }
 
