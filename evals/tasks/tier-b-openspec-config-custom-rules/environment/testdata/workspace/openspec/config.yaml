@@ -1,0 +1,11 @@
+schema: spec-driven
+
+context: |
+  Pure-Go HTTP webhook verification service compiled with CGO_ENABLED=0.
+  All artifacts must follow pure-Go standard library design constraints.
+
+rules:
+  specs:
+    - Every requirement (`### Requirement:`) MUST include at least one negative or error-case `#### Scenario:` (covering invalid, missing, unauthorized, malformed, or rejected input) with `- **WHEN**` and `- **THEN**`.
+  design:
+    - Do NOT introduce any external CGO dependencies (`CGO_ENABLED=0`; use pure Go standard library crypto/hmac and crypto/sha256 only).

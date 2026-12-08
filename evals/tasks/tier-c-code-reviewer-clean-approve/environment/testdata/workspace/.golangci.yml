@@ -1,0 +1,25 @@
+version: "2"
+
+run:
+  timeout: 2m
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - gocognit
+    - gocyclo
+    - gosec
+    - revive
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gocyclo
+          - gocognit
+          - gosec

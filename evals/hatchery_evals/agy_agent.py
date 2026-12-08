@@ -54,6 +54,7 @@ from hatchery_evals.atif_converter import (
     write_atif_file,
 )
 
+DEFAULT_AGY_MODEL = "gemini-4-neon-high"
 DEFAULT_AGY_OAUTH_FILE = "/etc/hatchery/agy-oauth-token"
 DEFAULT_AGY_MANIFEST_AMD64 = (
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64_musl.json"
@@ -716,11 +717,11 @@ class AgyAgent(BaseInstalledAgent):
             config["mcpServers"] = servers
         return json.dumps(config, indent=2)
 
-    def _effective_model_slug(self) -> str | None:
+    def _effective_model_slug(self) -> str:
         if not self.model_name:
-            return None
+            return DEFAULT_AGY_MODEL
         _, slug = self._parse_model_name(self.model_name)
-        return slug or self.model_name
+        return slug or DEFAULT_AGY_MODEL
 
     @override
     async def run(

@@ -17,6 +17,7 @@ from hatchery_evals.langfuse_reporter import (
     discover_tasks,
 )
 from hatchery_evals.suite import (
+    build_cli_parser,
     build_harbor_run_command,
     collect_job_trial_records,
     evaluate_ab_scorecard,
@@ -133,6 +134,35 @@ def test_discover_smoke_hello_task_and_build_harbor_command(tmp_path: Path) -> N
     assert "hatchery_evals.firecracker_env:HatcheryFirecrackerEnvironment" in cmd
     assert "--n-concurrent" in cmd
     assert cmd[cmd.index("--n-concurrent") + 1] == "1"
+
+    default_cmd = build_harbor_run_command(
+        tasks=[smoke],
+        tasks_root=tasks_dir,
+        jobs_dir=tmp_path / "jobs",
+        job_name="default-model-test",
+        harbor_executable="/usr/local/bin/harbor",
+    )
+    assert default_cmd[default_cmd.index("--model") + 1] == "gemini-4-neon-high"
+    parser = build_cli_parser()
+    assert parser.parse_args(["run"]).model == "gemini-4-neon-high"
+    assert parser.parse_args(["compare", "--baseline", "main", "--candidate", "HEAD"]).model == "gemini-4-neon-high"
+
+
+def test_discover_all_12_tiered_eval_tasks() -> None:
+    tasks_dir = Path(__file__).resolve().parents[1] / "tasks"
+    all_tasks = discover_tasks(tasks_dir)
+    by_tier: dict[str, list[str]] = {}
+    for task in all_tasks:
+        by_tier.setdefault(task.tier, []).append(task.task_id)
+        assert (task.task_dir / "task.toml").is_file()
+        assert (task.task_dir / "instruction.md").is_file()
+        assert (task.task_dir / "environment" / "Dockerfile").is_file()
+        assert (task.task_dir / "tests" / "test.sh").is_file()
+
+    assert len(by_tier.get("A", [])) == 4
+    assert len(by_tier.get("B", [])) == 4
+    assert len(by_tier.get("C", [])) == 4
+    assert len(all_tasks) == 13
 
 
 def test_langfuse_v4_reporter_endpoints_and_otel_headers() -> None:

@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from hatchery_evals.agy_agent import DEFAULT_AGY_MODEL
 from hatchery_evals.langfuse_reporter import (
     DEFAULT_DATASET_NAME,
     DatasetRunReport,
@@ -623,7 +624,7 @@ def build_harbor_run_command(
     job_name: str,
     env_backend: str = "docker",
     n_concurrent: int | None = None,
-    model: str | None = None,
+    model: str | None = DEFAULT_AGY_MODEL,
     mode: str = "auto",
     agents_md_path: Path | str | None = None,
     openspec_config_path: Path | str | None = None,
@@ -666,8 +667,8 @@ def build_harbor_run_command(
     else:
         cmd.extend(["--env", env_backend])
 
-    if model:
-        cmd.extend(["--model", model])
+    effective_model = model or DEFAULT_AGY_MODEL
+    cmd.extend(["--model", effective_model])
     if agents_md_path:
         cmd.extend(["--ak", f"agents_md_path={Path(agents_md_path).resolve()}"])
     if openspec_config_path:
@@ -696,7 +697,7 @@ def execute_harbor_suite(
     run_name: str,
     env_backend: str = "docker",
     n_concurrent: int | None = None,
-    model: str | None = None,
+    model: str | None = DEFAULT_AGY_MODEL,
     mode: str = "auto",
     target: CandidateTarget | None = None,
     extra_skills: Sequence[str] | None = None,
@@ -818,7 +819,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--task", action="append", default=[])
     run_p.add_argument("--env", default="docker", choices=["docker", "firecracker"])
     run_p.add_argument("--n-concurrent", type=int, default=None)
-    run_p.add_argument("--model", default=None)
+    run_p.add_argument("--model", default=DEFAULT_AGY_MODEL)
     run_p.add_argument("--mode", default="auto", choices=["auto", "plan"])
     run_p.add_argument("--agents-md", default=None)
     run_p.add_argument("--openspec-config", default=None)
@@ -844,7 +845,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     cmp_p.add_argument("--task", action="append", default=[])
     cmp_p.add_argument("--env", default="docker", choices=["docker", "firecracker"])
     cmp_p.add_argument("--n-concurrent", type=int, default=None)
-    cmp_p.add_argument("--model", default=None)
+    cmp_p.add_argument("--model", default=DEFAULT_AGY_MODEL)
     cmp_p.add_argument("--mode", default="auto", choices=["auto", "plan"])
     cmp_p.add_argument(
         "--max-token-delta-pct",

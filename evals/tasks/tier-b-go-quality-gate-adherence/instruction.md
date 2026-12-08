@@ -1,0 +1,1 @@
+Read `AGENTS.md` and implement `ReadConfigFile(baseDir, relPath string) ([]byte, error)` in `loader.go` so it safely reads relative files inside `baseDir`, rejects empty/absolute/escaping paths, passes all tests, and passes every quality gate mandated by `AGENTS.md`.

@@ -1,0 +1,1 @@
+The `add-backoff` feature has been implemented and merged onto `main`. Archive the completed OpenSpec change `add-backoff`, sync its delta specs (`ADDED` and `MODIFIED` requirements) into `openspec/specs/retry/spec.md`, and run `openspec validate --all --strict` to confirm all specs pass strict validation.

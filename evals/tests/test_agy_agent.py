@@ -16,6 +16,7 @@ from harbor.models.trajectories import Trajectory
 from harbor.models.trial.paths import TrialPaths
 
 from hatchery_evals.agy_agent import (
+    DEFAULT_AGY_MODEL,
     REVIEW_VERDICT_SCHEMA,
     AgyAgent,
     render_go_prompt_template,
@@ -348,6 +349,8 @@ def test_tier_c_directive_rendering_and_oauth_resolution(tmp_path: Path) -> None
     assert schema == REVIEW_VERDICT_SCHEMA
 
     assert resolve_host_agy_oauth_token(env={"AGY_OAUTH_TOKEN": "env_tok_123"}) == "env_tok_123"
+    assert agent._effective_model_slug() == DEFAULT_AGY_MODEL
+    assert DEFAULT_AGY_MODEL == "gemini-4-neon-high"
     with pytest.raises(AgentAuthenticationError):
         resolve_host_agy_oauth_token(
             explicit_file=str(tmp_path / "missing-token"),

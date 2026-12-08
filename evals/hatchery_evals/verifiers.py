@@ -246,6 +246,26 @@ def _lookup_dot_path(payload: Any, dot_path: str) -> tuple[bool, Any]:
     return True, cur
 
 
+def _normalize_workspace_rel_path(raw_path: str) -> str:
+    norm = raw_path.strip().replace("\\", "/")
+    if norm.startswith("/workspace/"):
+        norm = norm[len("/workspace/") :]
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def _coerce_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
 def _resolve_workspace_matches(workspace: Path, rel_pattern: str) -> list[Path]:
     pattern = str(workspace / rel_pattern.lstrip("/"))
     return [Path(p) for p in sorted(glob.glob(pattern, recursive=True))]
@@ -494,6 +514,83 @@ class VerificationSuite:
             )
         )
 
+    def _structured_findings(self) -> list[Mapping[str, Any]] | None:
+        insp = self.inspection()
+        if not isinstance(insp.structured_output, Mapping):
+            return None
+        findings = insp.structured_output.get("findings")
+        if not isinstance(findings, list):
+            return None
+        return [item for item in findings if isinstance(item, Mapping)]
+
+    def validate_finding_paths(self) -> None:
+        """Require non-empty structured findings where every path resolves inside `/workspace`."""
+        findings = self._structured_findings()
+        if not findings:
+            self.checks.append(
+                CheckOutcome(
+                    name="validate_finding_paths",
+                    passed=False,
+                    detail="structured_output.findings is missing or empty",
+                    category="review_findings",
+                )
+            )
+            return
+
+        ws_root = self.workspace.resolve()
+        invalid_paths: list[str] = []
+        for idx, item in enumerate(findings):
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                invalid_paths.append(f"findings[{idx}]:<missing>")
+                continue
+            rel = _normalize_workspace_rel_path(raw_path)
+            if not rel:
+                invalid_paths.append(raw_path)
+                continue
+            candidate = (ws_root / rel).resolve()
+            if not candidate.is_relative_to(ws_root) or not candidate.is_file():
+                invalid_paths.append(raw_path)
+
+        self.checks.append(
+            CheckOutcome(
+                name="validate_finding_paths",
+                passed=not invalid_paths,
+                detail=f"total={len(findings)} invalid={invalid_paths}",
+                category="review_findings",
+            )
+        )
+
+    def expect_finding(self, path: str, line: int, window: int = 10) -> None:
+        """Check whether structured findings match `path` within `line +/- window`."""
+        target_rel = _normalize_workspace_rel_path(path)
+        findings = self._structured_findings() or []
+        matched_lines: list[int] = []
+        same_file_lines: list[int | None] = []
+
+        for item in findings:
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str):
+                continue
+            if _normalize_workspace_rel_path(raw_path) != target_rel:
+                continue
+            f_line = _coerce_positive_int(item.get("line"))
+            same_file_lines.append(f_line)
+            if f_line is not None and abs(f_line - line) <= window:
+                matched_lines.append(f_line)
+
+        self.checks.append(
+            CheckOutcome(
+                name=f"expect_finding:{target_rel}:{line}",
+                passed=bool(matched_lines),
+                detail=(
+                    f"window=+/-{window} matched_lines={matched_lines} "
+                    f"same_file_lines={same_file_lines}"
+                ),
+                category="review_findings_match",
+            )
+        )
+
     def check_no_ephemeral_token_files(self) -> None:
         """Verify AgyAgent's ephemeral credential paths were wiped prior to verifier execution."""
         ram_root = Path(os.environ.get("HATCHERY_SANDBOX_RAM_DIR") or os.path.join(os.sep, "dev", "shm"))
@@ -526,7 +623,19 @@ class VerificationSuite:
 
         passed_count = sum(1 for c in self.checks if c.passed)
         ratio = passed_count / len(self.checks)
-        reward = ratio if partial_credit else (1.0 if passed_count == len(self.checks) else 0.0)
+
+        match_checks = [c for c in self.checks if c.category == "review_findings_match"]
+        prereq_checks = [c for c in self.checks if c.category != "review_findings_match"]
+        if match_checks:
+            if all(c.passed for c in prereq_checks):
+                matched_findings = sum(1 for c in match_checks if c.passed)
+                reward = matched_findings / len(match_checks)
+            else:
+                matched_findings = 0
+                reward = 0.0
+        else:
+            matched_findings = 0
+            reward = ratio if partial_credit else (1.0 if passed_count == len(self.checks) else 0.0)
 
         skill_checks = [c for c in self.checks if c.category == "skills_routing"]
         skills_ok = 1.0 if all(c.passed for c in skill_checks) else 0.0
@@ -537,7 +646,24 @@ class VerificationSuite:
             "checks_passed_ratio": round(ratio, 6),
             "skills_routing_ok": skills_ok,
         }
+        if match_checks:
+            sub_rewards["review_findings_matched"] = float(matched_findings)
+            sub_rewards["review_findings_expected"] = float(len(match_checks))
         return reward, sub_rewards
+
+
+def _parse_expected_finding(raw: str) -> tuple[str, int, int]:
+    parts = [p.strip() for p in raw.split(":")]
+    if len(parts) == 2:
+        path, line_str = parts
+        window_str = "10"
+    elif len(parts) == 3:
+        path, line_str, window_str = parts
+    else:
+        raise ValueError(f"--expect-finding expected '<path>:<line>[:<window>]', got {raw!r}")
+    if not path:
+        raise ValueError(f"--expect-finding missing path in {raw!r}")
+    return path, int(line_str), int(window_str)
 
 
 def _parse_spec_pair(raw: str, flag_name: str, sep: str) -> tuple[str, str]:
@@ -590,6 +716,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Format: <dot.path>=<expected_value_or_json>",
+    )
+    parser.add_argument(
+        "--validate-finding-paths",
+        action="store_true",
+        help="Require non-empty structured_output.findings with existing files under workspace.",
+    )
+    parser.add_argument(
+        "--expect-finding",
+        action="append",
+        default=[],
+        help="Format: <rel_path>:<line>[:<window>] (default window=10).",
     )
     parser.add_argument(
         "--skip-credential-cleanup-check",
@@ -694,6 +831,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         for field_spec in args.json_field:
             dot_path, expected = _parse_spec_pair(field_spec, "--json-field", "=")
             suite.check_json_field(dot_path, expected)
+        if args.validate_finding_paths:
+            suite.validate_finding_paths()
+        for finding_spec in args.expect_finding:
+            f_path, f_line, f_win = _parse_expected_finding(finding_spec)
+            suite.expect_finding(f_path, f_line, f_win)
 
         reward, sub_rewards = suite.compute_reward(partial_credit=args.partial_credit)
         extra: dict[str, Any] = {}

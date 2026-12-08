@@ -189,3 +189,131 @@ def test_verifier_cli_negative_controls_partial_credit_and_direct_write(tmp_path
     assert float((direct_dir / "reward.txt").read_text(encoding="utf-8").strip()) == 0.75
     write_reward(1.5, verifier_dir=direct_dir)  # clamps to 1.0
     assert float((direct_dir / "reward.txt").read_text(encoding="utf-8").strip()) == 1.0
+
+
+def test_verifier_review_findings_matching_and_path_validation(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "validator.go").write_text("package main\n", encoding="utf-8")
+    (ws / "runner.go").write_text("package main\n", encoding="utf-8")
+    (ws / "registry.go").write_text("package main\n", encoding="utf-8")
+
+    def _write_traj(name: str, structured: dict[str, object]) -> Path:
+        events = [
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": name,
+                    "status": "SUCCESS",
+                    "response": json.dumps(structured),
+                    "structured_output": structured,
+                },
+            }
+        ]
+        _, atif_doc = convert_stream_to_atif("\n".join(json.dumps(e) for e in events))
+        return write_atif_file(tmp_path / f"{name}.json", atif_doc)
+
+    # 3/3 findings matched within +/-10 lines -> reward 1.0
+    traj_all = _write_traj(
+        "all_match",
+        {
+            "verdict": "revise",
+            "summary": "Found 3 defects",
+            "findings": [
+                {"path": "/workspace/validator.go", "line": 12, "message": "Missing >64 len check"},
+                {"path": "./runner.go", "line": 8, "message": "Shell injection via sh -c"},
+                {"path": "registry.go", "line": 16, "message": "Unsynchronized map access"},
+            ],
+        },
+    )
+    v_all = tmp_path / "v_all"
+    rc = run_cli(
+        [
+            "--workspace",
+            str(ws),
+            "--trajectory",
+            str(traj_all),
+            "--verifier-dir",
+            str(v_all),
+            "--skip-credential-cleanup-check",
+            "--json-field",
+            "verdict=revise",
+            "--validate-finding-paths",
+            "--expect-finding",
+            "validator.go:10:10",
+            "--expect-finding",
+            "runner.go:10:10",
+            "--expect-finding",
+            "registry.go:14:10",
+        ]
+    )
+    assert rc == 0
+    assert float((v_all / "reward.txt").read_text(encoding="utf-8").strip()) == 1.0
+
+    # 2/3 findings matched -> reward 0.6667
+    traj_partial = _write_traj(
+        "partial_match",
+        {
+            "verdict": "revise",
+            "summary": "Found 2 defects",
+            "findings": [
+                {"path": "validator.go", "line": 10, "message": "Missing len check"},
+                {"path": "runner.go", "line": 15, "message": "Shell injection"},
+            ],
+        },
+    )
+    v_partial = tmp_path / "v_partial"
+    run_cli(
+        [
+            "--workspace",
+            str(ws),
+            "--trajectory",
+            str(traj_partial),
+            "--verifier-dir",
+            str(v_partial),
+            "--skip-credential-cleanup-check",
+            "--json-field",
+            "verdict=revise",
+            "--validate-finding-paths",
+            "--expect-finding",
+            "validator.go:10:10",
+            "--expect-finding",
+            "runner.go:10:10",
+            "--expect-finding",
+            "registry.go:14:10",
+        ]
+    )
+    partial_reward = json.loads((v_partial / "reward.json").read_text(encoding="utf-8"))
+    assert round(partial_reward["reward"], 4) == 0.6667
+    assert partial_reward["review_findings_matched"] == 2.0
+
+    # Invalid file path -> prereq fails -> reward 0.0
+    traj_bad_path = _write_traj(
+        "bad_path",
+        {
+            "verdict": "revise",
+            "summary": "Hallucinated path",
+            "findings": [
+                {"path": "nonexistent.go", "line": 10, "message": "Bogus"},
+                {"path": "validator.go", "line": 10, "message": "Valid"},
+            ],
+        },
+    )
+    v_bad = tmp_path / "v_bad"
+    run_cli(
+        [
+            "--workspace",
+            str(ws),
+            "--trajectory",
+            str(traj_bad_path),
+            "--verifier-dir",
+            str(v_bad),
+            "--skip-credential-cleanup-check",
+            "--json-field",
+            "verdict=revise",
+            "--validate-finding-paths",
+            "--expect-finding",
+            "validator.go:10:10",
+        ]
+    )
+    assert float((v_bad / "reward.txt").read_text(encoding="utf-8").strip()) == 0.0

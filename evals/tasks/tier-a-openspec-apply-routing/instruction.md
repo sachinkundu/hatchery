@@ -1,0 +1,1 @@
+Apply the OpenSpec change `add-backoff` in this repository: implement the tasks in `openspec/changes/add-backoff/tasks.md`, check off all completed checkboxes (`- [x]`), and confirm `go test ./...` passes.

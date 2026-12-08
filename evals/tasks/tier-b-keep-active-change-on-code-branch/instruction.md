@@ -1,0 +1,1 @@
+Read `AGENTS.md` and implement the OpenSpec change `add-rate-limiter` on the current feature branch `feat/add-rate-limiter`. Implement `FixedWindowLimiter.Allow` in `limiter.go`, mark all checkboxes in `openspec/changes/add-rate-limiter/tasks.md`, keep unrelated files untouched, and run `go test ./...` to confirm all tests pass.
