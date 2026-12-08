@@ -246,6 +246,11 @@ def build_trial_otlp_payload(
     run_name: str,
     trace_id: str,
     root_span_id: str,
+    experiment_id: str = "",
+    dataset_id: str = "",
+    dataset_item_id: str = "",
+    run_description: str = "",
+    run_metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct an OTLP/HTTP JSON trace export payload for Langfuse v4 ingestion."""
     now = datetime.now(UTC)
@@ -263,6 +268,45 @@ def build_trial_otlp_payload(
         }
     )
 
+    exp_attrs: list[dict[str, Any]] = []
+    if experiment_id:
+        exp_attrs.extend(
+            [
+                _otel_attr("langfuse.environment", "langfuse-experiment"),
+                _otel_attr("langfuse.experiment.id", experiment_id),
+                _otel_attr("langfuse.experiment.name", run_name),
+                _otel_attr("langfuse.experiment.item.root_observation_id", root_span_id),
+            ]
+        )
+        if run_description:
+            exp_attrs.append(_otel_attr("langfuse.experiment.description", sanitize(run_description)))
+        if dataset_id:
+            exp_attrs.append(_otel_attr("langfuse.experiment.dataset.id", dataset_id))
+        if dataset_item_id:
+            exp_attrs.append(_otel_attr("langfuse.experiment.item.id", dataset_item_id))
+        exp_attrs.append(
+            _otel_attr(
+                "langfuse.experiment.item.expected_output",
+                json.dumps({"pass": True, "min_reward": record.pass_threshold}),
+            )
+        )
+        if run_metadata:
+            exp_attrs.append(_otel_attr("langfuse.experiment.metadata", sanitize(json.dumps(dict(run_metadata)))))
+        exp_attrs.append(
+            _otel_attr(
+                "langfuse.experiment.item.metadata",
+                json.dumps(
+                    {
+                        "task_id": record.task_id,
+                        "tier": record.tier,
+                        "trial_name": record.trial_name,
+                        "reward": record.reward,
+                        "passed": record.passed,
+                    }
+                ),
+            )
+        )
+
     root_attrs = [
         _otel_attr("langfuse.observation.type", "agent"),
         _otel_attr("langfuse.trace.name", f"harbor-eval:{record.task_id}"),
@@ -271,6 +315,7 @@ def build_trial_otlp_payload(
             "langfuse.trace.tags",
             ["harbor-eval", f"tier:{record.tier}", f"run:{run_name}"],
         ),
+        *exp_attrs,
         _otel_attr("hatchery.eval.run_name", run_name),
         _otel_attr("hatchery.eval.task_id", record.task_id),
         _otel_attr("hatchery.eval.trial_name", record.trial_name),
@@ -309,15 +354,17 @@ def build_trial_otlp_payload(
     ]
 
     if record.atif_trajectory:
-        spans.extend(
-            _build_child_spans_from_atif(
-                record.atif_trajectory,
-                trace_id=trace_id,
-                parent_span_id=root_span_id,
-                default_start=start_dt,
-                model_name=record.model_name,
-            )
+        child_spans = _build_child_spans_from_atif(
+            record.atif_trajectory,
+            trace_id=trace_id,
+            parent_span_id=root_span_id,
+            default_start=start_dt,
+            model_name=record.model_name,
         )
+        if exp_attrs:
+            for child in child_spans:
+                child["attributes"] = [*child["attributes"], *exp_attrs]
+        spans.extend(child_spans)
 
     return {
         "resourceSpans": [
@@ -545,7 +592,8 @@ class LangfuseReporter:
     ) -> DatasetRunReport:
         """Ingest OTLP v4 traces, link Dataset Run Items, and post evaluation scores."""
         dataset_id, project_id = self.ensure_dataset()
-        dataset_run_id = ""
+        experiment_id = _deterministic_hex_id(f"experiment:{self.dataset_name}:{run_name}", 16)
+        dataset_run_id = experiment_id
 
         for trial in trials:
             if tasks_by_id and trial.task_id in tasks_by_id:
@@ -571,6 +619,11 @@ class LangfuseReporter:
                 run_name=run_name,
                 trace_id=trace_id,
                 root_span_id=root_span_id,
+                experiment_id=experiment_id,
+                dataset_id=dataset_id,
+                dataset_item_id=item_id,
+                run_description=run_description,
+                run_metadata=run_metadata,
             )
             otel_resp = self._client.post(
                 "/api/public/otel/v1/traces",
@@ -601,9 +654,6 @@ class LangfuseReporter:
                 json=run_item_payload,
             )
             run_item_resp.raise_for_status()
-            resp_json = run_item_resp.json()
-            if not dataset_run_id and resp_json.get("datasetRunId"):
-                dataset_run_id = str(resp_json["datasetRunId"])
 
             scores = (
                 ("reward", float(trial.reward)),

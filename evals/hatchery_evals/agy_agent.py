@@ -479,7 +479,7 @@ class AgyAgent(BaseInstalledAgent):
 
         await self.ensure_system_dependencies(environment, ("curl", "ca_certificates", "tar"))
         install_cmd = (
-            "set -euo pipefail; "
+            "set -eu; "
             "arch=$(uname -m); "
             'case "$arch" in '
             f"x86_64) manifest_url={shlex.quote(DEFAULT_AGY_MANIFEST_AMD64)} ;; "
@@ -488,8 +488,10 @@ class AgyAgent(BaseInstalledAgent):
             "esac; "
             "tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT; "
             'manifest=$(curl -fsSL "$manifest_url"); '
-            'url=$(sed -n \'s/.*"url"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\' <<<"$manifest" | head -n 1); '
-            'sha=$(sed -n \'s/.*"sha512"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\' <<<"$manifest" | head -n 1); '
+            "url=$(printf '%s\\n' \"$manifest\" | "
+            'sed -n \'s/.*"url"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\' | head -n 1); '
+            "sha=$(printf '%s\\n' \"$manifest\" | "
+            'sed -n \'s/.*"sha512"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p\' | head -n 1); '
             'test -n "$url" && test -n "$sha"; '
             'curl -fsSL -o "$tmp/agy.tar.gz" "$url"; '
             'printf \'%s  %s\\n\' "$sha" "$tmp/agy.tar.gz" | sha512sum -c - >/dev/null; '
@@ -607,20 +609,36 @@ class AgyAgent(BaseInstalledAgent):
         *,
         mode: str = "600",
     ) -> None:
-        """Upload text to `remote_path` without ever placing content on a shell command line."""
+        """Write text to `remote_path` in RAM without placing content on argv or overlay2 disk."""
+        compose_runner = getattr(environment, "_run_docker_compose_command", None)
+        if callable(compose_runner):
+            exec_cmd = ["exec", "-T"]
+            if environment.default_user is not None:
+                exec_cmd.extend(["-u", str(environment.default_user)])
+            exec_cmd.extend(
+                [
+                    "main",
+                    "sh",
+                    "-c",
+                    (
+                        f"umask 077 && cat > {shlex.quote(remote_path)} "
+                        f"&& chmod {shlex.quote(mode)} {shlex.quote(remote_path)}"
+                    ),
+                ]
+            )
+            await compose_runner(
+                exec_cmd,
+                check=True,
+                stdin_data=content.encode("utf-8"),
+            )
+            return
+
         with tempfile.TemporaryDirectory(prefix="hatchery-eval-") as tmp_dir:
             local_file = await asyncio.to_thread(_write_private_temp_payload, tmp_dir, content)
             await environment.upload_file(local_file, remote_path)
 
-        owner_cmd = ""
-        if environment.default_user is not None:
-            owner_cmd = f"chown {shlex.quote(str(environment.default_user))} {shlex.quote(remote_path)} && "
-        else:
-            # Ensure the default container user (e.g., hatchery uid 1000) owns the uploaded file.
-            owner_cmd = "target_uid=$(su -s /bin/sh -c 'id -u' $(whoami) 2>/dev/null || id -u); true; "
         await environment.exec(
             command=(
-                f"{owner_cmd}"
                 f"agent_uid=$(id -u hatchery 2>/dev/null || id -u); "
                 f"agent_gid=$(id -g hatchery 2>/dev/null || id -g); "
                 f'chown "$agent_uid:$agent_gid" {shlex.quote(remote_path)} 2>/dev/null || true; '
@@ -635,15 +653,16 @@ class AgyAgent(BaseInstalledAgent):
         remote_path: str,
     ) -> str:
         """Read an ephemeral file from the sandbox into host memory before deletion."""
-        with tempfile.TemporaryDirectory(prefix="hatchery-read-") as tmp_dir:
-            local_path = Path(tmp_dir) / "captured"
-            try:
-                await environment.download_file(remote_path, local_path)
-                downloaded = await asyncio.to_thread(_read_optional_utf8_file, local_path)
-                if downloaded is not None:
-                    return downloaded
-            except Exception:
-                pass
+        if not callable(getattr(environment, "_run_docker_compose_command", None)):
+            with tempfile.TemporaryDirectory(prefix="hatchery-read-") as tmp_dir:
+                local_path = Path(tmp_dir) / "captured"
+                try:
+                    await environment.download_file(remote_path, local_path)
+                    downloaded = await asyncio.to_thread(_read_optional_utf8_file, local_path)
+                    if downloaded is not None:
+                        return downloaded
+                except Exception:
+                    pass
 
         res = await environment.exec(
             command=f"[ -f {shlex.quote(remote_path)} ] && cat {shlex.quote(remote_path)} || true"
@@ -758,7 +777,6 @@ class AgyAgent(BaseInstalledAgent):
 
             agy_invocation = " ".join(cmd_parts)
             run_script = (
-                "set -o pipefail 2>/dev/null || true; "
                 f"{agy_invocation} "
                 f">{shlex.quote(_SHM_STREAM_PATH)} "
                 f"2>{shlex.quote(_SHM_STDERR_PATH)} </dev/null"

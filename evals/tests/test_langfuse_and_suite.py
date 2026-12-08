@@ -212,12 +212,20 @@ def test_langfuse_v4_reporter_endpoints_and_otel_headers() -> None:
 
     assert report.dataset_id == "ds-123"
     assert report.project_id == "proj-hatchery"
-    assert report.dataset_run_id == "run-uuid-1"
+    assert len(report.dataset_run_id) == 16
     assert "runs=run-uuid-1&runs=run-uuid-2" in cmp_url
 
     otel_calls = [c for c in calls if c[1] == "/api/public/otel/v1/traces"]
     assert len(otel_calls) == 1
     assert otel_calls[0][3].get("x-langfuse-ingestion-version") == "4"
+    root_attrs = {
+        a["key"]: a["value"].get("stringValue")
+        for a in otel_calls[0][2]["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+    }
+    assert root_attrs["langfuse.experiment.id"] == report.dataset_run_id
+    assert root_attrs["langfuse.experiment.name"] == "baseline-abc"
+    assert root_attrs["langfuse.experiment.dataset.id"] == "ds-123"
+    assert root_attrs["langfuse.experiment.item.id"] == "hatchery-agent-evals:smoke-hello"
 
     score_names = {c[2]["name"] for c in calls if c[1] == "/api/public/scores"}
     assert score_names == {

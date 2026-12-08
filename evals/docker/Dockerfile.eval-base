@@ -65,8 +65,8 @@ RUN set -eux; \
     esac; \
     tmp="$(mktemp -d)"; \
     manifest="$(curl -fsSL "${manifest_url}")"; \
-    url="$(jq -r '.url // empty' <<<"${manifest}")"; \
-    sha512="$(jq -r '.sha512 // empty' <<<"${manifest}")"; \
+    url="$(printf '%s\n' "${manifest}" | jq -r '.url // empty')"; \
+    sha512="$(printf '%s\n' "${manifest}" | jq -r '.sha512 // empty')"; \
     test -n "${url}" && test -n "${sha512}"; \
     curl -fsSL -o "${tmp}/agy.tar.gz" "${url}"; \
     printf '%s  %s\n' "${sha512}" "${tmp}/agy.tar.gz" | sha512sum -c -; \
@@ -124,11 +124,19 @@ RUN groupadd -g 1000 hatchery \
     && chown -R hatchery:hatchery /workspace /home/hatchery /installed-agent /runtime \
     && chmod -R 0777 /logs /tests /installed-agent /runtime/skills
 
-# Install standalone Python verifier + ATIF helper modules for tests/test.sh.
+# Install standalone Python verifier + ATIF helper modules for tests/test.sh,
+# and ensure login shells (`bash -lc`) preserve Go binaries and PYTHONPATH.
 COPY hatchery_evals/__init__.py /opt/hatchery-evals/hatchery_evals/__init__.py
 COPY hatchery_evals/atif_converter.py /opt/hatchery-evals/hatchery_evals/atif_converter.py
 COPY hatchery_evals/verifiers.py /opt/hatchery-evals/hatchery_evals/verifiers.py
-RUN chmod -R a+rX /opt/hatchery-evals
+RUN ln -sf /usr/local/go/bin/go /usr/local/bin/go \
+    && ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt \
+    && printf '%s\n' \
+        'export PATH="/usr/local/go/bin:/usr/local/bin:$HOME/go/bin:$HOME/.local/bin:$PATH"' \
+        'export PYTHONPATH="/opt/hatchery-evals${PYTHONPATH:+:$PYTHONPATH}"' \
+        > /etc/profile.d/hatchery-eval.sh \
+    && chmod 0644 /etc/profile.d/hatchery-eval.sh \
+    && chmod -R a+rX /opt/hatchery-evals
 
 USER hatchery
 WORKDIR /workspace

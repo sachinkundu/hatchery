@@ -503,7 +503,14 @@ class VerificationSuite:
             Path("/root/.gemini/antigravity-cli/antigravity-oauth-token"),
             Path("/home/hatchery/.gemini/antigravity-cli/antigravity-oauth-token"),
         ]
-        lingering = [str(p) for p in candidates if p.exists() or p.is_symlink()]
+        lingering: list[str] = []
+        for candidate in candidates:
+            try:
+                if candidate.exists() or candidate.is_symlink():
+                    lingering.append(str(candidate))
+            except OSError:
+                # Non-root verifier user cannot traverse /root (0700), so no readable token exists there.
+                continue
         self.checks.append(
             CheckOutcome(
                 name="ephemeral_credentials_cleaned",

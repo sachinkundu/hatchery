@@ -353,3 +353,34 @@ def test_tier_c_directive_rendering_and_oauth_resolution(tmp_path: Path) -> None
             explicit_file=str(tmp_path / "missing-token"),
             env={"HATCHERY_AGY_OAUTH_FILE": str(tmp_path / "missing-token")},
         )
+
+
+@pytest.mark.asyncio
+async def test_docker_compose_stdin_ephemeral_upload_avoids_overlay_cp(tmp_path: Path) -> None:
+    class ComposeSandbox(FakeSandboxEnvironment):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root, agy_behavior="success")
+            self.default_user = "hatchery"
+            self.compose_calls: list[tuple[list[str], bytes | None]] = []
+
+        async def _run_docker_compose_command(
+            self,
+            command: list[str],
+            check: bool = True,
+            stdin_data: bytes | None = None,
+        ) -> ExecResult:
+            self.compose_calls.append((command, stdin_data))
+            # Extract target path from `cat > <path>`
+            script = command[-1]
+            for token in script.split():
+                if token.startswith("/dev/shm/"):
+                    self.files[token] = stdin_data or b""
+                    break
+            return ExecResult(return_code=0, stdout="", stderr="")
+
+    env = ComposeSandbox(tmp_path)
+    agent = AgyAgent(logs_dir=tmp_path / "logs")
+    await agent._upload_ephemeral_text(env, "ram-payload", "/dev/shm/.hatchery-test")
+    assert env.files["/dev/shm/.hatchery-test"] == b"ram-payload"
+    assert len(env.compose_calls) == 1
+    assert "-T" in env.compose_calls[0][0]
