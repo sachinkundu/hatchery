@@ -1,0 +1,8 @@
+{
+  "projects": ["hatchery-test"],
+  "skip_verify": false,
+  "skip_explore": false,
+  "max_bugs_override": 3,
+  "model": "gemini-4-neon-medium",
+  "dry_run": false
+}

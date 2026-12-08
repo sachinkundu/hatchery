@@ -491,6 +491,12 @@ func (c *Client) EnsureTeamWorkflowState(ctx context.Context, teamID, stateName,
 		} `json:"workflowStateCreate"`
 	}
 	if err := c.doGraphQL(ctx, mutation, map[string]any{"input": input}, &resp); err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "not allowed to take action") {
+			return WorkflowState{}, fmt.Errorf(
+				"linear: OAuth actor=app token lacks admin scope to create workflow status %q automatically; ask a workspace admin to create %q (%s) under Linear Team Settings -> Workflow (Statuses): %w",
+				stateName, stateName, stateType, err,
+			)
+		}
 		return WorkflowState{}, err
 	}
 	if !resp.WorkflowStateCreate.Success || strings.TrimSpace(resp.WorkflowStateCreate.WorkflowState.ID) == "" {

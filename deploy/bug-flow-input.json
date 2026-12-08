@@ -1,0 +1,16 @@
+{
+  "issue_id": "HATCH-2",
+  "title": "Fix off-by-one boundary guard",
+  "repo": "hatchery/demo",
+  "base_branch": "main",
+  "max_impl_cycles": 3,
+  "max_ci_cycles": 3,
+  "wait_for_human": true,
+  "auto_merge": true,
+  "models": {
+    "bug_reproducer": "gemini-4-neon-medium",
+    "bug_fixer": "gemini-4-neon-medium",
+    "bug_reviewer": "gemini-4-neon-medium",
+    "ci_fixer": "gemini-4-neon-medium"
+  }
+}

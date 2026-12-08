@@ -1,6 +1,6 @@
 # Hatchery `dev-flow` Software Development Workflow
 
-`dev-flow` is a single Hatchet workflow (`client.NewWorkflow("dev-flow")`) representing Hatchery's standard software development method. Each major phase is a linear DAG node, with bounded agent review/CI loops and durable human gates running inside `NewDurableTask` nodes.
+`dev-flow` is a single Hatchet workflow (`client.NewWorkflow("dev-flow")`) representing Hatchery's standard OpenSpec software development method. Each major phase is a linear DAG node, with bounded agent review/CI loops and durable human gates running inside `NewDurableTask` nodes. *(For `Bug`-labeled defect issues and closed-loop exploratory QA verification via `bug-flow` + `exploratory-flow`, see [`docs/bug-flow.md`](bug-flow.md).)*
 
 ## Workflow DAG
 
@@ -38,7 +38,7 @@ flowchart LR
 
 - **Bot identity:** Authenticates as the **Hatchery** Linear OAuth Application (`actor=app`, `client_credentials` 30-day tokens) so comments and state transitions appear from **Hatchery** (or per-stage `<Role> (via Hatchery)` personas via `createAsUser`), and self-authored webhooks are ignored by actor ID.
 - **Fail-closed project registry (`hosts` + `projects`):** `/etc/hatchery/projects.json` (`deploy/projects.example.json`) defines reusable Git host connections (`provider`, `url`, `vm_url`, native bot `auth`, `git_author`) and binds each Linear project to a host + `repo` (currently `hatchery-test` → `local-forgejo` / `sachin/hatchery-test` as `hatchery-bot`); webhooks for any unlisted project are ignored.
-- **Triggering:** Moving a tracked issue into `HATCHERY_TRIGGER_STATES` (default `Ready,Todo`) triggers `dev-flow` with `wait_for_human: true`.
+- **Triggering:** Moving a tracked issue into `HATCHERY_TRIGGER_STATES` (default `Ready,Todo`) triggers **`bug-flow`** (`ActionTriggerBugFlow`) when the issue carries the `Bug` label (see [`docs/bug-flow.md`](bug-flow.md)), or **`dev-flow`** with `wait_for_human: true` otherwise.
 - **Linear escalation gate commands (`Needs Human`):** Commenting on the issue with a command on the first non-empty line emits `linear:human:response` for `auth` and `ci-escalation` gates:
   - `/resume [auth|ci] [notes]` (aliases: `/retry`, `resume`, `retry`)
   - `/abort [auth|ci] [reason]` (aliases: `abort`, `/cancel`)
@@ -47,7 +47,7 @@ flowchart LR
 
 ## Current Status
 
-The full 11-node linear `dev-flow` DAG, state handoff (`devFlowState`), configurable cycle loops, event-driven Forgejo/GitHub webhook bridge, and durable human gates are implemented in [`devflow.go`](../devflow.go), [`devflow_plan.go`](../devflow_plan.go), [`devflow_implement.go`](../devflow_implement.go), [`devflow_review.go`](../devflow_review.go), [`devflow_agy.go`](../devflow_agy.go), and [`devflow_pr.go`](../devflow_pr.go), with 11 externalized Go `text/template` agent prompts in [`prompts/`](../prompts/README.md) loaded via [`internal/prompts`](../internal/prompts/prompts.go) (`HATCHERY_PROMPTS_DIR`) plus pure-Go completion reporting in `conclude`. Example payload: [`deploy/dev-flow-input.json`](../deploy/dev-flow-input.json).
+The full 11-node linear `dev-flow` DAG, state handoff (`devFlowState`), configurable cycle loops, event-driven Forgejo/GitHub webhook bridge, and durable human gates are implemented in [`devflow.go`](../devflow.go), [`devflow_plan.go`](../devflow_plan.go), [`devflow_implement.go`](../devflow_implement.go), [`devflow_review.go`](../devflow_review.go), [`devflow_agy.go`](../devflow_agy.go), and [`devflow_pr.go`](../devflow_pr.go), with 11 `dev-flow` templates (16 total across `dev-flow`, `bug-flow`, and `exploratory-flow`) in [`prompts/`](../prompts/README.md) loaded via [`internal/prompts`](../internal/prompts/prompts.go) (`HATCHERY_PROMPTS_DIR`) plus pure-Go completion reporting in `conclude`. Example payload: [`deploy/dev-flow-input.json`](../deploy/dev-flow-input.json).
 
 ### Implementation Roadmap
 

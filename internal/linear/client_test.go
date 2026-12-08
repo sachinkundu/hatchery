@@ -309,7 +309,7 @@ func TestClient_EnsureTeamWorkflowStateAndTestingBootstrap(t *testing.T) {
 				"team":{"id":"team-1","key":"SAC","name":"Sachin"}
 			}}}`))
 		case strings.Contains(req.Query, "query TeamStates"):
-			if req.Variables["id"] == "team-fail-create" {
+			if req.Variables["id"] == "team-fail-create" || req.Variables["id"] == "team-no-admin" {
 				_, _ = w.Write([]byte(`{"data":{"team":{"states":{"nodes":[{"id":"st-todo","name":"Todo","type":"unstarted"}]}}}}`))
 				return
 			}
@@ -322,6 +322,10 @@ func TestClient_EnsureTeamWorkflowStateAndTestingBootstrap(t *testing.T) {
 			seenCreateInput, _ = req.Variables["input"].(map[string]any)
 			if seenCreateInput["teamId"] == "team-fail-create" {
 				_, _ = w.Write([]byte(`{"data":{"workflowStateCreate":{"success":false}}}`))
+				return
+			}
+			if seenCreateInput["teamId"] == "team-no-admin" {
+				_, _ = w.Write([]byte(`{"errors":[{"message":"Not Allowed to Take Action"}]}`))
 				return
 			}
 			_, _ = w.Write([]byte(`{"data":{"workflowStateCreate":{"success":true,"workflowState":{"id":"st-testing-new","name":"Testing","type":"started"}}}}`))
@@ -360,6 +364,17 @@ func TestClient_EnsureTeamWorkflowStateAndTestingBootstrap(t *testing.T) {
 	// Failure handling when workflowStateCreate returns success=false.
 	if _, err := client.EnsureTeamWorkflowState(context.Background(), "team-fail-create", "Testing", ""); err == nil {
 		t.Fatal("expected error when workflowStateCreate fails")
+	}
+
+	// Actionable admin guidance when actor=app lacks permission for workflowStateCreate.
+	_, err = client.EnsureTeamWorkflowState(context.Background(), "team-no-admin", "Testing", "started")
+	if err == nil {
+		t.Fatal("expected permission error for team-no-admin")
+	}
+	for _, want := range []string{"actor=app", `"Testing"`, "(started)", "Linear Team Settings -> Workflow", "Not Allowed to Take Action"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("permission error %q missing expected hint %q", err.Error(), want)
+		}
 	}
 
 	// UpdateIssueState(..., "Testing") auto-bootstraps missing Testing state and moves the issue.
