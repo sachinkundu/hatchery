@@ -1,0 +1,137 @@
+# syntax=docker/dockerfile:1
+# Pre-baked Hatchery Harbor evaluation base image (hatchery-eval-base:latest).
+# Build from the evals/ directory:
+#   docker build -f docker/Dockerfile.eval-base -t hatchery-eval-base:latest .
+
+FROM golang:1.26-bookworm
+
+ARG GOLANGCI_LINT_VERSION=2.15.0
+ARG AGY_MANIFEST_AMD64=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64_musl.json
+ARG AGY_MANIFEST_ARM64=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json
+ARG OPENSPEC_INSTALLER_URL=https://raw.githubusercontent.com/Fission-AI/OpenSpec/main/scripts/binary/install.sh
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CGO_ENABLED=0 \
+    OPENSPEC_TELEMETRY=0 \
+    OPENSPEC_NO_COMPLETIONS=1 \
+    OPENSPEC_NO_UPDATE_CHECK=1 \
+    NO_COLOR=1 \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true \
+    PYTHONPATH=/opt/hatchery-evals \
+    PATH="/usr/local/go/bin:/usr/local/bin:/home/hatchery/go/bin:/home/hatchery/.local/bin:${PATH}"
+
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        coreutils \
+        curl \
+        git \
+        jq \
+        make \
+        procps \
+        python3 \
+        ripgrep \
+        tar \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install golangci-lint matching Hatchery's Makefile version with SHA-256 verification.
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "${arch}" in \
+        x86_64) goarch="amd64" ;; \
+        aarch64|arm64) goarch="arm64" ;; \
+        *) echo "Unsupported architecture: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    tmp="$(mktemp -d)"; \
+    base_url="https://github.com/golangci/golangci-lint/releases/download/v${GOLANGCI_LINT_VERSION}"; \
+    tarball="golangci-lint-${GOLANGCI_LINT_VERSION}-linux-${goarch}.tar.gz"; \
+    curl -fsSL -o "${tmp}/${tarball}" "${base_url}/${tarball}"; \
+    curl -fsSL -o "${tmp}/checksums.txt" "${base_url}/golangci-lint-${GOLANGCI_LINT_VERSION}-checksums.txt"; \
+    (cd "${tmp}" && grep " ${tarball}$" checksums.txt | sha256sum -c -); \
+    tar -xzf "${tmp}/${tarball}" -C "${tmp}"; \
+    install -m 0755 "${tmp}/golangci-lint-${GOLANGCI_LINT_VERSION}-linux-${goarch}/golangci-lint" /usr/local/bin/golangci-lint; \
+    rm -rf "${tmp}"
+
+# Install static agy CLI verified against the official manifest's SHA-512 digest.
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "${arch}" in \
+        x86_64) manifest_url="${AGY_MANIFEST_AMD64}" ;; \
+        aarch64|arm64) manifest_url="${AGY_MANIFEST_ARM64}" ;; \
+        *) echo "Unsupported architecture: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    tmp="$(mktemp -d)"; \
+    manifest="$(curl -fsSL "${manifest_url}")"; \
+    url="$(jq -r '.url // empty' <<<"${manifest}")"; \
+    sha512="$(jq -r '.sha512 // empty' <<<"${manifest}")"; \
+    test -n "${url}" && test -n "${sha512}"; \
+    curl -fsSL -o "${tmp}/agy.tar.gz" "${url}"; \
+    printf '%s  %s\n' "${sha512}" "${tmp}/agy.tar.gz" | sha512sum -c -; \
+    mkdir -p "${tmp}/unpack"; \
+    tar -xzf "${tmp}/agy.tar.gz" -C "${tmp}/unpack"; \
+    bin_path="$(find "${tmp}/unpack" -maxdepth 2 -type f \( -name antigravity -o -name agy \) | head -n 1)"; \
+    test -n "${bin_path}"; \
+    install -m 0755 "${bin_path}" /usr/local/bin/agy; \
+    ln -sf /usr/local/bin/agy /usr/bin/agy; \
+    rm -rf "${tmp}"
+
+# Install standalone openspec CLI and pre-seed OpenSpec skills identically to deploy/build-guest.sh.
+RUN set -eux; \
+    tmp="$(mktemp -d)"; \
+    curl -fsSL -o "${tmp}/install-openspec.sh" "${OPENSPEC_INSTALLER_URL}"; \
+    OPENSPEC_INSTALL_DIR=/usr/local/bin sh "${tmp}/install-openspec.sh"; \
+    ln -sf /usr/local/bin/openspec /usr/bin/openspec; \
+    seed_home="${tmp}/openspec-home"; \
+    seed_proj="${tmp}/openspec-seed"; \
+    mkdir -p "${seed_home}/.config/openspec" "${seed_proj}" /usr/share/hatchery/openspec-skills; \
+    printf '%s\n' \
+        '{' \
+        '  "featureFlags": {},' \
+        '  "profile": "custom",' \
+        '  "delivery": "skills",' \
+        '  "workflows": ["propose","explore","new","continue","ff","apply","verify","sync","archive","bulk-archive","update"],' \
+        '  "telemetry": { "enabled": false }' \
+        '}' > "${seed_home}/.config/openspec/config.json"; \
+    XDG_CONFIG_HOME="${seed_home}/.config" HOME="${seed_home}" \
+        /usr/local/bin/openspec init "${seed_proj}" --tools agents --profile custom --force >/dev/null; \
+    for skills_src in "${seed_home}/.agents/skills" "${seed_proj}/.agents/skills"; do \
+        if [ -d "${skills_src}" ]; then \
+            cp -a "${skills_src}/." /usr/share/hatchery/openspec-skills/; \
+        fi; \
+    done; \
+    chmod -R a+rX /usr/share/hatchery/openspec-skills; \
+    rm -rf "${tmp}"
+
+# Create unprivileged hatchery user and Harbor directory skeleton.
+RUN groupadd -g 1000 hatchery \
+    && useradd -m -u 1000 -g 1000 -s /bin/bash hatchery \
+    && mkdir -p \
+        /workspace \
+        /installed-agent \
+        /runtime/skills \
+        /tests \
+        /logs/agent \
+        /logs/verifier \
+        /logs/artifacts \
+        /home/hatchery/.agents/skills \
+        /home/hatchery/.gemini/config/skills \
+        /home/hatchery/.gemini/antigravity-cli \
+    && cp -a /usr/share/hatchery/openspec-skills/. /home/hatchery/.agents/skills/ \
+    && cp -a /usr/share/hatchery/openspec-skills/. /home/hatchery/.gemini/config/skills/ \
+    && chown -R hatchery:hatchery /workspace /home/hatchery /installed-agent /runtime \
+    && chmod -R 0777 /logs /tests /installed-agent /runtime/skills
+
+# Install standalone Python verifier + ATIF helper modules for tests/test.sh.
+COPY hatchery_evals/__init__.py /opt/hatchery-evals/hatchery_evals/__init__.py
+COPY hatchery_evals/atif_converter.py /opt/hatchery-evals/hatchery_evals/atif_converter.py
+COPY hatchery_evals/verifiers.py /opt/hatchery-evals/hatchery_evals/verifiers.py
+RUN chmod -R a+rX /opt/hatchery-evals
+
+USER hatchery
+WORKDIR /workspace
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD agy --version >/dev/null 2>&1 || exit 1

@@ -31,6 +31,7 @@ See [architecture.md](architecture.md) for the full design, disk IPC protocol, r
 | `internal/linear` | Shared | Linear GraphQL API client with `client_credentials` OAuth App (`actor=app`) auth, per-stage `createAsUser` comment personas, project registry loader, and HMAC-SHA256 webhook verification/routing. |
 | `internal/forge` | Shared | Git-host-agnostic `Provider` interface with Forgejo API v1 and GitHub REST/GraphQL (GitHub App) clients and webhook classifiers for Plan PRs, draft/ready code PRs, PR reviews/comments, CI status polling, and failing job stdout extraction. |
 | `internal/microvm` | Shared | Block-device framing, progress/heartbeat records, request validation, and size/timeout constants shared between worker, runner, and guest. |
+| `evals/` | Linux / macOS | Self-hosted [Harbor](https://github.com/harbor-framework/harbor) evaluation harness (`AgyAgent`, `HatcheryFirecrackerEnvironment`, `atif_converter`, `verifiers`, `langfuse_reporter`, and `runner/run_suite.py`) for deterministic + ATIF trajectory testing and Langfuse v4 Dataset Experiment A/B gating. See [`evals/README.md`](evals/README.md). |
 
 ## Workflows
 

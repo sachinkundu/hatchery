@@ -4,3 +4,12 @@ test-report.json
 golangci-lint-*.xml
 .scannerwork/
 .agents/mcp_config.json
+
+# Harbor eval runtime artifacts & Python caches
+evals/.venv/
+evals/.pytest_cache/
+evals/.ruff_cache/
+evals/.coverage
+evals/coverage.xml
+evals/jobs/
+evals/**/__pycache__/

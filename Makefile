@@ -1,6 +1,6 @@
 GOLANGCI_LINT_VERSION := 2.15.0
 
-.PHONY: help fmt fmt-check lint vet build test test-compile tidy-check security check
+.PHONY: help fmt fmt-check lint vet build test test-compile tidy-check security eval-check check
 
 help:
 	@echo "Available targets:"
@@ -13,6 +13,7 @@ help:
 	@echo "  make test         Run unit tests with race detector and coverage, plus cross-OS test compilation"
 	@echo "  make tidy-check   Verify go.mod and go.sum are tidy"
 	@echo "  make security     Run govulncheck for reachable Go dependency vulnerabilities"
+	@echo "  make eval-check   Run ruff and pytest (>=85% coverage) on evals/ when uv is installed"
 
 fmt:
 	golangci-lint fmt ./...
@@ -45,4 +46,13 @@ tidy-check:
 security:
 	@if command -v govulncheck >/dev/null 2>&1; then govulncheck ./...; else go run golang.org/x/vuln/cmd/govulncheck@latest ./...; fi
 
-check: fmt-check lint vet build test tidy-check
+eval-check:
+	@if command -v uv >/dev/null 2>&1; then \
+		cd evals && uv run ruff check . && uv run pytest --cov=hatchery_evals --cov-fail-under=85; \
+	elif [ -x "$$HOME/.local/bin/uv" ]; then \
+		cd evals && "$$HOME/.local/bin/uv" run ruff check . && "$$HOME/.local/bin/uv" run pytest --cov=hatchery_evals --cov-fail-under=85; \
+	else \
+		echo "uv not found; skipping eval-check"; \
+	fi
+
+check: fmt-check lint vet build test tidy-check eval-check
