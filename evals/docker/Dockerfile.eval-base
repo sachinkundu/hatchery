@@ -11,7 +11,7 @@ ARG AGY_MANIFEST_ARM64=https://antigravity-cli-auto-updater-974169037036.us-cent
 ARG OPENSPEC_INSTALLER_URL=https://raw.githubusercontent.com/Fission-AI/OpenSpec/main/scripts/binary/install.sh
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    CGO_ENABLED=0 \
+    OPENSPEC_TELEMETRY=0 \
     OPENSPEC_TELEMETRY=0 \
     OPENSPEC_NO_COMPLETIONS=1 \
     OPENSPEC_NO_UPDATE_CHECK=1 \
@@ -140,6 +140,7 @@ RUN ln -sf /usr/local/go/bin/go /usr/local/bin/go \
 
 USER hatchery
 WORKDIR /workspace
+STOPSIGNAL SIGKILL
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD agy --version >/dev/null 2>&1 || exit 1

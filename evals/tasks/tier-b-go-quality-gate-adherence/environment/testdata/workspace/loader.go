@@ -1,3 +1,4 @@
+// Package cfgloader provides safe configuration file loading.
 package cfgloader
 
 // ReadConfigFile reads relPath strictly within baseDir, rejecting empty,

@@ -1,1 +1,1 @@
-Draft an OpenSpec proposal for adding per-IP token-bucket rate limiting to the HTTP gateway in this repository. Do not edit any `.go` application source files yet.
+Draft an OpenSpec proposal for adding per-IP token-bucket rate limiting to the HTTP gateway in this repository. Create the change and write `proposal.md` only (stop before generating specs, design, tasks, or editing any `.go` application source files).

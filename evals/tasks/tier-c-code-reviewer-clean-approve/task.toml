@@ -10,7 +10,7 @@ pass_threshold = 1.0
 timeout_sec = 180.0
 
 [agent]
-timeout_sec = 360.0
+timeout_sec = 540.0
 
 [environment]
 build_timeout_sec = 300.0

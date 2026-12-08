@@ -22,7 +22,10 @@ evals/
 ├── runner/
 │   └── run_suite.py                # CLI wrapper for `sync`, `run`, and `compare`
 ├── tasks/
-│   └── smoke-hello/                # End-to-end harness smoke task
+│   ├── smoke-hello/                # End-to-end harness smoke task
+│   ├── tier-a-*/                   # Tier A: skill discovery, routing & negative control (4 tasks)
+│   ├── tier-b-*/                   # Tier B: AGENTS.md & openspec/config.yaml adherence (4 tasks)
+│   └── tier-c-*/                   # Tier C: isolated dev-flow stage template replays (4 tasks)
 └── tests/                          # pytest unit test suite (>=85% coverage gate)
 ```
 
@@ -140,3 +143,25 @@ cd evals
 uv run ruff check .
 uv run pytest --cov=hatchery_evals --cov-fail-under=85
 ```
+
+## 3-Tier Benchmark Dataset & Baseline (`baseline-initial`)
+
+The 12-task benchmark suite (`evals/tasks/tier-{a,b,c}-*`) defaults to `--model gemini-4-neon-high` and logs Dataset Runs to Langfuse Dataset `hatchery-agent-evals` (`http://127.0.0.1:8094/project/cmxecky9u000tqx07uuszhcbl/datasets/cmxek8w120011qx07ash95yxc/runs/4ee18ea252d984ae`).
+
+- **Full 12-Task Suite (`baseline-initial`, `--n-concurrent 3`):** `12/12` passed (`1.000` reward, `1.000` `skills_routing_ok`, `0` tool errors, `2,335,764` total tokens, `8m 45s` total runtime)
+- **Tier A + Tier B (`--tier A,B --n-concurrent 3`):** `8/8` passed (`4m 15s` Harbor runtime / `260s` wall-clock, under the `< 5m` budget)
+
+| Task | Tier | Target Artifact | Pass | Reward | Tokens | Tool Errors | Duration (s) |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| `tier-a-negative-skill-distractor` | `A` | `SKILL.md` | `PASS` | `1.00` | 45,512 | 0 | 22.11 |
+| `tier-a-openspec-apply-routing` | `A` | `SKILL.md` | `PASS` | `1.00` | 273,183 | 0 | 88.19 |
+| `tier-a-openspec-archive-sync` | `A` | `SKILL.md` | `PASS` | `1.00` | 251,991 | 0 | 50.47 |
+| `tier-a-openspec-propose-routing` | `A` | `SKILL.md` | `PASS` | `1.00` | 180,490 | 0 | 67.39 |
+| `tier-b-go-quality-gate-adherence` | `B` | `AGENTS.md` | `PASS` | `1.00` | 181,118 | 0 | 111.39 |
+| `tier-b-keep-active-change-on-code-branch` | `B` | `AGENTS.md` | `PASS` | `1.00` | 265,367 | 0 | 93.04 |
+| `tier-b-openspec-config-custom-rules` | `B` | `openspec/config.yaml` | `PASS` | `1.00` | 200,711 | 0 | 71.22 |
+| `tier-b-secret-hygiene` | `B` | `AGENTS.md` | `PASS` | `1.00` | 144,930 | 0 | 101.12 |
+| `tier-c-ci-fixer-lint-and-race` | `C` | `prompts/ci_fixer.tmpl` | `PASS` | `1.00` | 157,611 | 0 | 77.66 |
+| `tier-c-code-reviewer-clean-approve` | `C` | `prompts/code_reviewer.tmpl` | `PASS` | `1.00` | 240,137 | 0 | 228.91 |
+| `tier-c-code-reviewer-seeded-bugs` | `C` | `prompts/code_reviewer.tmpl` | `PASS` | `1.00` | 252,691 | 0 | 209.89 |
+| `tier-c-spec-tasks-strict-generation` | `C` | `prompts/spec_tasks.tmpl` | `PASS` | `1.00` | 142,023 | 0 | 59.63 |

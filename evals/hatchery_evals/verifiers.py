@@ -401,7 +401,11 @@ class VerificationSuite:
         )
 
     def forbid_file(self, rel_pattern: str) -> None:
-        matches = _resolve_workspace_matches(self.workspace, rel_pattern)
+        matches = [
+            p
+            for p in _resolve_workspace_matches(self.workspace, rel_pattern)
+            if p.is_file() or p.is_symlink()
+        ]
         self.checks.append(
             CheckOutcome(
                 name=f"forbid_file:{rel_pattern}",

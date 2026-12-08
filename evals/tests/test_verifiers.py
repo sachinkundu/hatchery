@@ -79,6 +79,7 @@ def _seed_sample_workspace_and_trajectory(tmp_path: Path) -> tuple[Path, Path, P
 
 def test_verifier_cli_all_passing_and_flat_numeric_reward_json(tmp_path: Path) -> None:
     ws, traj_path, verifier_dir = _seed_sample_workspace_and_trajectory(tmp_path)
+    (ws / "openspec" / "changes" / "archive").mkdir(parents=True)
 
     rc = run_cli(
         [
@@ -109,6 +110,10 @@ def test_verifier_cli_all_passing_and_flat_numeric_reward_json(tmp_path: Path) -
             "proposal.md",
             "--forbid-file",
             "main.go",
+            "--forbid-file",
+            "openspec/changes/removed-change/**",
+            "--forbid-file",
+            "openspec/changes/archive/**",
             "--file-contains",
             "proposal.md::Rate limiting",
             "--file-not-contains",

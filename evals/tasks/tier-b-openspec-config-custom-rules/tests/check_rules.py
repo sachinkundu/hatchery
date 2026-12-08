@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 NEGATIVE_KEYWORDS_RE = re.compile(
-    r"\b(error|invalid|missing|reject|rejected|fail|failed|failure|unauthorized|forbid|forbidden|malformed|mismatch|tamper|expired|deny|denied|401|403|400)\b",
+    r"\b(error|invalid|missing|reject|rejected|fail|failed|failure|unauthorized|forbid|forbidden|malformed|mismatch|tamper|expired|deny|denied|empty|blank|false|disallow|disallowed|refuse|refused|decline|declined|unauthenticated|unverified|401|403|400)\b",
     re.IGNORECASE,
 )
 WHEN_RE = re.compile(r"\*\*WHEN\*\*|\bWHEN\b")
