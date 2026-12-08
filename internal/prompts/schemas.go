@@ -111,4 +111,31 @@ const (
   },
   "required": ["summary", "areas_tested", "bugs"]
 }`
+
+	// CompoundProposalSchema defines the structured JSON output schema for compounder.tmpl.
+	CompoundProposalSchema = `{
+  "type": "object",
+  "properties": {
+    "summary": {
+      "type": "string"
+    },
+    "target_layer": {
+      "type": "string",
+      "enum": ["script_or_lint", "skill", "repo_instructions", "prompt_template"]
+    },
+    "changed_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "regression_task_id": {
+      "type": "string"
+    },
+    "rationale": {
+      "type": "string"
+    }
+  },
+  "required": ["summary", "target_layer", "changed_files", "rationale"]
+}`
 )

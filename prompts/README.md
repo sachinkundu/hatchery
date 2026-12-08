@@ -1,8 +1,8 @@
 # Hatchery Agent Prompt Templates
 
-This directory contains the 16 external Go `text/template` files rendered for Hatchery's `dev-flow`, `bug-flow`, and `exploratory-flow` agent roles (`conclude` is a pure-Go completion reporting node and requires no prompt template). Prompts are loaded at runtime via `HATCHERY_PROMPTS_DIR` (default: `prompts`, or `/opt/hatchery/prompts` in `deploy/hatchery.service`) through the `prompts.Loader` / `prompts.Store` interfaces in `internal/prompts`.
+This directory contains the 17 external Go `text/template` files rendered for Hatchery's `dev-flow`, `bug-flow`, `exploratory-flow`, and `compound-flow` agent roles (`conclude` is a pure-Go completion reporting node and requires no prompt template). Prompts are loaded at runtime via `HATCHERY_PROMPTS_DIR` (default: `prompts`, or `/opt/hatchery/prompts` in `deploy/hatchery.service`) through the `prompts.Loader` / `prompts.Store` interfaces in `internal/prompts`.
 
-Templates are executed with `missingkey=error` and provide the helper function `truncate <string> <maxLen>`. Structured JSON output schemas for `bug_reproducer.tmpl` (`BugReproVerdictSchema`), `bug_verifier.tmpl` (`BugVerifyBatchSchema`), and `exploratory_tester.tmpl` (`ExploratoryReportSchema`) are exported from `internal/prompts`.
+Templates are executed with `missingkey=error` and provide the helper function `truncate <string> <maxLen>`. Structured JSON output schemas for `bug_reproducer.tmpl` (`BugReproVerdictSchema`), `bug_verifier.tmpl` (`BugVerifyBatchSchema`), `exploratory_tester.tmpl` (`ExploratoryReportSchema`), and `compounder.tmpl` (`CompoundProposalSchema`) are exported from `internal/prompts`.
 
 ## Templates & Variables
 
@@ -24,3 +24,4 @@ Templates are executed with `missingkey=error` and provide the helper function `
 | `bug_reviewer.tmpl` | `bug-flow` (`code-review` / `pr-review`) | Multi-Agent Bug PR Review Orchestrator (Root-Cause/Repro + Quality + Security/SAST) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `PRNumber`, `PRURL`, `HeadSHA`, `Branch`, `BaseBranch`, `RootCause`, `ReproTestPath`, `ReproCommand`, `Cycle` |
 | `bug_verifier.tmpl` | `exploratory-flow` (Phase 1: `verify-testing-bugs`) | Adversarial Batch Verifier for Linear `Testing` Issues | `Repo`, `BaseBranch`, `HeadSHA`, `SetupCommand`, `VerifyCommand`, `ExploreCommand`, `IssuesJSON` |
 | `exploratory_tester.tmpl` | `exploratory-flow` (Phase 2: `explore-and-file`) | Project-Agnostic Adversarial Exploratory QA Engineer | `Repo`, `BaseBranch`, `HeadSHA`, `SetupCommand`, `VerifyCommand`, `ExploreCommand`, `FocusHints`, `MaxBugs`, `ExistingIssuesJSON` |
+| `compounder.tmpl` | `compound-flow` (`propose-compound`) | Eval-Gated Repository Compounder | `Repo`, `BaseBranch`, `CompoundBranch`, `RunDate`, `MaxNetAgentsMDLines`, `HasEvalsDir`, `IsHatcheryRepo`, `DigestPath`, `DigestJSON`, `EvalFeedback` |

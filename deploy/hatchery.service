@@ -6,10 +6,11 @@ After=docker.service hatchery-runner.socket
 
 [Service]
 DynamicUser=yes
-StateDirectory=hatchery-trajectories
-SupplementaryGroups=hatchery-vm
+StateDirectory=hatchery-trajectories hatchery-evals
+SupplementaryGroups=hatchery-vm docker
 WorkingDirectory=/opt/hatchery
 LoadCredential=hatchet-token:/etc/hatchery/hatchet-token
+LoadCredential=agy-oauth-token:/etc/hatchery/agy-oauth-token
 LoadCredential=linear-client-id:/etc/hatchery/linear-client-id
 LoadCredential=linear-client-secret:/etc/hatchery/linear-client-secret
 LoadCredential=forgejo-token:/etc/hatchery/forgejo-token
@@ -25,6 +26,8 @@ Environment=HATCHET_CLIENT_TLS_STRATEGY=none
 Environment=HATCHERY_LANGFUSE_BASE_URL=http://127.0.0.1:8094
 Environment=HATCHERY_TRAJECTORY_DIR=/var/lib/hatchery-trajectories
 Environment=HATCHERY_PROMPTS_DIR=/opt/hatchery/prompts
+Environment=HATCHERY_EVALS_DIR=/opt/hatchery/evals
+Environment=HATCHERY_EVALS_JOBS_DIR=/var/lib/hatchery-evals/jobs
 ExecStart=/bin/sh -ec 'HATCHET_CLIENT_TOKEN=$$(cat "$${CREDENTIALS_DIRECTORY}/hatchet-token"); HATCHERY_PROJECTS_FILE="$${CREDENTIALS_DIRECTORY}/projects.json"; export HATCHET_CLIENT_TOKEN HATCHERY_PROJECTS_FILE; exec /opt/hatchery/hatchery'
 Restart=always
 RestartSec=5s

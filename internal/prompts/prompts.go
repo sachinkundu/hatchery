@@ -32,6 +32,7 @@ const (
 	BugReviewer       Name = "bug_reviewer"
 	BugVerifier       Name = "bug_verifier"
 	ExploratoryTester Name = "exploratory_tester"
+	Compounder        Name = "compounder"
 )
 
 // AllNames returns all required agent prompt template names in canonical order.
@@ -53,6 +54,7 @@ func AllNames() []Name {
 		BugReviewer,
 		BugVerifier,
 		ExploratoryTester,
+		Compounder,
 	}
 }
 
@@ -73,6 +75,7 @@ var knownNames = map[Name]any{
 	BugReviewer:       BugReviewerData{},
 	BugVerifier:       BugVerifierData{},
 	ExploratoryTester: ExploratoryTesterData{},
+	Compounder:        CompounderData{},
 }
 
 // IsKnown reports whether name is a recognized prompt identifier.
@@ -291,6 +294,20 @@ type ExploratoryTesterData struct {
 	FocusHints         string
 	MaxBugs            int
 	ExistingIssuesJSON string
+}
+
+// CompounderData holds variables for compounder.tmpl (compound-flow trace-driven repository compounding).
+type CompounderData struct {
+	Repo                string
+	BaseBranch          string
+	CompoundBranch      string
+	RunDate             string
+	MaxNetAgentsMDLines int
+	HasEvalsDir         bool
+	IsHatcheryRepo      bool
+	DigestPath          string
+	DigestJSON          string
+	EvalFeedback        string
 }
 
 // Loader fetches raw prompt template text by name.

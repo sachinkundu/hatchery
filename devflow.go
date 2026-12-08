@@ -46,6 +46,8 @@ type devFlowRuntime struct {
 	prompts        prompts.Store
 	tracer         trace.Tracer
 	langfuse       scorePoster
+	langfuseMiner  langfuseFrictionMiner
+	evalGate       harborEvalGateRunner
 	trajectoryDir  string
 	projects       map[string]linear.ProjectConfig
 	triggerBugFlow bugFlowTriggerFunc
@@ -344,6 +346,7 @@ func registerDevFlowWorkflows(client *hatchet.Client, rt devFlowRuntime) []hatch
 		registerDevFlow(client, rt),
 		registerBugFlow(client, rt),
 		registerExploratoryFlow(client, rt),
+		registerCompoundFlow(client, rt),
 	}
 }
 

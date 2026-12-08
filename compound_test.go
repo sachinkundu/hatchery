@@ -1,0 +1,626 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
+	"hatchery/internal/forge"
+	"hatchery/internal/langfuse"
+	"hatchery/internal/linear"
+	"hatchery/internal/microvm"
+)
+
+type fakeLangfuseMiner struct {
+	digests []langfuse.FrictionDigest
+	err     error
+	calls   []langfuse.MineOptions
+}
+
+func (f *fakeLangfuseMiner) MineFrictionDigests(_ context.Context, opts langfuse.MineOptions) ([]langfuse.FrictionDigest, error) {
+	f.calls = append(f.calls, opts)
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.digests, nil
+}
+
+type fakeScorePoster struct {
+	scores []langfuse.ScoreInput
+}
+
+func (f *fakeScorePoster) PostScore(_ context.Context, in langfuse.ScoreInput) error {
+	f.scores = append(f.scores, in)
+	return nil
+}
+
+func runTestCompoundDAG(ctx *fakeDurableContext, in compoundFlowInput, rt devFlowRuntime) (compoundFlowState, error) {
+	state, err := handleMineTraces(ctx, in, rt)
+	if err != nil {
+		return state, err
+	}
+	ctx.parentQueue = []any{state}
+	state, err = handleProposeCompound(ctx, in, nil, rt)
+	if err != nil {
+		return state, err
+	}
+	ctx.parentQueue = []any{state}
+	state, err = handleEvalGate(ctx, in, nil, rt)
+	if err != nil {
+		return state, err
+	}
+	ctx.parentQueue = []any{state}
+	return handleOpenCompoundPR(ctx, in, nil, rt)
+}
+
+func makeTestTarGzB64(t *testing.T, files map[string]string) string {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(content)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func testCompoundProjectRegistry() map[string]linear.ProjectConfig {
+	return map[string]linear.ProjectConfig{
+		"hatchery-test": {
+			GitProvider: "forgejo",
+			GitRemote:   "https://forgejo.local/sachin/hatchery-test.git",
+			VMGitRemote: "http://10.200.0.1:3000/sachin/hatchery-test.git",
+			Repo:        "sachin/hatchery-test",
+			BaseBranch:  "main",
+			BotUsername: "hatchery-bot",
+			GitAuthor:   linear.GitAuthorConfig{Name: "Hatchery Bot", Email: "bot@hatchery.local"},
+			CodeRunner:  "firecracker",
+		},
+	}
+}
+
+func testActionableDigest(repo string, now time.Time) langfuse.FrictionDigest {
+	return langfuse.FrictionDigest{
+		Repo:                  repo,
+		WindowStart:           now.Add(-24 * time.Hour),
+		WindowEnd:             now,
+		TotalSessions:         3,
+		TotalObservations:     12,
+		MinPatternOccurrences: 2,
+		ActionRequired:        true,
+		Clusters: []langfuse.FrictionCluster{
+			{
+				Kind:        "tool_error",
+				Key:         "tool_error:run_command:go test",
+				Title:       "Failing command pattern: go test (run_command)",
+				Occurrences: 2,
+				Stages:      []string{"fix-bug", "explore"},
+				SessionIDs:  []string{"sess-1", "sess-2"},
+				IssueIDs:    []string{"SAC-326"},
+			},
+			{
+				Kind:        "ci_failure",
+				Key:         "score:ci_first_pass_zero",
+				Title:       "CI failed first pass (ci_first_pass == 0)",
+				Occurrences: 1,
+				Severe:      true,
+				Stages:      []string{"ci-and-fix"},
+				SessionIDs:  []string{"sess-3"},
+				IssueIDs:    []string{"SAC-327"},
+			},
+		},
+	}
+}
+
+func TestCompoundCronAndRegistration(t *testing.T) {
+	cases := []struct {
+		raw     string
+		want    string
+		enabled bool
+	}{
+		{raw: "", want: "0 3 * * *", enabled: true},
+		{raw: "  ", want: "0 3 * * *", enabled: true},
+		{raw: "15 4 * * *", want: "15 4 * * *", enabled: true},
+		{raw: "off", want: "", enabled: false},
+		{raw: "DISABLED", want: "", enabled: false},
+		{raw: "none", want: "", enabled: false},
+	}
+	for _, tc := range cases {
+		got, enabled := resolveCompoundCron(tc.raw)
+		if got != tc.want || enabled != tc.enabled {
+			t.Fatalf("resolveCompoundCron(%q) = (%q, %v), want (%q, %v)", tc.raw, got, enabled, tc.want, tc.enabled)
+		}
+	}
+
+	conc := compoundFlowConcurrency()
+	if conc.Expression != "'compound-flow'" || conc.MaxRuns == nil || *conc.MaxRuns != 1 || conc.LimitStrategy == nil || *conc.LimitStrategy != hatchet.GroupRoundRobin {
+		t.Fatalf("unexpected concurrency: %+v", conc)
+	}
+
+	client := newTestHatchetClient(t)
+	t.Setenv(compoundCronEnv, "0 3 * * *")
+	if wf := registerCompoundFlow(client, devFlowRuntime{}); wf == nil {
+		t.Fatal("expected non-nil workflow with cron enabled")
+	}
+	t.Setenv(compoundCronEnv, "off")
+	if wf := registerCompoundFlow(client, devFlowRuntime{}); wf == nil {
+		t.Fatal("expected non-nil workflow with cron disabled")
+	}
+}
+
+func TestCompoundNoOpShortCircuit(t *testing.T) {
+	now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	miner := &fakeLangfuseMiner{
+		digests: []langfuse.FrictionDigest{
+			{Repo: "sachin/hatchery-test", ActionRequired: false, TotalSessions: 1},
+		},
+	}
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			t.Fatalf("expected ZERO sandbox calls when ActionRequired=false, got %q", call.stage)
+			return microvm.Result{}, nil
+		},
+	}
+	evalCalled := false
+	rt := devFlowRuntime{
+		sandbox:       sb,
+		prompts:       mustTestPrompts(t),
+		projects:      testCompoundProjectRegistry(),
+		langfuseMiner: miner,
+		nowFn:         func() time.Time { return now },
+		evalGate: func(_ context.Context, _ harborEvalGateRequest) (harborEvalGateResponse, error) {
+			evalCalled = true
+			return harborEvalGateResponse{}, nil
+		},
+	}
+
+	ctx := &fakeDurableContext{}
+	state, err := runTestCompoundDAG(ctx, compoundFlowInput{}, rt)
+	if err != nil {
+		t.Fatalf("runTestCompoundDAG: %v", err)
+	}
+	if state.ActionRequired || len(state.Targets) != 0 {
+		t.Fatalf("expected ActionRequired=false with 0 targets, got %+v", state)
+	}
+	if len(sb.calls) != 0 || evalCalled {
+		t.Fatalf("expected 0 sandbox calls and evalCalled=false, got %d / %v", len(sb.calls), evalCalled)
+	}
+	wantTrace := []string{"mine-traces:no-action", "propose-compound:skipped", "eval-gate:skipped", "open-compound-pr:skipped"}
+	if !slices.Equal(state.Trace, wantTrace) {
+		t.Fatalf("trace = %v, want %v", state.Trace, wantTrace)
+	}
+}
+
+func TestCompoundGuardrailPathAllowlistAndLineBudget(t *testing.T) {
+	allowed := []string{
+		"AGENTS.md",
+		"openspec/config.yaml",
+		".agents/skills/go-quality/SKILL.md",
+		"prompts/code_reviewer.tmpl",
+		"evals/tasks/compound-20261208-lint/task.toml",
+		"Makefile",
+		".golangci.yml",
+		".forgejo/workflows/ci.yml",
+	}
+	if err := validateCompoundChanges(allowed, 25, 25); err != nil {
+		t.Fatalf("expected allowed paths + exact +25 budget to pass, got: %v", err)
+	}
+
+	disallowedCases := []string{
+		"main.go",
+		"internal/langfuse/miner.go",
+		"prompts/nested/foo.tmpl",
+		"../AGENTS.md",
+		"/etc/passwd",
+		"README.md",
+	}
+	for _, p := range disallowedCases {
+		err := validateCompoundChanges([]string{"AGENTS.md", p}, 5, 25)
+		if err == nil || !strings.Contains(err.Error(), "disallowed file path") {
+			t.Fatalf("expected path guardrail rejection for %q, got: %v", p, err)
+		}
+	}
+
+	if err := validateCompoundChanges([]string{"AGENTS.md"}, 26, 25); err == nil || !strings.Contains(err.Error(), "net line delta +26") {
+		t.Fatalf("expected AGENTS.md +26 line budget error, got: %v", err)
+	}
+	if err := validateCompoundChanges(nil, 0, 25); err == nil {
+		t.Fatal("expected empty changedFiles error")
+	}
+}
+
+func TestCompoundEndToEndPassAndPRRendering(t *testing.T) {
+	now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	baseTar := makeTestTarGzB64(t, map[string]string{"AGENTS.md": "# base\n"})
+	candTar := makeTestTarGzB64(t, map[string]string{
+		"AGENTS.md": "# base\n- Run make check\n",
+		"evals/tasks/compound-20261208-gotest/task.toml": "[metadata]\ntier = \"compound\"\n",
+	})
+
+	miner := &fakeLangfuseMiner{digests: []langfuse.FrictionDigest{testActionableDigest("sachin/hatchery-test", now)}}
+	scores := &fakeScorePoster{}
+
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "compound-checkout":
+				return microvm.Result{
+					ID:     "ws-cmp-1",
+					State:  "completed",
+					Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=true\nHEAD_SHA=abc111\n",
+				}, nil
+			case "propose-compound":
+				if call.req.Model != defaultCompoundModel {
+					t.Fatalf("expected default compound model %q, got %q", defaultCompoundModel, call.req.Model)
+				}
+				prop := compoundProposal{
+					Summary:          "Consolidate go test & lint rules and add regression eval",
+					TargetLayer:      "repo_instructions",
+					ChangedFiles:     []string{"AGENTS.md", "prompts/ci_fixer.tmpl", "evals/tasks/compound-20261208-gotest/task.toml"},
+					RegressionTaskID: "compound-20261208-gotest",
+					Rationale:        "Prevents recurring go test failures",
+				}
+				return microvm.Result{
+					ID:     "ws-cmp-2",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(mustJSON(t, prop))}),
+				}, nil
+			case "compound-inspect":
+				stdout := strings.Join([]string{
+					"CHANGED_FILES_START",
+					"AGENTS.md",
+					"prompts/ci_fixer.tmpl",
+					"evals/tasks/compound-20261208-gotest/task.toml",
+					"CHANGED_FILES_END",
+					"AGENTS_MD_NET_DELTA=8",
+					"BASELINE_TAR_B64=" + baseTar,
+					"CANDIDATE_TAR_B64=" + candTar,
+					"HEAD_SHA=def222",
+				}, "\n")
+				return microvm.Result{ID: "ws-cmp-3", State: "completed", Stdout: stdout}, nil
+			case "compound-push":
+				return microvm.Result{ID: "ws-cmp-4", State: "completed", Stdout: "HEAD_SHA=def222\n"}, nil
+			default:
+				t.Fatalf("unexpected sandbox stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	fp := &fakeForgeProvider{}
+	var evalReq harborEvalGateRequest
+	rt := devFlowRuntime{
+		sandbox:       sb,
+		prompts:       mustTestPrompts(t),
+		projects:      testCompoundProjectRegistry(),
+		langfuseMiner: miner,
+		langfuse:      scores,
+		nowFn:         func() time.Time { return now },
+		forge:         func(_, _ string) (forge.Provider, error) { return fp, nil },
+		evalGate: func(_ context.Context, req harborEvalGateRequest) (harborEvalGateResponse, error) {
+			evalReq = req
+			bPass := true
+			bRew := 1.0
+			cRew := 1.0
+			bTok := 1000
+			cTok := 1050
+			delta := 5.0
+			return harborEvalGateResponse{
+				Passed: true,
+				Scorecard: harborScorecard{
+					Passed:             true,
+					MedianTokenDelta:   5.0,
+					MaxTokenDeltaPct:   15.0,
+					LangfuseCompareURL: "http://127.0.0.1:8094/project/p1/datasets/d1/compare",
+					Tasks: []harborScorecardTaskRow{
+						{
+							TaskID:          "tier-a-openspec-propose-routing",
+							Tier:            "A",
+							Status:          "unchanged",
+							BaselinePassed:  &bPass,
+							BaselineReward:  &bRew,
+							CandidatePassed: true,
+							CandidateReward: &cRew,
+							BaselineTokens:  &bTok,
+							CandidateTokens: &cTok,
+							TokenDeltaPct:   &delta,
+						},
+						{
+							TaskID:          "compound-20261208-gotest",
+							Tier:            "compound",
+							Status:          "new_pass",
+							CandidatePassed: true,
+							CandidateReward: &cRew,
+						},
+					},
+				},
+				ScorecardMD: "## Harbor Evaluation Scorecard: **PASS**\n- **Median Token Delta:** `+5.00%`",
+			}, nil
+		},
+	}
+
+	state, err := runTestCompoundDAG(&fakeDurableContext{}, compoundFlowInput{}, rt)
+	if err != nil {
+		t.Fatalf("runTestCompoundDAG: %v", err)
+	}
+	// prompts/*.tmpl changed + compound-* task added -> tiers A, B, C, compound
+	if !slices.Equal(evalReq.Tiers, []string{"A", "B", "C", "compound"}) {
+		t.Fatalf("eval tiers = %v, want [A B C compound]", evalReq.Tiers)
+	}
+	if len(state.Targets) != 1 || !state.Targets[0].EvalPassed || state.Targets[0].PRNumber == 0 || state.Targets[0].PRDraft {
+		t.Fatalf("unexpected target state: %+v", state.Targets)
+	}
+	if len(fp.createdPRs) != 1 || fp.markReadyCalls != 1 {
+		t.Fatalf("expected 1 created + marked-ready PR, got created=%d ready=%d", len(fp.createdPRs), fp.markReadyCalls)
+	}
+	pr := fp.createdPRs[0]
+	if !strings.HasPrefix(pr.Title, "[Compound 2026-12-08]") || pr.Base != "main" || pr.Head != "hatchery/compound-2026-12-08" {
+		t.Fatalf("unexpected PR metadata: %+v", pr)
+	}
+	for _, want := range []string{
+		"### 1. Evidence Table (Mined Langfuse Friction)",
+		"Failing command pattern: go test",
+		"### 2. Compounded Artifacts",
+		"**`AGENTS.md` Net Line Delta:** `+8`",
+		"### 3. Harbor + Langfuse Experiment Scorecard",
+		"## Harbor Evaluation Scorecard: **PASS**",
+		"http://127.0.0.1:8094/project/p1/datasets/d1/compare",
+	} {
+		if !strings.Contains(pr.Body, want) {
+			t.Errorf("PR body missing %q:\n%s", want, pr.Body)
+		}
+	}
+	if !slices.ContainsFunc(scores.scores, func(s langfuse.ScoreInput) bool {
+		return s.Name == langfuse.ScoreCompoundEvalGate && s.Value == 1.0
+	}) {
+		t.Fatalf("expected compound_eval_gate=1 score, got %+v", scores.scores)
+	}
+}
+
+func TestCompoundEvalGateRetryAndAbortTransitions(t *testing.T) {
+	now := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+
+	makeHarness := func(passOnAttempt int) (devFlowRuntime, *fakeForgeProvider, *fakeScorePoster, *int) {
+		miner := &fakeLangfuseMiner{digests: []langfuse.FrictionDigest{testActionableDigest("sachin/hatchery-test", now)}}
+		scores := &fakeScorePoster{}
+		fp := &fakeForgeProvider{}
+		evalCalls := 0
+		var seenEvalFeedback []string
+
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				switch call.stage {
+				case "compound-checkout", "compound-retry-prep":
+					return microvm.Result{ID: fmt.Sprintf("ws-%s-%d", call.stage, call.cycle), State: "completed", Stdout: "HAS_EVALS_DIR=false\nIS_HATCHERY_REPO=false\nHEAD_SHA=abc1\n"}, nil
+				case "propose-compound":
+					prompt := extractDecodedPromptFromAgyCmd(t, call.req.Command)
+					seenEvalFeedback = append(seenEvalFeedback, prompt)
+					prop := compoundProposal{
+						Summary:      "Tighten AGENTS.md verification guidance",
+						TargetLayer:  "repo_instructions",
+						ChangedFiles: []string{"AGENTS.md"},
+						Rationale:    "Fix recurring tool errors",
+					}
+					return microvm.Result{
+						ID:     fmt.Sprintf("ws-prop-%d", call.cycle),
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(mustJSON(t, prop))}),
+					}, nil
+				case "compound-inspect":
+					return microvm.Result{
+						ID:     fmt.Sprintf("ws-insp-%d", call.cycle),
+						State:  "completed",
+						Stdout: "CHANGED_FILES_START\nAGENTS.md\nCHANGED_FILES_END\nAGENTS_MD_NET_DELTA=4\nHEAD_SHA=abc2\n",
+					}, nil
+				case "compound-push":
+					return microvm.Result{ID: "ws-push", State: "completed", Stdout: "HEAD_SHA=abc2\n"}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := devFlowRuntime{
+			sandbox:       sb,
+			prompts:       mustTestPrompts(t),
+			projects:      testCompoundProjectRegistry(),
+			langfuseMiner: miner,
+			langfuse:      scores,
+			nowFn:         func() time.Time { return now },
+			forge:         func(_, _ string) (forge.Provider, error) { return fp, nil },
+			evalGate: func(_ context.Context, req harborEvalGateRequest) (harborEvalGateResponse, error) {
+				evalCalls++
+				bPass := true
+				bRew := 1.0
+				cRew := 0.0
+				cPass := false
+				tokDelta := 22.0
+				if passOnAttempt == req.Attempt {
+					cRew = 1.0
+					cPass = true
+					tokDelta = 4.0
+				}
+				return harborEvalGateResponse{
+					Scorecard: harborScorecard{
+						MedianTokenDelta: tokDelta,
+						MaxTokenDeltaPct: 15.0,
+						Tasks: []harborScorecardTaskRow{{
+							TaskID:          "tier-b-secret-hygiene",
+							Tier:            "B",
+							BaselinePassed:  &bPass,
+							BaselineReward:  &bRew,
+							CandidatePassed: cPass,
+							CandidateReward: &cRew,
+						}},
+					},
+					ScorecardMD: fmt.Sprintf("## Harbor Scorecard attempt %d", req.Attempt),
+				}, nil
+			},
+		}
+		return rt, fp, scores, &evalCalls
+	}
+
+	t.Run("attempt 1 fails then attempt 2 passes and opens ready PR", func(t *testing.T) {
+		rt, fp, scores, evalCalls := makeHarness(2)
+		state, err := runTestCompoundDAG(&fakeDurableContext{}, compoundFlowInput{}, rt)
+		if err != nil {
+			t.Fatalf("runTestCompoundDAG: %v", err)
+		}
+		if *evalCalls != 2 || !state.Targets[0].EvalPassed || state.Targets[0].EvalAttempts != 2 {
+			t.Fatalf("expected 2 eval attempts & pass, got calls=%d state=%+v", *evalCalls, state.Targets[0])
+		}
+		if len(fp.createdPRs) != 1 || fp.markReadyCalls != 1 {
+			t.Fatalf("expected 1 ready PR after retry pass, got created=%d ready=%d", len(fp.createdPRs), fp.markReadyCalls)
+		}
+		if !slices.ContainsFunc(scores.scores, func(s langfuse.ScoreInput) bool {
+			return s.Name == langfuse.ScoreCompoundEvalGate && s.Value == 1.0
+		}) {
+			t.Fatalf("expected compound_eval_gate=1 score: %+v", scores.scores)
+		}
+	})
+
+	t.Run("attempt 2 still fails -> records score 0 and aborts without PR", func(t *testing.T) {
+		rt, fp, scores, evalCalls := makeHarness(0)
+		state, err := runTestCompoundDAG(&fakeDurableContext{}, compoundFlowInput{}, rt)
+		if err != nil {
+			t.Fatalf("runTestCompoundDAG: %v", err)
+		}
+		if *evalCalls != 2 || state.Targets[0].EvalPassed {
+			t.Fatalf("expected 2 eval attempts & failure, got calls=%d state=%+v", *evalCalls, state.Targets[0])
+		}
+		if len(fp.createdPRs) != 0 {
+			t.Fatalf("expected 0 PRs when eval-gate fails and OpenDraftOnFail=false, got %d", len(fp.createdPRs))
+		}
+		if !slices.ContainsFunc(scores.scores, func(s langfuse.ScoreInput) bool {
+			return s.Name == langfuse.ScoreCompoundEvalGate && s.Value == 0.0
+		}) {
+			t.Fatalf("expected compound_eval_gate=0 score: %+v", scores.scores)
+		}
+	})
+
+	t.Run("open_draft_on_fail opens draft PR without MarkPRReady", func(t *testing.T) {
+		rt, fp, _, _ := makeHarness(0)
+		state, err := runTestCompoundDAG(&fakeDurableContext{}, compoundFlowInput{OpenDraftOnFail: true}, rt)
+		if err != nil {
+			t.Fatalf("runTestCompoundDAG: %v", err)
+		}
+		if len(fp.createdPRs) != 1 || fp.markReadyCalls != 0 || !state.Targets[0].PRDraft {
+			t.Fatalf("expected 1 draft PR with 0 MarkPRReady calls, got created=%d ready=%d draft=%v",
+				len(fp.createdPRs), fp.markReadyCalls, state.Targets[0].PRDraft)
+		}
+	})
+
+	t.Run("dry_run skips push and PR", func(t *testing.T) {
+		rt, fp, _, _ := makeHarness(1)
+		state, err := runTestCompoundDAG(&fakeDurableContext{}, compoundFlowInput{DryRun: true}, rt)
+		if err != nil {
+			t.Fatalf("runTestCompoundDAG: %v", err)
+		}
+		if len(fp.createdPRs) != 0 || !slices.Contains(state.Trace, "open-compound-pr:sachin/hatchery-test:dry-run") {
+			t.Fatalf("expected dry-run skip, got PRs=%d trace=%v", len(fp.createdPRs), state.Trace)
+		}
+	})
+}
+
+func TestCompoundLocalHarborCompareAndTarExtraction(t *testing.T) {
+	dest := t.TempDir()
+	b64 := makeTestTarGzB64(t, map[string]string{
+		"AGENTS.md": "# rules\n",
+		"../evil":   "ignored",
+	})
+	if err := extractBase64TarGz(b64, dest); err != nil {
+		t.Fatalf("extractBase64TarGz: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "AGENTS.md")); err != nil {
+		t.Fatalf("expected AGENTS.md extracted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dest), "evil")); !os.IsNotExist(err) {
+		t.Fatalf("path traversal should not extract outside dest")
+	}
+
+	evalsDir := t.TempDir()
+	jobsDir := filepath.Join(t.TempDir(), "jobs")
+	venvBin := filepath.Join(evalsDir, ".venv", "bin")
+	if err := os.MkdirAll(venvBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(evalsDir, "runner"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(evalsDir, "runner", "run_suite.py"), []byte("# stub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fakePy := filepath.Join(venvBin, "python")
+	script := `#!/bin/sh
+set -eu
+out_dir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-dir) out_dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat > "$out_dir/scorecard.json" <<'EOF'
+{"passed":true,"median_token_delta_pct":2.5,"max_token_delta_pct":15.0,"tasks":[{"task_id":"tier-a-openspec-propose-routing","tier":"A","status":"unchanged","baseline_passed":true,"baseline_reward":1.0,"candidate_passed":true,"candidate_reward":1.0}]}
+EOF
+printf '## Harbor Scorecard: PASS\n' > "$out_dir/scorecard.md"
+`
+	if err := os.WriteFile(fakePy, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	credDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(credDir, "agy-oauth-token"), []byte("tok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", credDir)
+	t.Setenv("HATCHERY_AGY_OAUTH_FILE", "")
+	t.Setenv("HATCHERY_EVALS_DIR", evalsDir)
+	t.Setenv("HATCHERY_EVALS_JOBS_DIR", jobsDir)
+
+	resp, err := runLocalHarborCompare(context.Background(), harborEvalGateRequest{
+		RunDate:          "2026-12-08",
+		Attempt:          1,
+		Repo:             "sachin/hatchery-test",
+		Model:            defaultCompoundModel,
+		Tiers:            []string{"A"},
+		MaxTokenDeltaPct: 15.0,
+		BaselineTarB64:   b64,
+		CandidateTarB64:  b64,
+	})
+	if err != nil {
+		t.Fatalf("runLocalHarborCompare: %v", err)
+	}
+	if !resp.Passed || resp.Scorecard.MedianTokenDelta != 2.5 || !strings.Contains(resp.ScorecardMD, "PASS") {
+		t.Fatalf("unexpected runLocalHarborCompare response: %+v", resp)
+	}
+}

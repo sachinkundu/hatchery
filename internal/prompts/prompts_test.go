@@ -17,8 +17,8 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
 	}
 
-	if got := len(AllNames()); got != 16 {
-		t.Fatalf("len(AllNames()) = %d, want 16", got)
+	if got := len(AllNames()); got != 17 {
+		t.Fatalf("len(AllNames()) = %d, want 17", got)
 	}
 
 	t.Run("proposer & proposal_reviewer", func(t *testing.T) {
@@ -709,6 +709,53 @@ func TestJSONSchemas(t *testing.T) {
 		suspected := bugs.Items.Properties["suspected_files"]
 		if suspected.Type != "array" || suspected.Items == nil || suspected.Items.Type != "string" {
 			t.Fatalf("suspected_files = %+v, want array of strings", suspected)
+		}
+	})
+
+	t.Run("Compounder and CompoundProposalSchema", func(t *testing.T) {
+		promptsDir := filepath.Join("..", "..", "prompts")
+		r, err := NewDirRenderer(promptsDir)
+		if err != nil {
+			t.Fatalf("NewDirRenderer: %v", err)
+		}
+		out, err := r.Render(Compounder, CompounderData{
+			Repo:                "sachin/hatchery-test",
+			BaseBranch:          "main",
+			CompoundBranch:      "hatchery/compound-2026-12-08",
+			RunDate:             "2026-12-08",
+			MaxNetAgentsMDLines: 25,
+			HasEvalsDir:         true,
+			IsHatcheryRepo:      true,
+			DigestPath:          "/work/.hatchery/friction-digest.json",
+			DigestJSON:          `{"repo":"sachin/hatchery-test","action_required":true}`,
+			EvalFeedback:        "## Harbor Evaluation Scorecard: FAIL",
+		})
+		if err != nil {
+			t.Fatalf("Render(Compounder): %v", err)
+		}
+		for _, want := range []string{
+			"hatchery/compound-2026-12-08",
+			"/work/.hatchery/friction-digest.json",
+			"PREVIOUS HARBOR EVAL GATE FAILED",
+			"+25",
+			"evals/tasks/compound-2026-12-08-<slug>/",
+			"prompts/<role>.tmpl",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("Compounder prompt missing %q\ngot:\n%s", want, out)
+			}
+		}
+
+		var s jsonSchemaNode
+		if err := json.Unmarshal([]byte(CompoundProposalSchema), &s); err != nil {
+			t.Fatalf("unmarshal CompoundProposalSchema: %v", err)
+		}
+		if s.Type != "object" || !slices.Equal(s.Required, []string{"summary", "target_layer", "changed_files", "rationale"}) {
+			t.Fatalf("unexpected CompoundProposalSchema: %+v", s)
+		}
+		wantLayers := []string{"script_or_lint", "skill", "repo_instructions", "prompt_template"}
+		if !slices.Equal(s.Properties["target_layer"].Enum, wantLayers) {
+			t.Fatalf("target_layer enum = %v, want %v", s.Properties["target_layer"].Enum, wantLayers)
 		}
 	})
 }

@@ -177,6 +177,7 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 		macosSandbox:   hatchetMacSandboxRunner{client: client},
 		prompts:        promptStore,
 		tracer:         tracer,
+		evalGate:       runLocalHarborCompare,
 		trajectoryDir:  strings.TrimSpace(os.Getenv("HATCHERY_TRAJECTORY_DIR")),
 		triggerBugFlow: newBugFlowTrigger(client),
 	}
@@ -191,6 +192,7 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 			return devFlowRuntime{}, lfErr
 		}
 		rt.langfuse = lfClient
+		rt.langfuseMiner = lfClient
 	}
 
 	clientID := loadOptionalSecret("LINEAR_CLIENT_ID", "linear-client-id")

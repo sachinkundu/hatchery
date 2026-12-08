@@ -1,0 +1,9 @@
+{
+  "lookback_hours": 24,
+  "repos": ["sachin/hatchery-test"],
+  "min_pattern_occurrences": 2,
+  "max_net_agents_md_lines": 25,
+  "max_token_delta_pct": 15.0,
+  "model": "gemini-4-neon-high",
+  "dry_run": false
+}
