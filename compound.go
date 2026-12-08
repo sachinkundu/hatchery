@@ -1129,10 +1129,14 @@ func runLocalHarborCompare(ctx context.Context, req harborEvalGateRequest) (harb
 	runSuitePy := filepath.Join(evalsDir, "runner", "run_suite.py")
 	tasksDir := filepath.Join(evalsDir, "tasks")
 
+	env, err := buildHarborCompareEnv(evalsDir, jobsDir)
+	if err != nil {
+		return harborEvalGateResponse{}, fmt.Errorf("prepare eval env: %w", err)
+	}
 	args := buildRunSuiteCompareArgs(runSuitePy, baselineDir, candidateDir, tasksDir, jobsDir, outDir, req)
 	cmd := exec.CommandContext(ctx, pythonBin, args...) //nolint:gosec // fixed eval venv python and controlled CLI flags
 	cmd.Dir = evalsDir
-	cmd.Env = buildHarborCompareEnv()
+	cmd.Env = env
 	outBytes, runErr := cmd.CombinedOutput()
 
 	scorecardPath := filepath.Join(outDir, "scorecard.json")
@@ -1178,18 +1182,45 @@ func buildRunSuiteCompareArgs(runSuitePy, baselineDir, candidateDir, tasksDir, j
 	return args
 }
 
-func buildHarborCompareEnv() []string {
-	env := os.Environ()
-	if strings.TrimSpace(os.Getenv("HATCHERY_AGY_OAUTH_FILE")) != "" {
-		return env
-	}
-	if credDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); credDir != "" {
-		credFile := filepath.Join(credDir, "agy-oauth-token")
-		if _, err := os.Stat(credFile); err == nil { //nolint:gosec // fixed systemd credential filename under CREDENTIALS_DIRECTORY
-			return append(env, "HATCHERY_AGY_OAUTH_FILE="+credFile)
+func buildHarborCompareEnv(evalsDir, jobsDir string) ([]string, error) {
+	baseDir := filepath.Dir(jobsDir)
+	homeDir := filepath.Join(baseDir, "home")
+	cacheDir := filepath.Join(baseDir, "cache")
+	configDir := filepath.Join(baseDir, "config")
+	for _, dir := range []string{homeDir, cacheDir, configDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // writable Harbor runtime dirs under StateDirectory
+			return nil, err
 		}
 	}
-	return env
+
+	env := make([]string, 0, len(os.Environ())+5)
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "PATH":
+			continue
+		default:
+			env = append(env, entry)
+		}
+	}
+	venvBin := filepath.Join(evalsDir, ".venv", "bin")
+	pathVal := venvBin + string(os.PathListSeparator) + cmp.Or(os.Getenv("PATH"), "/usr/local/bin:/usr/bin:/bin")
+	env = append(env,
+		"HOME="+homeDir,
+		"XDG_CACHE_HOME="+cacheDir,
+		"XDG_CONFIG_HOME="+configDir,
+		"PATH="+pathVal,
+	)
+
+	if strings.TrimSpace(os.Getenv("HATCHERY_AGY_OAUTH_FILE")) == "" {
+		if credDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); credDir != "" {
+			credFile := filepath.Join(credDir, "agy-oauth-token")
+			if _, err := os.Stat(credFile); err == nil { //nolint:gosec // fixed systemd credential filename under CREDENTIALS_DIRECTORY
+				env = append(env, "HATCHERY_AGY_OAUTH_FILE="+credFile)
+			}
+		}
+	}
+	return env, nil
 }
 
 func extractBase64TarGz(b64, destDir string) error {

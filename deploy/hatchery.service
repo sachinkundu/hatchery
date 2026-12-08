@@ -28,6 +28,8 @@ Environment=HATCHERY_TRAJECTORY_DIR=/var/lib/hatchery-trajectories
 Environment=HATCHERY_PROMPTS_DIR=/opt/hatchery/prompts
 Environment=HATCHERY_EVALS_DIR=/opt/hatchery/evals
 Environment=HATCHERY_EVALS_JOBS_DIR=/var/lib/hatchery-evals/jobs
+Environment=HOME=/var/lib/hatchery-evals/home
+Environment=XDG_CACHE_HOME=/var/lib/hatchery-evals/cache
 ExecStart=/bin/sh -ec 'HATCHET_CLIENT_TOKEN=$$(cat "$${CREDENTIALS_DIRECTORY}/hatchet-token"); HATCHERY_PROJECTS_FILE="$${CREDENTIALS_DIRECTORY}/projects.json"; export HATCHET_CLIENT_TOKEN HATCHERY_PROJECTS_FILE; exec /opt/hatchery/hatchery'
 Restart=always
 RestartSec=5s
