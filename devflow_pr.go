@@ -394,7 +394,16 @@ func handlePRFeedbackRound(
 		}
 	}
 
-	prReply := formatPRFeedbackReply(round, decision.Summary, replySummary, state.HeadSHA, pushedNewCommit)
+	demoRefreshed := false
+	if strings.TrimSpace(state.ChangeID) != "" {
+		var demoErr error
+		demoRefreshed, demoErr = publishDemoToPR(ctx, rt, provider, state)
+		if demoErr != nil {
+			return fmt.Errorf("pr-review: refresh PR #%d demo: %w", state.PRNumber, demoErr)
+		}
+	}
+
+	prReply := formatPRFeedbackReply(round, decision.Summary, replySummary, state.HeadSHA, pushedNewCommit, demoRefreshed)
 	if _, err := provider.CreatePRComment(ctx, state.Repo, state.PRNumber, prReply); err != nil {
 		return fmt.Errorf("pr-review: post reply comment on PR #%d: %w", state.PRNumber, err)
 	}
@@ -410,10 +419,13 @@ func runPRFeedbackLoop(
 	round int,
 ) (string, error) {
 	var reviewFeedback string
+	var demoFeedback string
 	var summary string
+	verifyDemo := strings.TrimSpace(state.ChangeID) != ""
+
 	for cycle := 1; cycle <= in.MaxImplCycles; cycle++ {
 		stepCycle := (round-1)*in.MaxImplCycles + cycle
-		fbPrompt, err := rt.renderPrompt(prompts.PRFeedback, state.prFeedbackPromptData(prFeedback, reviewFeedback))
+		fbPrompt, err := rt.renderPrompt(prompts.PRFeedback, state.prFeedbackPromptData(prFeedback, reviewFeedback, demoFeedback))
 		if err != nil {
 			return "", err
 		}
@@ -434,27 +446,49 @@ func runPRFeedbackLoop(
 		summary = strings.TrimSpace(implOut.Response)
 		state.Diff = summary
 
-		verdict, err := runSandboxedCodeReview(ctx, rt, in, state, stepCycle, "PR Review")
+		codeVerdict, err := runSandboxedCodeReview(ctx, rt, in, state, stepCycle, "PR Review")
 		if err != nil {
 			return "", fmt.Errorf("pr-feedback-review round %d cycle %d: %w", round, cycle, err)
 		}
-		if verdict.Verdict == "approve" {
+		demoApproved := true
+		demoFeedback = ""
+		if verifyDemo {
+			demoVerdict, demoErr := runSandboxedDemoVerify(ctx, rt, in, state, stepCycle, "PR Review")
+			if demoErr != nil {
+				return "", fmt.Errorf("pr-feedback-demo-verify round %d cycle %d: %w", round, cycle, demoErr)
+			}
+			state.DemoVerdict = demoVerdict.Verdict
+			state.DemoFeedback = demoVerdict.Feedback
+			demoApproved = demoVerdict.Verdict == "approve"
+			if !demoApproved {
+				demoFeedback = demoVerdict.Feedback
+			}
+		}
+		if codeVerdict.Verdict == "approve" && demoApproved {
 			return summary, nil
 		}
-		reviewFeedback = verdict.Feedback
+		reviewFeedback = ""
+		if codeVerdict.Verdict != "approve" {
+			reviewFeedback = codeVerdict.Feedback
+		}
 	}
 	return summary, nil
 }
 
-func formatPRFeedbackReply(round int, kindsSummary, agentSummary, headSHA string, pushedNewCommit bool) string {
+func formatPRFeedbackReply(round int, kindsSummary, agentSummary, headSHA string, pushedNewCommit, demoRefreshed bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Addressed PR feedback (round %d: `%s`).\n\n", round, kindsSummary)
 	if agentSummary != "" {
-		fmt.Fprintf(&b, "%s\n\n", truncateText(agentSummary, 3000))
+		fmt.Fprintf(&b, "%s\n\n", truncateText(agentSummary, 1500))
 	}
-	if pushedNewCommit {
+	switch {
+	case pushedNewCommit && demoRefreshed:
+		fmt.Fprintf(&b, "Updated commit `%s` pushed, CI is green, and the visual demo in the PR description has been refreshed. Ready for re-review.", headSHA)
+	case pushedNewCommit:
 		fmt.Fprintf(&b, "Updated commit `%s` pushed and CI is green. Ready for re-review.", headSHA)
-	} else {
+	case demoRefreshed:
+		b.WriteString("The visual demo in the PR description has been refreshed. Ready for re-review.")
+	default:
 		b.WriteString("No additional code changes were needed.")
 	}
 	return b.String()

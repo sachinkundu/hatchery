@@ -22,8 +22,10 @@ const (
 	DesignReviewer    Name = "design_reviewer"
 	SpecTasks         Name = "spec_tasks"
 	SpecTasksReviewer Name = "spec_tasks_reviewer"
+	DemoPlanner       Name = "demo_planner"
 	Implementer       Name = "implementer"
 	CodeReviewer      Name = "code_reviewer"
+	DemoVerifier      Name = "demo_verifier"
 	Archiver          Name = "archiver"
 	CIFixer           Name = "ci_fixer"
 	PRFeedback        Name = "pr_feedback"
@@ -44,8 +46,10 @@ func AllNames() []Name {
 		DesignReviewer,
 		SpecTasks,
 		SpecTasksReviewer,
+		DemoPlanner,
 		Implementer,
 		CodeReviewer,
+		DemoVerifier,
 		Archiver,
 		CIFixer,
 		PRFeedback,
@@ -65,8 +69,10 @@ var knownNames = map[Name]any{
 	DesignReviewer:    DesignReviewerData{},
 	SpecTasks:         SpecTasksData{},
 	SpecTasksReviewer: SpecTasksReviewerData{},
+	DemoPlanner:       DemoPlannerData{},
 	Implementer:       ImplementerData{},
 	CodeReviewer:      CodeReviewerData{},
+	DemoVerifier:      DemoVerifierData{},
 	Archiver:          ArchiverData{},
 	CIFixer:           CIFixerData{},
 	PRFeedback:        PRFeedbackData{},
@@ -157,13 +163,28 @@ type SpecTasksReviewerData struct {
 	ChangeDir        string
 }
 
-// ImplementerData holds variables for implementer.tmpl (apply-change over tasks.md).
+// DemoPlannerData holds variables for demo_planner.tmpl (independent end-user demo plan).
+type DemoPlannerData struct {
+	IssueID          string
+	Title            string
+	IssueDescription string
+	Repo             string
+	BaseBranch       string
+	ChangeID         string
+	ChangeDir        string
+	CodeRunner       string
+	Feedback         string
+}
+
+// ImplementerData holds variables for implementer.tmpl (apply-change over tasks.md + demo-plan.md).
 type ImplementerData struct {
 	IssueID          string
 	Title            string
 	IssueDescription string
 	ChangeID         string
 	ChangeDir        string
+	DemoPlanFile     string
+	CodeRunner       string
 	Feedback         string
 	VerifyCommand    string
 	Branch           string
@@ -183,6 +204,20 @@ type CodeReviewerData struct {
 	ChangeDir        string
 	Branch           string
 	BaseBranch       string
+	Cycle            int
+}
+
+// DemoVerifierData holds variables for demo_verifier.tmpl (multimodal clean-slate demo verifier).
+type DemoVerifierData struct {
+	IssueID          string
+	Title            string
+	IssueDescription string
+	Repo             string
+	Branch           string
+	BaseBranch       string
+	ChangeID         string
+	ChangeDir        string
+	CodeRunner       string
 	Cycle            int
 }
 
@@ -219,11 +254,14 @@ type PRFeedbackData struct {
 	IssueDescription string
 	ChangeID         string
 	ChangeDir        string
+	DemoPlanFile     string
+	CodeRunner       string
 	PRURL            string
 	Branch           string
 	BaseBranch       string
 	PRFeedback       string
 	ReviewFeedback   string
+	DemoFeedback     string
 	VerifyCommand    string
 }
 

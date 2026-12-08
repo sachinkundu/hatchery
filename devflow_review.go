@@ -27,8 +27,7 @@ func handleCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 	if err != nil {
 		return state, fmt.Errorf("code-review: %w", err)
 	}
-	provider, err := codeRT.forge(state.GitProvider, state.GitRemote)
-	if err != nil {
+	if _, err := codeRT.forge(state.GitProvider, state.GitRemote); err != nil {
 		return state, fmt.Errorf("code-review: init forge provider: %w", err)
 	}
 	if err := ensureCodeWorkspace(ctx, codeRT, in, &state); err != nil {
@@ -37,7 +36,7 @@ func handleCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 	if state.ImplCycles <= 0 {
 		state.ImplCycles = 1
 	}
-	if err := runCodeReviewAndReviseLoop(ctx, codeRT, provider, in, &state); err != nil {
+	if err := runCodeReviewAndReviseLoop(ctx, codeRT, in, &state); err != nil {
 		return state, err
 	}
 	return state, nil
@@ -46,32 +45,34 @@ func handleCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 func runCodeReviewAndReviseLoop(
 	ctx hatchet.DurableContext,
 	codeRT devFlowRuntime,
-	provider forge.Provider,
 	in devFlowInput,
 	state *devFlowState,
 ) error {
 	for {
 		cycle := state.ImplCycles
-		verdict, err := runSandboxedCodeReview(ctx, codeRT, in, state, cycle, "In Progress")
+		codeVerdict, err := runSandboxedCodeReview(ctx, codeRT, in, state, cycle, "In Progress")
 		if err != nil {
 			return err
 		}
-		state.ReviewVerdict = verdict.Verdict
-		state.ReviewFeedback = verdict.Feedback
+		state.ReviewVerdict = codeVerdict.Verdict
+		state.ReviewFeedback = codeVerdict.Feedback
 
-		if state.PRNumber > 0 {
-			if err := postAutomatedCodeReviewToPR(ctx, provider, *state, cycle, verdict); err != nil {
-				return fmt.Errorf("code-review: post review to PR #%d: %w", state.PRNumber, err)
-			}
-			state.Trace = append(state.Trace, fmt.Sprintf("pr:code-review:%d:%s", cycle, verdict.Verdict))
+		demoVerdict, err := runSandboxedDemoVerify(ctx, codeRT, in, state, cycle, "In Progress")
+		if err != nil {
+			return err
 		}
+		state.DemoVerdict = demoVerdict.Verdict
+		state.DemoFeedback = demoVerdict.Feedback
 
-		if verdict.Verdict == "approve" || state.ImplCycles >= in.MaxImplCycles {
-			codeRT.recordStageFirstPass(ctx, "code-review", cycle, verdict.Verdict == "approve")
+		bothApproved := codeVerdict.Verdict == "approve" && demoVerdict.Verdict == "approve"
+		if bothApproved || state.ImplCycles >= in.MaxImplCycles {
+			codeRT.recordStageFirstPass(ctx, "code-review", cycle, codeVerdict.Verdict == "approve")
+			codeRT.recordStageFirstPass(ctx, "demo-verify", cycle, demoVerdict.Verdict == "approve")
 			return nil
 		}
 
-		if err := runSingleImplementCycle(ctx, codeRT, in, state, verdict.Feedback); err != nil {
+		combinedFeedback := combineVerificationFeedback(codeVerdict, demoVerdict)
+		if err := runSingleImplementCycle(ctx, codeRT, in, state, combinedFeedback); err != nil {
 			return err
 		}
 		if err := pushImplementationPatch(ctx, codeRT, state); err != nil {

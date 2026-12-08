@@ -17,8 +17,8 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
 	}
 
-	if got := len(AllNames()); got != 17 {
-		t.Fatalf("len(AllNames()) = %d, want 17", got)
+	if got := len(AllNames()); got != 19 {
+		t.Fatalf("len(AllNames()) = %d, want 19", got)
 	}
 
 	t.Run("proposer & proposal_reviewer", func(t *testing.T) {
@@ -110,19 +110,50 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		}
 	})
 
-	t.Run("implementer, multi-agent code_reviewer & archiver", func(t *testing.T) {
+	t.Run("demo_planner, implementer, multi-agent code_reviewer, demo_verifier & archiver", func(t *testing.T) {
+		demoPlan, err := r.Render(DemoPlanner, DemoPlannerData{
+			IssueID:    "SAC-1",
+			Title:      "Add widget",
+			Repo:       "sachin/hatchery-test",
+			BaseBranch: "main",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
+			CodeRunner: "firecracker",
+			Feedback:   "Include error UX screenshot",
+		})
+		if err != nil || !strings.Contains(demoPlan, "openspec/changes/sac-1/demo-plan.md") || !strings.Contains(demoPlan, "termshot") || !strings.Contains(demoPlan, "Include error UX screenshot") {
+			t.Fatalf("DemoPlanner = (%q, %v)", demoPlan, err)
+		}
+
 		impl, err := r.Render(Implementer, ImplementerData{
 			IssueID:       "SAC-1",
 			Title:         "Add widget",
 			ChangeID:      "sac-1",
 			ChangeDir:     "openspec/changes/sac-1",
+			DemoPlanFile:  "openspec/changes/sac-1/demo-plan.md",
+			CodeRunner:    "firecracker",
 			Feedback:      "Fix nil check",
 			VerifyCommand: "make check",
 			Branch:        "hatchery/sac-1",
 			BaseBranch:    "main",
 		})
-		if err != nil || !strings.Contains(impl, "apply-change") || !strings.Contains(impl, "`make check`") {
+		if err != nil || !strings.Contains(impl, "apply-change") || !strings.Contains(impl, "`make check`") || !strings.Contains(impl, ".hatchery/demo/run.sh") {
 			t.Fatalf("Implementer = (%q, %v)", impl, err)
+		}
+
+		demoVer, err := r.Render(DemoVerifier, DemoVerifierData{
+			IssueID:    "SAC-1",
+			Title:      "Add widget",
+			Repo:       "sachin/hatchery-test",
+			Branch:     "hatchery/sac-1",
+			BaseBranch: "main",
+			ChangeID:   "sac-1",
+			ChangeDir:  "openspec/changes/sac-1",
+			CodeRunner: "firecracker",
+			Cycle:      2,
+		})
+		if err != nil || !strings.Contains(demoVer, "read_file") || !strings.Contains(demoVer, "Anti-Slop Gate") || !strings.Contains(demoVer, "cycle 2") {
+			t.Fatalf("DemoVerifier = (%q, %v)", demoVer, err)
 		}
 
 		codeRev, err := r.Render(CodeReviewer, CodeReviewerData{
@@ -174,16 +205,19 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		}
 
 		fbOut, err := r.Render(PRFeedback, PRFeedbackData{
-			IssueID:    "SAC-1",
-			Title:      "Add widget",
-			ChangeID:   "sac-1",
-			ChangeDir:  "openspec/changes/sac-1",
-			PRURL:      "https://git.local/pr/42",
-			Branch:     "hatchery/sac-1",
-			BaseBranch: "main",
-			PRFeedback: "Rename foo to bar",
+			IssueID:      "SAC-1",
+			Title:        "Add widget",
+			ChangeID:     "sac-1",
+			ChangeDir:    "openspec/changes/sac-1",
+			DemoPlanFile: "openspec/changes/sac-1/demo-plan.md",
+			CodeRunner:   "firecracker",
+			PRURL:        "https://git.local/pr/42",
+			Branch:       "hatchery/sac-1",
+			BaseBranch:   "main",
+			PRFeedback:   "Rename foo to bar",
+			DemoFeedback: "Refresh screenshot after rename",
 		})
-		if err != nil || !strings.Contains(fbOut, "openspec/changes/sac-1") || !strings.Contains(fbOut, "Do NOT run `openspec archive`") {
+		if err != nil || !strings.Contains(fbOut, "openspec/changes/sac-1") || !strings.Contains(fbOut, "Do NOT run `openspec archive`") || !strings.Contains(fbOut, "Refresh screenshot after rename") {
 			t.Fatalf("PRFeedback = (%q, %v)", fbOut, err)
 		}
 	})

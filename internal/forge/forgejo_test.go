@@ -3,8 +3,10 @@ package forge
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -446,5 +448,99 @@ func TestForgejoClient_SubmitPRReview(t *testing.T) {
 	comments, ok := gotPayload["comments"].([]any)
 	if !ok || len(comments) != 1 {
 		t.Fatalf("expected 1 inline comment in payload, got %+v", gotPayload)
+	}
+}
+
+func TestForgejoClient_UpdatePRBodyAndReplaceAttachments(t *testing.T) {
+	var patchedBody string
+	var deletedIDs []string
+	var uploadedNames []string
+	var uploadedContents []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/pulls/15":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			patchedBody, _ = body["body"].(string)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   15,
+				"title":    "SAC-15: Visual demo",
+				"html_url": "https://forgejo.local/sachin/hatchery-test/pulls/15",
+				"state":    "open",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/issues/15/assets":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 10, "name": "hatchery-demo-old.png", "browser_download_url": "/attachments/old"},
+				{"id": 11, "name": "human-screenshot.png", "browser_download_url": "/attachments/human"},
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/repos/sachin/hatchery-test/issues/15/assets/"):
+			id := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/sachin/hatchery-test/issues/15/assets/")
+			deletedIDs = append(deletedIDs, id)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/sachin/hatchery-test/issues/15/assets":
+			name := r.URL.Query().Get("name")
+			uploadedNames = append(uploadedNames, name)
+			file, _, err := r.FormFile("attachment")
+			if err != nil {
+				t.Fatalf("FormFile(attachment): %v", err)
+			}
+			data, _ := io.ReadAll(file)
+			_ = file.Close()
+			uploadedContents = append(uploadedContents, string(data))
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                   100 + len(uploadedNames),
+				"name":                 name,
+				"browser_download_url": "/attachments/uuid-" + name,
+				"size":                 len(data),
+			})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewForgejoClient(ForgejoConfig{BaseURL: srv.URL, Token: "tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pr, err := client.UpdatePRBody(context.Background(), "sachin/hatchery-test", 15, "## Demo\n![shot](url)")
+	if err != nil || pr.Number != 15 || patchedBody != "## Demo\n![shot](url)" {
+		t.Fatalf("UpdatePRBody = (%+v, %v), patchedBody=%q", pr, err, patchedBody)
+	}
+
+	// Pass 6 assets to confirm capping at maxForgejoPRAttachments (5).
+	inputs := []AttachmentInput{
+		{Name: "assets/shot1.png", Data: []byte("png-1")},
+		{Name: "shot2.png", Data: []byte("png-2")},
+		{Name: "shot3.png", Data: []byte("png-3")},
+		{Name: "shot4.png", Data: []byte("png-4")},
+		{Name: "shot5.png", Data: []byte("png-5")},
+		{Name: "shot6.png", Data: []byte("png-6")},
+	}
+	uploaded, err := client.ReplacePRAttachments(context.Background(), "sachin/hatchery-test", 15, inputs)
+	if err != nil {
+		t.Fatalf("ReplacePRAttachments: %v", err)
+	}
+	if !slices.Equal(deletedIDs, []string{"10"}) {
+		t.Fatalf("expected only hatchery-demo-* attachment (id 10) deleted, got %v", deletedIDs)
+	}
+	if len(uploaded) != maxForgejoPRAttachments {
+		t.Fatalf("uploaded count = %d, want %d", len(uploaded), maxForgejoPRAttachments)
+	}
+	if uploaded[0].Name != "shot1.png" || uploaded[0].DownloadURL != srv.URL+"/attachments/uuid-hatchery-demo-shot1.png" {
+		t.Fatalf("unexpected first attachment: %+v", uploaded[0])
+	}
+	if uploadedContents[0] != "png-1" {
+		t.Fatalf("uploadedContents[0] = %q, want png-1", uploadedContents[0])
+	}
+
+	if _, err := client.UpdatePRBody(context.Background(), "sachin/hatchery-test", 0, "x"); err == nil {
+		t.Fatal("expected error for non-positive PR number")
+	}
+	if _, err := client.ReplacePRAttachments(context.Background(), "bad", 15, nil); err == nil {
+		t.Fatal("expected error for invalid repo")
 	}
 }

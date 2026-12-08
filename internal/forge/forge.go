@@ -2,8 +2,13 @@ package forge
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// ErrAttachmentsUnsupported is returned when a Git forge provider does not support
+// native pull request binary attachment uploads.
+var ErrAttachmentsUnsupported = errors.New("forge: pull request attachments are not supported by this provider")
 
 // CIState represents the aggregate CI outcome for a commit SHA.
 type CIState string
@@ -138,11 +143,28 @@ type WaitCIOptions struct {
 	InitialGracePeriod time.Duration
 }
 
+// AttachmentInput describes a binary or text asset to upload to a pull request.
+type AttachmentInput struct {
+	Name string
+	Data []byte
+}
+
+// Attachment describes an uploaded pull request attachment hosted by the Git forge.
+type Attachment struct {
+	ID          int64  `json:"id,omitempty"`
+	Name        string `json:"name"`
+	DownloadURL string `json:"browser_download_url"`
+	Size        int64  `json:"size,omitempty"`
+	UUID        string `json:"uuid,omitempty"`
+}
+
 // Provider is a Git-host-agnostic interface for PR lifecycle, review surface, and CI observation.
 // Implementations exist for Forgejo (and can be added for GitHub or other hosts).
 type Provider interface {
 	CreateDraftPR(ctx context.Context, input CreatePRInput) (PullRequest, error)
 	GetPR(ctx context.Context, repo string, number int) (PullRequest, error)
+	UpdatePRBody(ctx context.Context, repo string, number int, body string) (PullRequest, error)
+	ReplacePRAttachments(ctx context.Context, repo string, number int, assets []AttachmentInput) ([]Attachment, error)
 	MarkPRReady(ctx context.Context, repo string, number int) (PullRequest, error)
 	MergePR(ctx context.Context, repo string, number int) error
 	ListPRReviews(ctx context.Context, repo string, number int) ([]PRReview, error)

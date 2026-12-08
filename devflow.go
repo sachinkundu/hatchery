@@ -109,8 +109,10 @@ type devFlowModels struct {
 	DesignReviewer    string `json:"design_reviewer,omitempty"`
 	SpecTasks         string `json:"spec_tasks,omitempty"`
 	SpecTasksReviewer string `json:"spec_tasks_reviewer,omitempty"`
+	DemoPlanner       string `json:"demo_planner,omitempty"`
 	Implementer       string `json:"implementer,omitempty"`
 	CodeReviewer      string `json:"code_reviewer,omitempty"`
+	DemoVerifier      string `json:"demo_verifier,omitempty"`
 	Archiver          string `json:"archiver,omitempty"`
 	CIFixer           string `json:"ci_fixer,omitempty"`
 	BugReproducer     string `json:"bug_reproducer,omitempty"`
@@ -182,6 +184,7 @@ type devFlowState struct {
 	DesignCycles           int      `json:"design_cycles,omitempty"`
 	DesignFeedbackCycles   int      `json:"design_feedback_cycles,omitempty"`
 	SpecTasksCycles        int      `json:"spec_tasks_cycles,omitempty"`
+	DemoPlanCycles         int      `json:"demo_plan_cycles,omitempty"`
 	PlanPRNumber           int      `json:"plan_pr_number,omitempty"`
 	PlanPRURL              string   `json:"plan_pr_url,omitempty"`
 	PlanCycles             int      `json:"plan_cycles,omitempty"`
@@ -193,6 +196,8 @@ type devFlowState struct {
 	ImplCycles             int      `json:"impl_cycles,omitempty"`
 	ReviewVerdict          string   `json:"review_verdict,omitempty"`
 	ReviewFeedback         string   `json:"review_feedback,omitempty"`
+	DemoVerdict            string   `json:"demo_verdict,omitempty"`
+	DemoFeedback           string   `json:"demo_feedback,omitempty"`
 	CIPassed               bool     `json:"ci_passed,omitempty"`
 	CICycles               int      `json:"ci_cycles,omitempty"`
 	PRApproved             bool     `json:"pr_approved,omitempty"`
@@ -329,6 +334,8 @@ func (m devFlowModels) withDefaults() devFlowModels {
 	m.SpecTasksReviewer = defaultModelFallback(m.SpecTasksReviewer, m.PlanReviewer)
 	m.Implementer = defaultModelFallback(m.Implementer, defaultImplModel)
 	m.CodeReviewer = defaultModelFallback(m.CodeReviewer, defaultCodeReviewModel)
+	m.DemoPlanner = distinctDemoModel(m.DemoPlanner, m.PlanReviewer, m.CodeReviewer, defaultPlanModel, m.Implementer)
+	m.DemoVerifier = distinctDemoModel(m.DemoVerifier, m.PlanReviewer, m.CodeReviewer, defaultPlanModel, m.Implementer)
 	m.Archiver = defaultModelFallback(m.Archiver, m.Implementer)
 	m.CIFixer = defaultModelFallback(m.CIFixer, m.Implementer)
 	m.BugReproducer = defaultModelFallback(m.BugReproducer, m.Implementer)
@@ -343,6 +350,19 @@ func defaultModelFallback(value, fallback string) string {
 		return value
 	}
 	return defaultModel(fallback)
+}
+
+func distinctDemoModel(explicit, preferredFallback, alt1, alt2, implementer string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+	impl := strings.TrimSpace(implementer)
+	for _, candidate := range []string{preferredFallback, alt1, alt2} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" && trimmed != impl {
+			return trimmed
+		}
+	}
+	return defaultModel(preferredFallback)
 }
 
 func registerDevFlowWorkflows(client *hatchet.Client, rt devFlowRuntime) []hatchet.WorkflowBase {
@@ -391,9 +411,13 @@ func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 		return handleSpecsAndTasks(ctx, raw, designAndReview, rt)
 	}, sandboxTaskOpts(designAndReview)...)
 
-	openPR := wf.NewTask("open-pr", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
-		return handleOpenPR(ctx, raw, specsAndTasks, rt)
+	planDemo := wf.NewDurableTask("plan-demo", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		return handlePlanDemo(ctx, raw, specsAndTasks, rt)
 	}, sandboxTaskOpts(specsAndTasks)...)
+
+	openPR := wf.NewTask("open-pr", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
+		return handleOpenPR(ctx, raw, planDemo, rt)
+	}, sandboxTaskOpts(planDemo)...)
 
 	applyChange := wf.NewDurableTask("apply-change", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handleApplyChange(ctx, raw, openPR, rt)
@@ -584,7 +608,7 @@ func buildDraftPRBody(state devFlowState) string {
 	if state.ChangeID != "" {
 		fmt.Fprintf(&b, " — OpenSpec change `%s`", state.ChangeID)
 	}
-	b.WriteString(".\n")
+	b.WriteString(". Implementation and visual demo verification are in progress — this description will be replaced with the verified visual demo when ready for review.\n")
 	if state.ProposalPRURL != "" {
 		fmt.Fprintf(&b, "\n- **Proposal PR:** %s\n", state.ProposalPRURL)
 	}
@@ -621,7 +645,12 @@ func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return devFlowState{}, err
 	}
-	return runCIAndFix(ctx, raw.withDefaults(), state, rt)
+	preCISHA := state.HeadSHA
+	out, err := runCIAndFix(ctx, raw.withDefaults(), state, rt)
+	if err == nil && strings.TrimSpace(out.ChangeID) != "" && out.HeadSHA != "" && out.HeadSHA != preCISHA {
+		refreshDemoAfterCIFix(ctx, rt, &out)
+	}
+	return out, err
 }
 
 func runCIAndFix(ctx hatchet.DurableContext, in devFlowInput, state devFlowState, rt devFlowRuntime) (devFlowState, error) {
@@ -866,6 +895,7 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return devFlowState{}, err
 	}
+	state.ensureOpenSpecDefaults()
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
 		return state, fmt.Errorf("pr-review: %w", err)
@@ -874,6 +904,10 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	provider, err := codeRT.forge(state.GitProvider, state.GitRemote)
 	if err != nil {
 		return state, fmt.Errorf("pr-review: init forge provider: %w", err)
+	}
+
+	if _, err := publishDemoToPR(ctx, codeRT, provider, &state); err != nil {
+		return state, fmt.Errorf("pr-review: %w", err)
 	}
 
 	pr, err := provider.MarkPRReady(ctx, state.Repo, state.PRNumber)
@@ -1086,6 +1120,9 @@ func formatDevFlowCompletionReport(state devFlowState) string {
 		state.CICycles,
 		state.PRFeedbackCycles,
 	)
+	if state.DemoPlanCycles > 0 {
+		fmt.Fprintf(&b, ", `demo_plan_cycles=%d`", state.DemoPlanCycles)
+	}
 	return b.String()
 }
 

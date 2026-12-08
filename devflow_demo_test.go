@@ -1,0 +1,360 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"hatchery/internal/forge"
+	"hatchery/internal/microvm"
+)
+
+func buildTestDemoBundleB64(t *testing.T, files map[string][]byte) string {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, data := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0644,
+			Size: int64(len(data)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("write tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatalf("write tar body %s: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestDevFlowPlanDemoValidationRetryAndExhaustion(t *testing.T) {
+	t.Run("retries validation failure and succeeds on cycle 2", func(t *testing.T) {
+		var modelsUsed []string
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "plan-demo":
+					modelsUsed = append(modelsUsed, call.req.Model)
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Drafted demo-plan.md"})}, nil
+				case "demo-plan-validate":
+					if call.cycle == 1 {
+						return microvm.Result{ID: id, State: "failed", Stderr: "missing or empty openspec/changes/sac-400/demo-plan.md"}, errors.New("exit status 1")
+					}
+					return microvm.Result{ID: id, State: "completed"}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-400",
+				Title:          "Demo plan retry",
+				Repo:           "sachin/hatchery-test",
+				BaseBranch:     "main",
+				WorkspaceJobID: "job-specs-1",
+			},
+		}
+		rt := devFlowRuntime{sandbox: sb, prompts: mustTestPrompts(t)}
+		in := devFlowInput{IssueID: "SAC-400", MaxPlanCycles: 3}
+
+		state, err := handlePlanDemo(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("handlePlanDemo: %v", err)
+		}
+		if state.DemoPlanCycles != 2 || !slices.Contains(state.Trace, "demo-plan-validate:1:revise") || !slices.Contains(state.Trace, "demo-plan-validate:2:pass") {
+			t.Fatalf("unexpected plan-demo state: %+v", state)
+		}
+		if len(modelsUsed) != 2 || modelsUsed[0] != defaultPlanReviewModel || modelsUsed[0] == defaultImplModel {
+			t.Fatalf("expected non-implementer model %q for plan-demo, got %v", defaultPlanReviewModel, modelsUsed)
+		}
+	})
+
+	t.Run("fails when demo-plan validation never passes", func(t *testing.T) {
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				if call.stage == "demo-plan-validate" {
+					return microvm.Result{ID: "job-val", State: "failed", Stderr: "modified file outside openspec/"}, errors.New("exit status 1")
+				}
+				return microvm.Result{ID: "job-plan", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"})}, nil
+			},
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{IssueID: "SAC-401", Repo: "sachin/hatchery-test", WorkspaceJobID: "job-specs-1"},
+		}
+		rt := devFlowRuntime{sandbox: sb, prompts: mustTestPrompts(t)}
+		if _, err := handlePlanDemo(ctx, devFlowInput{IssueID: "SAC-401", MaxPlanCycles: 2}, nil, rt); err == nil || !strings.Contains(err.Error(), "demo plan validation failed") {
+			t.Fatalf("expected validation failure after 2 cycles, got %v", err)
+		}
+	})
+}
+
+func TestDevFlowDemoVerificationLoopFailuresAndRecovery(t *testing.T) {
+	var demoVerifyModels []string
+	var implPrompts []string
+
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "code-review":
+				// Code review approves every cycle so we isolate demo-run and demo-verify loop gating.
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"code looks clean"}`}),
+				}, nil
+			case "demo-run":
+				if call.cycle == 1 {
+					return microvm.Result{ID: id, State: "failed", Stderr: "missing or empty .hatchery/demo/run.sh"}, errors.New("exit status 1")
+				}
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "demo-verify":
+				demoVerifyModels = append(demoVerifyModels, call.req.Model)
+				if call.cycle == 2 {
+					return microvm.Result{
+						ID:     id,
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"revise","summary":"demo.md brags about unit tests","feedback":"Remove go test counts and show visual CLI screenshot"}`}),
+					}, nil
+				}
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Visual demo satisfies demo-plan.md"}`}),
+				}, nil
+			case "implement":
+				implPrompts = append(implPrompts, call.req.Command)
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Updated demo"})}, nil
+			case "push-pr":
+				return microvm.Result{ID: id, State: "completed", Stdout: fmt.Sprintf("HEAD_SHA=sha%d\n", call.cycle)}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	fg := &fakeForgeProvider{}
+	rt := devFlowRuntime{
+		sandbox: sb,
+		prompts: mustTestPrompts(t),
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+	}
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-402",
+			Title:          "Demo verification loop",
+			GitProvider:    "forgejo",
+			GitRemote:      "https://forgejo.local/sachin/hatchery-test.git",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-402",
+			PRNumber:       18,
+			WorkspaceJobID: "job-push-pr-1",
+			ImplCycles:     1,
+		},
+	}
+
+	state, err := handleCodeReview(ctx, devFlowInput{IssueID: "SAC-402", MaxImplCycles: 3}, nil, rt)
+	if err != nil {
+		t.Fatalf("handleCodeReview: %v", err)
+	}
+	if state.ImplCycles != 3 || state.ReviewVerdict != "approve" || state.DemoVerdict != "approve" {
+		t.Fatalf("unexpected state after 3 cycles: %+v", state)
+	}
+	// Cycle 1 skipped demo-verify LLM call because demo-run failed; cycles 2 & 3 called demo-verify on non-implementer model.
+	if len(demoVerifyModels) != 2 || demoVerifyModels[0] != defaultPlanReviewModel || len(implPrompts) != 2 {
+		t.Fatalf("demoVerifyModels=%v implPrompts=%d", demoVerifyModels, len(implPrompts))
+	}
+	if !slices.Contains(state.Trace, "demo-run:1:fail") || !slices.Contains(state.Trace, "demo-verify:2:revise") || !slices.Contains(state.Trace, "demo-verify:3:approve") {
+		t.Fatalf("unexpected trace: %v", state.Trace)
+	}
+	if len(fg.submittedReviews) != 0 {
+		t.Fatalf("expected zero automated PR review comments in dev-flow, got %d", len(fg.submittedReviews))
+	}
+}
+
+func TestDevFlowPublishDemoToPRAndFeedbackRefresh(t *testing.T) {
+	bundleV1 := buildTestDemoBundleB64(t, map[string][]byte{
+		"demo.md":          []byte("## Visual Demo v1\n\n![CLI Output](assets/cli.png)\n\n![Walkthrough](assets/flow.mp4)\n"),
+		"assets/cli.png":   []byte("png-v1-bytes"),
+		"assets/flow.mp4":  []byte("mp4-v1-bytes"),
+		"../escape.png":    []byte("ignored-traversal"),
+		"assets/notes.txt": []byte("ignored-non-media"),
+	})
+	bundleV2 := buildTestDemoBundleB64(t, map[string][]byte{
+		"demo.md":           []byte("## Visual Demo v2\n\n![Updated CLI](./assets/cli-v2.png)\n"),
+		"assets/cli-v2.png": []byte("png-v2-bytes"),
+	})
+
+	t0 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	fg := &fakeForgeProvider{
+		prResp: forge.PullRequest{Number: 22, HTMLURL: "https://forgejo.local/sachin/hatchery-test/pulls/22", HeadSHA: "sha-init", State: "open"},
+		activitySteps: []forge.PRActivity{
+			{
+				PR: forge.PullRequest{Number: 22, State: "open", HeadSHA: "sha-init"},
+				Reviews: []forge.PRReview{
+					{ID: 1, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "Make output prettier", SubmittedAt: t0},
+				},
+			},
+			{
+				PR: forge.PullRequest{Number: 22, State: "open", HeadSHA: "sha-fb-1"},
+				Reviews: []forge.PRReview{
+					{ID: 1, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "Make output prettier", SubmittedAt: t0},
+					{ID: 2, Author: "sachin", State: forge.ReviewStateApproved, Body: "Awesome demo!", SubmittedAt: t0.Add(time.Minute)},
+				},
+			},
+		},
+	}
+
+	bundleCalls := 0
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "demo-bundle":
+				bundleCalls++
+				if bundleCalls == 1 {
+					return microvm.Result{ID: id, State: "completed", Stdout: "DEMO_BUNDLE_B64=" + bundleV1 + "\n"}, nil
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: "DEMO_BUNDLE_B64=" + bundleV2 + "\n"}, nil
+			case "pr-feedback":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Updated formatting and refreshed demo."})}, nil
+			case "code-review", "demo-verify":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
+			case "demo-run":
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "push-pr-feedback":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=sha-fb-1\n"}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox: sb,
+		linear:  &fakeLinearClient{},
+		prompts: mustTestPrompts(t),
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+	}
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-403",
+			IssueURL:       "https://linear.app/sachin/issue/SAC-403",
+			Title:          "Visual PR demo",
+			GitProvider:    "forgejo",
+			GitRemote:      "https://forgejo.local/sachin/hatchery-test.git",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-403",
+			ProposalPRURL:  "https://forgejo.local/sachin/hatchery-test/pulls/20",
+			DesignPRURL:    "https://forgejo.local/sachin/hatchery-test/pulls/21",
+			PRNumber:       22,
+			PRURL:          "https://forgejo.local/sachin/hatchery-test/pulls/22",
+			HeadSHA:        "sha-init",
+			WorkspaceJobID: "job-ci-1",
+		},
+	}
+
+	state, err := handlePRReview(ctx, devFlowInput{IssueID: "SAC-403", BotUsername: "hatchery-bot", WaitForHuman: true}, nil, rt)
+	if err != nil {
+		t.Fatalf("handlePRReview: %v", err)
+	}
+	if !state.PRApproved || len(fg.updatedPRBodies) != 2 || len(fg.uploadedAttachments) != 2 {
+		t.Fatalf("expected 2 PR body updates and 2 attachment replacements, got bodies=%d attachments=%d", len(fg.updatedPRBodies), len(fg.uploadedAttachments))
+	}
+
+	// Verify initial PR body has rewritten Forgejo attachment URLs (image inline, video link) + compact footer.
+	body1 := fg.updatedPRBodies[0]
+	for _, want := range []string{
+		"## Visual Demo v1",
+		"![CLI Output](https://forgejo.local/attachments/cli.png)",
+		"[Walkthrough](https://forgejo.local/attachments/flow.mp4)",
+		"[Linear SAC-403](https://linear.app/sachin/issue/SAC-403)",
+		"[Proposal PR](https://forgejo.local/sachin/hatchery-test/pulls/20)",
+		"[Design PR](https://forgejo.local/sachin/hatchery-test/pulls/21)",
+	} {
+		if !strings.Contains(body1, want) {
+			t.Errorf("initial PR body missing %q:\n%s", want, body1)
+		}
+	}
+	if len(fg.uploadedAttachments[0]) != 2 {
+		t.Fatalf("expected traversal and non-media entries filtered out, got %d assets", len(fg.uploadedAttachments[0]))
+	}
+
+	// Verify refreshed PR body after human REQUEST_CHANGES round.
+	body2 := fg.updatedPRBodies[1]
+	if !strings.Contains(body2, "## Visual Demo v2") || !strings.Contains(body2, "![Updated CLI](https://forgejo.local/attachments/cli-v2.png)") {
+		t.Fatalf("refreshed PR body missing v2 screenshot:\n%s", body2)
+	}
+	if len(fg.prComments) != 1 || !strings.Contains(fg.prComments[0], "visual demo in the PR description has been refreshed") {
+		t.Fatalf("expected concise demo-refreshed PR reply, got: %+v", fg.prComments)
+	}
+}
+
+func TestDevFlowPublishDemo_UnsupportedAttachmentsAndGitExclusions(t *testing.T) {
+	bundle := buildTestDemoBundleB64(t, map[string][]byte{
+		"demo.md":         []byte("## Demo\n\n![Shot](.hatchery/demo/assets/shot.png)\n"),
+		"assets/shot.png": []byte("png-data"),
+	})
+	fg := &fakeForgeProvider{
+		replaceAttachErr: forge.ErrAttachmentsUnsupported,
+	}
+	sb := &fakeSandboxRunner{
+		runFn: func(_ recordedSandboxCall) (microvm.Result, error) {
+			return microvm.Result{ID: "job-bundle-1", State: "completed", Stdout: "DEMO_BUNDLE_B64=" + bundle + "\n"}, nil
+		},
+	}
+	ctx := &fakeDurableContext{}
+	state := devFlowState{
+		IssueID:        "SAC-404",
+		GitProvider:    "github",
+		Repo:           "acme/app",
+		PRNumber:       9,
+		WorkspaceJobID: "job-1",
+	}
+	published, err := publishDemoToPR(ctx, devFlowRuntime{sandbox: sb}, fg, &state)
+	if err != nil || !published || len(fg.updatedPRBodies) != 1 {
+		t.Fatalf("publishDemoToPR(github) = (%v, %v), bodies=%d", published, err, len(fg.updatedPRBodies))
+	}
+	if strings.Contains(fg.updatedPRBodies[0], ".hatchery/demo/assets/shot.png") || !strings.Contains(fg.updatedPRBodies[0], "binary attachments unsupported") {
+		t.Fatalf("expected stripped local media link fallback, got:\n%s", fg.updatedPRBodies[0])
+	}
+
+	// Verify .hatchery/ git exclusion is enforced on clone and every push helper.
+	for name, cmd := range map[string]string{
+		"clone":            buildCloneCommand("https://git.local/r.git", "main", "hatchery/sac-1", "", ""),
+		"code-checkout":    buildCodeCheckoutCommand("https://git.local/r.git", "hatchery/sac-1", "", "", ""),
+		"push-pr":          buildPushPRCommand("hatchery/sac-1", "SAC-1", "Demo"),
+		"push-ci-fix":      buildPushCIFixCommand("hatchery/sac-1", "SAC-1", 1),
+		"push-pr-feedback": buildPushPRFeedbackCommand("hatchery/sac-1", "SAC-1", 1),
+	} {
+		if !strings.Contains(cmd, ".git/info/exclude") || !strings.Contains(cmd, ".hatchery/") {
+			t.Errorf("%s command missing .hatchery/ exclusion:\n%s", name, cmd)
+		}
+		if strings.HasPrefix(name, "push-") && !strings.Contains(cmd, ":!.hatchery") {
+			t.Errorf("%s command missing :!.hatchery pathspec guard:\n%s", name, cmd)
+		}
+	}
+}

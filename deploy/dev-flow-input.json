@@ -12,8 +12,10 @@
   "models": {
     "planner": "gemini-4-carbon-high",
     "plan_reviewer": "claude-opus-5-5-high",
+    "demo_planner": "claude-opus-5-5-high",
     "implementer": "gemini-4-neon-high",
     "code_reviewer": "claude-sonnet-5-5-high",
+    "demo_verifier": "claude-opus-5-5-high",
     "ci_fixer": "gemini-4-neon-high"
   }
 }

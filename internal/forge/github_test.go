@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -322,5 +323,39 @@ func TestGitHubClient_SubmitPRReview(t *testing.T) {
 	comments, ok := gotPayload["comments"].([]any)
 	if !ok || len(comments) != 1 {
 		t.Fatalf("expected 1 inline comment in payload, got %+v", gotPayload)
+	}
+}
+
+func TestGitHubClient_UpdatePRBodyAndAttachmentsUnsupported(t *testing.T) {
+	var patchedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch || r.URL.Path != "/repos/acme/app/pulls/5" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		var req map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		patchedBody = req["body"]
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"number":   5,
+			"title":    "Demo PR",
+			"html_url": "https://github.com/acme/app/pull/5",
+			"state":    "open",
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewGitHubClient(GitHubConfig{BaseURL: srv.URL, Token: "tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, err := client.UpdatePRBody(context.Background(), "acme/app", 5, "## Visual Demo")
+	if err != nil || pr.Number != 5 || patchedBody != "## Visual Demo" {
+		t.Fatalf("UpdatePRBody = (%+v, %v), body=%q", pr, err, patchedBody)
+	}
+	if atts, err := client.ReplacePRAttachments(context.Background(), "acme/app", 5, nil); err != nil || len(atts) != 0 {
+		t.Fatalf("ReplacePRAttachments(empty) = (%v, %v), want nil", atts, err)
+	}
+	if _, err := client.ReplacePRAttachments(context.Background(), "acme/app", 5, []AttachmentInput{{Name: "a.png", Data: []byte("x")}}); !errors.Is(err, ErrAttachmentsUnsupported) {
+		t.Fatalf("ReplacePRAttachments err = %v, want ErrAttachmentsUnsupported", err)
 	}
 }

@@ -204,11 +204,15 @@ type fakeForgeProvider struct {
 	ciCall      int
 	failingLogs string
 
-	activitySteps    []forge.PRActivity
-	activityIdx      int
-	prComments       []string
-	submittedReviews []forge.SubmitPRReviewInput
-	submitReviewErrs []error
+	activitySteps       []forge.PRActivity
+	activityIdx         int
+	prComments          []string
+	submittedReviews    []forge.SubmitPRReviewInput
+	submitReviewErrs    []error
+	updatedPRBodies     []string
+	updateBodyErr       error
+	uploadedAttachments [][]forge.AttachmentInput
+	replaceAttachErr    error
 }
 
 func (f *fakeForgeProvider) CreateDraftPR(_ context.Context, input forge.CreatePRInput) (forge.PullRequest, error) {
@@ -245,6 +249,35 @@ func (f *fakeForgeProvider) currentActivity() forge.PRActivity {
 
 func (f *fakeForgeProvider) GetPR(_ context.Context, _ string, _ int) (forge.PullRequest, error) {
 	return f.currentActivity().PR, nil
+}
+
+func (f *fakeForgeProvider) UpdatePRBody(_ context.Context, _ string, number int, body string) (forge.PullRequest, error) {
+	f.updatedPRBodies = append(f.updatedPRBodies, body)
+	if f.updateBodyErr != nil {
+		return forge.PullRequest{}, f.updateBodyErr
+	}
+	pr := f.prResp
+	pr.Number = number
+	return pr, nil
+}
+
+func (f *fakeForgeProvider) ReplacePRAttachments(_ context.Context, _ string, _ int, assets []forge.AttachmentInput) ([]forge.Attachment, error) {
+	copied := make([]forge.AttachmentInput, len(assets))
+	copy(copied, assets)
+	f.uploadedAttachments = append(f.uploadedAttachments, copied)
+	if f.replaceAttachErr != nil {
+		return nil, f.replaceAttachErr
+	}
+	out := make([]forge.Attachment, 0, len(assets))
+	for i, a := range assets {
+		out = append(out, forge.Attachment{
+			ID:          int64(500 + i),
+			Name:        a.Name,
+			DownloadURL: "https://forgejo.local/attachments/" + a.Name,
+			Size:        int64(len(a.Data)),
+		})
+	}
+	return out, nil
 }
 
 func (f *fakeForgeProvider) MarkPRReady(_ context.Context, _ string, number int) (forge.PullRequest, error) {
@@ -495,6 +528,12 @@ func TestDevFlowInputDefaults(t *testing.T) {
 		got.Models.BugReviewer != defaultCodeReviewModel {
 		t.Fatalf("unexpected default code review models: %+v", got.Models)
 	}
+	if got.Models.DemoPlanner != defaultPlanReviewModel ||
+		got.Models.DemoVerifier != defaultPlanReviewModel ||
+		got.Models.DemoPlanner == got.Models.Implementer ||
+		got.Models.DemoVerifier == got.Models.Implementer {
+		t.Fatalf("expected non-implementer default demo models (%s), got: %+v", defaultPlanReviewModel, got.Models)
+	}
 	if got.Models.Concluder != defaultDevFlowModel {
 		t.Fatalf("unexpected default concluder model: %+v", got.Models)
 	}
@@ -531,9 +570,21 @@ func TestDevFlowInputPreservesOverrides(t *testing.T) {
 	}
 	if got.Models.Implementer != defaultImplModel ||
 		got.Models.CodeReviewer != defaultCodeReviewModel ||
+		got.Models.DemoPlanner != "gemini-flash-custom" ||
+		got.Models.DemoVerifier != "gemini-flash-custom" ||
 		got.Models.Archiver != defaultImplModel ||
 		got.Models.CIFixer != defaultImplModel {
 		t.Fatalf("unexpected default code models: %+v", got.Models)
+	}
+
+	// When Implementer is overridden to match PlanReviewer, DemoPlanner/DemoVerifier still pick a distinct model.
+	opusImpl := (devFlowInput{
+		Models: devFlowModels{
+			Implementer: defaultPlanReviewModel,
+		},
+	}).withDefaults()
+	if opusImpl.Models.DemoPlanner == opusImpl.Models.Implementer || opusImpl.Models.DemoVerifier == opusImpl.Models.Implementer {
+		t.Fatalf("expected DemoPlanner/DemoVerifier to differ from Implementer=%q: %+v", opusImpl.Models.Implementer, opusImpl.Models)
 	}
 
 	// Explicit overrides (even when author and reviewer intentionally match) are honored.
@@ -619,6 +670,14 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 					State:  "completed",
 					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Specs and tasks valid"}`}),
 				}, nil
+			case "plan-demo":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Wrote demo-plan.md"}),
+				}, nil
+			case "demo-plan-validate":
+				return microvm.Result{ID: id, State: "completed"}, nil
 			case "open-pr":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=bbbb2222\n"}, nil
 			case "implement":
@@ -649,6 +708,14 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 					ID:     id,
 					State:  "completed",
 					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: mustJSON(t, verdict)}),
+				}, nil
+			case "demo-run":
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "demo-verify":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Visual demo verified"}`}),
 				}, nil
 			case "push-pr":
 				return microvm.Result{
@@ -719,6 +786,15 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	}
 
 	ctx.parentState = state
+	state, err = handlePlanDemo(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handlePlanDemo: %v", err)
+	}
+	if state.DemoPlanCycles != 1 || !slices.Contains(state.Trace, "demo-plan-validate:1:pass") {
+		t.Fatalf("unexpected plan-demo state: %+v", state)
+	}
+
+	ctx.parentState = state
 	state, err = handleOpenPR(ctx, in, nil, rt)
 	if err != nil {
 		t.Fatalf("handleOpenPR: %v", err)
@@ -738,14 +814,14 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("implementation DAG: %v", err)
 	}
-	if state.ImplCycles != 2 || state.HeadSHA != "cccc3333" || state.ArchivedChangeDir != "" || state.WorkspaceJobID != "job-push-pr-2" {
+	if state.ImplCycles != 2 || state.HeadSHA != "cccc3333" || state.ArchivedChangeDir != "" || state.WorkspaceJobID != "job-demo-run-2" {
 		t.Fatalf("unexpected impl state: %+v", state)
 	}
-	if slices.Contains(state.Trace, "openspec:archive") || !slices.Contains(state.Trace, "code-review:2:approve") {
-		t.Fatalf("expected active unarchived change before PR review and code-review:2:approve in trace: %v", state.Trace)
+	if slices.Contains(state.Trace, "openspec:archive") || !slices.Contains(state.Trace, "code-review:2:approve") || !slices.Contains(state.Trace, "demo-verify:2:approve") {
+		t.Fatalf("expected active unarchived change and code-review:2:approve + demo-verify:2:approve in trace: %v", state.Trace)
 	}
-	if len(fg.submittedReviews) != 2 || len(fg.submittedReviews[0].Comments) != 1 || fg.submittedReviews[0].Comments[0].Path != "calc.go" || fg.submittedReviews[0].Comments[0].Line != 14 {
-		t.Fatalf("expected 2 automated PR reviews posted with inline calc.go:14 finding, got: %+v", fg.submittedReviews)
+	if len(fg.submittedReviews) != 0 {
+		t.Fatalf("expected quiet dev-flow code-review (0 PR review comments), got: %+v", fg.submittedReviews)
 	}
 
 	// Verify resume_from chaining across every sandbox step after intake.
@@ -1233,6 +1309,8 @@ func TestDevFlowCIAndFixEscalationAndRecovery(t *testing.T) {
 					State:  "completed",
 					Stdout: fmt.Sprintf("HEAD_SHA=fixsha%d\n", call.cycle),
 				}, nil
+			case "demo-run":
+				return microvm.Result{ID: id, State: "completed"}, nil
 			default:
 				t.Fatalf("unexpected stage %q", call.stage)
 				return microvm.Result{}, nil
@@ -1370,6 +1448,16 @@ func TestDevFlowPRReviewSurfaceAllInputTypes(t *testing.T) {
 					State:  "completed",
 					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"clean"}`}),
 				}, nil
+			case "demo-run":
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "demo-verify":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"demo refreshed"}`}),
+				}, nil
+			case "demo-bundle":
+				return microvm.Result{ID: id, State: "completed", Stdout: "DEMO_BUNDLE_EMPTY=true\n"}, nil
 			case "push-pr-feedback":
 				return microvm.Result{
 					ID:     id,
@@ -1615,6 +1703,8 @@ func TestDevFlowArchiveChangePostPRApproval(t *testing.T) {
 		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
 			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
 			switch call.stage {
+			case "demo-bundle":
+				return microvm.Result{ID: id, State: "completed", Stdout: "DEMO_BUNDLE_EMPTY=true\n"}, nil
 			case "archive-checkout":
 				if !strings.Contains(call.req.Command, "git checkout -B 'main' 'origin/main'") {
 					t.Fatalf("unexpected archive-checkout command: %s", call.req.Command)
@@ -1728,6 +1818,10 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "iOS OpenSpec artifact"})}, nil
 			case "proposal-review", "design-review", "specs-tasks-review":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"ok"}`)})}, nil
+			case "plan-demo":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "iOS demo plan"})}, nil
+			case "demo-plan-validate":
+				return microvm.Result{ID: id, State: "completed"}, nil
 			case "push-proposal", "push-design":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=plan001\n"}, nil
 			case "open-pr":
@@ -1762,6 +1856,12 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "implemented swift code"})}, nil
 			case "code-review":
 				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"swift ok"}`)})}, nil
+			case "demo-run":
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "demo-verify":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"ios demo ok"}`)})}, nil
+			case "demo-bundle":
+				return microvm.Result{ID: id, State: "completed", Stdout: "DEMO_BUNDLE_EMPTY=true\n"}, nil
 			case "push-pr":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=impl001\n"}, nil
 			case "verify-ci":
@@ -1814,6 +1914,11 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		t.Fatalf("planning DAG: %v", err)
 	}
 	ctx.parentState = state
+	state, err = handlePlanDemo(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("plan-demo: %v", err)
+	}
+	ctx.parentState = state
 	state, err = handleOpenPR(ctx, in, nil, rt)
 	if err != nil {
 		t.Fatalf("open-pr: %v", err)
@@ -1849,13 +1954,15 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		"openspec-bootstrap", "propose", "proposal-review", "push-proposal",
 		"design-sync-base", "design", "design-review", "push-design",
 		"specs-sync-base", "specs-tasks", "openspec-validate", "specs-tasks-review",
+		"plan-demo", "demo-plan-validate",
 		"open-pr",
 		"archive-checkout", "openspec-archive", "archive-push",
 	}
 	wantMac := []string{
 		"macos-checkout",
-		"implement", "push-pr", "code-review",
-		"verify-ci", "fix-ci", "push-ci-fix", "verify-ci",
+		"implement", "push-pr", "code-review", "demo-run", "demo-verify",
+		"verify-ci", "fix-ci", "push-ci-fix", "verify-ci", "demo-run",
+		"demo-bundle",
 	}
 	if !slices.Equal(linuxStages, wantLinux) {
 		t.Fatalf("linux stages = %v, want %v", linuxStages, wantLinux)

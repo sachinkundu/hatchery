@@ -5,7 +5,7 @@ Issue description:
 {{ .IssueDescription }}
 {{- end }}
 
-OpenSpec change ID: `{{ .ChangeID }}` (active change directory: `{{ .ChangeDir }}`).
+OpenSpec change ID: `{{ .ChangeID }}` (active change directory: `{{ .ChangeDir }}`{{- if .DemoPlanFile }}, demo plan: `{{ .DemoPlanFile }}`{{- end }}{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}).
 
 Human PR review feedback on {{ .PRURL }} (branch `{{ .Branch }}`, base `{{ .BaseBranch }}`):
 {{ .PRFeedback }}
@@ -14,6 +14,11 @@ Human PR review feedback on {{ .PRURL }} (branch `{{ .Branch }}`, base `{{ .Base
 Automated code/spec/security review feedback to address:
 {{ .ReviewFeedback }}
 {{- end }}
+{{- if .DemoFeedback }}
+
+Automated demo verification feedback to address:
+{{ .DemoFeedback }}
+{{- end }}
 {{- if .VerifyCommand }}
 
 Project verification command: `{{ .VerifyCommand }}`
@@ -21,5 +26,6 @@ Project verification command: `{{ .VerifyCommand }}`
 
 Address every human review comment, inline diff comment, and change request carefully:
 1. If code or behavioral changes are needed, edit the files, update unit tests, update the active OpenSpec artifacts in `{{ .ChangeDir }}/` (`specs/`, `tasks.md`, `design.md`) so specifications stay coherent (`openspec validate {{ .ChangeID }} --strict`), and run local checks/tests. Do NOT run `openspec archive` (keep `{{ .ChangeDir }}/` active on the PR branch until after PR approval).
-2. If the human only asked a question and no code changes are required, do not make unnecessary edits.
-3. Commit your changes (or leave clean changes ready to commit) and return a concise Markdown reply summarizing what you changed or answering their questions.
+2. Whenever code, observable behavior, or human-requested demo presentation changes (or demo verification feedback is present), update `.hatchery/demo/run.sh` (and `{{ .ChangeDir }}/demo-plan.md` only if the human explicitly asked to change the demo scenarios) and run `sh .hatchery/demo/run.sh` so `.hatchery/demo/demo.md` and `.hatchery/demo/assets/*` cleanly and visually prove the updated behavior (keep `.hatchery/` out of git commits, and keep `.hatchery/demo/demo.md` free of test counts, `make check` logs, or code changelogs).
+3. If the human only asked a question and no code or demo changes are required, do not make unnecessary edits.
+4. Commit your repository changes (excluding `.hatchery/`) or leave clean changes ready to commit, and return a concise Markdown reply answering the human reviewer's feedback.

@@ -1,0 +1,517 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
+	"hatchery/internal/forge"
+	"hatchery/internal/microvm"
+	"hatchery/internal/prompts"
+)
+
+const (
+	demoDirPath          = ".hatchery/demo"
+	demoScriptPath       = ".hatchery/demo/run.sh"
+	demoMarkdownPath     = ".hatchery/demo/demo.md"
+	demoAssetsDirPath    = ".hatchery/demo/assets"
+	maxDemoBundleBytes   = 16 << 20
+	maxDemoAssetBytes    = 8 << 20
+	maxDemoMarkdownBytes = 512 << 10
+	maxDemoAssets        = 5
+)
+
+var (
+	mdLinkPattern = regexp.MustCompile(`(!?)\[([^\]]*)\]\(([^)\s]+)\)`)
+)
+
+func handlePlanDemo(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if rt.sandbox == nil {
+		return devFlowState{}, errors.New("plan-demo: sandbox runner is not configured")
+	}
+	in := raw.withDefaults()
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, err
+	}
+	state.ensureOpenSpecDefaults()
+
+	if err := runPlanDemoLoop(ctx, rt, in, &state); err != nil {
+		return state, err
+	}
+	return state, nil
+}
+
+func runPlanDemoLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState) error {
+	var feedback string
+	for cycle := 1; cycle <= in.MaxPlanCycles; cycle++ {
+		state.DemoPlanCycles++
+		promptText, err := rt.renderPrompt(prompts.DemoPlanner, state.demoPlannerPromptData(feedback))
+		if err != nil {
+			return err
+		}
+		res, _, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
+			Stage:        "plan-demo",
+			Cycle:        state.DemoPlanCycles,
+			Model:        in.Models.DemoPlanner,
+			Mode:         agyModeAuto,
+			PromptName:   prompts.DemoPlanner,
+			Prompt:       promptText,
+			ResumeFrom:   state.WorkspaceJobID,
+			RestoreState: "Planning",
+		})
+		if err != nil {
+			return err
+		}
+		if res.ID != "" {
+			state.WorkspaceJobID = res.ID
+		}
+		state.Trace = append(state.Trace, fmt.Sprintf("plan-demo:%d", state.DemoPlanCycles))
+
+		valFeedback, ok := runDemoPlanValidation(ctx, rt, state)
+		if ok {
+			state.Trace = append(state.Trace, fmt.Sprintf("demo-plan-validate:%d:pass", state.DemoPlanCycles))
+			rt.recordStageFirstPass(ctx, "plan-demo", cycle, true)
+			return nil
+		}
+		state.Trace = append(state.Trace, fmt.Sprintf("demo-plan-validate:%d:revise", state.DemoPlanCycles))
+		feedback = valFeedback
+	}
+	rt.recordStageFirstPass(ctx, "plan-demo", in.MaxPlanCycles, false)
+	return fmt.Errorf("plan-demo: demo plan validation failed after %d cycle(s): %s", in.MaxPlanCycles, feedback)
+}
+
+func runDemoPlanValidation(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState) (string, bool) {
+	res, runErr := rt.sandbox.RunStep(ctx, "demo-plan-validate", state.DemoPlanCycles, microvm.Request{
+		Command:    buildValidateDemoPlanCommand(state.ChangeID, state.ChangeDir),
+		ResumeFrom: state.WorkspaceJobID,
+	})
+	if res.ID != "" && runErr == nil {
+		state.WorkspaceJobID = res.ID
+		return "", true
+	}
+	stdout, stderr := readFullStepLogs(ctx, rt.sandbox, res)
+	msg := strings.TrimSpace(stdout + "\n" + stderr)
+	if msg == "" && runErr != nil {
+		msg = runErr.Error()
+	}
+	return "Demo plan validation failed:\n" + msg, false
+}
+
+func runSandboxedDemoVerify(
+	ctx hatchet.DurableContext,
+	codeRT devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	cycle int,
+	restoreState string,
+) (reviewVerdict, error) {
+	runRes, runErr := codeRT.sandbox.RunStep(ctx, "demo-run", cycle, microvm.Request{
+		Command:    buildDemoReplayCommand(),
+		ResumeFrom: state.codeWorkspaceID(),
+	})
+	if runRes.ID != "" {
+		state.setCodeWorkspaceID(runRes.ID)
+	}
+	if runErr != nil {
+		stdout, stderr := readFullStepLogs(ctx, codeRT.sandbox, runRes)
+		detail := strings.TrimSpace(strings.TrimSpace(stdout) + "\n" + strings.TrimSpace(stderr))
+		if detail == "" {
+			detail = runErr.Error()
+		}
+		state.Trace = append(state.Trace, fmt.Sprintf("demo-run:%d:fail", cycle))
+		return reviewVerdict{
+			Verdict:  "revise",
+			Summary:  "Demo script (.hatchery/demo/run.sh) failed clean-slate replay",
+			Feedback: fmt.Sprintf("Clean-slate execution of `%s` failed:\n```\n%s\n```", demoScriptPath, truncateText(detail, 3000)),
+		}, nil
+	}
+	state.Trace = append(state.Trace, fmt.Sprintf("demo-run:%d:pass", cycle))
+
+	promptText, err := codeRT.renderPrompt(prompts.DemoVerifier, state.demoVerifierPromptData(cycle))
+	if err != nil {
+		return reviewVerdict{}, err
+	}
+	_, out, err := runAgyStepWithAuthEscalation(ctx, codeRT, in, state, agyStepSpec{
+		Stage:        "demo-verify",
+		Cycle:        cycle,
+		Model:        in.Models.DemoVerifier,
+		Mode:         agyModePlan,
+		PromptName:   prompts.DemoVerifier,
+		Prompt:       promptText,
+		JSONSchema:   reviewVerdictSchema,
+		ResumeFrom:   state.codeWorkspaceID(),
+		RestoreState: restoreState,
+	})
+	if err != nil {
+		return reviewVerdict{}, err
+	}
+	verdict, err := parseAgyReviewVerdict(out)
+	if err != nil {
+		return reviewVerdict{}, fmt.Errorf("demo-verify cycle %d: %w", cycle, err)
+	}
+	state.Trace = append(state.Trace, fmt.Sprintf("demo-verify:%d:%s", cycle, verdict.Verdict))
+	return verdict, nil
+}
+
+func refreshDemoAfterCIFix(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState) {
+	codeRT, err := rt.withCodeRunner(*state)
+	if err != nil {
+		ctx.Log(fmt.Sprintf("[ci-and-fix] skip post-CI demo refresh: %v", err))
+		return
+	}
+	cycle := max(state.CICycles, 1)
+	res, runErr := codeRT.sandbox.RunStep(ctx, "demo-run", cycle, microvm.Request{
+		Command:    buildOptionalDemoReplayCommand(),
+		ResumeFrom: state.codeWorkspaceID(),
+	})
+	if runErr != nil {
+		ctx.Log(fmt.Sprintf("[ci-and-fix] post-CI demo refresh failed (continuing with previous demo): %v", runErr))
+		return
+	}
+	if res.ID != "" {
+		state.setCodeWorkspaceID(res.ID)
+	}
+	state.Trace = append(state.Trace, "demo-refresh:ci")
+}
+
+func combineVerificationFeedback(codeVerdict, demoVerdict reviewVerdict) string {
+	var sections []string
+	if codeVerdict.Verdict != "approve" {
+		fb := strings.TrimSpace(codeVerdict.Feedback)
+		if fb == "" {
+			fb = strings.TrimSpace(codeVerdict.Summary)
+		}
+		if fb != "" {
+			sections = append(sections, "### Code / Spec / Security Review Feedback\n\n"+fb)
+		}
+	}
+	if demoVerdict.Verdict != "approve" {
+		fb := strings.TrimSpace(demoVerdict.Feedback)
+		if fb == "" {
+			fb = strings.TrimSpace(demoVerdict.Summary)
+		}
+		if fb != "" {
+			sections = append(sections, "### Demo Verification Feedback\n\n"+fb)
+		}
+	}
+	return strings.Join(sections, "\n\n")
+}
+
+type demoBundle struct {
+	DemoMarkdown string
+	Assets       []forge.AttachmentInput
+}
+
+func publishDemoToPR(ctx hatchet.Context, codeRT devFlowRuntime, provider forge.Provider, state *devFlowState) (bool, error) {
+	if provider == nil || codeRT.sandbox == nil || state.PRNumber <= 0 {
+		return false, nil
+	}
+	cycle := max(state.PRFeedbackCycles+1, 1)
+	res, err := codeRT.sandbox.RunStep(ctx, "demo-bundle", cycle, microvm.Request{
+		Command:    buildDemoBundleCommand(),
+		ResumeFrom: state.codeWorkspaceID(),
+	})
+	if err != nil {
+		return false, fmt.Errorf("publish-demo: extract demo bundle: %w", err)
+	}
+	if res.ID != "" {
+		state.setCodeWorkspaceID(res.ID)
+	}
+	stdout, _ := readFullStepLogs(ctx, codeRT.sandbox, res)
+	b64 := parsePrefixedMarker(stdout, "DEMO_BUNDLE_B64=")
+	if b64 == "" {
+		return false, nil
+	}
+
+	bundle, err := unpackDemoBundle(b64)
+	if err != nil {
+		return false, fmt.Errorf("publish-demo: unpack demo bundle: %w", err)
+	}
+	if strings.TrimSpace(bundle.DemoMarkdown) == "" {
+		return false, nil
+	}
+
+	rewritten, err := uploadAndRewriteDemoAssets(ctx, provider, *state, bundle)
+	if err != nil {
+		return false, err
+	}
+
+	prBody := formatDemoPRBody(*state, rewritten)
+	if _, err := provider.UpdatePRBody(ctx, state.Repo, state.PRNumber, prBody); err != nil {
+		return false, fmt.Errorf("publish-demo: update PR #%d body: %w", state.PRNumber, err)
+	}
+	state.Trace = append(state.Trace, "pr:demo-published")
+	return true, nil
+}
+
+func uploadAndRewriteDemoAssets(ctx hatchet.Context, provider forge.Provider, state devFlowState, bundle demoBundle) (string, error) {
+	if len(bundle.Assets) == 0 {
+		return bundle.DemoMarkdown, nil
+	}
+	uploaded, err := provider.ReplacePRAttachments(ctx, state.Repo, state.PRNumber, bundle.Assets)
+	if errors.Is(err, forge.ErrAttachmentsUnsupported) {
+		ctx.Log(fmt.Sprintf("[publish-demo] provider %q does not support PR binary attachments; omitting local media links", state.GitProvider))
+		return stripUnresolvedLocalMediaLinks(bundle.DemoMarkdown), nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("publish-demo: upload PR #%d attachments: %w", state.PRNumber, err)
+	}
+	urlByName := make(map[string]string, len(uploaded))
+	for _, att := range uploaded {
+		if att.Name != "" && att.DownloadURL != "" {
+			urlByName[att.Name] = att.DownloadURL
+		}
+	}
+	return rewriteDemoAssetLinks(bundle.DemoMarkdown, urlByName), nil
+}
+
+func unpackDemoBundle(b64 string) (demoBundle, error) {
+	rawArchive, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
+	if err != nil {
+		return demoBundle{}, fmt.Errorf("decode base64 archive: %w", err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(rawArchive))
+	if err != nil {
+		return demoBundle{}, fmt.Errorf("open gzip stream: %w", err)
+	}
+	defer func() { _ = gz.Close() }()
+
+	tr := tar.NewReader(io.LimitReader(gz, maxDemoBundleBytes))
+	var bundle demoBundle
+	var totalBytes int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return demoBundle{}, fmt.Errorf("read tar entry: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		if err := collectDemoTarEntry(tr, hdr.Name, &bundle, &totalBytes); err != nil {
+			return demoBundle{}, err
+		}
+	}
+	return bundle, nil
+}
+
+func collectDemoTarEntry(tr *tar.Reader, rawName string, bundle *demoBundle, totalBytes *int64) error {
+	clean, ok := cleanDemoArchivePath(rawName)
+	if !ok {
+		return nil
+	}
+	if clean == "demo.md" {
+		data, err := readBoundedEntry(tr, maxDemoMarkdownBytes, totalBytes)
+		if err != nil {
+			return fmt.Errorf("read demo.md: %w", err)
+		}
+		bundle.DemoMarkdown = strings.TrimSpace(string(data))
+		return nil
+	}
+	assetRel, isAsset := strings.CutPrefix(clean, "assets/")
+	if !isAsset || strings.Contains(assetRel, "/") || !isSupportedDemoMediaExt(assetRel) || len(bundle.Assets) >= maxDemoAssets {
+		return nil
+	}
+	data, err := readBoundedEntry(tr, maxDemoAssetBytes, totalBytes)
+	if err != nil {
+		return fmt.Errorf("read asset %s: %w", assetRel, err)
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	bundle.Assets = append(bundle.Assets, forge.AttachmentInput{
+		Name: assetRel,
+		Data: data,
+	})
+	return nil
+}
+
+func readBoundedEntry(r io.Reader, maxEntry int64, totalBytes *int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxEntry+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxEntry {
+		return nil, fmt.Errorf("entry exceeds %d byte limit", maxEntry)
+	}
+	*totalBytes += int64(len(data))
+	if *totalBytes > maxDemoBundleBytes {
+		return nil, fmt.Errorf("bundle exceeds %d byte limit", maxDemoBundleBytes)
+	}
+	return data, nil
+}
+
+func cleanDemoArchivePath(raw string) (string, bool) {
+	trimmed := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"), "./")
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+		return "", false
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func isSupportedDemoMediaExt(name string) bool {
+	ext := strings.ToLower(path.Ext(strings.TrimSpace(name)))
+	return slices.Contains([]string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mov"}, ext)
+}
+
+func isDemoVideoExt(name string) bool {
+	ext := strings.ToLower(path.Ext(strings.TrimSpace(name)))
+	return slices.Contains([]string{".mp4", ".webm", ".mov"}, ext)
+}
+
+func rewriteDemoAssetLinks(markdown string, urlByName map[string]string) string {
+	return mdLinkPattern.ReplaceAllStringFunc(markdown, func(match string) string {
+		parts := mdLinkPattern.FindStringSubmatch(match)
+		if len(parts) != 4 {
+			return match
+		}
+		bang, alt, target := parts[1], parts[2], parts[3]
+		assetName, ok := extractLocalDemoAssetName(target)
+		if !ok {
+			return match
+		}
+		hostedURL, found := urlByName[assetName]
+		if !found || hostedURL == "" {
+			return match
+		}
+		if isDemoVideoExt(assetName) {
+			label := strings.TrimSpace(alt)
+			if label == "" {
+				label = assetName
+			}
+			return fmt.Sprintf("[%s](%s)", label, hostedURL)
+		}
+		return fmt.Sprintf("%s[%s](%s)", bang, alt, hostedURL)
+	})
+}
+
+func stripUnresolvedLocalMediaLinks(markdown string) string {
+	return mdLinkPattern.ReplaceAllStringFunc(markdown, func(match string) string {
+		parts := mdLinkPattern.FindStringSubmatch(match)
+		if len(parts) != 4 {
+			return match
+		}
+		_, alt, target := parts[1], parts[2], parts[3]
+		assetName, ok := extractLocalDemoAssetName(target)
+		if !ok {
+			return match
+		}
+		label := strings.TrimSpace(alt)
+		if label == "" {
+			label = assetName
+		}
+		return fmt.Sprintf("*(visual artifact `%s`: %s — binary attachments unsupported on this Git host)*", assetName, label)
+	})
+}
+
+func extractLocalDemoAssetName(rawTarget string) (string, bool) {
+	trimmed := strings.TrimSpace(rawTarget)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") {
+		return "", false
+	}
+	trimmed = strings.TrimPrefix(trimmed, "./")
+	trimmed = strings.TrimPrefix(trimmed, ".hatchery/demo/")
+	trimmed = strings.TrimPrefix(trimmed, "assets/")
+	cleaned := path.Clean(trimmed)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.Contains(cleaned, "/") || !isSupportedDemoMediaExt(cleaned) {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func formatDemoPRBody(state devFlowState, demoMarkdown string) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(demoMarkdown))
+
+	var refs []string
+	if state.IssueURL != "" {
+		refs = append(refs, fmt.Sprintf("[Linear %s](%s)", state.IssueID, state.IssueURL))
+	} else if state.IssueID != "" {
+		refs = append(refs, fmt.Sprintf("**%s**", state.IssueID))
+	}
+	if state.ProposalPRURL != "" {
+		refs = append(refs, fmt.Sprintf("[Proposal PR](%s)", state.ProposalPRURL))
+	}
+	if state.DesignPRURL != "" {
+		refs = append(refs, fmt.Sprintf("[Design PR](%s)", state.DesignPRURL))
+	}
+	if len(refs) > 0 {
+		b.WriteString("\n\n---\n")
+		b.WriteString(strings.Join(refs, " · "))
+	}
+	return b.String()
+}
+
+func parsePrefixedMarker(stdout, prefix string) string {
+	for line := range strings.SplitSeq(stdout, "\n") {
+		if val, ok := strings.CutPrefix(strings.TrimSpace(line), prefix); ok {
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
+}
+
+func buildValidateDemoPlanCommand(changeID, changeDir string) string {
+	planPath := shellQuote(changeDir + "/demo-plan.md")
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf(`if [ ! -s %s ]; then echo "missing or empty %s/demo-plan.md" >&2; exit 1; fi`, planPath, changeDir),
+		`bad=$(git status --porcelain | awk '{print $NF}' | grep -v '^openspec/' || true)`,
+		`if [ -n "$bad" ]; then echo "plan-demo modified files outside openspec/: $bad" >&2; exit 1; fi`,
+		fmt.Sprintf(`if command -v openspec >/dev/null 2>&1; then openspec validate %s --strict; fi`, shellQuote(changeID)),
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildDemoReplayCommand() string {
+	lines := []string{
+		"set -eu",
+		excludeHatcheryDirLine(),
+		fmt.Sprintf(`if [ ! -s %s ]; then echo "missing or empty %s" >&2; exit 1; fi`, shellQuote(demoScriptPath), demoScriptPath),
+		`pre_status=$(git status --porcelain)`,
+		fmt.Sprintf(`rm -rf %s %s && mkdir -p %s`, shellQuote(demoAssetsDirPath), shellQuote(demoMarkdownPath), shellQuote(demoAssetsDirPath)),
+		fmt.Sprintf(`sh %s`, shellQuote(demoScriptPath)),
+		fmt.Sprintf(`if [ ! -s %s ]; then echo "demo script did not generate non-empty %s" >&2; exit 1; fi`, shellQuote(demoMarkdownPath), demoMarkdownPath),
+		fmt.Sprintf(`asset_file=$(find %s -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.webp' -o -iname '*.svg' -o -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mov' \) -print -quit 2>/dev/null || true)`, shellQuote(demoAssetsDirPath)),
+		fmt.Sprintf(`if [ -z "$asset_file" ]; then echo "demo script produced no visual assets in %s" >&2; exit 1; fi`, demoAssetsDirPath),
+		`post_status=$(git status --porcelain)`,
+		`if [ "$pre_status" != "$post_status" ]; then echo "demo script left dirty repository files outside .hatchery/:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildOptionalDemoReplayCommand() string {
+	return strings.Join([]string{
+		"set -eu",
+		fmt.Sprintf(`if [ ! -s %s ]; then exit 0; fi`, shellQuote(demoScriptPath)),
+		buildDemoReplayCommand(),
+	}, "\n")
+}
+
+func buildDemoBundleCommand() string {
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf(`if [ ! -s %s ]; then printf 'DEMO_BUNDLE_EMPTY=true\n'; exit 0; fi`, shellQuote(demoMarkdownPath)),
+		fmt.Sprintf(`items="demo.md"; if [ -d %s ]; then items="$items assets"; fi`, shellQuote(demoAssetsDirPath)),
+		fmt.Sprintf(`printf 'DEMO_BUNDLE_B64=%%s\n' "$(tar -czf - -C %s $items | base64 | tr -d '\n')"`, shellQuote(demoDirPath)),
+	}
+	return strings.Join(lines, "\n")
+}

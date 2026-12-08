@@ -174,6 +174,7 @@ go_root=$(go env GOROOT)
 cp -a "$go_root" "$root/go"
 chmod 0755 "$root" "$root/go"
 chmod 1777 "$root/tmp"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/usr/bin/termshot" ./cmd/hatchery-termshot
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/init" ./cmd/hatchery-guest
 truncate -s "${HATCHERY_ROOTFS_SIZE:-1536M}" "$stage/rootfs.ext4"
 mkfs.ext4 -q -F -d "$root" "$stage/rootfs.ext4"

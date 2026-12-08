@@ -169,11 +169,16 @@ func buildAgyCommand(prompt, mode, jsonSchema string) string {
 	return strings.Join(parts, "\n")
 }
 
+func excludeHatcheryDirLine() string {
+	return `mkdir -p .git/info && (grep -qxF '.hatchery/' .git/info/exclude 2>/dev/null || printf '.hatchery/\n' >> .git/info/exclude)`
+}
+
 func buildCloneCommand(cloneURL, baseBranch, branch, authorName, authorEmail string) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git clone --branch %s %s .", shellQuote(baseBranch), shellQuote(cloneURL)),
 		fmt.Sprintf("git checkout -B %s", shellQuote(branch)),
+		excludeHatcheryDirLine(),
 	}
 	if strings.TrimSpace(authorName) != "" {
 		lines = append(lines, fmt.Sprintf("git config user.name %s", shellQuote(strings.TrimSpace(authorName))))
@@ -189,6 +194,7 @@ func buildCodeCheckoutCommand(cloneURL, branch, authorName, authorEmail, setupCm
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git clone --branch %s %s .", shellQuote(branch), shellQuote(cloneURL)),
+		excludeHatcheryDirLine(),
 	}
 	if strings.TrimSpace(authorName) != "" {
 		lines = append(lines, fmt.Sprintf("git config user.name %s", shellQuote(strings.TrimSpace(authorName))))
@@ -316,6 +322,7 @@ func buildOpenPRPushCommand(baseBranch, branch, issueID, title string) string {
 		"git reset --hard",
 		"git clean -fd",
 		fmt.Sprintf("git checkout -B %s %s", shellQuote(branch), shellQuote("origin/"+baseBranch)),
+		excludeHatcheryDirLine(),
 		`if [ -d "$carry_dir" ]; then mkdir -p openspec && cp -a "$carry_dir/." openspec/ && rm -rf "$carry_dir"; fi`,
 		`if [ -d openspec ]; then git add -- openspec; fi`,
 		fmt.Sprintf(`if ! git diff --cached --quiet; then git commit -m %s; fi`, shellQuote(msg)),
@@ -332,7 +339,9 @@ func buildPushPRCommand(branch, issueID, title string) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", shellQuote(branch)),
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
+		excludeHatcheryDirLine(),
+		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, shellQuote(msg)),
 		fmt.Sprintf("git push origin %s", shellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}
@@ -344,7 +353,9 @@ func buildPushCIFixCommand(branch, issueID string, cycle int) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", shellQuote(branch)),
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
+		excludeHatcheryDirLine(),
+		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, shellQuote(msg)),
 		fmt.Sprintf("git push origin %s", shellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}
@@ -356,7 +367,9 @@ func buildPushPRFeedbackCommand(branch, issueID string, cycle int) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", shellQuote(branch)),
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
+		excludeHatcheryDirLine(),
+		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, shellQuote(msg)),
 		fmt.Sprintf("git push origin %s", shellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}
@@ -804,14 +817,51 @@ func (s devFlowState) specTasksReviewerPromptData() prompts.SpecTasksReviewerDat
 	}
 }
 
+func (s devFlowState) demoPlannerPromptData(feedback string) prompts.DemoPlannerData {
+	s.ensureOpenSpecDefaults()
+	return prompts.DemoPlannerData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		Repo:             s.Repo,
+		BaseBranch:       s.BaseBranch,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
+		CodeRunner:       s.CodeRunner,
+		Feedback:         feedback,
+	}
+}
+
+func (s devFlowState) demoVerifierPromptData(cycle int) prompts.DemoVerifierData {
+	s.ensureOpenSpecDefaults()
+	return prompts.DemoVerifierData{
+		IssueID:          s.IssueID,
+		Title:            s.Title,
+		IssueDescription: s.IssueDescription,
+		Repo:             s.Repo,
+		Branch:           s.Branch,
+		BaseBranch:       s.BaseBranch,
+		ChangeID:         s.ChangeID,
+		ChangeDir:        s.ChangeDir,
+		CodeRunner:       s.CodeRunner,
+		Cycle:            cycle,
+	}
+}
+
 func (s devFlowState) implementerPromptData(feedback string) prompts.ImplementerData {
 	s.ensureOpenSpecDefaults()
+	var demoPlanFile string
+	if s.ChangeDir != "" {
+		demoPlanFile = s.ChangeDir + "/demo-plan.md"
+	}
 	return prompts.ImplementerData{
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,
 		ChangeID:         s.ChangeID,
 		ChangeDir:        s.ChangeDir,
+		DemoPlanFile:     demoPlanFile,
+		CodeRunner:       s.CodeRunner,
 		Feedback:         feedback,
 		VerifyCommand:    s.VerifyCommand,
 		Branch:           s.Branch,
@@ -867,19 +917,26 @@ func (s devFlowState) ciFixerPromptData(summary, failingLogs, humanGuidance stri
 	}
 }
 
-func (s devFlowState) prFeedbackPromptData(prFeedback, reviewFeedback string) prompts.PRFeedbackData {
+func (s devFlowState) prFeedbackPromptData(prFeedback, reviewFeedback, demoFeedback string) prompts.PRFeedbackData {
 	s.ensureOpenSpecDefaults()
+	var demoPlanFile string
+	if s.ChangeDir != "" {
+		demoPlanFile = s.ChangeDir + "/demo-plan.md"
+	}
 	return prompts.PRFeedbackData{
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,
 		ChangeID:         s.ChangeID,
 		ChangeDir:        s.ChangeDir,
+		DemoPlanFile:     demoPlanFile,
+		CodeRunner:       s.CodeRunner,
 		PRURL:            s.PRURL,
 		Branch:           s.Branch,
 		BaseBranch:       s.BaseBranch,
 		PRFeedback:       prFeedback,
 		ReviewFeedback:   reviewFeedback,
+		DemoFeedback:     demoFeedback,
 		VerifyCommand:    s.VerifyCommand,
 	}
 }

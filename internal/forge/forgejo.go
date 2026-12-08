@@ -156,6 +156,24 @@ func (c *ForgejoClient) GetPR(ctx context.Context, repo string, number int) (Pul
 	return current.toPullRequest(), nil
 }
 
+// UpdatePRBody updates the Markdown description of an existing Forgejo pull request.
+func (c *ForgejoClient) UpdatePRBody(ctx context.Context, repo string, number int, body string) (PullRequest, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	if number <= 0 {
+		return PullRequest{}, errors.New("forge: pull request number must be positive")
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d", c.baseURL, url.PathEscape(owner), url.PathEscape(name), number)
+	var updated forgejoPR
+	if err := c.doJSON(ctx, http.MethodPatch, endpoint, map[string]any{"body": body}, &updated); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: update PR #%d body: %w", number, err)
+	}
+	return updated.toPullRequest(), nil
+}
+
 // MarkPRReady transitions a Forgejo draft pull request to ready for review by removing its WIP prefix.
 func (c *ForgejoClient) MarkPRReady(ctx context.Context, repo string, number int) (PullRequest, error) {
 	owner, name, err := splitRepo(repo)

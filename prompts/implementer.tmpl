@@ -5,11 +5,14 @@ Issue description:
 {{ .IssueDescription }}
 {{- end }}
 
-Branch: `{{ .Branch }}` (base: `{{ .BaseBranch }}`).
+Branch: `{{ .Branch }}` (base: `{{ .BaseBranch }}`{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}).
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
+{{- if .DemoPlanFile }}
+Demo plan: `{{ .DemoPlanFile }}`.
+{{- end }}
 {{- if .Feedback }}
 
-Review feedback to address:
+Review / demo verification feedback to address:
 {{ .Feedback }}
 {{- end }}
 {{- if .VerifyCommand }}
@@ -17,8 +20,12 @@ Review feedback to address:
 Project verification command: `{{ .VerifyCommand }}`
 {{- end }}
 
-Execute the OpenSpec `apply-change` workflow (`openspec-apply-change` skill / `openspec instructions apply --change {{ .ChangeID }} --json`):
-1. Read `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, `{{ .ChangeDir }}/specs/`, and `{{ .ChangeDir }}/tasks.md`.
-2. Work systematically through every unchecked `- [ ]` task in `{{ .ChangeDir }}/tasks.md` (and any items flagged in review feedback), writing clean implementation code, unit tests, and docs, and verifying each task's completion check before marking it `- [x]` in `{{ .ChangeDir }}/tasks.md`.
-3. Run the repository's local tests, linters, and verification command to confirm everything passes. Do NOT run `openspec archive` (keep `{{ .ChangeDir }}/` active on `{{ .Branch }}` so human reviewers see active specs and tasks on the Code PR; archiving runs internally on `{{ .BaseBranch }}` after PR approval).
-4. Commit your changes on `{{ .Branch }}` (or leave clean changes ready to commit) and summarize what was implemented.
+Execute the OpenSpec `apply-change` workflow (`openspec-apply-change` skill / `openspec instructions apply --change {{ .ChangeID }} --json`) and satisfy the Demo Plan:
+1. Read `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, `{{ .ChangeDir }}/specs/`, `{{ .ChangeDir }}/tasks.md`, and `{{ .ChangeDir }}/demo-plan.md` (if present).
+2. Work systematically through every unchecked `- [ ]` task in `{{ .ChangeDir }}/tasks.md` (and every item flagged in review/demo feedback), writing clean implementation code, unit tests, and docs, and verifying each task's completion check before marking it `- [x]` in `{{ .ChangeDir }}/tasks.md`.
+3. Run the repository's local tests, linters, and verification command to confirm everything passes. Do NOT run `openspec archive` (keep `{{ .ChangeDir }}/` active on `{{ .Branch }}`; archiving runs internally on `{{ .BaseBranch }}` after PR approval).
+4. Satisfy `{{ .ChangeDir }}/demo-plan.md` by creating a deterministic, self-contained executable `.hatchery/demo/run.sh` (`chmod +x .hatchery/demo/run.sh`) and executing `sh .hatchery/demo/run.sh` to generate:
+   - Visual proof assets in `.hatchery/demo/assets/` (at most 5 files; use `termshot --title "<Scenario>" --out .hatchery/demo/assets/<slug>.png -- <cmd>` for terminal/CLI/API/consumer-program screenshots, or `xcrun simctl io booted screenshot` on iOS Simulator UI targets). Compile any temporary consumer/demo driver binary under `.hatchery/demo/bin/` so the repository working tree stays completely clean.
+   - Clean, human-first PR walkthrough in `.hatchery/demo/demo.md` referencing visual assets via relative `![Caption](assets/<slug>.png)` links. Focus strictly on visually showing what was achieved for the end user — do NOT include unit test counts, `go test`/`swift test`/`make check` output, or file-by-file code implementation summaries in `.hatchery/demo/demo.md`.
+   - Note: `.hatchery/` is git-excluded and MUST NOT be staged or committed to git; Hatchery replays `.hatchery/demo/run.sh` independently during verification and uploads `.hatchery/demo/assets/` as PR attachments.
+5. Commit your repository changes on `{{ .Branch }}` (excluding `.hatchery/`) or leave clean changes ready to commit, and summarize what was delivered.

@@ -130,6 +130,37 @@ func (c *GitHubClient) getPRPayload(ctx context.Context, repo string, number int
 	return out, nil
 }
 
+// UpdatePRBody updates the Markdown description of an existing GitHub pull request.
+func (c *GitHubClient) UpdatePRBody(ctx context.Context, repo string, number int, body string) (PullRequest, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	if number <= 0 {
+		return PullRequest{}, errors.New("forge: pull request number must be positive")
+	}
+	var out githubPRPayload
+	if err := c.doJSON(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, name, number), map[string]any{"body": body}, &out); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: github update PR #%d body: %w", number, err)
+	}
+	return out.toPullRequest(), nil
+}
+
+// ReplacePRAttachments is not natively supported by the GitHub REST API without
+// committing binary assets to a repository branch.
+func (c *GitHubClient) ReplacePRAttachments(_ context.Context, repo string, number int, assets []AttachmentInput) ([]Attachment, error) {
+	if _, _, err := splitRepo(repo); err != nil {
+		return nil, err
+	}
+	if number <= 0 {
+		return nil, errors.New("forge: pull request number must be positive")
+	}
+	if len(assets) == 0 {
+		return nil, nil
+	}
+	return nil, ErrAttachmentsUnsupported
+}
+
 func (c *GitHubClient) MarkPRReady(ctx context.Context, repo string, number int) (PullRequest, error) {
 	pr, err := c.getPRPayload(ctx, repo, number)
 	if err != nil {
