@@ -2,6 +2,8 @@ package prompts
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -334,6 +336,22 @@ func (r *Renderer) Render(name Name, data any) (string, error) {
 		return "", fmt.Errorf("render prompt template %q: %w", name, err)
 	}
 	return strings.TrimSpace(buf.String()), nil
+}
+
+// TemplateSHA256 returns the lowercase hex SHA-256 digest of the raw named prompt template.
+func (r *Renderer) TemplateSHA256(name Name) (string, error) {
+	if r == nil || r.loader == nil {
+		return "", errors.New("prompt renderer is not configured")
+	}
+	if !name.IsKnown() {
+		return "", fmt.Errorf("unknown prompt %q", name)
+	}
+	raw, err := r.loader.Load(name)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func truncateText(s string, maxLen int) string {

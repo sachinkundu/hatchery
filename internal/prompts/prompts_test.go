@@ -299,5 +299,16 @@ func TestRenderer_Errors(t *testing.T) {
 		if _, err := r.Render(Proposer, ProposerData{}); err == nil {
 			t.Fatal("expected render error for unknown field")
 		}
+		h, err := r.TemplateSHA256(Proposer)
+		if err != nil || len(h) != 64 {
+			t.Fatalf("TemplateSHA256 = (%q, %v), want 64-char sha256", h, err)
+		}
+		if _, err := r.TemplateSHA256(Name("invalid")); err == nil {
+			t.Fatal("expected unknown prompt error from TemplateSHA256")
+		}
+		var nilR *Renderer
+		if _, err := nilR.TemplateSHA256(Proposer); err == nil {
+			t.Fatal("expected nil renderer error from TemplateSHA256")
+		}
 	})
 }

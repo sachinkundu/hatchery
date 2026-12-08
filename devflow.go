@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+	"go.opentelemetry.io/otel/trace"
 
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
@@ -30,11 +31,14 @@ type linearClient interface {
 type forgeFactory func(gitProvider, gitRemote string) (forge.Provider, error)
 
 type devFlowRuntime struct {
-	sandbox      sandboxRunner
-	macosSandbox sandboxRunner
-	linear       linearClient
-	forge        forgeFactory
-	prompts      prompts.Store
+	sandbox       sandboxRunner
+	macosSandbox  sandboxRunner
+	linear        linearClient
+	forge         forgeFactory
+	prompts       prompts.Store
+	tracer        trace.Tracer
+	langfuse      scorePoster
+	trajectoryDir string
 }
 
 func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, error) {
@@ -577,6 +581,7 @@ func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err := ensureCIGreen(ctx, codeRT, in, provider, &state, "CI & Fixing"); err != nil {
 		return state, err
 	}
+	codeRT.recordCIFirstPass(ctx, state)
 	return state, nil
 }
 
@@ -744,6 +749,7 @@ func runCIFixStep(
 		Cycle:        state.CICycles,
 		Model:        in.Models.CIFixer,
 		Mode:         agyModeAuto,
+		PromptName:   prompts.CIFixer,
 		Prompt:       fixPrompt,
 		ResumeFrom:   state.codeWorkspaceID(),
 		RestoreState: restoreState,
@@ -827,10 +833,15 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		}
 		state.PRApproved = true
 		state.Trace = append(state.Trace, "gate:pr:auto-approve", "pr:merged")
+		codeRT.recordHumanPRRevisions(ctx, state)
 		return state, nil
 	}
 
-	return observePRSurface(ctx, codeRT, in, provider, state, resolveBotUsername(in, state))
+	outState, err := observePRSurface(ctx, codeRT, in, provider, state, resolveBotUsername(in, state))
+	if err == nil {
+		codeRT.recordHumanPRRevisions(ctx, outState)
+	}
+	return outState, err
 }
 
 func observePRSurface(
@@ -913,6 +924,7 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 		Cycle:        1,
 		Model:        in.Models.Archiver,
 		Mode:         agyModeAuto,
+		PromptName:   prompts.Archiver,
 		Prompt:       archivePrompt,
 		ResumeFrom:   state.WorkspaceJobID,
 		RestoreState: "Concluding",

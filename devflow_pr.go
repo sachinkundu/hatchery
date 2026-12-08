@@ -422,6 +422,7 @@ func runPRFeedbackLoop(
 			Cycle:        stepCycle,
 			Model:        in.Models.Implementer,
 			Mode:         agyModeAuto,
+			PromptName:   prompts.PRFeedback,
 			Prompt:       fbPrompt,
 			ResumeFrom:   state.codeWorkspaceID(),
 			RestoreState: "PR Review",

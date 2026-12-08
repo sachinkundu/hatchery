@@ -59,6 +59,7 @@ func runSingleImplementCycle(
 		Cycle:        state.ImplCycles,
 		Model:        in.Models.Implementer,
 		Mode:         agyModeAuto,
+		PromptName:   prompts.Implementer,
 		Prompt:       implPrompt,
 		ResumeFrom:   state.codeWorkspaceID(),
 		RestoreState: "In Progress",

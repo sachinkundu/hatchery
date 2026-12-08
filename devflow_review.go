@@ -67,6 +67,7 @@ func runCodeReviewAndReviseLoop(
 		}
 
 		if verdict.Verdict == "approve" || state.ImplCycles >= in.MaxImplCycles {
+			codeRT.recordStageFirstPass(ctx, "code-review", cycle, verdict.Verdict == "approve")
 			return nil
 		}
 
@@ -96,6 +97,7 @@ func runSandboxedCodeReview(
 		Cycle:        cycle,
 		Model:        in.Models.CodeReviewer,
 		Mode:         agyModePlan,
+		PromptName:   prompts.CodeReviewer,
 		Prompt:       promptText,
 		JSONSchema:   reviewVerdictSchema,
 		ResumeFrom:   state.codeWorkspaceID(),

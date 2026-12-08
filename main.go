@@ -8,17 +8,20 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/langfuse"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/otel"
 	"hatchery/internal/prompts"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func main() {
@@ -49,6 +52,11 @@ func runWorker(ctx context.Context) error {
 	}()
 
 	sandbox := newSandboxClient()
+	devFlowRT, err := newDevFlowRuntime(client, sandbox, instrumentor.TracerProvider().Tracer("hatchery"))
+	if err != nil {
+		return fmt.Errorf("initialize dev-flow runtime: %w", err)
+	}
+
 	maxRuns := int32(1)
 	strategy := hatchet.GroupRoundRobin
 	sandboxConcurrency := hatchet.WithConcurrency(&hatchet.Concurrency{
@@ -58,29 +66,11 @@ func runWorker(ctx context.Context) error {
 	})
 
 	workspace := client.NewStandaloneTask("sandbox-job", func(ctx hatchet.Context, input workspaceInput) (microvm.Result, error) {
-		req := microvm.Request{
-			Command:     input.Command,
-			Bundle:      input.Bundle,
-			ResumeFrom:  input.ResumeFrom,
-			Model:       input.Model,
-			Credentials: input.Credentials,
-		}
-		if input.Stage != "" || input.Cycle != 0 {
-			cycle := input.Cycle
-			if cycle == 0 {
-				cycle = 1
-			}
-			return executeSandboxStep(ctx, sandbox, input.Stage, cycle, req)
-		}
-		return executeSandbox(ctx, sandbox, req)
+		return runStandaloneSandboxJob(ctx, sandbox, devFlowRT, input)
 	}, hatchet.WithExecutionTimeout(sandboxTaskLimit), hatchet.WithScheduleTimeout(sandboxScheduleLimit),
 		hatchet.WithMaxReassignmentsAllowed(3), sandboxConcurrency,
 	)
 
-	devFlowRT, err := newDevFlowRuntime(client, sandbox)
-	if err != nil {
-		return fmt.Errorf("initialize dev-flow runtime: %w", err)
-	}
 	workflows := append([]hatchet.WorkflowBase{workspace}, registerDevFlowWorkflows(client, devFlowRT)...)
 	worker, err := client.NewWorker(
 		"software-factory-worker",
@@ -98,7 +88,81 @@ func runWorker(ctx context.Context) error {
 	return nil
 }
 
-func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client) (devFlowRuntime, error) {
+func runStandaloneSandboxJob(
+	ctx hatchet.Context,
+	sandbox *http.Client,
+	rt devFlowRuntime,
+	input workspaceInput,
+) (microvm.Result, error) {
+	req := microvm.Request{
+		Command:     input.Command,
+		Bundle:      input.Bundle,
+		ResumeFrom:  input.ResumeFrom,
+		Model:       input.Model,
+		Credentials: input.Credentials,
+	}
+	startTime := time.Now().UTC()
+	var (
+		res microvm.Result
+		err error
+	)
+	cycle := input.Cycle
+	if cycle == 0 {
+		cycle = 1
+	}
+	if input.Stage != "" || input.Cycle != 0 {
+		res, err = executeSandboxStep(ctx, sandbox, input.Stage, cycle, req)
+	} else {
+		res, err = executeSandbox(ctx, sandbox, req)
+	}
+	endTime := time.Now().UTC()
+
+	if slices.Contains(input.Credentials, microvm.CredentialAgy) {
+		recordStandaloneSandboxTelemetry(ctx, rt, input, cycle, startTime, endTime, res, err)
+	}
+	return res, err
+}
+
+func recordStandaloneSandboxTelemetry(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	input workspaceInput,
+	cycle int,
+	startTime, endTime time.Time,
+	res microvm.Result,
+	runErr error,
+) {
+	stdout, _ := readFullStepLogs(ctx, rt.sandbox, res)
+	if strings.TrimSpace(stdout) == "" {
+		return
+	}
+	parsed, parseErr := parseAgyOutput(stdout)
+	if parseErr != nil && !strings.Contains(stdout, `"event":"init"`) && !strings.Contains(stdout, `"event":"step_update"`) {
+		return
+	}
+	stage := strings.TrimSpace(input.Stage)
+	if stage == "" {
+		stage = "sandbox-job"
+	}
+	recordAgyAttemptTelemetry(ctx, rt, agyTelemetryEvent{
+		Spec: agyStepSpec{
+			Stage:        stage,
+			Cycle:        cycle,
+			Model:        input.Model,
+			Prompt:       input.Command,
+			PromptSHA256: sha256Hex(input.Command),
+		},
+		Attempt:    0,
+		StartTime:  startTime,
+		EndTime:    endTime,
+		Result:     res,
+		Stdout:     stdout,
+		Parsed:     parsed,
+		AttemptErr: runErr,
+	})
+}
+
+func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trace.Tracer) (devFlowRuntime, error) {
 	promptsDir := strings.TrimSpace(os.Getenv("HATCHERY_PROMPTS_DIR"))
 	if promptsDir == "" {
 		promptsDir = "prompts"
@@ -109,9 +173,18 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client) (devFlowRun
 	}
 
 	rt := devFlowRuntime{
-		sandbox:      httpSandboxRunner{client: sandbox},
-		macosSandbox: hatchetMacSandboxRunner{client: client},
-		prompts:      promptStore,
+		sandbox:       httpSandboxRunner{client: sandbox},
+		macosSandbox:  hatchetMacSandboxRunner{client: client},
+		prompts:       promptStore,
+		tracer:        tracer,
+		trajectoryDir: strings.TrimSpace(os.Getenv("HATCHERY_TRAJECTORY_DIR")),
+	}
+	if lfCfg, ok := langfuse.ConfigFromEnv(); ok {
+		lfClient, lfErr := langfuse.NewClient(lfCfg)
+		if lfErr != nil {
+			return devFlowRuntime{}, lfErr
+		}
+		rt.langfuse = lfClient
 	}
 
 	clientID := loadOptionalSecret("LINEAR_CLIENT_ID", "linear-client-id")

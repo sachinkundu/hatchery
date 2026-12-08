@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/microvm"
 	"hatchery/internal/prompts"
+	"hatchery/internal/trajectory"
 )
 
 const (
@@ -96,22 +98,36 @@ func (r hatchetMacSandboxRunner) ReadLog(ctx context.Context, jobID, name string
 }
 
 type agyStepSpec struct {
-	Stage        string
-	Cycle        int
-	Model        string
-	Mode         string
-	Prompt       string
-	JSONSchema   string
-	ResumeFrom   string
-	RestoreState string
+	Stage         string
+	Cycle         int
+	Model         string
+	Mode          string
+	PromptName    prompts.Name
+	PromptSHA256  string
+	Prompt        string
+	JSONSchema    string
+	ResumeFrom    string
+	RestoreState  string
+	IssueID       string
+	Repo          string
+	WorkflowRunID string
 }
 
 type agyJSONOutput struct {
-	ConversationID   string          `json:"conversation_id,omitempty"`
-	Status           string          `json:"status,omitempty"`
-	Response         string          `json:"response,omitempty"`
-	StructuredOutput json.RawMessage `json:"structured_output,omitempty"`
-	Error            string          `json:"error,omitempty"`
+	ConversationID   string                 `json:"conversation_id,omitempty"`
+	Status           string                 `json:"status,omitempty"`
+	Response         string                 `json:"response,omitempty"`
+	StructuredOutput json.RawMessage        `json:"structured_output,omitempty"`
+	Error            string                 `json:"error,omitempty"`
+	DurationSeconds  float64                `json:"duration_seconds,omitempty"`
+	NumTurns         int                    `json:"num_turns,omitempty"`
+	Usage            *trajectory.TokenUsage `json:"usage,omitempty"`
+	FinishedReason   string                 `json:"finished_reason,omitempty"`
+}
+
+type agyStreamResultLine struct {
+	Event  string         `json:"event"`
+	Result *agyJSONOutput `json:"result"`
 }
 
 type reviewFinding struct {
@@ -137,7 +153,7 @@ func buildAgyCommand(prompt, mode, jsonSchema string) string {
 	promptB64 := base64.StdEncoding.EncodeToString([]byte(prompt))
 	parts = append(parts, `prompt_file="${TMPDIR:-/work/.hatchery}/hatchery-prompt.txt"`)
 	parts = append(parts, fmt.Sprintf(`printf '%%s' %s | base64 -d > "$prompt_file"`, shellQuote(promptB64)))
-	parts = append(parts, `set -- -p "$(cat "$prompt_file")" --output-format json --dangerously-skip-permissions`)
+	parts = append(parts, `set -- -p "$(cat "$prompt_file")" --output-format stream-json --dangerously-skip-permissions`)
 	if strings.TrimSpace(mode) != "" {
 		parts = append(parts, fmt.Sprintf(`set -- "$@" --mode %s`, shellQuote(strings.TrimSpace(mode))))
 	}
@@ -407,8 +423,7 @@ func parseAgyOutput(stdout string) (agyJSONOutput, error) {
 		return agyJSONOutput{}, errors.New("agy produced empty stdout")
 	}
 
-	var direct agyJSONOutput
-	if err := json.Unmarshal([]byte(trimmed), &direct); err == nil && (direct.Status != "" || direct.Response != "" || direct.Error != "") {
+	if direct, ok := unmarshalAgyEnvelope(trimmed); ok {
 		return direct, nil
 	}
 
@@ -418,12 +433,29 @@ func parseAgyOutput(stdout string) (agyJSONOutput, error) {
 		if !strings.HasPrefix(line, "{") {
 			continue
 		}
-		var parsed agyJSONOutput
-		if err := json.Unmarshal([]byte(line), &parsed); err == nil && (parsed.Status != "" || parsed.Response != "" || parsed.Error != "") {
+		if parsed, ok := unmarshalAgyEnvelope(line); ok {
 			return parsed, nil
 		}
 	}
 	return agyJSONOutput{}, fmt.Errorf("could not parse agy JSON output: %s", truncateText(trimmed, 240))
+}
+
+func unmarshalAgyEnvelope(raw string) (agyJSONOutput, bool) {
+	var streamEvt agyStreamResultLine
+	if err := json.Unmarshal([]byte(raw), &streamEvt); err == nil && streamEvt.Event == "result" && streamEvt.Result != nil {
+		if hasAgyEnvelopeFields(*streamEvt.Result) {
+			return *streamEvt.Result, true
+		}
+	}
+	var direct agyJSONOutput
+	if err := json.Unmarshal([]byte(raw), &direct); err == nil && hasAgyEnvelopeFields(direct) {
+		return direct, true
+	}
+	return agyJSONOutput{}, false
+}
+
+func hasAgyEnvelopeFields(out agyJSONOutput) bool {
+	return out.Status != "" || out.Response != "" || out.Error != ""
 }
 
 func parseAgyReviewVerdict(out agyJSONOutput) (reviewVerdict, error) {
@@ -540,10 +572,21 @@ func runAgyStepWithAuthEscalation(
 	state *devFlowState,
 	spec agyStepSpec,
 ) (microvm.Result, agyJSONOutput, error) {
+	if state != nil {
+		if spec.IssueID == "" {
+			spec.IssueID = state.IssueID
+		}
+		if spec.Repo == "" {
+			spec.Repo = state.Repo
+		}
+	}
+	if spec.PromptSHA256 == "" {
+		spec.PromptSHA256 = rt.promptTemplateSHA256(spec.PromptName, spec.Prompt)
+	}
 	cmd := buildAgyCommand(spec.Prompt, spec.Mode, spec.JSONSchema)
 
 	for attempt := 0; ; attempt++ {
-		res, parsed, authFailed, err := executeAgyAttempt(ctx, rt.sandbox, spec, cmd, attempt)
+		res, parsed, authFailed, err := executeAgyAttempt(ctx, rt, spec, cmd, attempt)
 		if authFailed {
 			if escErr := escalateAuthGate(ctx, rt, in, state, spec.RestoreState); escErr != nil {
 				return res, parsed, escErr
@@ -556,7 +599,7 @@ func runAgyStepWithAuthEscalation(
 
 func executeAgyAttempt(
 	ctx hatchet.Context,
-	runner sandboxRunner,
+	rt devFlowRuntime,
 	spec agyStepSpec,
 	cmd string,
 	attempt int,
@@ -571,27 +614,52 @@ func executeAgyAttempt(
 		Model:       spec.Model,
 		Credentials: []string{microvm.CredentialAgy},
 	}
-	res, runErr := runner.RunStep(ctx, stage, spec.Cycle, req)
-	stdout, stderr := readFullStepLogs(ctx, runner, res)
-
-	if runErr != nil {
-		if isAgyAuthFailure(res, stdout, stderr, runErr) {
-			return res, agyJSONOutput{}, true, nil
-		}
-		return res, agyJSONOutput{}, false, fmt.Errorf("agy %s step failed: %w", spec.Stage, runErr)
-	}
+	startTime := time.Now().UTC()
+	res, runErr := rt.sandbox.RunStep(ctx, stage, spec.Cycle, req)
+	stdout, stderr := readFullStepLogs(ctx, rt.sandbox, res)
+	endTime := time.Now().UTC()
 
 	parsed, parseErr := parseAgyOutput(stdout)
-	if parseErr != nil {
-		return res, agyJSONOutput{}, false, fmt.Errorf("agy %s output: %w", spec.Stage, parseErr)
+	var (
+		finalErr   error
+		outParsed  agyJSONOutput
+		authFailed bool
+	)
+
+	switch {
+	case runErr != nil && isAgyAuthFailure(res, stdout, stderr, runErr):
+		authFailed = true
+		finalErr = runErr
+	case runErr != nil:
+		finalErr = fmt.Errorf("agy %s step failed: %w", spec.Stage, runErr)
+	case parseErr != nil:
+		finalErr = fmt.Errorf("agy %s output: %w", spec.Stage, parseErr)
+	case strings.EqualFold(parsed.Status, "ERROR") && isAgyAuthErrorMessage(parsed.Error):
+		authFailed = true
+		outParsed = parsed
+		finalErr = errors.New(parsed.Error)
+	case strings.EqualFold(parsed.Status, "ERROR"):
+		outParsed = parsed
+		finalErr = fmt.Errorf("agy %s returned error: %s", spec.Stage, parsed.Error)
+	default:
+		outParsed = parsed
 	}
-	if strings.EqualFold(parsed.Status, "ERROR") {
-		if isAgyAuthErrorMessage(parsed.Error) {
-			return res, parsed, true, nil
-		}
-		return res, parsed, false, fmt.Errorf("agy %s returned error: %s", spec.Stage, parsed.Error)
+
+	recordAgyAttemptTelemetry(ctx, rt, agyTelemetryEvent{
+		Spec:       spec,
+		Attempt:    attempt,
+		StartTime:  startTime,
+		EndTime:    endTime,
+		Result:     res,
+		Stdout:     stdout,
+		Parsed:     parsed,
+		AttemptErr: finalErr,
+	})
+
+	if authFailed {
+		return res, outParsed, true, nil
 	}
-	return res, parsed, false, nil
+	return res, outParsed, false, finalErr
 }
 
 func escalateAuthGate(

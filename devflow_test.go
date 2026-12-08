@@ -242,6 +242,8 @@ func (f *fakeForgeProvider) GetFailingJobLogs(_ context.Context, _, _ string) (s
 
 type fakeDurableContext struct {
 	hatchet.DurableContext
+	ctx              context.Context
+	runID            string
 	parentState      devFlowState
 	parentQueue      []any
 	wasSkipped       bool
@@ -271,6 +273,26 @@ func (f *fakeDurableContext) WaitForForgeEvent(eventKey, expr string, out any) e
 		return json.Unmarshal(raw, out)
 	}
 	return nil
+}
+
+func (f *fakeDurableContext) baseCtx() context.Context {
+	if f.ctx != nil {
+		return f.ctx
+	}
+	return context.Background()
+}
+
+func (f *fakeDurableContext) Deadline() (time.Time, bool) { return f.baseCtx().Deadline() }
+func (f *fakeDurableContext) Done() <-chan struct{}       { return f.baseCtx().Done() }
+func (f *fakeDurableContext) Err() error                  { return f.baseCtx().Err() }
+func (f *fakeDurableContext) Value(key any) any           { return f.baseCtx().Value(key) }
+func (f *fakeDurableContext) GetContext() context.Context { return f.baseCtx() }
+
+func (f *fakeDurableContext) WorkflowRunId() string { //nolint:revive // implements hatchet.Context
+	if f.runID != "" {
+		return f.runID
+	}
+	return "00000000-0000-0000-0000-000000000001"
 }
 
 func (f *fakeDurableContext) Log(message string) {

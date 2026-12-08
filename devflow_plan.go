@@ -262,6 +262,7 @@ func runProposalReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in dev
 			Cycle:        state.ProposalCycles,
 			Model:        in.Models.Proposer,
 			Mode:         agyModeAuto,
+			PromptName:   prompts.Proposer,
 			Prompt:       genPrompt,
 			ResumeFrom:   state.WorkspaceJobID,
 			RestoreState: "Planning",
@@ -277,7 +278,7 @@ func runProposalReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in dev
 		if err != nil {
 			return lastVerdict, err
 		}
-		verdict, revRes, err := executePlanningReviewer(ctx, rt, in, state, "proposal-review", state.ProposalCycles, in.Models.ProposalReviewer, revPrompt)
+		verdict, revRes, err := executePlanningReviewer(ctx, rt, in, state, "proposal-review", state.ProposalCycles, in.Models.ProposalReviewer, prompts.ProposalReviewer, revPrompt)
 		if err != nil {
 			return lastVerdict, err
 		}
@@ -285,10 +286,12 @@ func runProposalReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in dev
 		lastVerdict = verdict
 		state.Trace = append(state.Trace, fmt.Sprintf("proposal-review:%d:%s", state.ProposalCycles, verdict.Verdict))
 		if verdict.Verdict == "approve" {
+			rt.recordStageFirstPass(ctx, "proposal-review", cycle, true)
 			return lastVerdict, nil
 		}
 		feedback = verdict.Feedback
 	}
+	rt.recordStageFirstPass(ctx, "proposal-review", in.MaxPlanCycles, lastVerdict.Verdict == "approve")
 	return lastVerdict, nil
 }
 
@@ -306,6 +309,7 @@ func runDesignReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFl
 			Cycle:        state.DesignCycles,
 			Model:        in.Models.Designer,
 			Mode:         agyModeAuto,
+			PromptName:   prompts.Designer,
 			Prompt:       genPrompt,
 			ResumeFrom:   state.WorkspaceJobID,
 			RestoreState: "Planning",
@@ -323,7 +327,7 @@ func runDesignReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFl
 		if err != nil {
 			return lastVerdict, err
 		}
-		verdict, revRes, err := executePlanningReviewer(ctx, rt, in, state, "design-review", state.DesignCycles, in.Models.DesignReviewer, revPrompt)
+		verdict, revRes, err := executePlanningReviewer(ctx, rt, in, state, "design-review", state.DesignCycles, in.Models.DesignReviewer, prompts.DesignReviewer, revPrompt)
 		if err != nil {
 			return lastVerdict, err
 		}
@@ -331,10 +335,12 @@ func runDesignReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFl
 		lastVerdict = verdict
 		state.Trace = append(state.Trace, fmt.Sprintf("design-review:%d:%s", state.DesignCycles, verdict.Verdict))
 		if verdict.Verdict == "approve" {
+			rt.recordStageFirstPass(ctx, "design-review", cycle, true)
 			return lastVerdict, nil
 		}
 		feedback = verdict.Feedback
 	}
+	rt.recordStageFirstPass(ctx, "design-review", in.MaxPlanCycles, lastVerdict.Verdict == "approve")
 	return lastVerdict, nil
 }
 
@@ -352,6 +358,7 @@ func runSpecsTasksReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in d
 			Cycle:        state.SpecTasksCycles,
 			Model:        in.Models.SpecTasks,
 			Mode:         agyModeAuto,
+			PromptName:   prompts.SpecTasks,
 			Prompt:       genPrompt,
 			ResumeFrom:   state.WorkspaceJobID,
 			RestoreState: "Planning",
@@ -373,7 +380,7 @@ func runSpecsTasksReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in d
 		if err != nil {
 			return lastVerdict, err
 		}
-		verdict, revRes, err := executePlanningReviewer(ctx, rt, in, state, "specs-tasks-review", state.SpecTasksCycles, in.Models.SpecTasksReviewer, revPrompt)
+		verdict, revRes, err := executePlanningReviewer(ctx, rt, in, state, "specs-tasks-review", state.SpecTasksCycles, in.Models.SpecTasksReviewer, prompts.SpecTasksReviewer, revPrompt)
 		if err != nil {
 			return lastVerdict, err
 		}
@@ -381,10 +388,12 @@ func runSpecsTasksReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in d
 		lastVerdict = verdict
 		state.Trace = append(state.Trace, fmt.Sprintf("specs-tasks-review:%d:%s", state.SpecTasksCycles, verdict.Verdict))
 		if verdict.Verdict == "approve" {
+			rt.recordStageFirstPass(ctx, "specs-tasks-review", cycle, true)
 			return lastVerdict, nil
 		}
 		feedback = verdict.Feedback
 	}
+	rt.recordStageFirstPass(ctx, "specs-tasks-review", in.MaxPlanCycles, lastVerdict.Verdict == "approve")
 	return lastVerdict, nil
 }
 
@@ -413,6 +422,7 @@ func executePlanningReviewer(
 	stage string,
 	cycle int,
 	model string,
+	promptName prompts.Name,
 	promptText string,
 ) (reviewVerdict, microvm.Result, error) {
 	revRes, revOut, err := runAgyStepWithAuthEscalation(ctx, rt, in, state, agyStepSpec{
@@ -420,6 +430,7 @@ func executePlanningReviewer(
 		Cycle:        cycle,
 		Model:        model,
 		Mode:         agyModePlan,
+		PromptName:   promptName,
 		Prompt:       promptText,
 		JSONSchema:   reviewVerdictSchema,
 		ResumeFrom:   state.WorkspaceJobID,
