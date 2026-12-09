@@ -242,7 +242,7 @@ func publishDemoToPR(ctx hatchet.Context, codeRT devFlowRuntime, provider forge.
 		return false, fmt.Errorf("publish-demo: unpack demo bundle: %w", err)
 	}
 	if strings.TrimSpace(bundle.DemoMarkdown) == "" {
-		return false, nil
+		return false, errors.New("publish-demo: unpacked demo bundle is missing non-empty demo.md")
 	}
 
 	rewritten, err := uploadAndRewriteDemoAssets(ctx, provider, *state, bundle)
@@ -513,8 +513,12 @@ func buildDemoBundleCommand() string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf(`if [ ! -s %s ]; then printf 'DEMO_BUNDLE_EMPTY=true\n'; exit 0; fi`, shellQuote(demoMarkdownPath)),
-		fmt.Sprintf(`items="demo.md"; if [ -d %s ]; then items="$items assets"; fi`, shellQuote(demoAssetsDirPath)),
-		fmt.Sprintf(`printf 'DEMO_BUNDLE_B64=%%s\n' "$(COPYFILE_DISABLE=1 tar -czf - -C %s $items | base64 | tr -d '\n')"`, shellQuote(demoDirPath)),
+		`tmp_tar="${TMPDIR:-/tmp}/hatchery-demo-bundle-$$.tar.gz"`,
+		`trap 'rm -f "$tmp_tar"' EXIT`,
+		`set -- demo.md`,
+		fmt.Sprintf(`if [ -d %s ]; then set -- "$@" assets; fi`, shellQuote(demoAssetsDirPath)),
+		fmt.Sprintf(`COPYFILE_DISABLE=1 tar -czf "$tmp_tar" -C %s "$@"`, shellQuote(demoDirPath)),
+		`printf 'DEMO_BUNDLE_B64=%s\n' "$(base64 < "$tmp_tar" | tr -d '\n')"`,
 	}
 	return strings.Join(lines, "\n")
 }

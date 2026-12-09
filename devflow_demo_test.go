@@ -8,6 +8,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -361,11 +364,61 @@ func TestDevFlowPublishDemo_UnsupportedAttachmentsAndGitExclusions(t *testing.T)
 }
 
 func TestDevFlowDemoMacOSHygieneAndChunkedLogRead(t *testing.T) {
-	if cmd := buildDemoBundleCommand(); !strings.Contains(cmd, "COPYFILE_DISABLE=1 tar -czf -") {
-		t.Fatalf("buildDemoBundleCommand missing COPYFILE_DISABLE=1:\n%s", cmd)
+	bundleCmd := buildDemoBundleCommand()
+	if !strings.Contains(bundleCmd, `COPYFILE_DISABLE=1 tar -czf "$tmp_tar"`) || !strings.Contains(bundleCmd, `set -- "$@" assets`) {
+		t.Fatalf("buildDemoBundleCommand missing zsh-safe tar invocation:\n%s", bundleCmd)
 	}
 	if cmd := buildDemoReplayCommand(); !strings.Contains(cmd, "! -name '.*'") {
 		t.Fatalf("buildDemoReplayCommand missing dotfile exclusion:\n%s", cmd)
+	}
+
+	// Execute buildDemoBundleCommand under both /bin/sh and /bin/zsh (when available)
+	// to verify zsh's no-word-splitting default does not break tar argument passing.
+	workDir := t.TempDir()
+	assetsDir := filepath.Join(workDir, ".hatchery", "demo", "assets")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".hatchery", "demo", "demo.md"), []byte("## iOS Studio\n\n![Home](assets/studio-positive.png)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetsDir, "studio-positive.png"), []byte("png-sim-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shells := []struct {
+		name string
+		bin  string
+		flag string
+	}{
+		{name: "sh", bin: "/bin/sh", flag: "-c"},
+	}
+	if _, err := os.Stat("/bin/zsh"); err == nil {
+		shells = append(shells, struct {
+			name string
+			bin  string
+			flag string
+		}{name: "zsh", bin: "/bin/zsh", flag: "-lc"})
+	}
+	for _, sh := range shells {
+		t.Run("bundle-exec-"+sh.name, func(t *testing.T) {
+			cmd := exec.Command(sh.bin, sh.flag, bundleCmd)
+			cmd.Dir = workDir
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s failed: %v\noutput:\n%s", sh.name, err, string(out))
+			}
+			b64 := parsePrefixedMarker(string(out), "DEMO_BUNDLE_B64=")
+			if b64 == "" {
+				t.Fatalf("%s output missing DEMO_BUNDLE_B64:\n%s", sh.name, string(out))
+			}
+			gotBundle, err := unpackDemoBundle(b64)
+			if err != nil {
+				t.Fatalf("%s unpackDemoBundle: %v", sh.name, err)
+			}
+			if !strings.Contains(gotBundle.DemoMarkdown, "## iOS Studio") || len(gotBundle.Assets) != 1 || gotBundle.Assets[0].Name != "studio-positive.png" {
+				t.Fatalf("%s unpacked unexpected bundle: %+v", sh.name, gotBundle)
+			}
+		})
 	}
 
 	// Verify AppleDouble ._*.png and .DS_Store files are skipped during unpack.
@@ -381,6 +434,24 @@ func TestDevFlowDemoMacOSHygieneAndChunkedLogRead(t *testing.T) {
 	}
 	if len(bundle.Assets) != 1 || bundle.Assets[0].Name != "home.png" {
 		t.Fatalf("expected only home.png asset after skipping dotfiles, got: %+v", bundle.Assets)
+	}
+
+	// Verify non-empty DEMO_BUNDLE_B64 missing demo.md fails loudly instead of silently skipping PR body update.
+	emptyDemoBundle := buildTestDemoBundleB64(t, map[string][]byte{
+		"assets/home.png": []byte("png"),
+	})
+	sbEmpty := &fakeSandboxRunner{
+		runFn: func(_ recordedSandboxCall) (microvm.Result, error) {
+			return microvm.Result{ID: "job-bundle-empty-md", State: "completed", Stdout: "DEMO_BUNDLE_B64=" + emptyDemoBundle + "\n"}, nil
+		},
+	}
+	if _, err := publishDemoToPR(&fakeDurableContext{}, devFlowRuntime{sandbox: sbEmpty}, &fakeForgeProvider{}, &devFlowState{
+		IssueID:        "SAC-406",
+		Repo:           "sachin/hatchery-ios-test",
+		PRNumber:       11,
+		WorkspaceJobID: "job-1",
+	}); err == nil || !strings.Contains(err.Error(), "missing non-empty demo.md") {
+		t.Fatalf("expected missing demo.md error, got: %v", err)
 	}
 
 	// Verify truncated demo-bundle output returns a clear diagnostic error.
