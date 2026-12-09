@@ -624,3 +624,136 @@ printf '## Harbor Scorecard: PASS\n' > "$out_dir/scorecard.md"
 		t.Fatalf("unexpected runLocalHarborCompare response: %+v", resp)
 	}
 }
+
+func TestCompoundFlowMacOSProjectRunsOnHomedesktopSandbox(t *testing.T) {
+	now := time.Date(2026, 12, 9, 3, 0, 0, 0, time.UTC)
+	const vmCloneURL = "http://10.200.0.1:8098/sachin/hatchery-ios-test.git"
+
+	projects := map[string]linear.ProjectConfig{
+		"hatchery-ios-test": {
+			GitProvider: "forgejo",
+			GitRemote:   "https://forgejo.local/sachin/hatchery-ios-test.git",
+			VMGitRemote: vmCloneURL,
+			Repo:        "sachin/hatchery-ios-test",
+			BaseBranch:  "main",
+			BotUsername: "hatchery-bot",
+			GitAuthor:   linear.GitAuthorConfig{Name: "Hatchery Bot", Email: "bot@hatchery.local"},
+			CodeRunner:  "macos",
+		},
+	}
+
+	var checkoutCmd string
+	var retryCmd string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "compound-checkout":
+				checkoutCmd = call.req.Command
+				return microvm.Result{ID: "ws-ios-checkout", State: "completed", Stdout: "HAS_EVALS_DIR=false\nIS_HATCHERY_REPO=false\nHEAD_SHA=ios1\n"}, nil
+			case "propose-compound":
+				prop := compoundProposal{
+					Summary:      "Clarify iOS AGENTS.md conventions",
+					TargetLayer:  "repo_instructions",
+					ChangedFiles: []string{"AGENTS.md"},
+					Rationale:    "Avoid recurring friction on iOS project",
+				}
+				return microvm.Result{
+					ID:     "ws-ios-prop",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(mustJSON(t, prop))}),
+				}, nil
+			case "compound-inspect":
+				return microvm.Result{
+					ID:     "ws-ios-insp",
+					State:  "completed",
+					Stdout: "CHANGED_FILES_START\nAGENTS.md\nCHANGED_FILES_END\nAGENTS_MD_NET_DELTA=2\nHEAD_SHA=ios2\n",
+				}, nil
+			case "compound-push":
+				return microvm.Result{ID: "ws-ios-push", State: "completed", Stdout: "HEAD_SHA=ios2\n"}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+	macosFail := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			t.Fatalf("macosSandbox should not be used by compound-flow (called stage %q)", call.stage)
+			return microvm.Result{}, nil
+		},
+	}
+
+	fp := &fakeForgeProvider{}
+	rt := devFlowRuntime{
+		sandbox:       sb,
+		macosSandbox:  macosFail,
+		prompts:       mustTestPrompts(t),
+		projects:      projects,
+		langfuseMiner: &fakeLangfuseMiner{digests: []langfuse.FrictionDigest{testActionableDigest("sachin/hatchery-ios-test", now)}},
+		langfuse:      &fakeScorePoster{},
+		nowFn:         func() time.Time { return now },
+		forge:         func(_, _ string) (forge.Provider, error) { return fp, nil },
+		evalGate: func(_ context.Context, _ harborEvalGateRequest) (harborEvalGateResponse, error) {
+			bPass := true
+			bRew := 1.0
+			cRew := 1.0
+			return harborEvalGateResponse{
+				Scorecard: harborScorecard{
+					MedianTokenDelta: 1.0,
+					MaxTokenDeltaPct: 15.0,
+					Tasks: []harborScorecardTaskRow{{
+						TaskID:          "tier-a-openspec-propose-routing",
+						Tier:            "A",
+						BaselinePassed:  &bPass,
+						BaselineReward:  &bRew,
+						CandidatePassed: true,
+						CandidateReward: &cRew,
+					}},
+				},
+				ScorecardMD: "## Harbor Scorecard PASS",
+			}, nil
+		},
+	}
+
+	state, err := runTestCompoundDAG(&fakeDurableContext{}, compoundFlowInput{}, rt)
+	if err != nil {
+		t.Fatalf("runTestCompoundDAG for macos project: %v", err)
+	}
+	if len(fp.createdPRs) != 1 || !state.Targets[0].EvalPassed {
+		t.Fatalf("expected 1 PR and passing eval for macos project, got PRs=%d target=%+v", len(fp.createdPRs), state.Targets[0])
+	}
+	if !strings.Contains(checkoutCmd, vmCloneURL) {
+		t.Fatalf("expected checkout command to clone VMGitRemote %q, got:\n%s", vmCloneURL, checkoutCmd)
+	}
+	if !strings.Contains(checkoutCmd, `${TMPDIR:-/tmp}/hatchery-friction-digest.json`) {
+		t.Fatalf("expected portable TMPDIR digest path in checkout command, got:\n%s", checkoutCmd)
+	}
+	if strings.Contains(checkoutCmd, "/work/.hatchery") || strings.Contains(checkoutCmd, `mkdir -p "/work`) {
+		t.Fatalf("checkout command must not hardcode /work path, got:\n%s", checkoutCmd)
+	}
+
+	retryCmd = buildCompoundRetryPrepCommand([]byte(`{"repo":"sachin/hatchery-ios-test"}`))
+	if !strings.Contains(retryCmd, `${TMPDIR:-/tmp}/hatchery-friction-digest.json`) || strings.Contains(retryCmd, "/work/.hatchery") {
+		t.Fatalf("retry prep command must use portable TMPDIR digest path, got:\n%s", retryCmd)
+	}
+
+	// Verify resolveCompoundCloneURL fallback and error branches.
+	if got, err := resolveCompoundCloneURL("fallback", linear.ProjectConfig{GitRemote: "https://example.com/repo.git"}); err != nil || got != "https://example.com/repo.git" {
+		t.Fatalf("expected GitRemote fallback, got %q err=%v", got, err)
+	}
+	if _, err := resolveCompoundCloneURL("empty", linear.ProjectConfig{}); err == nil {
+		t.Fatal("expected error when both VMGitRemote and GitRemote are empty")
+	}
+
+	// Verify nil sandbox error branches on proposeCompoundForTarget and openPRForCompoundTarget.
+	nilRT := rt
+	nilRT.sandbox = nil
+	target := state.Targets[0]
+	if err := proposeCompoundForTarget(&fakeDurableContext{}, nilRT, compoundFlowInput{}.withDefaults(), state.RunDate, &target, "", 1); err == nil {
+		t.Fatal("expected error when proposeCompoundForTarget has nil sandbox")
+	}
+	var trace []string
+	if err := openPRForCompoundTarget(&fakeDurableContext{}, nilRT, compoundFlowInput{}.withDefaults(), state.RunDate, &target, &trace); err == nil {
+		t.Fatal("expected error when openPRForCompoundTarget has nil sandbox")
+	}
+}

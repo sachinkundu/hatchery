@@ -36,7 +36,7 @@ const (
 	defaultCompoundModel       = "gemini-4-neon-high"
 	defaultMaxNetAgentsMDLines = 25
 	defaultMaxTokenDeltaPct    = 15.0
-	compoundDigestSandboxPath  = "/work/.hatchery/friction-digest.json"
+	compoundDigestSandboxPath  = "${TMPDIR:-/tmp}/hatchery-friction-digest.json"
 	defaultEvalsDir            = "/opt/hatchery/evals"
 	defaultEvalsJobsDir        = "/var/lib/hatchery-evals/jobs"
 )
@@ -388,13 +388,11 @@ func proposeCompoundForTarget(
 	if !ok {
 		return fmt.Errorf("propose-compound: unknown project %q", target.Project)
 	}
-	pState := projectDevFlowState(cfg)
-	codeRT, err := rt.withCodeRunner(pState)
-	if err != nil {
-		return fmt.Errorf("propose-compound: %w", err)
+	if rt.sandbox == nil {
+		return errors.New("propose-compound: sandbox runner is not configured")
 	}
 
-	hasEvalsDir, isHatcheryRepo, err := prepareCompoundSandboxWorkspace(ctx, codeRT, cfg, target, attempt)
+	hasEvalsDir, isHatcheryRepo, err := prepareCompoundSandboxWorkspace(ctx, rt, cfg, target, attempt)
 	if err != nil {
 		return err
 	}
@@ -404,7 +402,7 @@ func proposeCompoundForTarget(
 		return fmt.Errorf("propose-compound: marshal friction digest: %w", err)
 	}
 
-	promptText, err := codeRT.renderPrompt(prompts.Compounder, prompts.CompounderData{
+	promptText, err := rt.renderPrompt(prompts.Compounder, prompts.CompounderData{
 		Repo:                target.Repo,
 		BaseBranch:          target.BaseBranch,
 		CompoundBranch:      target.CompoundBranch,
@@ -420,7 +418,7 @@ func proposeCompoundForTarget(
 		return err
 	}
 
-	res, out, err := runCompoundAgyStep(ctx, codeRT, agyStepSpec{
+	res, out, err := runCompoundAgyStep(ctx, rt, agyStepSpec{
 		Workflow:   compoundFlowWorkflowName,
 		Stage:      "propose-compound",
 		Cycle:      attempt,
@@ -445,7 +443,7 @@ func proposeCompoundForTarget(
 	}
 	target.Proposal = proposal
 
-	return inspectAndValidateCompoundChanges(ctx, codeRT, in, target, attempt)
+	return inspectAndValidateCompoundChanges(ctx, rt, in, target, attempt)
 }
 
 func prepareCompoundSandboxWorkspace(
@@ -461,7 +459,7 @@ func prepareCompoundSandboxWorkspace(
 	}
 
 	if attempt == 1 || strings.TrimSpace(target.WorkspaceJobID) == "" {
-		cloneURL, err := resolveProjectCloneURL(target.Project, cfg)
+		cloneURL, err := resolveCompoundCloneURL(target.Project, cfg)
 		if err != nil {
 			return false, false, err
 		}
@@ -530,6 +528,16 @@ func inspectAndValidateCompoundChanges(
 	return nil
 }
 
+func resolveCompoundCloneURL(projectName string, cfg linear.ProjectConfig) (string, error) {
+	if vmRemote := strings.TrimSpace(cfg.VMGitRemote); vmRemote != "" {
+		return vmRemote, nil
+	}
+	if remote := strings.TrimSpace(cfg.GitRemote); remote != "" {
+		return remote, nil
+	}
+	return "", fmt.Errorf("project %q requires vm_git_remote or git_remote", projectName)
+}
+
 func buildCompoundCheckoutCommand(cloneURL, baseBranch, compoundBranch, authorName, authorEmail string, digestJSON []byte) string {
 	b64Digest := base64.StdEncoding.EncodeToString(digestJSON)
 	lines := []string{
@@ -544,8 +552,9 @@ func buildCompoundCheckoutCommand(cloneURL, baseBranch, compoundBranch, authorNa
 		lines = append(lines, fmt.Sprintf("git config user.email %s", shellQuote(strings.TrimSpace(authorEmail))))
 	}
 	lines = append(lines,
-		`mkdir -p "$(dirname `+shellQuote(compoundDigestSandboxPath)+`)"`,
-		fmt.Sprintf(`printf '%%s' %s | base64 -d > %s`, shellQuote(b64Digest), shellQuote(compoundDigestSandboxPath)),
+		`digest_path="${TMPDIR:-/tmp}/hatchery-friction-digest.json"`,
+		`mkdir -p "$(dirname "$digest_path")"`,
+		fmt.Sprintf(`printf '%%s' %s | base64 -d > "$digest_path"`, shellQuote(b64Digest)),
 		`if [ -d evals/tasks ]; then echo "HAS_EVALS_DIR=true"; else echo "HAS_EVALS_DIR=false"; fi`,
 		`if [ -d prompts ] && [ -d internal/prompts ]; then echo "IS_HATCHERY_REPO=true"; else echo "IS_HATCHERY_REPO=false"; fi`,
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
@@ -557,8 +566,9 @@ func buildCompoundRetryPrepCommand(digestJSON []byte) string {
 	b64Digest := base64.StdEncoding.EncodeToString(digestJSON)
 	return strings.Join([]string{
 		"set -eu",
-		`mkdir -p "$(dirname ` + shellQuote(compoundDigestSandboxPath) + `)"`,
-		fmt.Sprintf(`printf '%%s' %s | base64 -d > %s`, shellQuote(b64Digest), shellQuote(compoundDigestSandboxPath)),
+		`digest_path="${TMPDIR:-/tmp}/hatchery-friction-digest.json"`,
+		`mkdir -p "$(dirname "$digest_path")"`,
+		fmt.Sprintf(`printf '%%s' %s | base64 -d > "$digest_path"`, shellQuote(b64Digest)),
 		`if [ -d evals/tasks ]; then echo "HAS_EVALS_DIR=true"; else echo "HAS_EVALS_DIR=false"; fi`,
 		`if [ -d prompts ] && [ -d internal/prompts ]; then echo "IS_HATCHERY_REPO=true"; else echo "IS_HATCHERY_REPO=false"; fi`,
 	}, "\n")
@@ -967,13 +977,12 @@ func openPRForCompoundTarget(
 	if !ok {
 		return fmt.Errorf("open-compound-pr: unknown project %q", target.Project)
 	}
-	pState := projectDevFlowState(cfg)
-	codeRT, err := rt.withCodeRunner(pState)
-	if err != nil {
-		return fmt.Errorf("open-compound-pr: %w", err)
+	if rt.sandbox == nil {
+		return errors.New("open-compound-pr: sandbox runner is not configured")
 	}
+	pState := projectDevFlowState(cfg)
 
-	pushRes, err := codeRT.sandbox.RunStep(ctx, "compound-push", 1, microvm.Request{
+	pushRes, err := rt.sandbox.RunStep(ctx, "compound-push", 1, microvm.Request{
 		Command:     buildCompoundPushCommand(target.CompoundBranch),
 		ResumeFrom:  target.WorkspaceJobID,
 		Credentials: []string{pState.gitCredential()},
@@ -988,7 +997,7 @@ func openPRForCompoundTarget(
 		target.HeadSHA = sha
 	}
 
-	provider, err := codeRT.forge(cfg.GitProvider, cfg.GitRemote)
+	provider, err := rt.forge(cfg.GitProvider, cfg.GitRemote)
 	if err != nil {
 		return fmt.Errorf("open-compound-pr: init forge provider: %w", err)
 	}
