@@ -35,6 +35,17 @@
       "code_runner": "macos",
       "ci_mode": "local",
       "verify_command": "swift test"
+    },
+    "polestr": {
+      "host": "local-forgejo",
+      "repo": "sachin/polestr",
+      "base_branch": "main",
+      "trigger_states": ["Ready", "Todo"],
+      "code_runner": "macos",
+      "ci_mode": "forge",
+      "setup_command": "make generate",
+      "verify_command": "make check",
+      "developer_dir": "/Applications/Xcode.app/Contents/Developer"
     }
   }
 }

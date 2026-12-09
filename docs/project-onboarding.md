@@ -1,0 +1,179 @@
+# External Project Onboarding Runbook
+
+This runbook captures the end-to-end procedure for bringing a new external repository onto Hatchery's self-hosted software factory (`dev-flow`, `bug-flow`, `exploratory-flow`, and `compound-flow`), distilled from onboarding the first real product repository (`polestr`, `SAC-344`).
+
+It serves two purposes:
+1. A repeatable **manual checklist & zero-job smoke test** for onboarding projects today.
+2. The **contract specification** for future onboarding automation (`hatchery-onboard`).
+
+---
+
+## 1. Supported Project Archetypes
+
+Hatchery supports three proven execution topologies via `/etc/hatchery/projects.json` (see [`deploy/projects.example.json`](../deploy/projects.example.json)):
+
+| Archetype | Example | `code_runner` | `ci_mode` | Planning / PR / Archive | Code / Demo / Verify | CI Backstop |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Linux / Go / Backend** | `hatchery-test` | `firecracker` *(default)* | `forge` *(default)* | `homedesktop` Firecracker | `homedesktop` Firecracker | Forgejo Actions (Linux) + SonarQube |
+| **macOS Headless Swift / CLI** | `hatchery-ios-test` | `macos` | `local` | `homedesktop` Firecracker | `com.hatchery.ios-worker` (Mac) | Local `verify_command` (`swift test`) |
+| **Hybrid macOS / iOS UI App** | `polestr` | `macos` | `forge` | `homedesktop` Firecracker | `com.hatchery.ios-worker` (Mac) | Forgejo Actions (`macos-latest` runner) + SonarQube |
+
+---
+
+## 2. Six-Layer Project Onboarding Checklist
+
+Complete these six layers in order before moving the project's first feature issue into `Todo`.
+
+### Layer 1 — Repository & OpenSpec Contract
+
+Every repository managed by Hatchery should satisfy these local conventions before onboarding:
+
+1. **Agent Instructions (`AGENTS.md`):** Document architecture invariants, build/test commands, design rules, and pre-push verification expectations concisely.
+2. **Single-Command Verification (`Makefile`):** Expose one deterministic local gate (`make check`) that runs code generation, architecture/boundary tests, formatting, strict linting, dead-code/security scans, and unit/UI tests with exit code `0`.
+3. **OpenSpec Configuration (`openspec/config.yaml`):** Initialize OpenSpec (`schema: spec-driven`) with project context, proposal/spec/design/tasks rules, and `operations.apply.guidance` so `propose-and-review`, `design-and-review`, `specs-and-tasks`, and `archive-change` produce domain-accurate artifacts.
+4. **Clean-Replay `.gitignore` Invariant:**
+   - Exclude `.hatchery/` (used by `demo-run` for `.hatchery/demo/run.sh`, `demo.md`, and `assets/`).
+   - Exclude any generated project/build files (`*.xcodeproj/`, `build/`, `DerivedData/`, `.scannerwork/`, `.periphery/`, `xcuserdata/`).
+   - **Why:** `dev-flow`'s `demo-run` snapshots `git status --porcelain` before and after `sh .hatchery/demo/run.sh` and rejects any run that leaves untracked or dirty files outside `.hatchery/`. Verify that running `setup_command` (e.g., `make generate`) leaves `git status --porcelain` completely empty.
+
+### Layer 2 — CI, SonarQube & Single-Host Simulator Serialization
+
+1. **Forgejo Actions CI (`.forgejo/workflows/ci.yml`) & SonarQube (`sonar-project.properties`):**
+   - Trigger on `push` (`main`) and `pull_request` (including Draft PRs, because `dev-flow`'s `ci-and-fix` runs **before** `pr-review` marks the PR Ready).
+   - Pass `-Dsonar.qualitygate.wait=true` to `sonar-scanner` and include an `if: failure()` step that prints exact failing Quality Gate conditions and `file:line [rule] (severity) message` issues to stdout so Hatchery's `ci-and-fix` loop can parse and fix failures automatically.
+   - Verify `main` is green before onboarding.
+2. **Single-Mac Cross-Daemon Simulator FIFO Lock (for Hybrid macOS/iOS + `ci_mode: "forge"`):**
+   - When `com.hatchery.ios-worker` (`MaxRuns: 1` on Hatchet) and `com.forgejo.macos-runner` (`capacity: 1` on Forgejo) run on the **same Mac**, pushing from `apply-change` triggers Forgejo CI (`xcodebuild test`) at the same time `code-review` runs `demo-run` (`xcrun simctl` screenshots).
+   - Avoid cloning a second Simulator (which doubles Xcode/Simulator RAM & CPU usage). Instead, serialize both daemons onto the **single existing Simulator** (`iPhone 16`) with macOS's built-in `/usr/bin/lockf`:
+     ```makefile
+     SIMULATOR_LOCK ?= /tmp/hatchery-ios-sim.lock
+     SIMULATOR_LOCK_TIMEOUT ?= 1800
+     SIM_LOCK ?= /usr/bin/lockf -k -t $(SIMULATOR_LOCK_TIMEOUT) "$(SIMULATOR_LOCK)"
+     ```
+   - Wrap Simulator-bound targets (`make deadcode`, `make test`) with `$(SIM_LOCK)` and instruct agents in `AGENTS.md` / `openspec/config.yaml` to wrap direct `xcodebuild` / `xcrun simctl` calls in `.hatchery/demo/run.sh` with `/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock`.
+   - Note: `-k` keeps the lock file so BSD `flock(2)` guarantees FIFO lock ordering without unlink races, and `lockf` propagates the wrapped command's exact exit code (or returns `75` / `EX_TEMPFAIL` on timeout).
+
+### Layer 3 — Git Host Permissions & Forgejo Webhook
+
+1. **Bot Collaborator Permissions:**
+   - Add `hatchery-bot` as a **Write** collaborator (`push: true`, `pull: true`) on `<owner>/<repo>`.
+   - Verify via Forgejo API (`GET /api/v1/repos/<owner>/<repo>` authenticated with `/etc/hatchery/forgejo-token`) that `permissions.push == true`.
+   - Ensure `BaseBranch` (`main`) branch protection does **not** block `hatchery-bot` from auto-merging approved PRs or pushing post-merge `openspec archive` commits in `archive-change`.
+2. **Repository Webhook (`forge:pr:event`):**
+   - Because Forgejo runs in Docker on `homedesktop`, target the Docker bridge host gateway URL reaching `hatchery-linear.service` on `:8100`:
+     - **URL:** `http://192.168.160.1:8100/webhooks/forgejo`
+     - **Content Type:** `json`
+     - **Secret:** contents of `/etc/hatchery/forgejo-webhook-secret` on `homedesktop` (read in memory only — never echo or pass on CLI `argv`)
+     - **Branch Filter:** `*`
+     - **Events:**
+       - `issue_comment`
+       - `pull_request`
+       - `pull_request_assign`
+       - `pull_request_label`
+       - `pull_request_milestone`
+       - `pull_request_comment`
+       - `pull_request_review_approved`
+       - `pull_request_review_rejected`
+       - `pull_request_review_comment`
+       - `pull_request_sync`
+       - `pull_request_review_request`
+   - **Forgejo 17.0.2 Note:** Forgejo's REST API (`POST /api/v1/repos/{owner}/{repo}/hooks`) persists those 11 PR/comment events and silently drops `status` / `action_run_*`. That is expected: PR approvals, change requests, comments, and merges arrive instantaneously via `forge:pr:event`, while `ci-and-fix` (`ci_mode: "forge"`) observes Forgejo Actions CI via `provider.GetCIStatus` with its 20-second `ciWebhookSafetyInterval` safety recheck.
+
+### Layer 4 — Linear Team States & Trigger Hygiene
+
+1. **Required Workflow States:** Confirm the Linear team (`SAC` or target team) has all workflow states used by Hatchery:
+   - `Backlog`, `Todo` (or `Ready`), `Planning`, `Plan Review`, `In Progress`, `CI & Fixing`, `PR Review`, `Concluding`, `Testing` (`started` category — created by a Workspace Admin), `Needs Human`, `Done`, `Canceled`.
+2. **Routing Rules:**
+   - Moving an issue in a registered project into `trigger_states` (`["Ready", "Todo"]`) dispatches **`bug-flow`** when the issue carries the `Bug` label, or **`dev-flow`** otherwise.
+   - **Leaf-Slice Discipline:** Keep **Parent Epics** (`[Epic] ...`) and **manual bootstrap/ops tasks** out of `Todo`/`Ready` — transition them directly `Backlog → In Progress → Done` so only scoped leaf feature/bug issues trigger Hatchery runs.
+
+### Layer 5 — Worker Runtime Preflight
+
+- **Linux (`homedesktop`):** Confirm `hatchery.service`, `hatchery-linear.service`, and `hatchery-runner.socket` are `active`.
+- **macOS (`code_runner: "macos"`):**
+  1. Confirm `com.hatchery.ios-worker` is running (`launchctl list | grep hatchery`) and heartbeating in `~/Library/Logs/hatchery-macos.log`.
+  2. Confirm `xcode-select -p` matches `developer_dir` (`/Applications/Xcode.app/Contents/Developer`).
+  3. Confirm macOS Keychain holds the `hatchet` profile token and `hatchery-forgejo` (`account=hatchery-bot`) credential:
+     ```bash
+     security find-generic-password -s hatchery-forgejo -a hatchery-bot >/dev/null && echo "OK"
+     ```
+  4. Verify every required tool resolves inside the exact LaunchAgent `PATH` from [`deploy/com.hatchery.ios-worker.plist`](../deploy/com.hatchery.ios-worker.plist):
+     ```bash
+     PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+       zsh -c 'for c in agy openspec termshot xcodegen swiftformat swiftlint periphery gitleaks semgrep sonar-scanner jq sips xcrun xcodebuild; do printf "%-15s %s\n" "$c" "$(command -v "$c" || echo MISSING)"; done'
+     ```
+  5. Confirm the target iOS Simulator (`iPhone 16`) is available via `xcrun simctl list devices available`.
+
+### Layer 6 — Project Registry (`/etc/hatchery/projects.json`), Dual-Service Reload & Day-2 Flows
+
+1. **Add the Project Entry on `homedesktop`:**
+   Update `/etc/hatchery/projects.json` atomically (preserving `root:root` ownership and `0600` mode, validating JSON before replacing):
+   ```json
+   "polestr": {
+     "host": "local-forgejo",
+     "repo": "sachin/polestr",
+     "base_branch": "main",
+     "trigger_states": ["Ready", "Todo"],
+     "code_runner": "macos",
+     "ci_mode": "forge",
+     "setup_command": "make generate",
+     "verify_command": "make check",
+     "developer_dir": "/Applications/Xcode.app/Contents/Developer"
+   }
+   ```
+   Key fields (defined in [`internal/linear/projects.go`](../internal/linear/projects.go)):
+   - Key name (`"polestr"`): matched case-insensitively against the Linear **Project Name**.
+   - `host`: inherits `git_provider`, `git_remote`, `vm_git_remote`, `bot_username`, and `git_author` from `hosts.<name>`.
+   - `code_runner`: `"firecracker"` (default) or `"macos"`.
+   - `ci_mode`: `"forge"` (default, waits for Forgejo/GitHub CI) or `"local"` (runs `verify_command` inside the worker).
+   - `setup_command`: optional shell command run once right after `macos-checkout` (e.g., `make generate`).
+   - `verify_command`: injected into agent prompts (`implement`, `code-review`, `ci-fix`, `pr-feedback`, `bug-flow`) and executed by `ci_mode: "local"`.
+   - `developer_dir`: optional `DEVELOPER_DIR` validated under `/Applications/` or `/Library/Developer/` on `hatchery-macos`.
+
+2. **Restart BOTH Systemd Services (Mandatory):**
+   Both [`deploy/hatchery-linear.service`](../deploy/hatchery-linear.service) and [`deploy/hatchery.service`](../deploy/hatchery.service) load `/etc/hatchery/projects.json` via systemd `LoadCredential=projects.json:/etc/hatchery/projects.json`, which snapshots the file into a per-unit private tmpfs at service start. Editing the file does **not** hot-reload. Check that no workflow is mid-flight, then restart both:
+   ```bash
+   ssh homedesktop 'sudo systemctl restart hatchery-linear.service hatchery.service && systemctl is-active hatchery-linear.service hatchery.service'
+   ```
+
+3. **Day-2 Background Flows (`exploratory-flow` & `compound-flow`):**
+   - **`exploratory-flow` (`0 2 * * *`):** Defaults to disabled (`exploratory.enabled: false`). Leave off during initial scaffolding; enable once the app has real interactive workflows worth adversarial QA (setting `explore_command` and `focus_hints` as needed).
+   - **`compound-flow` (`0 3 * * *`):** Mines 24h Langfuse friction digests **strictly per repository** and proposes isolated per-repo `[Compound YYYY-MM-DD]` PRs. Note that `eval-gate` (`compound.go`) currently runs Hatchery's own Go Harbor eval tasks (`/opt/hatchery/evals/tasks` in `hatchery-eval-base:go1.26`). For non-Go repos without `evals/tasks/`, `open_draft_on_fail` defaults to `false` so failed eval gates abort cleanly without opening broken PRs; per-project eval routing is tracked in the automation roadmap below.
+
+---
+
+## 3. Zero-Job Onboarding Verification (Smoke Test)
+
+Verify full readiness **before** moving any feature issue into `Todo`:
+
+1. **Registry Reload Check (`homedesktop`):**
+   Confirm `hatchery.service` logs `loaded <N> project(s) from HATCHERY_PROJECTS_FILE` and `hatchery-linear.service` logs `hatchery-linear listening on "0.0.0.0:8100"` with zero startup errors.
+2. **Webhook End-to-End Test Ping:**
+   Trigger Forgejo's test delivery (`POST /api/v1/repos/<owner>/<repo>/hooks/<id>/tests`, expecting `HTTP 204`) and inspect the delivery result in Forgejo UI (or `hook_task` in Postgres):
+   - Expect `is_delivered = t`, `is_succeed = t`, HTTP `200`, and body:
+     `{"status":"ignored","reason":"unhandled forgejo event \"push\""}`
+   - That single response proves all three links: Docker bridge reachability (`192.168.160.1:8100`), HMAC-SHA256 signature verification (`/etc/hatchery/forgejo-webhook-secret`), and tracked-repo resolution (if the repo were missing from `projects.json`, the reason would say `untracked repository`).
+3. **Single-Simulator Lock Test (Hybrid macOS + `ci_mode: "forge"`):**
+   - Run a 3-process `/usr/bin/lockf -k` FIFO test confirming strict ordering, timeout (`EX_TEMPFAIL = 75`), and wrapped exit-code propagation.
+   - Run `make check` locally and push a test commit to Forgejo `origin/main` while holding `/usr/bin/lockf -k -t 30 /tmp/hatchery-ios-sim.lock sleep 5` locally to confirm cross-daemon queuing and a green Forgejo CI + SonarQube Quality Gate run.
+4. **Linear Zero-Trigger Check:**
+   Transition the manual onboarding issue directly `Backlog → In Progress → Done` (never `Todo`) and verify `sudo journalctl -u hatchery-linear.service` shows zero unintended `dev-flow`/`bug-flow` triggers.
+
+---
+
+## 4. Onboarding Automation Roadmap
+
+To turn this runbook into a one-command onboarding experience, build these four follow-up capabilities in Hatchery:
+
+1. **`hatchery-onboard` Preflight & Provisioning CLI (`cmd/hatchery-onboard` or `make onboard`):**
+   - Validates repo files (`AGENTS.md`, `Makefile`, `openspec/config.yaml`, `.gitignore` clean-replay check).
+   - Verifies Linear project lookup and required team workflow states (including `Testing`).
+   - Idempotently grants `hatchery-bot` Write collaborator access, creates/updates the Forgejo webhook using `/etc/hatchery/forgejo-webhook-secret`, triggers `POST .../hooks/{id}/tests`, and asserts the `200 OK` tracked-repo response.
+   - Runs the worker runtime preflight (`PATH`, Keychain, Simulators) for `code_runner: "macos"`.
+   - Updates `/etc/hatchery/projects.json` via `linear.ParseProjectRegistry` validation and restarts `hatchery-linear.service` + `hatchery.service`.
+2. **Webhook Epic & Manual-Task Guardrail (`internal/linear/webhook.go`):**
+   - Automatically ignore issues that have child sub-issues (Parent Epics) or carry an `Epic` / `Manual` / `no-hatchery` label even if moved into `Todo` or `Ready`.
+3. **Host-Level Simulator Lock in `cmd/hatchery-macos`:**
+   - Optionally acquire `/tmp/hatchery-ios-sim.lock` around Simulator-using stages directly in `hatchery-macos` (paired with the same lock in CI runners) so individual iOS repos don't have to hand-wire `lockf` into every `Makefile` and demo script.
+4. **Per-Project `compound-flow` Eval Suite Config (`internal/linear/projects.go`, `compound.go`):**
+   - Add per-project `compound` settings (`enabled`, optional custom eval suite/runner) so non-Go repos either run their own eval harness or skip Harbor Go tasks cleanly during the nightly `03:00` cron.

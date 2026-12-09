@@ -74,6 +74,10 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hatchery.ios-worker.
 
 `hatchery-macos` reads connection settings from `HATCHET_CLIENT_SERVER_URL` / `HATCHET_CLIENT_HOST_PORT` and loads the Hatchet API token from `HATCHET_CLIENT_TOKEN` or the macOS login Keychain (`hatchet` CLI `default` profile).
 
+### Onboarding a new project
+
+Follow [`docs/project-onboarding.md`](docs/project-onboarding.md) for the six-layer repository, CI/SonarQube, Forgejo webhook, Linear state, macOS Simulator `lockf` queue, and `/etc/hatchery/projects.json` onboarding runbook and zero-job smoke-test checklist.
+
 ## Development & Testing
 
 ```bash
