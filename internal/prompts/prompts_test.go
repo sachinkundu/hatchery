@@ -187,6 +187,80 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		}
 	})
 
+	t.Run("macos code_runner guidance across planning and demo templates", func(t *testing.T) {
+		propMac, err := r.Render(Proposer, ProposerData{
+			IssueID:        "SAC-10",
+			Title:          "iOS UI",
+			Repo:           "sachin/hatchery-ios-test",
+			BaseBranch:     "main",
+			ProposalBranch: "hatchery/sac-10-proposal",
+			ChangeID:       "sac-10",
+			ChangeDir:      "openspec/changes/sac-10",
+			CodeRunner:     "macos",
+			VerifyCommand:  "swift test",
+		})
+		if err != nil || !strings.Contains(propMac, "code runner: `macos`") || !strings.Contains(propMac, "xcodegen") {
+			t.Fatalf("Proposer(macos) = (%q, %v)", propMac, err)
+		}
+
+		desMac, err := r.Render(Designer, DesignerData{
+			IssueID:       "SAC-10",
+			Title:         "iOS UI",
+			Repo:          "sachin/hatchery-ios-test",
+			BaseBranch:    "main",
+			DesignBranch:  "hatchery/sac-10-design",
+			ChangeID:      "sac-10",
+			ChangeDir:     "openspec/changes/sac-10",
+			CodeRunner:    "macos",
+			VerifyCommand: "swift test",
+		})
+		if err != nil || !strings.Contains(desMac, "verify command: `swift test`") || !strings.Contains(desMac, "xcrun simctl") {
+			t.Fatalf("Designer(macos) = (%q, %v)", desMac, err)
+		}
+
+		stMac, err := r.Render(SpecTasks, SpecTasksData{
+			IssueID:       "SAC-10",
+			Title:         "iOS UI",
+			Repo:          "sachin/hatchery-ios-test",
+			BaseBranch:    "main",
+			ChangeID:      "sac-10",
+			ChangeDir:     "openspec/changes/sac-10",
+			CodeRunner:    "macos",
+			VerifyCommand: "swift test",
+		})
+		if err != nil || !strings.Contains(stMac, "code runner: `macos`") || !strings.Contains(stMac, "xcrun simctl") {
+			t.Fatalf("SpecTasks(macos) = (%q, %v)", stMac, err)
+		}
+
+		dpMac, err := r.Render(DemoPlanner, DemoPlannerData{
+			IssueID:    "SAC-10",
+			Title:      "iOS UI",
+			Repo:       "sachin/hatchery-ios-test",
+			BaseBranch: "main",
+			ChangeID:   "sac-10",
+			ChangeDir:  "openspec/changes/sac-10",
+			CodeRunner: "macos",
+		})
+		if err != nil || !strings.Contains(dpMac, "simctl bootstatus") || !strings.Contains(dpMac, "sips -Z 1280") {
+			t.Fatalf("DemoPlanner(macos) = (%q, %v)", dpMac, err)
+		}
+
+		implMac, err := r.Render(Implementer, ImplementerData{
+			IssueID:       "SAC-10",
+			Title:         "iOS UI",
+			ChangeID:      "sac-10",
+			ChangeDir:     "openspec/changes/sac-10",
+			DemoPlanFile:  "openspec/changes/sac-10/demo-plan.md",
+			CodeRunner:    "macos",
+			VerifyCommand: "swift test",
+			Branch:        "hatchery/sac-10",
+			BaseBranch:    "main",
+		})
+		if err != nil || !strings.Contains(implMac, "simctl bootstatus") || !strings.Contains(implMac, "sips -Z 1280") {
+			t.Fatalf("Implementer(macos) = (%q, %v)", implMac, err)
+		}
+	})
+
 	t.Run("ci_fixer & pr_feedback", func(t *testing.T) {
 		longLogs := strings.Repeat("x", 17000)
 		ciOut, err := r.Render(CIFixer, CIFixerData{

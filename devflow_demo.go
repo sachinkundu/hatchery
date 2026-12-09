@@ -229,6 +229,9 @@ func publishDemoToPR(ctx hatchet.Context, codeRT devFlowRuntime, provider forge.
 		state.setCodeWorkspaceID(res.ID)
 	}
 	stdout, _ := readFullStepLogs(ctx, codeRT.sandbox, res)
+	if res.OutputTruncated || (res.StdoutBytes > 0 && int64(len(stdout)) < res.StdoutBytes && strings.Contains(stdout, "[truncated]")) {
+		return false, fmt.Errorf("publish-demo: demo-bundle output truncated (%d of %d bytes available)", len(stdout), res.StdoutBytes)
+	}
 	b64 := parsePrefixedMarker(stdout, "DEMO_BUNDLE_B64=")
 	if b64 == "" {
 		return false, nil
@@ -322,7 +325,7 @@ func collectDemoTarEntry(tr *tar.Reader, rawName string, bundle *demoBundle, tot
 		return nil
 	}
 	assetRel, isAsset := strings.CutPrefix(clean, "assets/")
-	if !isAsset || strings.Contains(assetRel, "/") || !isSupportedDemoMediaExt(assetRel) || len(bundle.Assets) >= maxDemoAssets {
+	if !isAsset || strings.Contains(assetRel, "/") || strings.HasPrefix(assetRel, ".") || !isSupportedDemoMediaExt(assetRel) || len(bundle.Assets) >= maxDemoAssets {
 		return nil
 	}
 	data, err := readBoundedEntry(tr, maxDemoAssetBytes, totalBytes)
@@ -490,7 +493,7 @@ func buildDemoReplayCommand() string {
 		fmt.Sprintf(`rm -rf %s %s && mkdir -p %s`, shellQuote(demoAssetsDirPath), shellQuote(demoMarkdownPath), shellQuote(demoAssetsDirPath)),
 		fmt.Sprintf(`sh %s`, shellQuote(demoScriptPath)),
 		fmt.Sprintf(`if [ ! -s %s ]; then echo "demo script did not generate non-empty %s" >&2; exit 1; fi`, shellQuote(demoMarkdownPath), demoMarkdownPath),
-		fmt.Sprintf(`asset_file=$(find %s -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.webp' -o -iname '*.svg' -o -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mov' \) -print -quit 2>/dev/null || true)`, shellQuote(demoAssetsDirPath)),
+		fmt.Sprintf(`asset_file=$(find %s -maxdepth 1 -type f ! -name '.*' \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.webp' -o -iname '*.svg' -o -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mov' \) -print -quit 2>/dev/null || true)`, shellQuote(demoAssetsDirPath)),
 		fmt.Sprintf(`if [ -z "$asset_file" ]; then echo "demo script produced no visual assets in %s" >&2; exit 1; fi`, demoAssetsDirPath),
 		`post_status=$(git status --porcelain)`,
 		`if [ "$pre_status" != "$post_status" ]; then echo "demo script left dirty repository files outside .hatchery/:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
@@ -511,7 +514,7 @@ func buildDemoBundleCommand() string {
 		"set -eu",
 		fmt.Sprintf(`if [ ! -s %s ]; then printf 'DEMO_BUNDLE_EMPTY=true\n'; exit 0; fi`, shellQuote(demoMarkdownPath)),
 		fmt.Sprintf(`items="demo.md"; if [ -d %s ]; then items="$items assets"; fi`, shellQuote(demoAssetsDirPath)),
-		fmt.Sprintf(`printf 'DEMO_BUNDLE_B64=%%s\n' "$(tar -czf - -C %s $items | base64 | tr -d '\n')"`, shellQuote(demoDirPath)),
+		fmt.Sprintf(`printf 'DEMO_BUNDLE_B64=%%s\n' "$(COPYFILE_DISABLE=1 tar -czf - -C %s $items | base64 | tr -d '\n')"`, shellQuote(demoDirPath)),
 	}
 	return strings.Join(lines, "\n")
 }

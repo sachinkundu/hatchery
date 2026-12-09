@@ -284,7 +284,7 @@ def _coerce_numeric_zero(lhs: Any, rhs: Any) -> tuple[Any, Any]:
 
 
 def _eval_go_condition(expr: str, data: Mapping[str, Any]) -> bool:
-    parts = shlex.split(expr)
+    parts = shlex.split(expr, posix=False)
     if not parts:
         raise ValueError("Empty Go template condition")
     if len(parts) == 1:

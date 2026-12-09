@@ -261,8 +261,8 @@ func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, e
 	}
 	defer func() { _ = stderrFile.Close() }()
 
-	outCapture := executil.NewBoundedLogWriter(stdoutFile, microvm.MaxLogBytes, microvm.PreviewBytes, spec.Redact)
-	errCapture := executil.NewBoundedLogWriter(stderrFile, microvm.MaxLogBytes, microvm.PreviewBytes, spec.Redact)
+	outCapture := executil.NewBoundedLogWriter(stdoutFile, microvm.MacMaxLogBytes, microvm.PreviewBytes, spec.Redact)
+	errCapture := executil.NewBoundedLogWriter(stderrFile, microvm.MacMaxLogBytes, microvm.PreviewBytes, spec.Redact)
 
 	cmd := exec.CommandContext(runCtx, "/bin/zsh", "-lc", spec.Command) //nolint:gosec // macOS worker intentionally executes workflow shell commands
 	cmd.Dir = spec.WorkDir

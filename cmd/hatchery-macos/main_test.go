@@ -134,8 +134,41 @@ func TestReadJobLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readJobLog error = %v", err)
 	}
-	if res.Content != "full-output" {
-		t.Fatalf("Content = %q, want full-output", res.Content)
+	if res.Content != "full-output" || !res.EOF || res.NextOffset != int64(len("full-output")) {
+		t.Fatalf("readJobLog = %+v, want Content=full-output EOF=true NextOffset=%d", res, len("full-output"))
+	}
+
+	// Verify multi-chunk streaming and limit clamping above DefaultLogReadChunkBytes.
+	large := strings.Repeat("a", microvm.DefaultLogReadChunkBytes) + strings.Repeat("b", 1234)
+	if err := os.WriteFile(filepath.Join(jobDir, "stderr.log"), []byte(large), 0600); err != nil {
+		t.Fatal(err)
+	}
+	chunk1, err := readJobLog(base, microvm.LogReadInput{
+		JobID: jobID,
+		Name:  "stderr.log",
+		Limit: microvm.DefaultLogReadChunkBytes * 2,
+	})
+	if err != nil {
+		t.Fatalf("readJobLog chunk1 error = %v", err)
+	}
+	if len(chunk1.Content) != microvm.DefaultLogReadChunkBytes || chunk1.EOF || chunk1.NextOffset != microvm.DefaultLogReadChunkBytes {
+		t.Fatalf("chunk1 = (len=%d, eof=%v, next=%d)", len(chunk1.Content), chunk1.EOF, chunk1.NextOffset)
+	}
+	chunk2, err := readJobLog(base, microvm.LogReadInput{
+		JobID:  jobID,
+		Name:   "stderr.log",
+		Offset: chunk1.NextOffset,
+		Limit:  microvm.DefaultLogReadChunkBytes,
+	})
+	if err != nil {
+		t.Fatalf("readJobLog chunk2 error = %v", err)
+	}
+	if !chunk2.EOF || chunk1.Content+chunk2.Content != large {
+		t.Fatalf("chunk2 = (len=%d, eof=%v, next=%d), reassembled match=%v", len(chunk2.Content), chunk2.EOF, chunk2.NextOffset, chunk1.Content+chunk2.Content == large)
+	}
+
+	if _, err := readJobLog(base, microvm.LogReadInput{JobID: jobID, Name: "stdout.log", Offset: -1}); err == nil {
+		t.Fatal("expected error for negative offset")
 	}
 	if _, err := readJobLog(base, microvm.LogReadInput{JobID: "../escape", Name: "stdout.log"}); err == nil {
 		t.Fatal("expected error for invalid job_id")

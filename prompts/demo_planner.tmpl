@@ -7,6 +7,10 @@ Issue description:
 
 Repository: {{ .Repo }} (base: `{{ .BaseBranch }}`{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}).
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
+{{- if eq .CodeRunner "macos" }}
+
+Execution environment note: `plan-demo` runs inside a Linux planning container, while `.hatchery/demo/run.sh` and `demo-verify` execute natively on the macOS iOS worker with Xcode (`xcodebuild`, `xcodegen`), Swift (`swift`), iOS Simulator (`xcrun simctl`), `sips`, and `termshot`.
+{{- end }}
 {{- if .Feedback }}
 
 Validation feedback to address:
@@ -21,7 +25,7 @@ Design a crisp, end-user **Demo Plan** so a human reviewing the Code PR can visu
    - **## Executable Demo Script (`.hatchery/demo/run.sh`)**: Exact deterministic end-to-end scenarios, realistic inputs, edge cases, and expected observable outputs that `.hatchery/demo/run.sh` MUST execute from scratch against the real compiled code/app (any temporary consumer CLI or demo harness MUST be compiled inside `.hatchery/demo/bin/` so repository source stays clean; static `echo`/`printf` mocks that bypass the real implementation are forbidden).
    - **## Required Visual Captures (`.hatchery/demo/assets/`, max 5 assets)**: Specify 1–5 concrete visual image captures:
      - For CLI, library, backend, or HTTP API slices: use `termshot --title "<Scenario Title>" --out .hatchery/demo/assets/<slug>.png -- <command>` (add `--allow-error` when demonstrating friendly error-handling UX) to render real terminal command / consumer program / HTTP response sessions into crisp `.png` terminal window screenshots (`termshot` is pre-installed in the sandbox).
-     - For `macos` iOS/SwiftUI app targets with a UI: capture iOS Simulator screenshots via `xcrun simctl io booted screenshot .hatchery/demo/assets/<slug>.png` (or `termshot` `.png` captures when the target is a headless Swift library/CLI).
+     - For `macos` iOS/SwiftUI app targets with a UI: `.hatchery/demo/run.sh` MUST select an already-booted iPhone Simulator UDID or pick an available iPhone UDID and boot it (`xcrun simctl boot "$UDID" 2>/dev/null || true && xcrun simctl bootstatus "$UDID" -b`) instead of assuming `booted` exists; build with `xcodebuild ... -sdk iphonesimulator -destination "id=$UDID" -derivedDataPath "${HATCHERY_CACHE_DIR:-$TMPDIR}/DerivedData" CODE_SIGNING_ALLOWED=NO` (keeping `xcuserdata/` gitignored so `git status --porcelain` stays clean before and after `sh .hatchery/demo/run.sh`); install (`xcrun simctl install "$UDID" <App.app>`); launch deterministic screen states (`xcrun simctl terminate` + `xcrun simctl launch "$UDID" <bundle-id> ...`); capture screenshots via `xcrun simctl io "$UDID" screenshot .hatchery/demo/assets/<slug>.png`; and downscale Retina 3x PNGs via `sips -Z 1280 .hatchery/demo/assets/<slug>.png >/dev/null` for crisp inline PR display (or use `termshot` `.png` captures when the target is a headless Swift library/CLI).
      - `.svg` diagrams/charts may also be produced in `.hatchery/demo/assets/` when helpful, keeping total visual assets `<= 5`.
    - **## PR Walkthrough Contract (`.hatchery/demo/demo.md`)**: Specify the concise human-facing Markdown walkthrough referencing every asset via relative `![Caption](assets/<slug>.png)` links. Explicitly forbid unit test counts (`go test`, `swift test`, `pytest`, "N tests passed"), `make check` / CI / linter bragging, and file-by-file implementation changelogs — CI already enforces those.
 3. Modify ONLY `{{ .ChangeDir }}/demo-plan.md` (do NOT edit application source code, tests, or other OpenSpec artifacts). Ensure `openspec validate {{ .ChangeID }} --strict` still passes (when `openspec` is installed) and summarize the planned demo scenarios.

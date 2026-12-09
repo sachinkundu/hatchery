@@ -105,6 +105,8 @@ type ProposerData struct {
 	ProposalBranch   string
 	ChangeID         string
 	ChangeDir        string
+	CodeRunner       string
+	VerifyCommand    string
 	Feedback         string
 }
 
@@ -128,6 +130,8 @@ type DesignerData struct {
 	DesignBranch     string
 	ChangeID         string
 	ChangeDir        string
+	CodeRunner       string
+	VerifyCommand    string
 	Feedback         string
 }
 
@@ -150,6 +154,8 @@ type SpecTasksData struct {
 	BaseBranch       string
 	ChangeID         string
 	ChangeDir        string
+	CodeRunner       string
+	VerifyCommand    string
 	Feedback         string
 }
 

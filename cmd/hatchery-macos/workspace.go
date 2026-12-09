@@ -128,6 +128,13 @@ func readJobLog(baseDir string, input microvm.LogReadInput) (microvm.LogReadResu
 	if input.Name != "stdout.log" && input.Name != "stderr.log" {
 		return microvm.LogReadResult{}, fmt.Errorf("unsupported log stream %q", input.Name)
 	}
+	if input.Offset < 0 {
+		return microvm.LogReadResult{}, fmt.Errorf("invalid negative offset %d", input.Offset)
+	}
+	limit := input.Limit
+	if limit <= 0 || limit > microvm.DefaultLogReadChunkBytes {
+		limit = microvm.DefaultLogReadChunkBytes
+	}
 	logPath := filepath.Join(baseDir, input.JobID, input.Name)
 	f, err := os.Open(logPath) //nolint:gosec // jobID and log stream name are strictly validated above
 	if err != nil {
@@ -135,9 +142,23 @@ func readJobLog(baseDir string, input microvm.LogReadInput) (microvm.LogReadResu
 	}
 	defer func() { _ = f.Close() }()
 
-	data, err := io.ReadAll(io.LimitReader(f, microvm.MaxLogBytes))
+	if input.Offset > 0 {
+		if _, err := f.Seek(input.Offset, io.SeekStart); err != nil {
+			return microvm.LogReadResult{}, fmt.Errorf("seek %s for job %s to %d: %w", input.Name, input.JobID, input.Offset, err)
+		}
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return microvm.LogReadResult{}, fmt.Errorf("read %s for job %s: %w", input.Name, input.JobID, err)
 	}
-	return microvm.LogReadResult{Content: string(data)}, nil
+	eof := int64(len(data)) <= limit
+	if !eof {
+		data = data[:limit]
+	}
+	return microvm.LogReadResult{
+		Content:    string(data),
+		NextOffset: input.Offset + int64(len(data)),
+		EOF:        eof,
+	}, nil
 }

@@ -5,8 +5,12 @@ Issue description:
 {{ .IssueDescription }}
 {{- end }}
 
-Repository: {{ .Repo }} (branch: {{ .DesignBranch }}, base: {{ .BaseBranch }}).
+Repository: {{ .Repo }} (branch: {{ .DesignBranch }}, base: {{ .BaseBranch }}{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}{{- if .VerifyCommand }}, verify command: `{{ .VerifyCommand }}`{{- end }}).
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
+{{- if eq .CodeRunner "macos" }}
+
+Execution environment note: OpenSpec planning runs inside a Linux planning container, while downstream `apply-change`, `demo-run`, `demo-verify`, and verification execute natively on the macOS iOS worker with Xcode (`xcodebuild`, `xcodegen`), Swift (`swift`), iOS Simulator (`xcrun simctl`), `sips`, and `termshot`.
+{{- end }}
 {{- if .Feedback }}
 
 Feedback to address:

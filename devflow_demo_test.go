@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -356,5 +357,72 @@ func TestDevFlowPublishDemo_UnsupportedAttachmentsAndGitExclusions(t *testing.T)
 		if strings.HasPrefix(name, "push-") && !strings.Contains(cmd, ":!.hatchery") {
 			t.Errorf("%s command missing :!.hatchery pathspec guard:\n%s", name, cmd)
 		}
+	}
+}
+
+func TestDevFlowDemoMacOSHygieneAndChunkedLogRead(t *testing.T) {
+	if cmd := buildDemoBundleCommand(); !strings.Contains(cmd, "COPYFILE_DISABLE=1 tar -czf -") {
+		t.Fatalf("buildDemoBundleCommand missing COPYFILE_DISABLE=1:\n%s", cmd)
+	}
+	if cmd := buildDemoReplayCommand(); !strings.Contains(cmd, "! -name '.*'") {
+		t.Fatalf("buildDemoReplayCommand missing dotfile exclusion:\n%s", cmd)
+	}
+
+	// Verify AppleDouble ._*.png and .DS_Store files are skipped during unpack.
+	bundleB64 := buildTestDemoBundleB64(t, map[string][]byte{
+		"demo.md":           []byte("## iOS Demo\n\n![Home](assets/home.png)\n"),
+		"assets/._home.png": []byte("appledouble-xattr"),
+		"assets/.DS_Store":  []byte("finder-junk"),
+		"assets/home.png":   []byte("real-png-bytes"),
+	})
+	bundle, err := unpackDemoBundle(bundleB64)
+	if err != nil {
+		t.Fatalf("unpackDemoBundle: %v", err)
+	}
+	if len(bundle.Assets) != 1 || bundle.Assets[0].Name != "home.png" {
+		t.Fatalf("expected only home.png asset after skipping dotfiles, got: %+v", bundle.Assets)
+	}
+
+	// Verify truncated demo-bundle output returns a clear diagnostic error.
+	sbTrunc := &fakeSandboxRunner{
+		runFn: func(_ recordedSandboxCall) (microvm.Result, error) {
+			return microvm.Result{
+				ID:              "job-bundle-trunc",
+				State:           "completed",
+				Stdout:          "DEMO_BUNDLE_B64=abc\n... [truncated] ...\nxyz",
+				StdoutBytes:     10_000_000,
+				OutputTruncated: true,
+			}, nil
+		},
+	}
+	_, err = publishDemoToPR(&fakeDurableContext{}, devFlowRuntime{sandbox: sbTrunc}, &fakeForgeProvider{}, &devFlowState{
+		IssueID:        "SAC-405",
+		Repo:           "sachin/hatchery-ios-test",
+		PRNumber:       10,
+		WorkspaceJobID: "job-1",
+	})
+	if err == nil || !strings.Contains(err.Error(), "demo-bundle output truncated") {
+		t.Fatalf("expected truncated demo-bundle error, got: %v", err)
+	}
+
+	// Verify readChunkedMacLog reassembles multiple chunks cleanly.
+	chunks := []microvm.LogReadResult{
+		{Content: "part-1-", NextOffset: 7, EOF: false},
+		{Content: "part-2-", NextOffset: 14, EOF: false},
+		{Content: "part-3", NextOffset: 20, EOF: true},
+	}
+	var seenOffsets []int64
+	got, err := readChunkedMacLog(t.Context(), func(_ context.Context, in microvm.LogReadInput) (microvm.LogReadResult, error) {
+		seenOffsets = append(seenOffsets, in.Offset)
+		if in.Limit != microvm.DefaultLogReadChunkBytes {
+			t.Fatalf("chunk limit = %d, want %d", in.Limit, microvm.DefaultLogReadChunkBytes)
+		}
+		return chunks[len(seenOffsets)-1], nil
+	}, "job-1", "stdout.log")
+	if err != nil {
+		t.Fatalf("readChunkedMacLog: %v", err)
+	}
+	if got != "part-1-part-2-part-3" || !slices.Equal(seenOffsets, []int64{0, 7, 14}) {
+		t.Fatalf("readChunkedMacLog = (%q, offsets=%v)", got, seenOffsets)
 	}
 }

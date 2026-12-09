@@ -11,17 +11,19 @@ import (
 )
 
 const (
-	RunLimit          = 24 * time.Hour
-	TimeoutFixture    = 30 * time.Second
-	HeartbeatInterval = 2 * time.Second
-	HeartbeatGrace    = time.Minute
-	MaxBundleBytes    = 256 << 20
-	MaxLogBytes       = 8 << 20
-	MaxArchiveBytes   = 128 << 20
-	WorkspaceBytes    = 2 << 30
-	PreviewBytes      = 4096
-	MaxRequestBytes   = 2 << 20
-	InputOffset       = MaxRequestBytes + 512
+	RunLimit                 = 24 * time.Hour
+	TimeoutFixture           = 30 * time.Second
+	HeartbeatInterval        = 2 * time.Second
+	HeartbeatGrace           = time.Minute
+	MaxBundleBytes           = 256 << 20
+	MaxLogBytes              = 8 << 20
+	MacMaxLogBytes           = 32 << 20
+	DefaultLogReadChunkBytes = 2 << 20
+	MaxArchiveBytes          = 128 << 20
+	WorkspaceBytes           = 2 << 30
+	PreviewBytes             = 4096
+	MaxRequestBytes          = 2 << 20
+	InputOffset              = MaxRequestBytes + 512
 
 	MaxResultBytes = 4092
 	ProgressOffset = 4096
@@ -98,13 +100,17 @@ type StepInput struct {
 
 // LogReadInput identifies a saved log stream for a completed or running job.
 type LogReadInput struct {
-	JobID string `json:"job_id"`
-	Name  string `json:"name"`
+	JobID  string `json:"job_id"`
+	Name   string `json:"name"`
+	Offset int64  `json:"offset,omitempty"`
+	Limit  int64  `json:"limit,omitempty"`
 }
 
 // LogReadResult returns the captured log content for a job stream.
 type LogReadResult struct {
-	Content string `json:"content"`
+	Content    string `json:"content"`
+	NextOffset int64  `json:"next_offset,omitempty"`
+	EOF        bool   `json:"eof,omitempty"`
 }
 
 func (r Request) Validate() error {

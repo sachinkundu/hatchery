@@ -83,18 +83,45 @@ func (r hatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycl
 }
 
 func (r hatchetMacSandboxRunner) ReadLog(ctx context.Context, jobID, name string) (string, error) {
-	wr, err := r.client.Run(ctx, "ios-read-log", microvm.LogReadInput{
-		JobID: jobID,
-		Name:  name,
-	})
-	if err != nil {
-		return "", err
+	return readChunkedMacLog(ctx, func(ctx context.Context, input microvm.LogReadInput) (microvm.LogReadResult, error) {
+		wr, err := r.client.Run(ctx, "ios-read-log", input)
+		if err != nil {
+			return microvm.LogReadResult{}, err
+		}
+		var res microvm.LogReadResult
+		if err := wr.TaskOutput("ios-read-log").Into(&res); err != nil {
+			return microvm.LogReadResult{}, fmt.Errorf("decode ios-read-log result: %w", err)
+		}
+		return res, nil
+	}, jobID, name)
+}
+
+func readChunkedMacLog(
+	ctx context.Context,
+	fetch func(context.Context, microvm.LogReadInput) (microvm.LogReadResult, error),
+	jobID, name string,
+) (string, error) {
+	var (
+		buf    strings.Builder
+		offset int64
+	)
+	for int64(buf.Len()) < microvm.MacMaxLogBytes {
+		res, err := fetch(ctx, microvm.LogReadInput{
+			JobID:  jobID,
+			Name:   name,
+			Offset: offset,
+			Limit:  microvm.DefaultLogReadChunkBytes,
+		})
+		if err != nil {
+			return "", err
+		}
+		buf.WriteString(res.Content)
+		if res.EOF || len(res.Content) == 0 || res.NextOffset <= offset {
+			break
+		}
+		offset = res.NextOffset
 	}
-	var res microvm.LogReadResult
-	if err := wr.TaskOutput("ios-read-log").Into(&res); err != nil {
-		return "", fmt.Errorf("decode ios-read-log result: %w", err)
-	}
-	return res.Content, nil
+	return buf.String(), nil
 }
 
 type agyStepSpec struct {
@@ -748,6 +775,8 @@ func (s devFlowState) proposerPromptData(feedback string) prompts.ProposerData {
 		ProposalBranch:   s.ProposalBranch,
 		ChangeID:         s.ChangeID,
 		ChangeDir:        s.ChangeDir,
+		CodeRunner:       s.CodeRunner,
+		VerifyCommand:    s.VerifyCommand,
 		Feedback:         feedback,
 	}
 }
@@ -775,6 +804,8 @@ func (s devFlowState) designerPromptData(feedback string) prompts.DesignerData {
 		DesignBranch:     s.DesignBranch,
 		ChangeID:         s.ChangeID,
 		ChangeDir:        s.ChangeDir,
+		CodeRunner:       s.CodeRunner,
+		VerifyCommand:    s.VerifyCommand,
 		Feedback:         feedback,
 	}
 }
@@ -801,6 +832,8 @@ func (s devFlowState) specTasksPromptData(feedback string) prompts.SpecTasksData
 		BaseBranch:       s.BaseBranch,
 		ChangeID:         s.ChangeID,
 		ChangeDir:        s.ChangeDir,
+		CodeRunner:       s.CodeRunner,
+		VerifyCommand:    s.VerifyCommand,
 		Feedback:         feedback,
 	}
 }
