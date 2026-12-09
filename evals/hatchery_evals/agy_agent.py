@@ -474,7 +474,7 @@ class AgyAgent(BaseInstalledAgent):
 
     @override
     async def install(self, environment: BaseEnvironment) -> None:
-        """Skip download when `agy` is pre-baked in `hatchery-eval-base:latest`; else install."""
+        """Skip download when `agy` is pre-baked in `hatchery-eval-base:go1.26`; else install."""
         if await self.is_requested_version_installed(environment):
             return
 

@@ -1,7 +1,7 @@
 """Deterministic workspace + ATIF trajectory verifier CLI & helpers for `tests/test.sh`.
 
 Zero third-party dependencies so `python3 -m hatchery_evals.verifiers` runs natively
-inside `hatchery-eval-base:latest` task containers.
+inside `hatchery-eval-base:go1.26` task containers.
 
 Writes:
 - `/logs/verifier/reward.txt`: scalar float reward (`0.0` .. `1.0`)

@@ -33,9 +33,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git -c "http.extraHeader=Authorization: Bearer ${GITHUB_TOKEN}" \
+          BASIC_AUTH=$(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 | tr -d '\n')
+          git -c "http.extraHeader=Authorization: Basic ${BASIC_AUTH}" \
             clone --depth=1 --branch "${GITHUB_REF_NAME:-main}" \
-            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" .
+            "${GITHUB_SERVER_URL%/}/${GITHUB_REPOSITORY}.git" .
 
       - name: Semgrep scan (Go, security-audit, Dockerfile)
         run: |

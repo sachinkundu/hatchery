@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
-# Pre-baked Hatchery Harbor evaluation base image (hatchery-eval-base:latest).
+# Pre-baked Hatchery Harbor evaluation base image (hatchery-eval-base:go1.26).
 # Build from the evals/ directory:
-#   docker build -f docker/Dockerfile.eval-base -t hatchery-eval-base:latest .
+#   docker build -f docker/Dockerfile.eval-base -t hatchery-eval-base:go1.26 .
 
 FROM golang:1.26-bookworm
 
@@ -11,7 +11,6 @@ ARG AGY_MANIFEST_ARM64=https://antigravity-cli-auto-updater-974169037036.us-cent
 ARG OPENSPEC_INSTALLER_URL=https://raw.githubusercontent.com/Fission-AI/OpenSpec/main/scripts/binary/install.sh
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    OPENSPEC_TELEMETRY=0 \
     OPENSPEC_TELEMETRY=0 \
     OPENSPEC_NO_COMPLETIONS=1 \
     OPENSPEC_NO_UPDATE_CHECK=1 \

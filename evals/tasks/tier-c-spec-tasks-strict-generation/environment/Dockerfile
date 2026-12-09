@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM hatchery-eval-base:latest
+FROM hatchery-eval-base:go1.26
 
 COPY --chown=hatchery:hatchery testdata/workspace/ /workspace/
 

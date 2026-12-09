@@ -10,7 +10,7 @@ evals/
 ├── uv.lock                         # Locked dependency graph (scanned by Trivy in CI)
 ├── README.md                       # Setup, base image build, CLI usage, and Langfuse guide
 ├── docker/
-│   └── Dockerfile.eval-base        # Pre-baked hatchery-eval-base:latest image (Go, golangci-lint, openspec, agy)
+│   └── Dockerfile.eval-base        # Pre-baked hatchery-eval-base:go1.26 image (Go, golangci-lint, openspec, agy)
 ├── hatchery_evals/
 │   ├── __init__.py
 │   ├── agy_agent.py                # Harbor BaseInstalledAgent for agy CLI + RAM-only /dev/shm OAuth lifecycle
@@ -42,10 +42,10 @@ evals/
    uv sync
    ```
 
-2. Build the pre-baked evaluation base image (`hatchery-eval-base:latest`), which mirrors `deploy/build-guest.sh` (Go 1.26, `golangci-lint` v2.15.0, `git`, `bash`, `jq`, `make`, `python3`, standalone `openspec` CLI + pre-seeded OpenSpec skills, and SHA-512-verified static `agy` CLI — with zero secrets in any image layer):
+2. Build the pre-baked evaluation base image (`hatchery-eval-base:go1.26`), which mirrors `deploy/build-guest.sh` (Go 1.26, `golangci-lint` v2.15.0, `git`, `bash`, `jq`, `make`, `python3`, standalone `openspec` CLI + pre-seeded OpenSpec skills, and SHA-512-verified static `agy` CLI — with zero secrets in any image layer):
 
    ```bash
-   docker build -f evals/docker/Dockerfile.eval-base -t hatchery-eval-base:latest evals
+   docker build -f evals/docker/Dockerfile.eval-base -t hatchery-eval-base:go1.26 evals
    ```
 
 ## Credentials & Security Guarantees
