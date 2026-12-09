@@ -8,11 +8,11 @@ Templates are executed with `missingkey=error` and provide the helper function `
 
 | File | Workflow / Stage | Role | Variables |
 | :--- | :--- | :--- | :--- |
-| `proposer.tmpl` | `dev-flow` (`propose-and-review`) | OpenSpec Proposer (Explore + `proposal.md`) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ProposalBranch`, `ChangeID`, `ChangeDir`, `Feedback` |
+| `proposer.tmpl` | `dev-flow` (`propose-and-review`) | OpenSpec Proposer (Explore + `proposal.md`) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ProposalBranch`, `ChangeID`, `ChangeDir`, `CodeRunner`, `VerifyCommand`, `Feedback` |
 | `proposal_reviewer.tmpl` | `dev-flow` (`propose-and-review`) | Proposal Reviewer | `IssueID`, `Title`, `IssueDescription`, `BaseBranch`, `ChangeID`, `ChangeDir` |
-| `designer.tmpl` | `dev-flow` (`design-and-review`) | OpenSpec Designer (`design.md` from repo architecture) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `DesignBranch`, `ChangeID`, `ChangeDir`, `Feedback` |
+| `designer.tmpl` | `dev-flow` (`design-and-review`) | OpenSpec Designer (`design.md` from repo architecture) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `DesignBranch`, `ChangeID`, `ChangeDir`, `CodeRunner`, `VerifyCommand`, `Feedback` |
 | `design_reviewer.tmpl` | `dev-flow` (`design-and-review`) | Design Reviewer | `IssueID`, `Title`, `IssueDescription`, `BaseBranch`, `ChangeID`, `ChangeDir` |
-| `spec_tasks.tmpl` | `dev-flow` (`specs-and-tasks`) | Spec & Task Generator (`specs/**` + `tasks.md`) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ChangeID`, `ChangeDir`, `Feedback` |
+| `spec_tasks.tmpl` | `dev-flow` (`specs-and-tasks`) | Spec & Task Generator (`specs/**` + `tasks.md`) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ChangeID`, `ChangeDir`, `CodeRunner`, `VerifyCommand`, `Feedback` |
 | `spec_tasks_reviewer.tmpl` | `dev-flow` (`specs-and-tasks`) | Spec & Task Reviewer | `IssueID`, `Title`, `IssueDescription`, `BaseBranch`, `ChangeID`, `ChangeDir` |
 | `demo_planner.tmpl` | `dev-flow` (`plan-demo`) | Independent Demo Architect (`demo-plan.md` on non-implementer model) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ChangeID`, `ChangeDir`, `CodeRunner`, `Feedback` |
 | `implementer.tmpl` | `dev-flow` (`apply-change` / `code-review` revise loop) | Implementer (`apply-change` + `.hatchery/demo/run.sh`) | `IssueID`, `Title`, `IssueDescription`, `ChangeID`, `ChangeDir`, `DemoPlanFile`, `CodeRunner`, `Feedback`, `VerifyCommand`, `Branch`, `BaseBranch` |
