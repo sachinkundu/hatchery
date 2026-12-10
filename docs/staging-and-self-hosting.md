@@ -127,7 +127,7 @@ Atomically restores `/opt/hatchery-staging-prev/` → `/opt/hatchery-staging/`, 
 
 ### `deploy/verify-staging-e2e.sh`
 
-Triggers a canary verification run on the Staging Hatchet tenant (`hatchery-test`) to validate that `hatchery-staging.service` executes cleanly end-to-end before running drain-gated `deploy/promote-prod.sh`.
+Triggers an autonomous canary `dev-flow` run (`wait_for_human: false`, `skip_linear: true`) on the Staging Hatchet tenant (`hatchery-test` by default) and polls Hatchet v1 (`GET /api/v1/stable/workflow-runs/{id}`) until `COMPLETED` (exit `0`) or failure/timeout (exit `1`) to validate `hatchery-staging.service` end-to-end with zero Linear API calls before running drain-gated `deploy/promote-prod.sh`. Pass `--timeout 3600` (default `1800`) when running with high-thinking models.
 
 ### `deploy/promote-prod.sh` (Fail-Closed & Atomic)
 
@@ -198,23 +198,23 @@ Hatchery should remain 100% language- and toolchain-agnostic. Each project owns 
 
 Treat **Production Hatchery** as the known-good compiler and **Staging Hatchery** as the test harness for the newly built compiler:
 
-| Linear Project | Repo | `env` | `code_runner` | `dockerfile` | Purpose |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `polestr` | `sachin/polestr` | `prod` | `macos` | *(n/a)* | Live product factory |
-| `hatchery` (`P-SAC-14`) | `sachin/hatchery` | `prod` | `firecracker` | `deploy/ci.Dockerfile` | Known-good Prod builds & reviews `hatchery` PRs |
-| `hatchery-test` (`P-SAC-15`) | `sachin/hatchery-test` | `staging` | `firecracker` | *(default)* | E2E verification of candidate Staging builds |
-| `hatchery-ios-test` (`P-SAC-16`) | `sachin/hatchery-ios-test` | `staging` | `macos` | *(n/a)* | Hybrid macOS E2E verification of Staging builds |
+| Linear Project | Repo | `env` | `staging_cd` | `code_runner` | `dockerfile` | Purpose |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `polestr` | `sachin/polestr` | `prod` | `false` | `macos` | *(n/a)* | Live product factory |
+| `hatchery` (`P-SAC-14`) | `sachin/hatchery` | `prod` | `true` | `firecracker` | `deploy/ci.Dockerfile` | Known-good Prod builds & reviews `hatchery` PRs |
+| `hatchery-test` (`P-SAC-15`) | `sachin/hatchery-test` | `staging` | `false` | `firecracker` | *(default)* | E2E verification of candidate Staging builds |
+| `hatchery-ios-test` (`P-SAC-16`) | `sachin/hatchery-ios-test` | `staging` | `false` | `macos` | *(n/a)* | Hybrid macOS E2E verification of Staging builds |
 
 Even if an experimental DAG change breaks `hatchery-staging.service`, **Production Hatchery** remains untouched and can immediately run `bug-flow` or `dev-flow` on `sachin/hatchery` to fix the issue.
 
-### First Queued Dogfood Change (Post-Staging)
+### Completed Dogfood Validation (`SAC-399`, `open-wip-pr`)
 
-Once Staging and Promotion are live, the first self-hosted `dev-flow` enhancement queued on `hatchery` is:
+The first self-hosted `dev-flow` change executed on `hatchery` (`SAC-399`) validated the Staging/Promotion lifecycle end-to-end:
 
-- Rename `dev-flow`'s `open-pr` DAG node to `open-wip-pr` (making its real purpose — pushing the remaining `specs/**`, `tasks.md`, and `demo-plan.md` bundle and opening the `WIP:` Draft Code PR before `apply-change` — explicit on the Hatchet canvas).
-- Post a concise Linear comment with the Draft (`WIP:`) PR URL when `open-wip-pr` moves the issue to `In Progress`, allowing humans to follow implementation commits live if desired.
+- Renamed `dev-flow`'s `open-pr` DAG node to `open-wip-pr`, making its role — pushing `specs/**`, `tasks.md`, and `demo-plan.md` and opening the `WIP:` Draft Code PR before `apply-change` — explicit on the Hatchet canvas.
+- Added the concise Linear `In Progress` comment linking the Draft (`WIP:`) PR URL so humans can follow implementation commits live.
 
-Because renaming `open-pr` → `open-wip-pr` changes the DAG task name, rolling it out through `Prod PR → Merge → Staging verify on hatchery-test → Drain-gated promote-prod.sh` validates the entire Staging/Promotion workflow end-to-end without disrupting `polestr`.
+Because renaming `open-pr` → `open-wip-pr` altered the DAG task name, rolling `SAC-399` through `Prod PR → Merge → Staging verify on hatchery-test → Drain-gated promote-prod.sh` proved the full Staging/Promotion workflow without disrupting `polestr`.
 
 ---
 

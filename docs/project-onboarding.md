@@ -124,6 +124,8 @@ Every repository managed by Hatchery should satisfy these local conventions befo
    Key fields (defined in [`internal/linear/projects.go`](../internal/linear/projects.go)):
    - Key name (`"polestr"`): matched case-insensitively against the Linear **Project Name**.
    - `host`: inherits `git_provider`, `git_remote`, `vm_git_remote`, `bot_username`, and `git_author` from `hosts.<name>`.
+   - `env`: `"prod"` (default when omitted) or `"staging"` (validated fail-closed). Projects marked `"staging"` route webhooks to the Staging Hatchet tenant, must also be mirrored into `/etc/hatchery/projects-staging.json` (`0600`), and require restarting `hatchery-staging.service` in addition to `hatchery-linear.service`.
+   - `staging_cd`: optional boolean (`false` by default), reserved for the self-hosted `hatchery` repository so Production `conclude` gates Linear `Done`/`Testing` transitions on `/run/hatchery-cd.sock` `POST /deploy-staging` (and `hatchery-linear` nudges `POST /sync-main` on merged PR webhooks).
    - `code_runner`: `"firecracker"` (default) or `"macos"`.
    - `ci_mode`: `"forge"` (default, waits for Forgejo/GitHub CI) or `"local"` (runs `verify_command` inside the worker).
    - `dockerfile`: optional relative path to a Dockerfile inside the repository (e.g., `"deploy/ci.Dockerfile"`) used to build and cache a per-project Firecracker `ext4` rootfs via `POST /images/ensure` (ignored when `code_runner: "macos"`). Paths are validated fail-closed (no leading `/`, `..`, `\`, or NUL). When omitted, Firecracker projects auto-detect `.hatchery/Dockerfile` if present or fall back to Hatchery's default `rootfs.ext4`. When explicitly configured, a missing file fails intake with HTTP 400. In `dev-flow` and `bug-flow`, active project images are automatically refreshed after agent code pushes (cache hit when unchanged; fails fast if a Dockerfile edit breaks the build).
@@ -131,10 +133,12 @@ Every repository managed by Hatchery should satisfy these local conventions befo
    - `verify_command`: injected into agent prompts (`implement`, `code-review`, `ci-fix`, `pr-feedback`, `bug-flow`) and executed by `ci_mode: "local"`.
    - `developer_dir`: optional `DEVELOPER_DIR` validated under `/Applications/` or `/Library/Developer/` on `hatchery-macos`.
 
-2. **Restart BOTH Systemd Services (Mandatory):**
-   Both [`deploy/hatchery-linear.service`](../deploy/hatchery-linear.service) and [`deploy/hatchery.service`](../deploy/hatchery.service) load `/etc/hatchery/projects.json` via systemd `LoadCredential=projects.json:/etc/hatchery/projects.json`, which snapshots the file into a per-unit private tmpfs at service start. Editing the file does **not** hot-reload. Check that no workflow is mid-flight, then restart both:
+2. **Restart Affected Systemd Services (Mandatory):**
+   [`deploy/hatchery-linear.service`](../deploy/hatchery-linear.service) and [`deploy/hatchery.service`](../deploy/hatchery.service) load `/etc/hatchery/projects.json` via systemd `LoadCredential=projects.json:/etc/hatchery/projects.json` (and [`deploy/hatchery-staging.service`](../deploy/hatchery-staging.service) loads `/etc/hatchery/projects-staging.json`), which snapshots the file into a per-unit private tmpfs at service start. Editing the file does **not** hot-reload. Check that no workflow is mid-flight, then restart `hatchery-linear.service` and `hatchery.service` (plus `hatchery-staging.service` whenever `"env": "staging"` entries change):
    ```bash
    ssh homedesktop 'sudo systemctl restart hatchery-linear.service hatchery.service && systemctl is-active hatchery-linear.service hatchery.service'
+   # If updating /etc/hatchery/projects-staging.json for a staging project:
+   ssh homedesktop 'sudo systemctl restart hatchery-staging.service && systemctl is-active hatchery-staging.service'
    ```
 
 3. **Day-2 Background Flows (`exploratory-flow` & `compound-flow`):**

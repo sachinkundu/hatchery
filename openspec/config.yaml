@@ -3,7 +3,7 @@ schema: spec-driven
 context: |
   Hatchery is a Go software factory running on Hatchet (control plane, Firecracker microVM runner, and Linear/Forgejo webhook bridge on homedesktop, plus an optional macOS/iOS worker).
   Key invariants every change must uphold:
-  - Hatchet DAG & state compatibility: Hatchet persists durable checkpoints and reads upstream outputs by DAG task name (ctx.ParentOutput). Renaming or removing a DAG task node or making an incompatible state-struct change breaks in-flight Prod runs and MUST be rolled out via Staging E2E (hatchery-test) followed by drain-gated deploy/promote-prod.sh (0 active Prod runs). Keep bug-flow, exploratory-flow, and compound-flow separate from dev-flow changes unless explicitly scoped.
+  - Hatchet DAG & state compatibility: Hatchet persists durable checkpoints and reads upstream outputs by DAG task name (ctx.ParentOutput). Renaming or removing a DAG task node or making an incompatible state-struct change breaks in-flight Prod runs and MUST be rolled out via automatic hatchery-cd Staging deployment (staging_cd: true) -> deploy/verify-staging-e2e.sh on hatchery-test -> drain-gated deploy/promote-prod.sh (0 active Prod runs). Keep bug-flow, exploratory-flow, and compound-flow separate from dev-flow changes unless explicitly scoped.
   - Self-hosting & security boundaries: Firecracker VMs run isolated with no host/LAN/Docker/Tailscale network access and no access to /etc/hatchery or /opt/hatchery. Never log, echo, or pass secrets/tokens on CLI argv, and never commit high-entropy fake tokens or JWT literals in tests (gitleaks CI gate).
   - Strict Go quality & complexity limits (.golangci.yml): funlen <= 100 lines / 60 statements (ignoring comments), gocognit <= 20, gocyclo <= 15, nestif <= 5, plus gosec, errorlint, bodyclose, modernize, revive, and nolintlint (require specific linter + explanation). Keep production functions small and decomposed; cross-compile cleanly for both linux and darwin.
   - Clean-replay .hatchery/ invariant: .hatchery/ is gitignored. Any .hatchery/demo/run.sh must run hermetic verification (e.g., targeted Go tests, CLI outputs, or dry-run traces), render visual proof screenshots via termshot into .hatchery/demo/assets/, and leave git status --porcelain completely clean outside .hatchery/.
@@ -18,7 +18,7 @@ rules:
   design:
     - Reference proposal.md for motivation rather than restating it; focus on concrete Go package boundaries, state contracts, error/cancellation handling, and security invariants.
     - Call out how functions stay within .golangci.yml limits (funlen <= 100/60, gocognit <= 20, gocyclo <= 15, nestif <= 5) and cross-OS (linux + darwin) build constraints.
-    - Include a Rollout / Migration note whenever a Hatchet DAG node name, persisted state field, prompt template, or systemd credential changes (Staging deploy -> E2E on hatchery-test -> drain-gated promote-prod.sh).
+    - Include a Rollout / Migration note whenever a Hatchet DAG node name, persisted state field, prompt template, or systemd credential changes (automatic hatchery-cd Staging deploy via staging_cd: true -> deploy/verify-staging-e2e.sh on hatchery-test -> drain-gated deploy/promote-prod.sh).
     - Do not leave unresolved Open Questions that affect specs or task breakdown.
   specs:
     - Express externally observable behavior (workflow state transitions, Linear/Forgejo events, CLI/HTTP contracts, error/fail-closed behavior) rather than internal helper names.

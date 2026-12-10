@@ -23,7 +23,7 @@ Executes live end-to-end verification across Linear, Hatchet (`homedesktop`), Fi
 ### Supported Arguments
 
 - **Flows** (order-independent keywords):
-  - `dev` *(default)*: Unified 12-node linear Demo-Driven OpenSpec `dev-flow` DAG (`Linear Todo -> propose-and-review [Proposal PR] -> design-and-review [Design PR] -> specs-and-tasks -> plan-demo -> open-pr -> apply-change -> code-review (+ demo-run + demo-verify) -> ci-and-fix -> pr-review (visual demo PR body + Forgejo attachments) -> archive-change -> conclude -> Linear Done`).
+  - `dev` *(default)*: Unified 12-node linear Demo-Driven OpenSpec `dev-flow` DAG (`Linear Todo -> propose-and-review [Proposal PR] -> design-and-review [Design PR] -> specs-and-tasks -> plan-demo -> open-wip-pr -> apply-change -> code-review (+ demo-run + demo-verify) -> ci-and-fix -> pr-review (visual demo PR body + Forgejo attachments) -> archive-change -> conclude -> Linear Done`).
   - `bug` or `exploratory`: 4-stage closed-loop QA + autonomous bug-fixing pipeline (`exploratory-flow` Run 1 -> `Bug`-labeled Linear issue -> 8-node autonomous `bug-flow` (`intake -> reproduce -> fix-bug -> open-pr -> code-review -> ci-and-fix -> merge-pr -> conclude` to `Testing`) -> `exploratory-flow` Run 2 verifying `Testing -> Done`).
   - `both`: Run `dev` followed by `bug` on each selected chain.
 - **Chains** (order-independent keywords):
@@ -40,16 +40,18 @@ Executes live end-to-end verification across Linear, Hatchet (`homedesktop`), Fi
 - **Free-form steering** (any remaining text after flow/chain keywords):
   - **Feature / defect steering** (e.g., `/run-e2e add a Clamp helper to calc`, `/run-e2e bug test negative overflow in average`): Use as the Linear issue spec (`dev`) or planted defect scenario (`bug`). If omitted, inspect target repo `main` first and select a small self-contained feature (`dev`) or plant a subtle spec-violating edge-case defect where existing tests still pass (`bug`).
   - **Review gate steering** (e.g., `/run-e2e request changes on the proposal PR once before approving` or `/run-e2e pause at PR review so I can click approve myself`): Exercise `REQUEST_CHANGES` / `@hatchery-bot` rounds or stop at a specified PR gate. By default in `dev`, inspect each PR and submit `APPROVED` as `sachin`.
+- **Autonomous Staging canary (zero Linear touch):** For an unattended Staging canary on `hatchery-test` (`wait_for_human: false`, `skip_linear: true`), run `ssh homedesktop 'sudo /opt/hatchery/src/deploy/verify-staging-e2e.sh --timeout 3600'` (`--timeout 3600` is recommended for high-thinking models).
 
 ---
 
 ## 1. Pre-Flight Check
 
 1. **Linux services on `homedesktop`:**
+   `hatchery-test` and `hatchery-ios-test` run on the **Staging** Hatchet tenant (`ce03329f-4576-4d68-bdef-60f5befa97f0`, `hatchery-staging.service`, `HATCHERY_PROMPTS_DIR=/opt/hatchery-staging/prompts`), whereas Production projects (`polestr`, `hatchery`) run on `hatchery.service` (`707d0855-80ab-4e1f-a156-f1c4546cbf52`, `HATCHERY_PROMPTS_DIR=/opt/hatchery/prompts`).
    ```bash
-   ssh homedesktop 'systemctl is-active hatchery.service hatchery-linear.service hatchery-runner.service'
+   ssh homedesktop 'systemctl is-active hatchery-staging.service hatchery.service hatchery-linear.service hatchery-runner.service'
    ```
-   *(If `prompts/*.tmpl` changed since the last deploy, sync `/opt/hatchery/src/prompts/` → `/opt/hatchery/prompts/` on `homedesktop` because `hatchery.service` loads `HATCHERY_PROMPTS_DIR=/opt/hatchery/prompts`.)*
+   *(If `prompts/*.tmpl` changed since the last deploy, ensure `hatchery-cd` deployed to `/opt/hatchery-staging/prompts/` for Staging — or sync `/opt/hatchery/src/prompts/` → `/opt/hatchery/prompts/` for Production when promoting. For an autonomous zero-Linear-touch Staging canary, use `sudo /opt/hatchery/src/deploy/verify-staging-e2e.sh --timeout 3600` with `wait_for_human: false` and `skip_linear: true`.)*
 2. **macOS/iOS worker (required for `ios` or `all`):**
    Rebuild `/Users/sachin/.local/bin/hatchery-macos` from `./cmd/hatchery-macos`, kickstart the LaunchAgent, and verify `software-factory-worker-ios` reports `ACTIVE` in Hatchet (`list_workers` MCP or `hatchet worker list -p default -o json`):
    ```bash
@@ -77,7 +79,7 @@ Agent and sandbox steps typically take 30–120 seconds per node. Always wait us
 2. **Drive human PR gates (`WaitForHuman: true`):**
    - **`[Proposal]` PR (`propose-and-review`):** Wait for Linear `Plan Review` and `[Proposal] <ISSUE-ID>: ...` on Forgejo. Inspect `openspec/changes/<change-id>/proposal.md` on the PR branch, submit `APPROVED` (`POST /api/v1/repos/<owner>/<repo>/pulls/<num>/reviews` with `{"event":"APPROVED","body":"LGTM — proposal approved."}`), and confirm auto-merge into `BaseBranch`.
    - **`[Design]` PR (`design-and-review`):** Wait for `[Design] <ISSUE-ID>: ...`, inspect `openspec/changes/<change-id>/design.md`, submit `APPROVED`, and confirm auto-merge into `BaseBranch`.
-   - **Automated middle stages (`specs-and-tasks` -> `plan-demo` -> `open-pr` -> `apply-change` -> `code-review` -> `ci-and-fix`):** No human touch needed. For `ios`, `apply-change`, `code-review` (+ clean-slate `demo-run` + multimodal `demo-verify`), and local `ci-and-fix` (`verify_command="swift test"`) execute on `software-factory-worker-ios`; `openspec/changes/<change-id>/` (including `demo-plan.md`) stays active on the Code PR branch while `.hatchery/demo/` remains git-excluded. If `Needs Human` (`auth` OAuth expiry) triggers, report immediately (`./deploy/sync-agy-oauth.sh` + `/resume auth`).
+   - **Automated middle stages (`specs-and-tasks` -> `plan-demo` -> `open-wip-pr` -> `apply-change` -> `code-review` -> `ci-and-fix`):** No human touch needed. For `ios`, `apply-change`, `code-review` (+ clean-slate `demo-run` + multimodal `demo-verify`), and local `ci-and-fix` (`verify_command="swift test"`) execute on `software-factory-worker-ios`; `openspec/changes/<change-id>/` (including `demo-plan.md`) stays active on the Code PR branch while `.hatchery/demo/` remains git-excluded. If `Needs Human` (`auth` OAuth expiry) triggers, report immediately (`./deploy/sync-agy-oauth.sh` + `/resume auth`).
    - **Code PR Gate (`pr-review`) -> `archive-change` -> `conclude` -> `Done`:** Verify the ready Code PR body was replaced with the clean visual Demo Walkthrough (embedded Forgejo attachment images, zero test-count/`make check` bragging, zero internal `code-review` timeline chatter, and zero `.hatchery/` files in the Git diff). To inspect hosted Forgejo PR attachments (`/api/v1/repos/<owner>/<repo>/issues/<num>/assets` and `/attachments/<uuid>`, such as `sips -Z 1280` iOS Simulator PNGs on `ios`) with `read_file`, authenticate with the `hatchery-forgejo` Keychain credential (`-u "hatchery-bot:$BOT_TOKEN"` under `set +x`). Unless steered to pause, submit `APPROVED` on the Code PR and wait for Hatchery auto-merge, `archive-change` (`openspec/specs/` sync + archive on `BaseBranch`), and pure-Go `conclude` moving Linear to **`Done`**.
 
 ---
@@ -88,7 +90,7 @@ Agent and sandbox steps typically take 30–120 seconds per node. Always wait us
    - Ensure `0` leftover issues are in `"Testing"` on the target project (`hatchery-test` or `hatchery-ios-test`).
    - Clone target repo into a temporary scratch dir, plant a subtle spec-violating edge-case defect on `main` where the existing test suite still passes (e.g., off-by-one boundary check in Go or signed-shift rounding edge case in Swift), verify existing tests pass locally, push to `main`, and record the planted commit SHA.
 2. **Stage B — `exploratory-flow` Run 1:**
-   - Trigger `exploratory-flow` on Hatchet with `{"projects": ["<hatchery-test|hatchery-ios-test>"]}` (`trigger_run` MCP or `hatchet trigger manual ... -p default -o json`).
+   - Trigger `exploratory-flow` on the **Staging** Hatchet tenant (`ce03329f-4576-4d68-bdef-60f5befa97f0`, where `hatchery-staging.service` hosts `hatchery-test` and `hatchery-ios-test`) with `{"projects": ["<hatchery-test|hatchery-ios-test>"]}` (via the Staging Hatchet token `/etc/hatchery/hatchet-staging-token` or Hatchet Staging profile, or `trigger_run` on Production only when targeting Production projects).
    - Confirm `verify-testing` takes the zero-VM/zero-macOS fast path (`verify:<project>:zero-issues`) and `explore-and-file` discovers and deterministically 2x-reproduces the defect, creates `Bug`-labeled Linear issue `SAC-xxx` in `Todo`, and dispatches `bug-flow` (`RunNoWait`).
 3. **Stage C — Autonomous 8-node `bug-flow` (zero human touches):**
    - Monitor the triggered `bug-flow` run through `intake -> reproduce -> fix-bug -> open-pr -> code-review -> ci-and-fix -> merge-pr -> conclude`:
@@ -101,7 +103,7 @@ Agent and sandbox steps typically take 30–120 seconds per node. Always wait us
      - `merge-pr` marks ready and **auto-merges** into `main` (`auto_merge: true`).
      - `conclude` runs pure-Go (zero VM) and transitions `SAC-xxx` to **`Testing`**.
 4. **Stage D — `exploratory-flow` Run 2 (+ optional human `Bug` webhook check):**
-   - Trigger `exploratory-flow` (`{"projects": ["<hatchery-test|hatchery-ios-test>"]}`) a second time. Confirm `verify-testing` independently verifies `SAC-xxx` on `main`, posts `Hatchery QA` evidence, and transitions `SAC-xxx` **`Testing -> Done`**, while `explore-and-file` confirms `bugs=0` (does not re-file the fixed bug).
+   - Trigger `exploratory-flow` (`{"projects": ["<hatchery-test|hatchery-ios-test>"]}`) a second time on the Staging Hatchet tenant (`ce03329f-4576-4d68-bdef-60f5befa97f0`). Confirm `verify-testing` independently verifies `SAC-xxx` on `main`, posts `Hatchery QA` evidence, and transitions `SAC-xxx` **`Testing -> Done`**, while `explore-and-file` confirms `bugs=0` (does not re-file the fixed bug).
    - *(Optional webhook check on Linux `hatchery-test`)*: Create a human `Bug`-labeled issue in `Backlog` describing the already-fixed scenario, transition `Backlog -> Todo` via `save_issue`, verify `hatchery-linear` logs `triggered bug-flow` (`ActionTriggerBugFlow`), wait for `reproduce: "already_fixed"` short-circuit (zero PR opened) -> `Testing`, then run `exploratory-flow` (`{"projects": ["hatchery-test"], "skip_explore": true}`) to close it to **`Done`**.
 
 ---
@@ -109,7 +111,7 @@ Agent and sandbox steps typically take 30–120 seconds per node. Always wait us
 ## 5. Final Report to User
 
 Present a concise walkthrough per executed chain and flow:
-- **Links table**: Linear issue(s) (with final state `Done`), Hatchet run URLs (`https://homedesktop.tailde98db.ts.net:8450/tenants/707d0855-80ab-4e1f-a156-f1c4546cbf52/runs/<run-id>`), PR URLs (`[Proposal]`, `[Design]`, Code PR / `[Bug]` PR), and target `main` merge SHAs.
+- **Links table**: Linear issue(s) (with final state `Done`), Hatchet run URLs (Staging tenant `https://homedesktop.tailde98db.ts.net:8450/tenants/ce03329f-4576-4d68-bdef-60f5befa97f0/runs/<run-id>` for `hatchery-test`/`hatchery-ios-test`, or Production tenant `https://homedesktop.tailde98db.ts.net:8450/tenants/707d0855-80ab-4e1f-a156-f1c4546cbf52/runs/<run-id>` for `polestr`/`hatchery`), PR URLs (`[Proposal]`, `[Design]`, Code PR / `[Bug]` PR), and target `main` merge SHAs.
 - **Verification highlights**:
   - For `dev`: key `proposal.md`, `design.md`, synced `openspec/specs/**`, checked-off `tasks.md`, automated `code-review` findings, CI outcome, and `conclude` summary.
   - For `bug`: planted commit SHA, `exploratory-flow` Run 1 `verify:zero-issues` + 2x repro evidence, `bug-flow` cycles (`impl_cycles`, `ci_cycles`, `auto_merged`), `exploratory-flow` Run 2 `Testing -> Done` verification + `bugs=0` confirmation, and (if run) `already_fixed` short-circuit verification.
