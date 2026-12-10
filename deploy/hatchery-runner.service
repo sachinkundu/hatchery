@@ -11,6 +11,8 @@ StateDirectory=hatchery-firecracker
 StateDirectoryMode=0700
 LoadCredential=agy-oauth-token:/etc/hatchery/agy-oauth-token
 LoadCredential=melious-api-key:/etc/hatchery/melious-api-key
+# Prerequisite: provision /etc/hatchery/mobbin-oauth-token (mode 0600; may be empty prior to running ./deploy/sync-mobbin-oauth.sh) before installing/restarting this unit.
+LoadCredential=mobbin-oauth-token:/etc/hatchery/mobbin-oauth-token
 LoadCredential=forgejo-token:/etc/hatchery/forgejo-token
 LoadCredential=forgejo-user:/etc/hatchery/forgejo-user
 LoadCredential=github-app-id:/etc/hatchery/github-app-id

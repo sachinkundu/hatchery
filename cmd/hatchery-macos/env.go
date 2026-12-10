@@ -4,14 +4,17 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"hatchery/internal/executil"
 	"hatchery/internal/forge"
@@ -19,14 +22,17 @@ import (
 )
 
 const (
-	forgejoBotKeychainService = "hatchery-forgejo"
-	forgejoBotKeychainAccount = "hatchery-bot"
-	forgejoFallbackService    = "forgejo"
-	githubAppKeychainService  = "hatchery-github-app"
-	githubBotKeychainService  = "hatchery-github"
-	githubBotKeychainAccount  = "x-access-token"
-	githubFallbackService     = "github"
-	meliousKeychainService    = "hatchery-melious"
+	forgejoBotKeychainService         = "hatchery-forgejo"
+	forgejoBotKeychainAccount         = "hatchery-bot"
+	forgejoFallbackService            = "forgejo"
+	githubAppKeychainService          = "hatchery-github-app"
+	githubBotKeychainService          = "hatchery-github"
+	githubBotKeychainAccount          = "x-access-token"
+	githubFallbackService             = "github"
+	meliousKeychainService            = "hatchery-melious"
+	mobbinKeychainService             = "hatchery-mobbin"
+	antigravityPluginsKeychainService = "antigravity.plugins"
+	mobbinMCPAccountSuffix            = "mcp-oauth:mobbin:https://api.mobbin.com/mcp"
 )
 
 // readKeychainSecret is overridable in unit tests.
@@ -40,6 +46,16 @@ var readKeychainSecret = func(service, account string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// findKeychainAccounts lists generic password account names for a macOS
+// Keychain service (metadata only, without -d) and is overridable in tests.
+var findKeychainAccounts = func(service string) ([]string, error) {
+	out, err := exec.Command("/usr/bin/security", "dump-keychain").Output()
+	if err != nil {
+		return nil, err
+	}
+	return parseKeychainAccounts(string(out), service), nil
 }
 
 func validateStepInput(input microvm.StepInput) error {
@@ -109,6 +125,16 @@ func applyMacCredential(env []string, secrets map[string]string, cred, runtimeDi
 		secrets["MELIOUS_API_KEY"] = key
 		env = setEnvVar(env, "MELIOUS_API_KEY", key)
 		return setEnvVar(env, "OPENCODE_CONFIG", cfgPath), nil
+	case microvm.CredentialMobbin:
+		raw, decoded, err := loadMobbinCredential()
+		if err != nil {
+			return nil, err
+		}
+		secrets["MOBBIN_OAUTH_TOKEN"] = decoded
+		if raw != "" && raw != decoded {
+			secrets["MOBBIN_OAUTH_TOKEN_RAW"] = raw
+		}
+		return env, nil
 	case microvm.CredentialForgejo:
 		user, token, err := loadForgejoCredential()
 		if err != nil {
@@ -179,6 +205,153 @@ func loadMeliousCredential() (string, error) {
 		return key, nil
 	}
 	return "", fmt.Errorf("melious credential not found in macOS Keychain (tried service=%s)", meliousKeychainService)
+}
+
+func loadMobbinCredential() (string, string, error) {
+	if raw := strings.TrimSpace(os.Getenv("HATCHERY_MOBBIN_OAUTH_TOKEN")); raw != "" {
+		decoded, err := decodeMobbinKeychainValue(raw)
+		if err != nil {
+			return "", "", fmt.Errorf("decode HATCHERY_MOBBIN_OAUTH_TOKEN: %w", err)
+		}
+		return raw, decoded, nil
+	}
+	if raw, ok := readHatcheryMobbinKeychain(); ok {
+		decoded, err := decodeMobbinKeychainValue(raw)
+		if err != nil {
+			return "", "", fmt.Errorf("decode mobbin credential from Keychain service=%s: %w", mobbinKeychainService, err)
+		}
+		return raw, decoded, nil
+	}
+	if raw, ok := readAntigravityMobbinKeychain(); ok {
+		decoded, err := decodeMobbinKeychainValue(raw)
+		if err != nil {
+			return "", "", fmt.Errorf("decode mobbin credential from Keychain service=%s: %w", antigravityPluginsKeychainService, err)
+		}
+		return raw, decoded, nil
+	}
+	return "", "", fmt.Errorf(
+		"mobbin credential not found (set HATCHERY_MOBBIN_OAUTH_TOKEN, store Keychain service=%s, or sign in to the Mobbin plugin in Antigravity for Keychain service=%s account=*/%s)",
+		mobbinKeychainService, antigravityPluginsKeychainService, mobbinMCPAccountSuffix,
+	)
+}
+
+func readHatcheryMobbinKeychain() (string, bool) {
+	if user := strings.TrimSpace(os.Getenv("USER")); user != "" {
+		if raw, err := readKeychainSecret(mobbinKeychainService, user); err == nil && raw != "" {
+			return raw, true
+		}
+	}
+	if raw, err := readKeychainSecret(mobbinKeychainService, ""); err == nil && raw != "" {
+		return raw, true
+	}
+	return "", false
+}
+
+func readAntigravityMobbinKeychain() (string, bool) {
+	if accounts, err := findKeychainAccounts(antigravityPluginsKeychainService); err == nil {
+		for _, acct := range accounts {
+			if !isMobbinMCPAccount(acct) {
+				continue
+			}
+			if raw, readErr := readKeychainSecret(antigravityPluginsKeychainService, acct); readErr == nil && raw != "" {
+				return raw, true
+			}
+		}
+	}
+	if raw, err := readKeychainSecret(antigravityPluginsKeychainService, mobbinMCPAccountSuffix); err == nil && raw != "" {
+		return raw, true
+	}
+	return "", false
+}
+
+func isMobbinMCPAccount(account string) bool {
+	return account == mobbinMCPAccountSuffix || strings.HasSuffix(account, "/"+mobbinMCPAccountSuffix)
+}
+
+func decodeMobbinKeychainValue(raw string) (string, error) {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return "", errors.New("empty credential value")
+	}
+	if !strings.HasPrefix(val, "{") && !strings.HasPrefix(val, "go-keyring-base64:") && len(val)%2 == 0 {
+		if decoded, err := hex.DecodeString(val); err == nil && utf8.Valid(decoded) {
+			candidate := strings.TrimSpace(string(decoded))
+			if strings.HasPrefix(candidate, "{") || strings.HasPrefix(candidate, "go-keyring-base64:") {
+				val = candidate
+			}
+		}
+	}
+	if b64, ok := strings.CutPrefix(val, "go-keyring-base64:"); ok {
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(b64)
+			if err != nil {
+				return "", fmt.Errorf("base64 decode: %w", err)
+			}
+		}
+		val = strings.TrimSpace(string(decoded))
+	}
+	if val == "" {
+		return "", errors.New("empty decoded credential value")
+	}
+	return val, nil
+}
+
+func parseKeychainAccounts(dump, service string) []string {
+	var accounts []string
+	var itemClass, svce, acct string
+	flush := func() {
+		if itemClass == "genp" && svce == service && acct != "" && !slices.Contains(accounts, acct) {
+			accounts = append(accounts, acct)
+		}
+		itemClass, svce, acct = "", "", ""
+	}
+	for line := range strings.SplitSeq(dump, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "keychain:"):
+			flush()
+		case strings.HasPrefix(trimmed, "class:"):
+			if itemClass != "" {
+				flush()
+			}
+			itemClass = parseKeychainQuoted(strings.TrimSpace(strings.TrimPrefix(trimmed, "class:")))
+		case strings.HasPrefix(trimmed, `"svce"<blob>=`):
+			svce = parseKeychainAttrValue(strings.TrimPrefix(trimmed, `"svce"<blob>=`))
+		case strings.HasPrefix(trimmed, `"acct"<blob>=`):
+			acct = parseKeychainAttrValue(strings.TrimPrefix(trimmed, `"acct"<blob>=`))
+		}
+	}
+	flush()
+	return accounts
+}
+
+func parseKeychainAttrValue(raw string) string {
+	val := strings.TrimSpace(raw)
+	if strings.HasPrefix(val, `"`) {
+		return parseKeychainQuoted(val)
+	}
+	if hexPart, rest, ok := strings.Cut(val, " "); ok && strings.HasPrefix(hexPart, "0x") {
+		if quoted := strings.TrimSpace(rest); strings.HasPrefix(quoted, `"`) {
+			return parseKeychainQuoted(quoted)
+		}
+		if decoded, err := hex.DecodeString(strings.TrimPrefix(hexPart, "0x")); err == nil && utf8.Valid(decoded) {
+			return string(decoded)
+		}
+	}
+	if hexDigits, ok := strings.CutPrefix(val, "0x"); ok {
+		if decoded, err := hex.DecodeString(hexDigits); err == nil && utf8.Valid(decoded) {
+			return string(decoded)
+		}
+	}
+	return ""
+}
+
+func parseKeychainQuoted(raw string) string {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		return raw[1 : len(raw)-1]
+	}
+	return ""
 }
 
 func writeMacOpenCodeConfig(runtimeDir string) (string, error) {
