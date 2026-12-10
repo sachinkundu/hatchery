@@ -112,6 +112,7 @@ type HumanResponsePayload struct {
 // ClassifiedAction is the routing result for a verified Linear webhook.
 type ClassifiedAction struct {
 	Kind          ActionKind
+	Env           string
 	Reason        string
 	Trigger       *TriggerPayload
 	HumanResponse *HumanResponsePayload
@@ -223,15 +224,13 @@ func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, c
 		issueID = issue.ID
 	}
 
+	projCfg, hasProjCfg, env := resolveIssueProject(issue.Project, cfg.Projects)
+
 	if event.Action == "update" {
 		if planAction, ok := classifyPlanGateTransition(prevStateName, stateName, issueID, feedback); ok {
+			planAction.Env = env
 			return planAction
 		}
-	}
-
-	projCfg, hasProjCfg := ProjectConfig{}, false
-	if issue.Project != nil {
-		projCfg, hasProjCfg = lookupProjectConfig(cfg.Projects, issue.Project.Name)
 	}
 
 	triggerStates := cfg.TriggerStates
@@ -248,15 +247,28 @@ func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, c
 		trigger.AutoMerge = &autoMerge
 		return ClassifiedAction{
 			Kind:    ActionTriggerBugFlow,
+			Env:     env,
 			Reason:  fmt.Sprintf("bug issue %s entered trigger state %q", issueID, stateName),
 			Trigger: trigger,
 		}
 	}
 	return ClassifiedAction{
 		Kind:    ActionTriggerFlow,
+		Env:     env,
 		Reason:  fmt.Sprintf("issue %s entered trigger state %q", issueID, stateName),
 		Trigger: trigger,
 	}
+}
+
+func resolveIssueProject(project *Project, projects map[string]ProjectConfig) (ProjectConfig, bool, string) {
+	if project == nil {
+		return ProjectConfig{}, false, EnvProd
+	}
+	projCfg, ok := lookupProjectConfig(projects, project.Name)
+	if !ok {
+		return ProjectConfig{}, false, EnvProd
+	}
+	return projCfg, true, projCfg.EffectiveEnv()
 }
 
 func buildTriggerPayload(issueID, title, defaultRepo string, projCfg ProjectConfig, hasProjCfg bool) *TriggerPayload {
@@ -375,12 +387,15 @@ func ClassifyCommentEvent(event WebhookEvent, comment WebhookCommentData, issue 
 		return ClassifiedAction{Kind: ActionIgnore, Reason: "comment does not contain a gate command"}
 	}
 
+	_, _, env := resolveIssueProject(issue.Project, cfg.Projects)
+
 	issueID := issue.Identifier
 	if issueID == "" {
 		issueID = comment.IssueID
 	}
 	return ClassifiedAction{
 		Kind:   ActionHumanResponse,
+		Env:    env,
 		Reason: fmt.Sprintf("human %s on %s gate for %s", cmd.Action, cmd.Gate, issueID),
 		HumanResponse: &HumanResponsePayload{
 			IssueID:  issueID,

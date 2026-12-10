@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -75,6 +77,9 @@ type bridgeConfig struct {
 	webhookSecret       string
 	forgeWebhookSecret  string
 	githubWebhookSecret string
+	prodHatchetToken    string
+	stagingHatchetToken string
+	hasStaging          bool
 	clientID            string
 	clientSecret        string
 	listenAddr          string
@@ -98,18 +103,24 @@ func loadBridgeConfig() (bridgeConfig, error) {
 	if err != nil {
 		return bridgeConfig{}, fmt.Errorf("load linear oauth client secret: %w", err)
 	}
+	prodHatchetToken, err := loadSecret("HATCHET_CLIENT_TOKEN", "hatchet-token")
+	if err != nil {
+		return bridgeConfig{}, fmt.Errorf("load production hatchet token: %w", err)
+	}
+	stagingHatchetToken, err := loadOptionalSecret("HATCHET_STAGING_CLIENT_TOKEN", "hatchet-staging-token")
+	if err != nil {
+		return bridgeConfig{}, fmt.Errorf("load staging hatchet token: %w", err)
+	}
 
-	var projects map[string]linear.ProjectConfig
-	if projectsFile := strings.TrimSpace(os.Getenv("HATCHERY_PROJECTS_FILE")); projectsFile != "" {
-		projects, err = linear.LoadProjectRegistry(projectsFile)
-		if err != nil {
-			return bridgeConfig{}, err
-		}
+	projects, projectNames, err := loadTrackedProjects()
+	if err != nil {
+		return bridgeConfig{}, err
 	}
-	projectNames := splitCSV(os.Getenv("HATCHERY_LINEAR_PROJECTS"))
-	if len(projects) == 0 && len(projectNames) == 0 {
-		return bridgeConfig{}, errors.New("HATCHERY_PROJECTS_FILE or HATCHERY_LINEAR_PROJECTS must configure at least one tracked Linear project")
+	hasStaging, err := validateStagingConfig(projects, stagingHatchetToken)
+	if err != nil {
+		return bridgeConfig{}, err
 	}
+
 	triggerStates := splitCSV(os.Getenv("HATCHERY_TRIGGER_STATES"))
 	if len(triggerStates) == 0 {
 		triggerStates = []string{"Ready", "Todo"}
@@ -118,12 +129,21 @@ func loadBridgeConfig() (bridgeConfig, error) {
 	if listenAddr == "" {
 		listenAddr = defaultListenAddr
 	}
-	forgeWebhookSecret, _ := loadSecret("FORGEJO_WEBHOOK_SECRET", "forgejo-webhook-secret")
-	githubWebhookSecret, _ := loadSecret("GITHUB_WEBHOOK_SECRET", "github-webhook-secret")
+	forgeWebhookSecret, err := loadOptionalSecret("FORGEJO_WEBHOOK_SECRET", "forgejo-webhook-secret")
+	if err != nil {
+		return bridgeConfig{}, fmt.Errorf("load forgejo webhook secret: %w", err)
+	}
+	githubWebhookSecret, err := loadOptionalSecret("GITHUB_WEBHOOK_SECRET", "github-webhook-secret")
+	if err != nil {
+		return bridgeConfig{}, fmt.Errorf("load github webhook secret: %w", err)
+	}
 	return bridgeConfig{
 		webhookSecret:       webhookSecret,
 		forgeWebhookSecret:  forgeWebhookSecret,
 		githubWebhookSecret: githubWebhookSecret,
+		prodHatchetToken:    prodHatchetToken,
+		stagingHatchetToken: stagingHatchetToken,
+		hasStaging:          hasStaging,
 		clientID:            clientID,
 		clientSecret:        clientSecret,
 		listenAddr:          listenAddr,
@@ -133,6 +153,63 @@ func loadBridgeConfig() (bridgeConfig, error) {
 		teamKeys:            splitCSV(os.Getenv("HATCHERY_LINEAR_TEAMS")),
 		defaultRepo:         strings.TrimSpace(os.Getenv("HATCHERY_DEFAULT_REPO")),
 	}, nil
+}
+
+func loadTrackedProjects() (map[string]linear.ProjectConfig, []string, error) {
+	var projects map[string]linear.ProjectConfig
+	if projectsFile := strings.TrimSpace(os.Getenv("HATCHERY_PROJECTS_FILE")); projectsFile != "" {
+		var err error
+		projects, err = linear.LoadProjectRegistry(projectsFile)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	projectNames := splitCSV(os.Getenv("HATCHERY_LINEAR_PROJECTS"))
+	if len(projects) == 0 && len(projectNames) == 0 {
+		return nil, nil, errors.New("HATCHERY_PROJECTS_FILE or HATCHERY_LINEAR_PROJECTS must configure at least one tracked Linear project")
+	}
+	if err := validateRepoEnvs(projects); err != nil {
+		return nil, nil, err
+	}
+	return projects, projectNames, nil
+}
+
+func validateRepoEnvs(projects map[string]linear.ProjectConfig) error {
+	type repoOwner struct {
+		project string
+		env     string
+	}
+	seen := make(map[string]repoOwner, len(projects))
+	for _, name := range slices.Sorted(maps.Keys(projects)) {
+		cfg := projects[name]
+		repoKey := strings.ToLower(strings.Trim(strings.TrimSpace(cfg.Repo), "/"))
+		if repoKey == "" {
+			continue
+		}
+		env := cfg.EffectiveEnv()
+		if prev, ok := seen[repoKey]; ok && prev.env != env {
+			return fmt.Errorf("repository %q is mapped to conflicting envs (%s=%s, %s=%s)", repoKey, prev.project, prev.env, name, env)
+		}
+		seen[repoKey] = repoOwner{project: name, env: env}
+	}
+	return nil
+}
+
+func validateStagingConfig(projects map[string]linear.ProjectConfig, stagingToken string) (bool, error) {
+	if strings.TrimSpace(stagingToken) != "" {
+		return true, nil
+	}
+	var stagingProjects []string
+	for name, cfg := range projects {
+		if cfg.EffectiveEnv() == linear.EnvStaging {
+			stagingProjects = append(stagingProjects, name)
+		}
+	}
+	if len(stagingProjects) > 0 {
+		slices.Sort(stagingProjects)
+		return false, fmt.Errorf("staging projects %v require HATCHET_STAGING_CLIENT_TOKEN (or systemd credential hatchet-staging-token)", stagingProjects)
+	}
+	return false, nil
 }
 
 func run(ctx context.Context) error {
@@ -161,9 +238,19 @@ func run(ctx context.Context) error {
 	}
 	log.Printf("authenticated with Linear as app actor %q (%s)", actor.Name, actor.ID)
 
-	hatchetClient, err := hatchet.NewClient()
+	prodClient, err := hatchet.NewClient(hatchet.WithToken(cfg.prodHatchetToken))
 	if err != nil {
-		return fmt.Errorf("create hatchet client: %w", err)
+		return fmt.Errorf("create production hatchet client: %w", err)
+	}
+
+	var stagingDisp hatchetDispatcher
+	if cfg.hasStaging {
+		stagingClient, err := hatchet.NewClient(hatchet.WithToken(cfg.stagingHatchetToken))
+		if err != nil {
+			return fmt.Errorf("create staging hatchet client: %w", err)
+		}
+		stagingDisp = hatchetAdapter{client: stagingClient}
+		log.Printf("configured staging Hatchet tenant dispatcher")
 	}
 
 	b := &bridge{
@@ -178,9 +265,10 @@ func run(ctx context.Context) error {
 			TeamKeys:      cfg.teamKeys,
 			DefaultRepo:   cfg.defaultRepo,
 		},
-		issues:       linearClient,
-		dispatcher:   hatchetAdapter{client: hatchetClient},
-		replayWindow: linear.DefaultWebhookReplayWindow,
+		issues:            linearClient,
+		dispatcher:        hatchetAdapter{client: prodClient},
+		stagingDispatcher: stagingDisp,
+		replayWindow:      linear.DefaultWebhookReplayWindow,
 	}
 
 	srv := &http.Server{
@@ -228,6 +316,25 @@ func loadSecret(envKey, credName string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("missing %s (and systemd credential %s)", envKey, credName)
+}
+
+func loadOptionalSecret(envKey, credName string) (string, error) {
+	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+		return v, nil
+	}
+	credDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY"))
+	if credDir != "" && credName != "" {
+		path := filepath.Join(credDir, credName)
+		data, err := os.ReadFile(path) //nolint:gosec // path is systemd CREDENTIALS_DIRECTORY + fixed credential name
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", nil
+			}
+			return "", fmt.Errorf("read credential %s: %w", credName, err)
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+	return "", nil
 }
 
 func splitCSV(raw string) []string {

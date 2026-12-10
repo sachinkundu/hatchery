@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,8 +43,29 @@ type bridge struct {
 	router              linear.RouterConfig
 	issues              issueFetcher
 	dispatcher          hatchetDispatcher
+	stagingDispatcher   hatchetDispatcher
 	now                 func() time.Time
 	replayWindow        time.Duration
+}
+
+func (b *bridge) dispatcherForEnv(env string) (hatchetDispatcher, error) {
+	if strings.EqualFold(strings.TrimSpace(env), linear.EnvStaging) {
+		if b.stagingDispatcher == nil {
+			return nil, errors.New("staging Hatchet dispatcher is not configured")
+		}
+		return b.stagingDispatcher, nil
+	}
+	if b.dispatcher == nil {
+		return nil, errors.New("production Hatchet dispatcher is not configured")
+	}
+	return b.dispatcher, nil
+}
+
+func normalizeEnvLabel(env string) string {
+	if strings.EqualFold(strings.TrimSpace(env), linear.EnvStaging) {
+		return linear.EnvStaging
+	}
+	return linear.EnvProd
 }
 
 type webhookResponse struct {
@@ -115,7 +138,7 @@ func (b *bridge) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	repo, botUser, tracked := b.resolveForgeRepo(body)
+	repo, botUser, env, tracked := b.resolveForgeRepo(body)
 	if !tracked {
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: fmt.Sprintf("untracked repository %q", repo)})
 		return
@@ -128,7 +151,7 @@ func (b *bridge) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	b.dispatchForge(r.Context(), w, classified)
+	b.dispatchForge(r.Context(), w, env, classified)
 }
 
 func (b *bridge) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +167,7 @@ func (b *bridge) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	repo, botUser, tracked := b.resolveForgeRepo(body)
+	repo, botUser, env, tracked := b.resolveForgeRepo(body)
 	if !tracked {
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: fmt.Sprintf("untracked repository %q", repo)})
 		return
@@ -157,57 +180,71 @@ func (b *bridge) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	b.dispatchForge(r.Context(), w, classified)
+	b.dispatchForge(r.Context(), w, env, classified)
 }
 
-func (b *bridge) resolveForgeRepo(body []byte) (string, string, bool) {
+func (b *bridge) resolveForgeRepo(body []byte) (string, string, string, bool) {
 	var peek struct {
 		Repository *struct {
 			FullName string `json:"full_name"`
 		} `json:"repository"`
 	}
 	if err := json.Unmarshal(body, &peek); err != nil || peek.Repository == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	repo := strings.Trim(strings.TrimSpace(peek.Repository.FullName), "/")
 	if repo == "" {
-		return "", "", false
+		return "", "", "", false
 	}
-	for _, cfg := range b.router.Projects {
+	for _, name := range slices.Sorted(maps.Keys(b.router.Projects)) {
+		cfg := b.router.Projects[name]
 		if strings.EqualFold(strings.Trim(strings.TrimSpace(cfg.Repo), "/"), repo) {
-			return repo, cfg.BotUsername, true
+			return repo, cfg.BotUsername, cfg.EffectiveEnv(), true
 		}
 	}
 	if b.router.DefaultRepo != "" && strings.EqualFold(strings.Trim(strings.TrimSpace(b.router.DefaultRepo), "/"), repo) {
-		return repo, "", true
+		return repo, "", linear.EnvProd, true
 	}
-	return repo, "", false
+	return repo, "", "", false
 }
 
-func (b *bridge) dispatchForge(ctx context.Context, w http.ResponseWriter, classified forge.ClassifiedWebhook) {
-	switch classified.Kind {
-	case forge.WebhookActionIgnore:
+func (b *bridge) dispatchForge(ctx context.Context, w http.ResponseWriter, env string, classified forge.ClassifiedWebhook) {
+	if classified.Kind == forge.WebhookActionIgnore {
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: classified.Reason})
+		return
+	}
+	if classified.Kind != forge.WebhookActionPREvent && classified.Kind != forge.WebhookActionCIStatus {
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: "unknown forge action"})
+		return
+	}
+
+	envLabel := normalizeEnvLabel(env)
+	disp, err := b.dispatcherForEnv(env)
+	if err != nil {
+		log.Printf("hatchet dispatcher unavailable (env=%s action=%s): %v", envLabel, classified.Kind, err)
+		writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: err.Error()})
+		return
+	}
+
+	switch classified.Kind {
 	case forge.WebhookActionPREvent:
-		if err := b.dispatcher.PushForgePREvent(ctx, *classified.PREvent); err != nil {
-			log.Printf("hatchet push %s failed: %v", forge.PREventKey, err)
+		if err := disp.PushForgePREvent(ctx, *classified.PREvent); err != nil {
+			log.Printf("hatchet push %s (env=%s) failed: %v", forge.PREventKey, envLabel, err)
 			writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: "failed to push forge PR event"})
 			return
 		}
-		log.Printf("pushed %s repo=%s pr=#%d action=%s author=%s",
-			forge.PREventKey, classified.PREvent.Repo, classified.PREvent.PRNumber, classified.PREvent.Action, classified.PREvent.Author)
+		log.Printf("pushed %s env=%s repo=%s pr=#%d action=%s author=%s",
+			forge.PREventKey, envLabel, classified.PREvent.Repo, classified.PREvent.PRNumber, classified.PREvent.Action, classified.PREvent.Author)
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ok", Action: string(classified.Kind), Reason: classified.Reason})
 	case forge.WebhookActionCIStatus:
-		if err := b.dispatcher.PushForgeCIEvent(ctx, *classified.CIEvent); err != nil {
-			log.Printf("hatchet push %s failed: %v", forge.CIStatusEventKey, err)
+		if err := disp.PushForgeCIEvent(ctx, *classified.CIEvent); err != nil {
+			log.Printf("hatchet push %s (env=%s) failed: %v", forge.CIStatusEventKey, envLabel, err)
 			writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: "failed to push forge CI event"})
 			return
 		}
-		log.Printf("pushed %s repo=%s sha=%s state=%s",
-			forge.CIStatusEventKey, classified.CIEvent.Repo, classified.CIEvent.SHA, classified.CIEvent.State)
+		log.Printf("pushed %s env=%s repo=%s sha=%s state=%s",
+			forge.CIStatusEventKey, envLabel, classified.CIEvent.Repo, classified.CIEvent.SHA, classified.CIEvent.State)
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ok", Action: string(classified.Kind), Reason: classified.Reason})
-	default:
-		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: "unknown forge action"})
 	}
 }
 
@@ -334,20 +371,37 @@ func (b *bridge) classifyComment(ctx context.Context, event linear.WebhookEvent)
 }
 
 func (b *bridge) dispatch(ctx context.Context, w http.ResponseWriter, action linear.ClassifiedAction) {
-	switch action.Kind {
-	case linear.ActionIgnore:
+	if action.Kind == linear.ActionIgnore {
 		writeJSON(w, http.StatusOK, webhookResponse{
 			Status: "ignored",
 			Reason: action.Reason,
 		})
+		return
+	}
+	switch action.Kind {
+	case linear.ActionTriggerFlow, linear.ActionTriggerBugFlow, linear.ActionHumanResponse:
+	default:
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: "unknown action"})
+		return
+	}
+
+	envLabel := normalizeEnvLabel(action.Env)
+	disp, err := b.dispatcherForEnv(action.Env)
+	if err != nil {
+		log.Printf("hatchet dispatcher unavailable (env=%s action=%s): %v", envLabel, action.Kind, err)
+		writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: err.Error()})
+		return
+	}
+
+	switch action.Kind {
 	case linear.ActionTriggerFlow:
-		runID, err := b.dispatcher.TriggerDevFlow(ctx, *action.Trigger)
+		runID, err := disp.TriggerDevFlow(ctx, *action.Trigger)
 		if err != nil {
-			log.Printf("hatchet trigger dev-flow failed for %s: %v", action.Trigger.IssueID, err)
+			log.Printf("hatchet trigger dev-flow (env=%s) failed for %s: %v", envLabel, action.Trigger.IssueID, err)
 			writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: "failed to trigger dev-flow"})
 			return
 		}
-		log.Printf("triggered dev-flow run=%s issue=%s (%s)", runID, action.Trigger.IssueID, action.Reason)
+		log.Printf("triggered dev-flow env=%s run=%s issue=%s (%s)", envLabel, runID, action.Trigger.IssueID, action.Reason)
 		writeJSON(w, http.StatusOK, webhookResponse{
 			Status: "ok",
 			Action: string(action.Kind),
@@ -355,13 +409,13 @@ func (b *bridge) dispatch(ctx context.Context, w http.ResponseWriter, action lin
 			Reason: action.Reason,
 		})
 	case linear.ActionTriggerBugFlow:
-		runID, err := b.dispatcher.TriggerBugFlow(ctx, *action.Trigger)
+		runID, err := disp.TriggerBugFlow(ctx, *action.Trigger)
 		if err != nil {
-			log.Printf("hatchet trigger bug-flow failed for %s: %v", action.Trigger.IssueID, err)
+			log.Printf("hatchet trigger bug-flow (env=%s) failed for %s: %v", envLabel, action.Trigger.IssueID, err)
 			writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: "failed to trigger bug-flow"})
 			return
 		}
-		log.Printf("triggered bug-flow run=%s issue=%s (%s)", runID, action.Trigger.IssueID, action.Reason)
+		log.Printf("triggered bug-flow env=%s run=%s issue=%s (%s)", envLabel, runID, action.Trigger.IssueID, action.Reason)
 		writeJSON(w, http.StatusOK, webhookResponse{
 			Status: "ok",
 			Action: string(action.Kind),
@@ -369,19 +423,17 @@ func (b *bridge) dispatch(ctx context.Context, w http.ResponseWriter, action lin
 			Reason: action.Reason,
 		})
 	case linear.ActionHumanResponse:
-		if err := b.dispatcher.PushHumanResponse(ctx, *action.HumanResponse); err != nil {
-			log.Printf("hatchet push %s failed for %s: %v", humanEventKey, action.HumanResponse.IssueID, err)
+		if err := disp.PushHumanResponse(ctx, *action.HumanResponse); err != nil {
+			log.Printf("hatchet push %s (env=%s) failed for %s: %v", humanEventKey, envLabel, action.HumanResponse.IssueID, err)
 			writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: "failed to push human response"})
 			return
 		}
-		log.Printf("pushed %s issue=%s gate=%s action=%s", humanEventKey, action.HumanResponse.IssueID, action.HumanResponse.Gate, action.HumanResponse.Action)
+		log.Printf("pushed %s env=%s issue=%s gate=%s action=%s", humanEventKey, envLabel, action.HumanResponse.IssueID, action.HumanResponse.Gate, action.HumanResponse.Action)
 		writeJSON(w, http.StatusOK, webhookResponse{
 			Status: "ok",
 			Action: string(action.Kind),
 			Reason: action.Reason,
 		})
-	default:
-		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: "unknown action"})
 	}
 }
 
