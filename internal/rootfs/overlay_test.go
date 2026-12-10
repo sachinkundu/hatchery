@@ -16,7 +16,7 @@ func setupTestHarness(t *testing.T, withBusybox, withSkills bool) (string, strin
 	if err := os.MkdirAll(harness, 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, bin := range []string{"init", "agy", "openspec", "termshot"} {
+	for _, bin := range []string{"init", "agy", "opencode", "openspec", "termshot"} {
 		if err := os.WriteFile(filepath.Join(harness, bin), []byte("bin-"+bin), 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -91,13 +91,14 @@ func TestApplyOverlay_FullIntegrity(t *testing.T) {
 		t.Fatalf("ApplyOverlay: %v", err)
 	}
 
-	// Verify all 4 required binaries + busybox (resolved through /bin -> usr/bin).
+	// Verify all 5 required binaries + busybox (resolved through /bin -> usr/bin).
 	for _, tc := range []struct {
 		rel  string
 		want string
 	}{
 		{"init", "bin-init"},
 		{"usr/bin/agy", "bin-agy"},
+		{"usr/bin/opencode", "bin-opencode"},
 		{"usr/bin/openspec", "bin-openspec"},
 		{"usr/bin/termshot", "bin-termshot"},
 		{"usr/bin/busybox", "bin-busybox"},

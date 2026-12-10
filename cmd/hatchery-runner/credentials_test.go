@@ -28,34 +28,43 @@ func TestLoadCredentials(t *testing.T) {
 		}
 	})
 
-	t.Run("loads agy and forgejo credentials", func(t *testing.T) {
+	t.Run("loads agy, melious, and forgejo credentials", func(t *testing.T) {
 		dir := t.TempDir()
 		_ = os.WriteFile(filepath.Join(dir, credFileAgyOAuthToken), []byte("oauth-secret-123\n"), 0600)
 		_ = os.WriteFile(filepath.Join(dir, credFileGeminiAPIKey), []byte("gem-key-456\n"), 0600)
+		_ = os.WriteFile(filepath.Join(dir, credFileMeliousAPIKey), []byte("sk-mel-secret-999\n"), 0600)
 		_ = os.WriteFile(filepath.Join(dir, credFileForgejoToken), []byte("forgejo-pat-789\n"), 0600)
 		_ = os.WriteFile(filepath.Join(dir, credFileForgejoUser), []byte("hatchery-bot\n"), 0600)
 
 		srv := &jobServer{credentialsDir: dir}
-		secrets, err := srv.loadCredentials([]string{microvm.CredentialAgy, microvm.CredentialForgejo})
+		secrets, err := srv.loadCredentials([]string{microvm.CredentialAgy, microvm.CredentialMelious, microvm.CredentialForgejo})
 		if err != nil {
 			t.Fatalf("loadCredentials: %v", err)
 		}
 		if secrets["AGY_OAUTH_TOKEN"] != "oauth-secret-123" ||
 			secrets["GEMINI_API_KEY"] != "gem-key-456" ||
+			secrets["MELIOUS_API_KEY"] != "sk-mel-secret-999" ||
 			secrets["FORGEJO_TOKEN"] != "forgejo-pat-789" ||
 			secrets["FORGEJO_USER"] != "hatchery-bot" {
 			t.Fatalf("unexpected secrets map: %+v", secrets)
 		}
 
-		// Redaction list must exclude FORGEJO_USER.
+		// Redaction list must include MELIOUS_API_KEY and exclude FORGEJO_USER.
 		redact := secretValuesForRedaction(secrets)
-		if len(redact) != 3 {
-			t.Fatalf("secretValuesForRedaction len = %d (%v), want 3", len(redact), redact)
+		if len(redact) != 4 {
+			t.Fatalf("secretValuesForRedaction len = %d (%v), want 4", len(redact), redact)
 		}
+		hasMelious := false
 		for _, v := range redact {
 			if v == "hatchery-bot" {
 				t.Fatal("FORGEJO_USER must not be included in redaction values")
 			}
+			if v == "sk-mel-secret-999" {
+				hasMelious = true
+			}
+		}
+		if !hasMelious {
+			t.Fatalf("MELIOUS_API_KEY missing from redaction values: %v", redact)
 		}
 	})
 
@@ -88,6 +97,13 @@ func TestLoadCredentials(t *testing.T) {
 		}
 		if _, err := srv.loadCredentials([]string{microvm.CredentialForgejo}); !errors.Is(err, errCredential) {
 			t.Fatalf("missing forgejo token err = %v, want errCredential", err)
+		}
+		if _, err := srv.loadCredentials([]string{microvm.CredentialMelious}); !errors.Is(err, errCredential) {
+			t.Fatalf("missing melious api key err = %v, want errCredential", err)
+		}
+		_ = os.WriteFile(filepath.Join(dir, credFileMeliousAPIKey), []byte("   \n"), 0600)
+		if _, err := srv.loadCredentials([]string{microvm.CredentialMelious}); !errors.Is(err, errCredential) {
+			t.Fatalf("empty melious api key err = %v, want errCredential", err)
 		}
 		if _, err := srv.loadCredentials([]string{"unknown"}); !errors.Is(err, errCredential) {
 			t.Fatalf("unknown profile err = %v, want errCredential", err)

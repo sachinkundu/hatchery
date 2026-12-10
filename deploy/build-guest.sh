@@ -115,6 +115,55 @@ install_agy() {
     install -m 0755 "$bin" "$dst"
 }
 
+install_opencode() {
+    local dst="$root/usr/bin/opencode"
+    if [[ -n "${HATCHERY_OPENCODE:-}" ]]; then
+        install -m 0755 "$HATCHERY_OPENCODE" "$dst"
+        if [[ -n "$image" ]]; then
+            copy_elf_deps "$HATCHERY_OPENCODE"
+        fi
+        return
+    fi
+
+    local meta_url="${HATCHERY_OPENCODE_METADATA_URL:-https://opencode.ai/update/api/latest/cli/npm}"
+    local meta
+    meta=$(curl -fsSL "$meta_url")
+    local version pkg package_scope
+    version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$meta" | head -n 1)
+    pkg=$(sed -n 's/.*"package"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$meta" | head -n 1)
+    if [[ -z "$version" ]]; then
+        echo "failed to parse opencode CLI version from $meta_url" >&2
+        exit 1
+    fi
+    if [[ "$pkg" == @*/* ]]; then
+        package_scope="${pkg%%/*}"
+    else
+        package_scope="@opencode"
+    fi
+
+    local target="linux-x64-musl"
+    if [[ -r /proc/cpuinfo ]] && ! grep -qw avx2 /proc/cpuinfo; then
+        target="linux-x64-baseline-musl"
+    fi
+
+    local registry="${HATCHERY_NPM_REGISTRY:-https://registry.npmjs.org}"
+    local archive="$stage/opencode.tgz"
+    local primary_url="${registry}/${package_scope}/cli-${target}/-/cli-${target}-${version}.tgz"
+    local fallback_url="${registry}/@opencode-ai/cli-${target}/-/cli-${target}-${version}.tgz"
+    if ! curl -fsSL -o "$archive" "$primary_url"; then
+        curl -fsSL -o "$archive" "$fallback_url"
+    fi
+
+    mkdir -p "$stage/opencode-unpack"
+    tar -xzf "$archive" -C "$stage/opencode-unpack" package/bin/opencode
+    local bin="$stage/opencode-unpack/package/bin/opencode"
+    if [[ ! -f "$bin" ]]; then
+        echo "opencode binary not found in downloaded archive" >&2
+        exit 1
+    fi
+    install -m 0755 "$bin" "$dst"
+}
+
 install -m 0755 "${HATCHERY_BUSYBOX:-/bin/busybox}" "$root/bin/busybox"
 if [[ -n "$image" ]]; then
     "$root/bin/busybox" --list | while read -r applet; do
@@ -221,6 +270,9 @@ export_harness() {
     install -m 0755 "$root/usr/bin/agy" "$dst_dir/agy.next"
     mv -f "$dst_dir/agy.next" "$dst_dir/agy"
 
+    install -m 0755 "$root/usr/bin/opencode" "$dst_dir/opencode.next"
+    mv -f "$dst_dir/opencode.next" "$dst_dir/opencode"
+
     install -m 0755 "$root/usr/bin/openspec" "$dst_dir/openspec.next"
     mv -f "$dst_dir/openspec.next" "$dst_dir/openspec"
 
@@ -243,6 +295,9 @@ export_harness() {
 
 # Install agy CLI (static musl build by default, or HATCHERY_AGY override).
 install_agy
+
+# Install OpenCode v2 CLI (static musl npm build by default, or HATCHERY_OPENCODE override).
+install_opencode
 
 # Install OpenSpec CLI standalone binary and pre-generated agent skills.
 install_openspec

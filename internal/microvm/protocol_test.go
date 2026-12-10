@@ -3,8 +3,10 @@ package microvm
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -164,6 +166,14 @@ func TestRequestValidate(t *testing.T) {
 				ResumeFrom:  validUUID + "-intake-1",
 				Model:       "gemini-4-neon-medium",
 				Credentials: []string{CredentialAgy, CredentialForgejo},
+			},
+		},
+		{
+			name: "command with melious credential",
+			req: Request{
+				Command:     "opencode run --standalone --format json --auto --archived hi",
+				Model:       "melious/glm-5.3",
+				Credentials: []string{CredentialMelious, CredentialGitHub},
 			},
 		},
 		{
@@ -411,5 +421,112 @@ func TestRedaction(t *testing.T) {
 	badJSONVals := RedactValues(map[string]string{"AGY_OAUTH_TOKEN": "{not-json"})
 	if len(badJSONVals) != 1 || badJSONVals[0] != "{not-json" {
 		t.Fatalf("badJSONVals = %#v, want [\"{not-json\"]", badJSONVals)
+	}
+}
+
+func TestValidCredentialAndOpenCodeMeliousConfig(t *testing.T) {
+	for _, cred := range []string{CredentialAgy, CredentialForgejo, CredentialGitHub, CredentialMelious} {
+		if !ValidCredential(cred) {
+			t.Errorf("ValidCredential(%q) = false, want true", cred)
+		}
+	}
+	if ValidCredential("openai") {
+		t.Error("ValidCredential(\"openai\") = true, want false")
+	}
+
+	raw, err := OpenCodeMeliousConfigJSON()
+	if err != nil {
+		t.Fatalf("OpenCodeMeliousConfigJSON: %v", err)
+	}
+
+	var parsed struct {
+		Update      bool   `json:"update"`
+		Share       string `json:"share"`
+		Automations bool   `json:"automations"`
+		Providers   map[string]struct {
+			Package  string   `json:"package"`
+			Name     string   `json:"name"`
+			Env      []string `json:"env"`
+			Settings struct {
+				BaseURL string `json:"baseURL"`
+				APIKey  string `json:"apiKey"`
+			} `json:"settings"`
+			Models map[string]struct {
+				Name         string `json:"name"`
+				Capabilities struct {
+					Tools  bool     `json:"tools"`
+					Input  []string `json:"input"`
+					Output []string `json:"output"`
+				} `json:"capabilities"`
+			} `json:"models"`
+		} `json:"providers"`
+		Agents map[string]struct {
+			Mode        string `json:"mode"`
+			Description string `json:"description"`
+			Permissions []struct {
+				Action   string `json:"action"`
+				Resource string `json:"resource"`
+				Effect   string `json:"effect"`
+			} `json:"permissions"`
+		} `json:"agents"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal OpenCodeMeliousConfigJSON: %v", err)
+	}
+	if parsed.Update || parsed.Automations || parsed.Share != "disabled" {
+		t.Fatalf("unexpected top-level flags: update=%v automations=%v share=%q", parsed.Update, parsed.Automations, parsed.Share)
+	}
+	mel, ok := parsed.Providers["melious"]
+	if !ok {
+		t.Fatal("missing providers.melious")
+	}
+	if mel.Package != "@ai-sdk/openai-compatible" || mel.Name != "Melious" ||
+		!slices.Equal(mel.Env, []string{"MELIOUS_API_KEY"}) ||
+		mel.Settings.BaseURL != "https://api.melious.ai/v1" ||
+		mel.Settings.APIKey != "{env:MELIOUS_API_KEY}" {
+		t.Fatalf("unexpected melious provider config: %+v", mel)
+	}
+	wantModels := map[string]struct {
+		name  string
+		input []string
+	}{
+		"glm-5.3":        {name: "GLM 5.3", input: []string{"text"}},
+		"glm-5.3-flash":  {name: "GLM 5.3 Flash", input: []string{"text", "image"}},
+		"kimi-k2.7-code": {name: "Kimi K2.7 Code", input: []string{"text", "image"}},
+		"kimi-k2.6":      {name: "Kimi K2.6", input: []string{"text", "image"}},
+	}
+	if len(mel.Models) != len(wantModels) {
+		t.Fatalf("melious models len = %d, want %d", len(mel.Models), len(wantModels))
+	}
+	for id, want := range wantModels {
+		got, exists := mel.Models[id]
+		if !exists {
+			t.Errorf("missing model %q", id)
+			continue
+		}
+		if got.Name != want.name || !got.Capabilities.Tools ||
+			!slices.Equal(got.Capabilities.Input, want.input) ||
+			!slices.Equal(got.Capabilities.Output, []string{"text"}) {
+			t.Errorf("model %q = %+v, want name=%q input=%v", id, got, want.name, want.input)
+		}
+	}
+
+	rev, ok := parsed.Agents["reviewer"]
+	if !ok {
+		t.Fatal("missing agents.reviewer")
+	}
+	if rev.Mode != "primary" || rev.Description != "Read-only Hatchery reviewer" {
+		t.Fatalf("unexpected reviewer agent metadata: %+v", rev)
+	}
+	if len(rev.Permissions) != 20 {
+		t.Fatalf("reviewer permissions len = %d, want 20", len(rev.Permissions))
+	}
+	if rev.Permissions[0].Action != "*" || rev.Permissions[0].Resource != "*" || rev.Permissions[0].Effect != "allow" {
+		t.Fatalf("first reviewer permission = %+v, want allow * on *", rev.Permissions[0])
+	}
+	for _, p := range rev.Permissions[1:] {
+		if p.Effect != "deny" {
+			t.Errorf("expected deny rule after initial allow, got %+v", p)
+		}
 	}
 }

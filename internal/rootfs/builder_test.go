@@ -159,6 +159,9 @@ func TestValidateDockerfilePath(t *testing.T) {
 }
 
 func TestComputeImageName_Determinism(t *testing.T) {
+	if SchemaVersion != "hatchery-rootfs-v2" {
+		t.Fatalf("SchemaVersion = %q, want hatchery-rootfs-v2", SchemaVersion)
+	}
 	harness, caFile := setupTestHarness(t, true, true)
 	ctxDir := t.TempDir()
 	dfRel := "deploy/ci.Dockerfile"
@@ -243,6 +246,15 @@ func TestComputeImageName_Determinism(t *testing.T) {
 	nameHarnessChanged, err := builder.ComputeImageName(req)
 	if err != nil || nameHarnessChanged == nameDFChanged {
 		t.Fatalf("expected new hash after harness change: got %q (err=%v)", nameHarnessChanged, err)
+	}
+
+	// Changing opencode binary -> new hash.
+	if err := os.WriteFile(filepath.Join(harness, "opencode"), []byte("bin-opencode-v2"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	nameOpenCodeChanged, err := builder.ComputeImageName(req)
+	if err != nil || nameOpenCodeChanged == nameHarnessChanged {
+		t.Fatalf("expected new hash after opencode change: got %q (err=%v)", nameOpenCodeChanged, err)
 	}
 }
 
@@ -349,6 +361,7 @@ func TestBuilderEnsure_MissOverlayPackAndSingleFlight(t *testing.T) {
 			for _, rel := range []string{
 				"init",
 				"usr/bin/agy",
+				"usr/bin/opencode",
 				"usr/bin/openspec",
 				"usr/bin/termshot",
 				"usr/bin/busybox",

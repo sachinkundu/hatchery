@@ -19,6 +19,7 @@ import (
 const (
 	credFileAgyOAuthToken        = "agy-oauth-token"
 	credFileGeminiAPIKey         = "gemini-api-key"
+	credFileMeliousAPIKey        = "melious-api-key"
 	credFileForgejoToken         = "forgejo-token"
 	credFileForgejoUser          = "forgejo-user"
 	credFileGitHubToken          = "github-token"
@@ -71,6 +72,13 @@ func loadCredentialProfile(dir, name string, dst map[string]string) error {
 		if apiKey, ok := readOptionalCredential(dir, credFileGeminiAPIKey); ok {
 			dst["GEMINI_API_KEY"] = apiKey
 		}
+		return nil
+	case microvm.CredentialMelious:
+		key, err := readRequiredCredential(dir, credFileMeliousAPIKey)
+		if err != nil {
+			return err
+		}
+		dst["MELIOUS_API_KEY"] = key
 		return nil
 	case microvm.CredentialForgejo:
 		token, err := readRequiredCredential(dir, credFileForgejoToken)
@@ -164,8 +172,8 @@ func secretValuesForRedaction(secrets map[string]string) []string {
 	if len(secrets) == 0 {
 		return nil
 	}
-	sensitive := make(map[string]string, 4)
-	for _, key := range []string{"AGY_OAUTH_TOKEN", "GEMINI_API_KEY", "FORGEJO_TOKEN", "GIT_TOKEN"} {
+	sensitive := make(map[string]string, 5)
+	for _, key := range []string{"AGY_OAUTH_TOKEN", "GEMINI_API_KEY", "MELIOUS_API_KEY", "FORGEJO_TOKEN", "GIT_TOKEN"} {
 		if v := secrets[key]; v != "" {
 			sensitive[key] = v
 		}

@@ -27,7 +27,7 @@ import (
 
 const (
 	// SchemaVersion versions the content-addressed rootfs image schema.
-	SchemaVersion = "hatchery-rootfs-v1"
+	SchemaVersion = "hatchery-rootfs-v2"
 
 	maxSlugLen       = 111 // 111 + 1 ('-') + 16 (hash16) == 128, matching microvm.ValidImageName
 	minImageSizeMiB  = 512

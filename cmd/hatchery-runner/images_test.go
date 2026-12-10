@@ -90,7 +90,7 @@ func setupRunnerHarnessAndCA(t *testing.T) (string, string) {
 	if err := os.MkdirAll(hDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	for _, bin := range []string{"init", "agy", "openspec", "termshot"} {
+	for _, bin := range []string{"init", "agy", "opencode", "openspec", "termshot"} {
 		if err := os.WriteFile(filepath.Join(hDir, bin), []byte("bin-"+bin), 0755); err != nil {
 			t.Fatal(err)
 		}

@@ -8,6 +8,8 @@ FROM golang:1.26-bookworm
 ARG GOLANGCI_LINT_VERSION=2.15.0
 ARG AGY_MANIFEST_AMD64=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64_musl.json
 ARG AGY_MANIFEST_ARM64=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json
+ARG OPENCODE_METADATA_URL=https://opencode.ai/update/api/latest/cli/npm
+ARG NPM_REGISTRY_URL=https://registry.npmjs.org
 ARG OPENSPEC_INSTALLER_URL=https://raw.githubusercontent.com/Fission-AI/OpenSpec/main/scripts/binary/install.sh
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -77,6 +79,32 @@ RUN set -eux; \
     ln -sf /usr/local/bin/agy /usr/bin/agy; \
     rm -rf "${tmp}"
 
+# Install static OpenCode v2 CLI from the official npm musl distribution.
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "${arch}" in \
+        x86_64) target="linux-x64-musl" ;; \
+        aarch64|arm64) target="linux-arm64-musl" ;; \
+        *) echo "Unsupported architecture: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    tmp="$(mktemp -d)"; \
+    meta="$(curl -fsSL "${OPENCODE_METADATA_URL}")"; \
+    version="$(printf '%s\n' "${meta}" | jq -r '.version // empty')"; \
+    pkg="$(printf '%s\n' "${meta}" | jq -r '.metadata.package // "@opencode/cli"')"; \
+    test -n "${version}"; \
+    case "${pkg}" in \
+        @*/*) scope="${pkg%%/*}" ;; \
+        *) scope="@opencode" ;; \
+    esac; \
+    primary_url="${NPM_REGISTRY_URL}/${scope}/cli-${target}/-/cli-${target}-${version}.tgz"; \
+    fallback_url="${NPM_REGISTRY_URL}/@opencode-ai/cli-${target}/-/cli-${target}-${version}.tgz"; \
+    curl -fsSL -o "${tmp}/opencode.tgz" "${primary_url}" || curl -fsSL -o "${tmp}/opencode.tgz" "${fallback_url}"; \
+    mkdir -p "${tmp}/unpack"; \
+    tar -xzf "${tmp}/opencode.tgz" -C "${tmp}/unpack" package/bin/opencode; \
+    install -m 0755 "${tmp}/unpack/package/bin/opencode" /usr/local/bin/opencode; \
+    ln -sf /usr/local/bin/opencode /usr/bin/opencode; \
+    rm -rf "${tmp}"
+
 # Install standalone openspec CLI and pre-seed OpenSpec skills identically to deploy/build-guest.sh.
 RUN set -eux; \
     tmp="$(mktemp -d)"; \
@@ -118,8 +146,10 @@ RUN groupadd -g 1000 hatchery \
         /home/hatchery/.agents/skills \
         /home/hatchery/.gemini/config/skills \
         /home/hatchery/.gemini/antigravity-cli \
+        /home/hatchery/.config/opencode/skills \
     && cp -a /usr/share/hatchery/openspec-skills/. /home/hatchery/.agents/skills/ \
     && cp -a /usr/share/hatchery/openspec-skills/. /home/hatchery/.gemini/config/skills/ \
+    && cp -a /usr/share/hatchery/openspec-skills/. /home/hatchery/.config/opencode/skills/ \
     && chown -R hatchery:hatchery /workspace /home/hatchery /installed-agent /runtime \
     && chmod -R 0777 /logs /tests /installed-agent /runtime/skills
 

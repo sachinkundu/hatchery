@@ -10,6 +10,7 @@ Restart=on-failure
 StateDirectory=hatchery-firecracker
 StateDirectoryMode=0700
 LoadCredential=agy-oauth-token:/etc/hatchery/agy-oauth-token
+LoadCredential=melious-api-key:/etc/hatchery/melious-api-key
 LoadCredential=forgejo-token:/etc/hatchery/forgejo-token
 LoadCredential=forgejo-user:/etc/hatchery/forgejo-user
 LoadCredential=github-app-id:/etc/hatchery/github-app-id
