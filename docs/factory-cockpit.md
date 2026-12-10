@@ -1,0 +1,171 @@
+# On-Demand Factory Cockpit (`hatchery-ui`), Live Sandbox Stream Bridge & Instrument Motion
+
+> **Tracking Ticket:** [SAC-419](https://linear.app/sachinkundu/issue/SAC-419/epic-on-demand-factory-cockpit-hatchery-ui-live-sandbox-stream-bridge) (`hatchery` · `P-SAC-14`)
+>
+> **Approved Visual Blueprint:** [`docs/designs/factory-cockpit/cockpit-blueprint.html`](designs/factory-cockpit/cockpit-blueprint.html) (Light & Dark Technical Blueprint with live theme switch and Instrument Motion CSS primitives; Superdesign canvas: [Light v3](https://p.superdesign.dev/draft/c81d1a3a-f605-4d28-b04f-0e31a04a78ec) · [Dark](https://p.superdesign.dev/draft/c18dee78-d28a-4f9c-969c-962b07519355))
+
+This document specifies Hatchery's read-only, on-demand **Factory Cockpit** (`cmd/hatchery-ui`), the **live sandbox stream bridge** (`sandbox.go`, `cmd/hatchery-macos`, `internal/trajectory`, Hatchet Durable Streams), the **self-contained Factory domain abstraction**, and the **Technical Instrument Motion** visual-accent system.
+
+---
+
+## Problem Statement
+
+1. **Multi-VM inner loops look frozen for 15+ minutes:** A single Hatchet DAG task such as `design-and-review` (`devflow_plan.go`) orchestrates branch sync, multiple draft and adversary review microVMs, PR creation, and human PR review waiting. Inside Firecracker, `hatchery-guest` already flushes redacted `agy --output-format stream-json` NDJSON to `/dev/vdc` every `2s` and `hatchery-runner` copies deltas into `<job>/stdout.log` every `500ms` (serving `GET /jobs/{id}/artifacts/stdout.log` via `http.ServeContent` with native HTTP `Range` support). Yet `sandboxPoller` (`sandbox.go`) logs only a byte-count heartbeat once every `5m` and parses trajectories only after VM exit.
+2. **Single-slot VM queueing looks identical to a hang:** Both Linux Firecracker (`/run/hatchery-runner.sock`) and macOS (`software-factory-worker-ios`) serialize execution per slot. When a second workflow run queues behind an active microVM, Linear continues showing `Planning` or `In Progress` with no indication of queue position or wait duration.
+3. **Factory users may not have access to Hatchet or Langfuse:** Engineers and teammates collaborating on repositories through Linear and Git PRs (Forgejo/GitHub) should never hit a dead end requiring an admin to inspect Hatchet task outputs or Langfuse OTLP traces to understand where work stands, why a phase took 15 minutes, or why a check failed.
+4. **Linear must remain calm and uncluttered:** Live agent thoughts and tool invocations must **not** be dumped onto Linear issues. Agent visibility is strictly **on-demand (pull)** in the Factory Cockpit; Linear receives only clean state transitions and human-gate/escalation comments.
+
+---
+
+## End-to-End Target Architecture
+
+```mermaid
+flowchart LR
+    subgraph SANDBOX["Execution Sandboxes"]
+        FG["Firecracker Guest\n(flushes stream-json every 2s)"] -->|"500ms delta copy"| HR["hatchery-runner\n(stdout.log + HTTP Range)"]
+        MAC["hatchery-macos\n(ios-sandbox-job)"]
+    end
+
+    HR -->|"2s Range tail"| WK["hatchery.service\n(sandboxPoller + StreamAccumulator)"]
+    WK -->|"Publish cursor topic\ncockpit:run:<run-id>"| HDS["Hatchet Durable Streams\n(Prod & Staging Tenants)"]
+    MAC -->|"Publish live semantic events"| HDS
+
+    subgraph UI["cmd/hatchery-ui (127.0.0.1:8110 · Tailscale Serve)"]
+        PROJ["internal/cockpit\nFactory Domain Projector\n(Phase Map · Slot Queue · Cost Rollup)"]
+        HTTP["HTTP/SSE Server\n(Tailscale-User-Login Guard\n+ Embedded Blueprint Web App)"]
+    end
+
+    HDS -->|"Subscribe(cursor)"| PROJ
+    PROJ --> HTTP
+    HTTP -->|"Tailnet-only HTTPS\n(isolated from :8100 Funnel)"| USER["Operator / Teammate Browser\n(Light & Dark Blueprint)"]
+```
+
+---
+
+## 1. Live Sandbox Stream Tailing, Semantic Events & Per-Model Cost Estimator
+
+### Incremental `Range` Tailing (`sandbox.go`, `devflow_agy.go`, `cmd/hatchery-macos`)
+- **Firecracker (`sandboxPoller` in `sandbox.go`):** Track `stdoutCursor int64` alongside existing `2s` status polling. Whenever `status.StdoutBytes > stdoutCursor`, issue `GET http://runner/jobs/{id}/artifacts/stdout.log` with `Range: bytes=<cursor>-` (bounded per poll chunk), advance `stdoutCursor` on complete UTF-8/NDJSON lines, and feed lines into `trajectory.StreamAccumulator`.
+- **macOS (`cmd/hatchery-macos/main.go`):** Tap `outCapture` in `executeMacCommand` via an in-process line observer that feeds the same `trajectory.StreamAccumulator` and publishes live events to the parent workflow run's Hatchet Durable Stream topic while `cmd.Run()` runs.
+- **Hatchet Durable Topic Streams (`hatchet v0.121.2` `client.Streams()`):** Publish typed JSON envelopes onto topic `cockpit:run:<workflow-run-id>`. Unlike ephemeral `ctx.PutStream`, Hatchet Durable Streams persist topic records with cursors — opening the Cockpit 15 minutes into a run replays the phase ledger and recent semantic entries immediately and transitions seamlessly into live SSE tailing.
+- **Coarse Milestone Logs:** Continue emitting concise single-line phase/sub-step transitions via `ctx.Log` so Hatchet's native Logs tab also stays informative for operators.
+
+### Redacted Semantic Event Model (Zero Raw Output Exposed)
+`trajectory.StreamAccumulator` (`internal/trajectory`) reuses `trajectory.Sanitize` and `step_update` decoding to emit compact, secret-scrubbed semantic events (`internal/cockpit/stream.go`) — **never** streaming raw `stdout.log` bytes to the Cockpit UI:
+
+| Event Kind | Payload Summary | UI Rendering |
+| --- | --- | --- |
+| `FOCUS` | Short sanitized reasoning/intent summary for the active turn | Single-line entry in `LIVE ACTIVITY` |
+| `READ` | Grouped read burst count + repo-relative basenames (`3 files: design.md, vm.go, ...`) | Single collapsed line in `LIVE ACTIVITY` |
+| `EDIT` | Repo-relative path + net line diff (`+92 -18`) | Ledger subtitle / `LIVE ACTIVITY` line |
+| `VERIFY` | Sanitized validation/test command (`openspec validate sac-345 --strict`, `make check`) + exit code & duration | `LIVE ACTIVITY` line; failing snippet surfaced inline on failure |
+| `VERDICT` | Reviewer outcome (`approve` / `revise`) + structured findings list (severity, path, message) | Foldable `<details>` Adversary Feedback drawer |
+| `STEP_STATE` | Phase, step title, state (`running` / `done` / `failed`), model ID, token counts, estimated USD cost | Updates Phase Ledger & Overview cost rollup |
+| `HEARTBEAT` | `live` (`<15s`), `thinking` (`15s–60s` with healthy VM heartbeat), `stalled` (`>60s` without guest progress), or `queued` (`position`, `blocking_issue_id`) | Drives header/row status dot and motion cadence |
+
+### Per-Model USD Cost Estimator (`internal/cockpit/cost.go`)
+Because every Hatchery stage can run a different model (`Proposer`, `Designer`, `DesignReviewer`, `Implementer`, `Reviewer`, `DemoVerifier`), the overview strip **never** displays a single misleading model name. Instead:
+- Each completed or active ledger step carries its actual `model` ID and computed USD cost (derived from `TokenUsage` — input, output, thinking, and cache-read tokens — against a configurable pricing table with safe fallback when a model is unlisted).
+- The issue overview strip displays the **summed run cost** (`$0.38`) alongside quiet total tokens (`142K TOK`) and elapsed duration (`15M 42S`).
+
+---
+
+## 2. Self-Sufficiency & Factory Domain Abstraction Contract (`internal/cockpit`)
+
+### The Self-Sufficiency Rule
+A teammate with access **only** to **Linear**, **Git PRs (Forgejo/GitHub)**, and **Hatchery Cockpit** must never need Hatchet or Langfuse access to understand where work stands, why a phase took 15+ minutes, or why a step failed.
+
+- **Own inside the Cockpit:**
+  - **Unnumbered Dispatch Sections:** `Needs You` (human PR gates and `Needs Human` escalations pinned at top), `Active & Queued` (active sandbox runs plus explicit `QUEUED #N · BEHIND <ISSUE-ID>` slot contention), and `Recently Moved` (`In Testing` / `Done`).
+  - **Clickable Full-Run Phase History (Unnumbered):**
+    - Features (`dev-flow`): `Proposal` → `Design` → `Specs` → `Build` → `Final PR` (hiding plumbing tasks `setup-workspace`, `design-sync-base`, `archive-change`, `conclude`).
+    - Bugfixes (`bug-flow`): `Reproduce` → `Fix` → `CI & Merge` → `Testing`.
+    - Clicking any completed or active phase inspects that phase's ledger, adversary feedback, CI/demo results, and cost breakdown.
+  - **Current Status Without Round-Count Clutter:** Omit `"Approved in 2 rounds"`, `"ADV. REVIEW 2/3"`, `"Round 1: 2 revisions"`, and `"2 ROUNDS"`. Show present-tense status only (`Reviewing design.md`, `Awaiting Design Approval`, `[Design] PR #18 open 24m`, `Queued #1 · Behind SAC-345`).
+  - **Graceful Foldable Adversary Feedback:** Large multi-finding reviews render inside a native `<details>` disclosure (`Adversary Feedback · N findings addressed` + per-step model/cost) with a bounded `max-h-40 overflow-y-auto` scroll container so long critiques never push the active running step or `LIVE ACTIVITY` off screen.
+  - **Self-Contained Failure & Demo Visibility:** Failing `openspec validate`, failing CI check summaries, `Needs Human` escalation reasons, and demo verification outcomes surface directly in the phase ledger.
+- **External Links Strictly to Product Surfaces:**
+  - Right-column sheet header shows compact, uniform `22px` horizontal micro-links strictly for **Linear** and **Git PRs** (`Linear ↗`, `Proposal #41 ↗`, `Design #44 ↗` or dashed `Design —`, `Code #48 ↗` or dashed `Code —`). Zero primary links to Hatchet or Langfuse.
+- **V1 Scope Boundary:** Read-only visibility only. Interactive agent steering (queueing notes, `cancel` + `workspace.ext4` + `agy --resume`) is explicitly deferred to V2.
+
+---
+
+## 3. Service & Security Boundary (`cmd/hatchery-ui`)
+
+| Dimension | `hatchery-linear.service` (`:8100`) | `hatchery-ui.service` (`:8110`) |
+| --- | --- | --- |
+| **Network Exposure** | Public **Tailscale Funnel** (`/webhooks/linear`, `/webhooks/github`) | Strictly **Tailscale Serve** (tailnet-only HTTPS, NEVER Funnel) |
+| **Authentication** | HMAC-SHA256 webhook signatures | Fail-closed `Tailscale-User-Login` identity header (`--dev-local` opt-in strictly for `127.0.0.1` dev) |
+| **Credentials** | Linear OAuth + webhook secrets + Hatchet dispatch tokens | Read-only Hatchet Prod/Staging tokens + `projects.json` / `projects-staging.json` (zero Git/Linear write secrets in V1) |
+| **Deployment** | Coupled to webhook bridge & `promote-prod.sh` | Independent `<1s` zero-drain restarts anytime via `deploy/deploy-ui.sh` while Production runs are mid-flight |
+
+### HTTP & SSE API Surface (`cmd/hatchery-ui`)
+- `GET /healthz` — process & Hatchet client readiness check.
+- `GET /api/v1/floor?env=prod|staging&project=<repo>&q=<query>` — dispatch sections (`needs_you`, `active_and_queued`, `recently_moved`), worker slot occupancy (`linux_vm`, `macos_ios`), and full project catalog for the 100+ project combobox.
+- `GET /api/v1/runs/{id}?env=prod|staging` — full clickable multi-phase ledger, uniform artifact links, overview cost/token rollup, per-step model/cost entries, and foldable adversary findings.
+- `GET /api/v1/stream/floor?env=prod|staging` — Server-Sent Events pushing slot handoffs, floor status changes, and heartbeat ticks.
+- `GET /api/v1/stream/runs/{id}?env=prod|staging&cursor=<n>` — cursor-resumable SSE bridged directly from Hatchet Durable Stream `cockpit:run:<id>` (honoring `Last-Event-ID` on reconnect).
+- `GET /` — embedded static web application (`go:embed`, self-hosted/bundled fonts & CSS so the UI loads instantaneously on tailnet with zero runtime external CDN dependency).
+
+---
+
+## 4. Visual Design System — Light & Dark Technical Blueprint
+
+Canonical HTML/CSS reference: [`docs/designs/factory-cockpit/cockpit-blueprint.html`](designs/factory-cockpit/cockpit-blueprint.html) (grounded in `mosaic-grid-architecture-style`: flat 2D technical blueprint, `0px–2px` border-radius, zero `box-shadow`, `1px` hairlines, `10px` L-shaped corner registration marks, and `3px` left-border status bars).
+
+| Token | Light Blueprint (`:root`) | Dark Blueprint (`html.dark`) | Role |
+| --- | --- | --- | --- |
+| `--paper` | `#F7F7F5` | `#121311` | Primary canvas & dispatch background |
+| `--surface` | `#FFFFFF` | `#191B18` | Elevated active inspection sheet & priority rows |
+| `--subtle` | `#F9F9F8` | `#151714` | Row hover & folded disclosure well |
+| `--ink` | `#1D1D1B` | `#EAEAE4` | Primary typography |
+| `--muted` | `#5C5C57` | `#8E8E87` | Secondary technical metadata & timestamps |
+| `--hairline` | `rgba(58, 58, 56, 0.20)` | `rgba(234, 234, 228, 0.13)` | `1px` grid & table dividers |
+| `--forest-fill` | `#1A3C2B` | `#1F4732` | Brand mark, active phase tab, active tenant/theme pill |
+| `--forest-text` | `#1A3C2B` | `#8AD8A6` | Active issue ID, live heartbeat text, diff additions |
+| `--mint` | `#9EFFBF` | `#7EE0A3` | Active `8×8` live square & `3px` executing left bar |
+| `--coral-bar` / `--coral-ink` | `#FF8C69` / `#8F2D14` | `#E57D5C` / `#FFA588` | Human gate left bar, stalled warning, diff deletions |
+| `--gold-bar` / `--gold-ink` | `#F4D35E` / `#6B5300` | `#D9B94E` / `#E2C35A` | Queued VM slot left bar & `THINKING` cadence |
+| `--stream-bg` | `#1D1D1B` | `#0E0F0D` | Inset `LIVE ACTIVITY` paper-tape panel |
+
+### Layout & Component Invariants
+- **Scalable 100+ Project Filtering:** Single compact toolbar directly under the top header with a searchable `Project: All (N) ▾` combobox (type-ahead filtering + keyboard navigation) paired with an inline `Filter issue or repo...` search input — **never** a horizontal row of per-project tabs.
+- **No Redundant Repo Label:** The right-column inspection sheet displays the issue ID (`SAC-345`) without repeating `"in <repo>"`.
+- **Uniform `22px` Artifact Micro-Links:** Every chip in the artifact row (`Linear ↗`, `Proposal #41 ↗`, `Design —`, `Code —`) enforces fixed `height: 22px`, `inline-flex`, `items-center`, `leading-none`, `box-sizing: border-box`, and fixed `10×10` inline SVG arrows (no fallback Unicode checkmark glyphs that distort line-box height).
+- **Single Status Indicator:** Exactly one `8×8` square dot precedes `LIVE · 1.8S AGO` (never paired with a second text square `■`).
+- **Simple Persistent Theme Switch:** Flat `1px`-bordered `LIGHT | DARK` control in the top header persisted in `localStorage` with `prefers-color-scheme` initial fallback.
+
+---
+
+## 5. Technical Instrument Motion & Liveness Specification
+
+Static design mockups cannot show liveness. Hatchery Cockpit uses a restrained **Technical Instrument Motion** language (inspired by precision avionics and Braun instrumentation — zero bouncy springs, zero neon glow, zero decorative loops) so an operator glancing from across the desk can tell instantly what is alive, thinking, queued, or stalled:
+
+| # | Primitive | Spec & Timing | Scope & Invariants |
+| --- | --- | --- | --- |
+| **1** | **Active-Only Breathing** | `@keyframes instrumentBreathe`: `opacity: 1 → 0.42 → 1` over `2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite` | Applied **strictly** to actively executing items: active row `3px` Mint left bar, active `8×8` Mint live dots, busy VM header dot, and `5×5` inner square of the active ledger step. `Needs You`, `Queued`, and `Recently Moved` rows remain **100% still** so active work pops effortlessly in peripheral vision. |
+| **2** | **3-State Heartbeat Cadence** | `LIVE` (`<15s`): Mint `2.8s` breathe → `THINKING` (`15s–60s`, VM heartbeat healthy): `300ms` transition to Gold `4.2s ease-in-out` slow breathe (`THINKING · 34S`) → `STALLED` (`>60s` missed guest heartbeat / SSE drop): stops breathing, Coral `1.2s steps(2, end)` 3-cycle alert then steady Coral border (`STALLED · 68S`) | Reassures operators during long reasoning turns without crying wolf, while alerting cleanly on real stalls. |
+| **3** | **Paper-Tape Stream Entry** | `@keyframes tapeSlideIn`: `translateY(4px) → 0`, `opacity: 0 → 1` (`160ms cubic-bezier(0.16, 1, 0.3, 1)`) + `600ms` subtle Mint wash (`14% → 0%`) | New `LIVE ACTIVITY` entries settle cleanly like a mechanical telemetry tape. Auto-scroll pins only within `32px` of bottom; scrolling up pauses auto-scroll and shows a flat hairline `[↓ Jump to live (N new)]` button. |
+| **4** | **Step Completion & Slot Handoff** | Active step square → check circle morph (`180ms ease-out`); queued row claiming VM slot transitions `3px` left bar Gold → Mint breathing (`240ms ease-out`) | Makes queue advancement and phase completion legible at a glance without jarring layout jumps. |
+| **5** | **Disclosure & Tabular Stability** | `<details>` chevron rotates `0deg → 90deg` (`150ms cubic-bezier(0.2, 0, 0, 1)`); all timers/costs enforce `font-variant-numeric: tabular-nums`; `$0.XX` increments trigger a `400ms` ink wash (`--forest-text → --ink`) | Eliminates horizontal digit jitter on ticking timers and makes cost increments quietly noticeable. |
+| **6** | **Accessibility & CPU Discipline** | `@media (prefers-reduced-motion: reduce)` disables all infinite breathing and `translateY` transforms while retaining static color/shape states; compositor-only properties (`opacity`, `transform`) only | Zero layout thrash and `<0.1%` idle CPU/GPU when pinned open all day. |
+
+---
+
+## 6. Delivery Breakdown (`SAC-419`)
+
+Work is decomposed in Linear under **[SAC-419](https://linear.app/sachinkundu/issue/SAC-419/epic-on-demand-factory-cockpit-hatchery-ui-live-sandbox-stream-bridge)** into 4 Features and 9 focused delivery slices (all initialized in `Backlog` so `hatchery-linear` never auto-triggers parent tickets):
+
+1. **Feature 1 — Live Sandbox Stream Tailing, Incremental Semantic Parser & Per-Model Cost Estimator:**
+   - `Slice 1.1`: Incremental `stream-json` semantic event accumulator, secret scrubber & per-model USD cost estimator (`internal/trajectory`, `internal/cockpit`).
+   - `Slice 1.2`: `2s` HTTP `Range` `stdout.log` tailing & Hatchet Durable Stream publishing across Firecracker and macOS runners (`sandbox.go`, `devflow_agy.go`, `cmd/hatchery-macos`).
+2. **Feature 2 — Self-Contained Factory Domain Projection & Read-Only Cockpit Server (`cmd/hatchery-ui`):**
+   - `Slice 2.1`: Factory domain projector, clickable phase/ledger mapper, slot-queue resolver & dual-tenant Prod/Staging reader (`internal/cockpit`).
+   - `Slice 2.2`: `cmd/hatchery-ui` HTTP/SSE server on `127.0.0.1:8110` with fail-closed `Tailscale-User-Login` auth & cursor-resumable SSE streams.
+3. **Feature 3 — Technical Blueprint Web UI, Light/Dark Themes & Instrument Motion System:**
+   - `Slice 3.1`: Swiss Tabular Dispatch Floor, 100+ project searchable combobox & Light/Dark Blueprint shell (`cmd/hatchery-ui/web`).
+   - `Slice 3.2`: Self-contained Issue Inspection Sheet, uniform `22px` artifact micro-links, foldable `<details>` Adversary Feedback drawer & semantic `LIVE ACTIVITY` feed.
+   - `Slice 3.3`: Technical Instrument Motion (active-only breathing, 3-state heartbeat cadence, tape entry, slot handoff, tabular cost transitions & `prefers-reduced-motion`).
+4. **Feature 4 — Systemd Service, Drain-Free UI Deployer & Live Tailscale Serve Rollout:**
+   - `Slice 4.1`: `deploy/hatchery-ui.service`, drain-free `deploy/deploy-ui.sh` & `Makefile` cross-OS CI integration.
+   - `Slice 4.2 [Ops]`: Provision `hatchery-ui.service` behind Tailscale Serve on `homedesktop` & live E2E streaming + motion verification.

@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hatchery Factory — Tabular Dispatch Ledger (Approved Reference Blueprint)</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://code.iconify.design/iconify-icon/1.0.7/iconify-icon.min.js"></script>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&family=JetBrains+Mono:wght@400;500;700&display=swap');
+@import url('https://api.fontshare.com/v2/css?f[]=general-sans@400,500,600&display=swap');
+
+:root {
+  --paper: #F7F7F5;
+  --surface: #FFFFFF;
+  --subtle: #F9F9F8;
+  --ink: #1D1D1B;
+  --muted: #5C5C57;
+  --hairline: rgba(58, 58, 56, 0.20);
+  --hairline-strong: #1D1D1B;
+  --forest-fill: #1A3C2B;
+  --forest-on-fill: #FFFFFF;
+  --forest-text: #1A3C2B;
+  --mint: #9EFFBF;
+  --mint-border: #1A3C2B;
+  --coral-bar: #FF8C69;
+  --coral-bg: #FFF0EC;
+  --coral-border: #FF8C69;
+  --coral-ink: #8F2D14;
+  --gold-bar: #F4D35E;
+  --gold-bg: #FFFBEA;
+  --gold-border: #F4D35E;
+  --gold-ink: #6B5300;
+  --stream-bg: #1D1D1B;
+  --stream-border: #3A3A38;
+  --stream-ink: #F7F7F5;
+  --stream-muted: #8E8E87;
+  --corner: #1A3C2B;
+  --active-row-border: #1A3C2B;
+
+  /* Technical Instrument Motion tokens */
+  --motion-breathe-live: 2.8s cubic-bezier(0.4, 0, 0.2, 1);
+  --motion-breathe-thinking: 4.2s ease-in-out;
+  --motion-stalled: 1.2s steps(2, end);
+  --motion-tape-enter: 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  --motion-tape-flash: 600ms ease-out;
+  --motion-step-morph: 180ms ease-out;
+  --motion-slot-handoff: 240ms ease-out;
+  --motion-disclosure: 150ms cubic-bezier(0.2, 0, 0, 1);
+  --motion-cost-flash: 400ms ease-out;
+}
+
+html.dark {
+  --paper: #121311;
+  --surface: #191B18;
+  --subtle: #151714;
+  --ink: #EAEAE4;
+  --muted: #8E8E87;
+  --hairline: rgba(234, 234, 228, 0.13);
+  --hairline-strong: #EAEAE4;
+  --forest-fill: #1F4732;
+  --forest-on-fill: #F2F4F0;
+  --forest-text: #8AD8A6;
+  --mint: #7EE0A3;
+  --mint-border: #1F4732;
+  --coral-bar: #E57D5C;
+  --coral-bg: rgba(255, 140, 105, 0.10);
+  --coral-border: rgba(255, 140, 105, 0.38);
+  --coral-ink: #FFA588;
+  --gold-bar: #D9B94E;
+  --gold-bg: rgba(244, 211, 94, 0.08);
+  --gold-border: rgba(244, 211, 94, 0.32);
+  --gold-ink: #E2C35A;
+  --stream-bg: #0E0F0D;
+  --stream-border: rgba(234, 234, 228, 0.12);
+  --stream-ink: #EAEAE4;
+  --stream-muted: #767670;
+  --corner: #4D8B68;
+  --active-row-border: #4D8B68;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  font-family: 'General Sans', sans-serif;
+  background-color: var(--paper);
+  color: var(--ink);
+}
+
+h1, h2, h3, h4, .display-font {
+  font-family: 'Space Grotesk', sans-serif;
+  letter-spacing: -0.03em;
+}
+
+.mono-font {
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.bg-paper { background-color: var(--paper); }
+.bg-surface { background-color: var(--surface); }
+.bg-subtle { background-color: var(--subtle); }
+.text-ink { color: var(--ink); }
+.text-muted { color: var(--muted); }
+.text-forest { color: var(--forest-text); }
+.bg-forest { background-color: var(--forest-fill); color: var(--forest-on-fill); }
+.border-hairline { border-color: var(--hairline); }
+.border-active-row { border-color: var(--active-row-border); }
+
+.hover-subtle:hover { background-color: var(--subtle); }
+.hover-border-strong:hover { border-color: var(--hairline-strong); }
+.hover-ink:hover { color: var(--ink); }
+
+.chip-coral {
+  background-color: var(--coral-bg);
+  border-color: var(--coral-border);
+  color: var(--coral-ink);
+}
+.chip-gold {
+  background-color: var(--gold-bg);
+  border-color: var(--gold-border);
+  color: var(--gold-ink);
+}
+.bar-coral { background-color: var(--coral-bar); }
+.bar-gold { background-color: var(--gold-bar); transition: background-color var(--motion-slot-handoff); }
+.bar-mint { background-color: var(--mint); transition: background-color var(--motion-slot-handoff); }
+
+.btn-forest {
+  border-color: var(--forest-text);
+  color: var(--forest-text);
+}
+.btn-forest:hover {
+  background-color: var(--forest-fill);
+  border-color: var(--forest-fill);
+  color: var(--forest-on-fill);
+}
+
+.btn-ink {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+.btn-ink:hover {
+  background-color: var(--ink);
+  color: var(--paper);
+}
+
+.dot-mint {
+  width: 8px;
+  height: 8px;
+  display: inline-block;
+  flex-shrink: 0;
+  background-color: var(--mint);
+  border: 1px solid var(--mint-border);
+  transition: background-color 300ms ease, border-color 300ms ease;
+}
+.dot-gold {
+  width: 8px;
+  height: 8px;
+  display: inline-block;
+  flex-shrink: 0;
+  background-color: var(--gold-bar);
+  transition: background-color 300ms ease;
+}
+.dot-coral {
+  width: 8px;
+  height: 8px;
+  display: inline-block;
+  flex-shrink: 0;
+  background-color: var(--coral-bar);
+  border: 1px solid var(--coral-ink);
+}
+.dot-idle {
+  width: 8px;
+  height: 8px;
+  display: inline-block;
+  flex-shrink: 0;
+  border: 1px solid var(--ink);
+}
+
+/* 1. Active-only breathing (opacity-only compositor animation; zero glow/scale jitter) */
+@keyframes instrumentBreathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.42; }
+}
+@keyframes instrumentBreatheSlow {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@keyframes instrumentStalled {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+
+.breathe-live {
+  animation: instrumentBreathe var(--motion-breathe-live) infinite;
+}
+.breathe-thinking {
+  animation: instrumentBreatheSlow var(--motion-breathe-thinking) infinite;
+}
+.pulse-stalled {
+  animation: instrumentStalled var(--motion-stalled) 3;
+}
+
+/* 2. Mechanical paper-tape entry for newly streamed LIVE ACTIVITY rows */
+@keyframes tapeSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes tapeFlash {
+  0% { background-color: color-mix(in srgb, var(--mint) 14%, transparent); }
+  100% { background-color: transparent; }
+}
+.stream-entry {
+  animation:
+    tapeSlideIn var(--motion-tape-enter) both,
+    tapeFlash var(--motion-tape-flash) both;
+}
+
+/* 3. Cost rollup update wash */
+@keyframes costIncrement {
+  0% { color: var(--forest-text); }
+  100% { color: var(--ink); }
+}
+.cost-updated {
+  animation: costIncrement var(--motion-cost-flash) both;
+}
+
+.artifact-chip {
+  height: 22px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  line-height: 1;
+  box-sizing: border-box;
+  white-space: nowrap;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.stream-panel {
+  background-color: var(--stream-bg);
+  color: var(--stream-ink);
+}
+.stream-border {
+  border-color: var(--stream-border);
+}
+.stream-muted {
+  color: var(--stream-muted);
+}
+
+.corner-tl { position: absolute; top: 0; left: 0; width: 10px; height: 10px; border-top: 2px solid var(--corner); border-left: 2px solid var(--corner); }
+.corner-tr { position: absolute; top: 0; right: 0; width: 10px; height: 10px; border-top: 2px solid var(--corner); border-right: 2px solid var(--corner); }
+.corner-bl { position: absolute; bottom: 0; left: 0; width: 10px; height: 10px; border-bottom: 2px solid var(--corner); border-left: 2px solid var(--corner); }
+.corner-br { position: absolute; bottom: 0; right: 0; width: 10px; height: 10px; border-bottom: 2px solid var(--corner); border-right: 2px solid var(--corner); }
+
+.step-check {
+  width: 15px;
+  height: 15px;
+  background-color: var(--surface);
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  border-radius: 9999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: border-radius var(--motion-step-morph), background-color var(--motion-step-morph);
+}
+
+.step-active {
+  width: 15px;
+  height: 15px;
+  background-color: var(--mint);
+  border: 1px solid var(--mint-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.step-active-inner {
+  width: 5px;
+  height: 5px;
+  background-color: var(--mint-border);
+}
+
+.step-pending {
+  width: 15px;
+  height: 15px;
+  background-color: var(--surface);
+  border: 1px solid var(--muted);
+  flex-shrink: 0;
+}
+
+.disclosure-chevron {
+  transition: transform var(--motion-disclosure);
+}
+
+.theme-pill-light {
+  background-color: var(--forest-fill);
+  color: var(--forest-on-fill);
+}
+.theme-pill-dark {
+  background-color: transparent;
+  color: var(--muted);
+}
+html.dark .theme-pill-light {
+  background-color: transparent;
+  color: var(--muted);
+}
+html.dark .theme-pill-dark {
+  background-color: var(--forest-fill);
+  color: var(--forest-on-fill);
+}
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: var(--paper); }
+::-webkit-scrollbar-thumb { background: rgba(142, 142, 135, 0.35); border-radius: 0; }
+
+details > summary::-webkit-details-marker { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .breathe-live,
+  .breathe-thinking,
+  .pulse-stalled,
+  .stream-entry,
+  .cost-updated {
+    animation: none !important;
+  }
+  .disclosure-chevron,
+  .bar-gold,
+  .bar-mint,
+  .dot-mint,
+  .dot-gold,
+  .step-check {
+    transition: none !important;
+  }
+}
+</style>
+</head>
+<body>
+<div class="min-h-screen flex flex-col w-full h-full overflow-hidden bg-paper text-ink">
+
+  <!-- Top Dispatch Header -->
+  <header class="flex-none h-14 border-b border-hairline flex items-center justify-between px-6 bg-paper z-10">
+    <div class="flex items-center gap-6">
+      <div class="w-8 h-8 bg-forest flex items-center justify-center font-bold tracking-tighter">
+        H
+      </div>
+      <div class="display-font font-semibold text-lg uppercase tracking-tight">
+        Hatchery <span class="text-muted font-normal mx-2">|</span> Factory Floor
+      </div>
+      <div class="flex items-center gap-1.5 mono-font text-[11px] font-bold tracking-widest uppercase">
+        <span class="px-2 py-0.5 border border-hairline bg-forest">PROD</span>
+        <span class="px-2 py-0.5 border border-hairline text-muted hover-ink cursor-pointer">STAGING</span>
+      </div>
+    </div>
+
+    <div class="flex items-center gap-4 mono-font text-[11px] uppercase tracking-wider">
+      <div class="flex items-center gap-2 px-3 py-1 bg-surface border border-hairline">
+        <span class="dot-gold breathe-live"></span>
+        <span class="text-ink font-semibold">LINUX VM: BUSY</span>
+        <span class="text-muted">— SAC-345</span>
+      </div>
+      <div class="flex items-center gap-2 px-3 py-1 border border-hairline opacity-65">
+        <span class="dot-idle"></span>
+        <span>MACOS/IOS: IDLE</span>
+      </div>
+      <div class="flex items-center border border-hairline bg-surface p-0.5 text-[10px] font-bold tracking-widest" role="group" aria-label="Theme switch">
+        <button type="button" onclick="document.documentElement.classList.remove('dark')" class="theme-pill-light px-2 py-0.5 uppercase cursor-pointer transition-colors">LIGHT</button>
+        <button type="button" onclick="document.documentElement.classList.add('dark')" class="theme-pill-dark px-2 py-0.5 uppercase cursor-pointer transition-colors">DARK</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Scalable Search & Filter Toolbar (Scales to 100+ Projects) -->
+  <div class="flex-none h-10 border-b border-hairline flex items-center px-6 gap-4 mono-font text-[11px] uppercase tracking-wider bg-paper">
+    <div class="flex items-center gap-2 border border-hairline bg-surface px-2.5 py-1 cursor-pointer hover-border-strong transition-colors">
+      <span class="text-muted">Project:</span>
+      <span class="text-ink font-bold tabular">All (104)</span>
+      <iconify-icon icon="lucide:chevron-down" width="12" class="text-muted"></iconify-icon>
+    </div>
+    <div class="flex items-center gap-2 border border-hairline bg-surface px-2.5 py-1 flex-1 max-w-md transition-colors">
+      <iconify-icon icon="lucide:search" width="12" class="text-muted"></iconify-icon>
+      <input type="text" placeholder="Filter issue or repo..." class="bg-transparent outline-none w-full text-ink placeholder:text-muted">
+    </div>
+  </div>
+
+  <!-- Main Mosaic Grid -->
+  <main class="flex-1 flex overflow-hidden">
+
+    <!-- Left Column (62%): Floor Dispatch -->
+    <div class="w-[62%] flex flex-col border-r border-hairline overflow-y-auto bg-paper">
+
+      <!-- Needs You (Stillness by design: human gates do not breathe) -->
+      <div class="border-b border-hairline">
+        <div class="px-6 py-3 border-b border-hairline mono-font text-[12px] font-bold tracking-widest text-ink uppercase">
+          Needs You <span class="text-muted tabular">(2)</span>
+        </div>
+        <div class="flex flex-col">
+          <!-- Item 1 -->
+          <div class="relative bg-surface border-b border-hairline px-6 py-4 flex items-center gap-6 hover-subtle transition-colors">
+            <div class="absolute left-0 top-0 bottom-0 w-[3px] bar-coral"></div>
+            <div class="w-32 flex-none flex flex-col gap-1">
+              <span class="mono-font text-[12px] font-bold text-ink">SAC-342</span>
+              <span class="mono-font text-[10px] text-muted">polestr</span>
+            </div>
+            <div class="flex-1">
+              <div class="text-[14px] font-medium text-ink mb-1.5">Feature: Implement OAuth refresh token rotation</div>
+              <div class="flex items-center gap-2">
+                <span class="text-[10px] mono-font px-1.5 py-0.5 border chip-coral uppercase font-bold">Awaiting Design Approval</span>
+                <span class="text-[12px] text-muted tabular">[Design] PR #18 open 24m</span>
+              </div>
+            </div>
+            <a href="#review-pr-18" id="review-pr-18" class="flex-none mono-font text-[10px] font-bold tracking-wider px-3 py-1.5 border btn-forest transition-colors uppercase inline-flex items-center gap-1">
+              Review PR #18
+              <svg class="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M9 7h8v8"/></svg>
+            </a>
+          </div>
+
+          <!-- Item 2 -->
+          <div class="relative bg-surface px-6 py-4 flex items-center gap-6 hover-subtle transition-colors">
+            <div class="absolute left-0 top-0 bottom-0 w-[3px] bar-coral"></div>
+            <div class="w-32 flex-none flex flex-col gap-1">
+              <span class="mono-font text-[12px] font-bold text-ink">SAC-339</span>
+              <span class="mono-font text-[10px] text-muted">hatchery-ios-test</span>
+            </div>
+            <div class="flex-1">
+              <div class="text-[14px] font-medium text-ink mb-1.5">Bugfix: Crash on malformed JWT payload</div>
+              <div class="flex items-center gap-2">
+                <span class="text-[10px] mono-font px-1.5 py-0.5 border chip-coral uppercase font-bold">Needs Human · OAuth Expired</span>
+                <span class="text-[12px] text-muted">Paused in Fix &amp; Review · Workspace preserved</span>
+              </div>
+            </div>
+            <a href="#linear-sac-339" id="open-linear-339" class="flex-none mono-font text-[10px] font-bold tracking-wider px-3 py-1.5 border btn-ink transition-colors uppercase inline-flex items-center gap-1">
+              Open in Linear
+              <svg class="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M9 7h8v8"/></svg>
+            </a>
+          </div>
+        </div>
+      </div>
+
+      <!-- Active & Queued -->
+      <div class="border-b border-hairline flex-1">
+        <div class="px-6 py-3 border-b border-hairline mono-font text-[12px] font-bold tracking-widest text-ink uppercase flex items-center">
+          <div class="flex-1">Active &amp; Queued <span class="text-muted tabular">(3)</span></div>
+        </div>
+
+        <!-- Table Header -->
+        <div class="px-6 py-2.5 border-b border-hairline bg-paper flex items-center gap-4 mono-font text-[10px] text-muted uppercase tracking-wider">
+          <div class="w-24">ID &amp; Repo</div>
+          <div class="flex-1">Work Item</div>
+          <div class="w-28">Phase</div>
+          <div class="w-48">Current Status</div>
+          <div class="w-24 text-right">Heartbeat</div>
+        </div>
+
+        <div class="flex flex-col">
+          <!-- Active Item (Only executing row breathes) -->
+          <div class="relative bg-surface border-b border-active-row px-6 py-4 flex items-center gap-4 cursor-pointer">
+            <div class="absolute left-0 top-0 bottom-0 w-[3px] bar-mint breathe-live"></div>
+            <div class="w-24 flex flex-col gap-1">
+              <span class="mono-font text-[12px] font-bold text-forest">SAC-345</span>
+              <span class="mono-font text-[10px] text-muted">hatchery</span>
+            </div>
+            <div class="flex-1 pr-4">
+              <div class="text-[13px] font-semibold text-ink">Per-project Firecracker rootfs overlay &amp; image cache</div>
+            </div>
+            <div class="w-28 flex flex-col gap-1 mono-font text-[9px] uppercase tracking-widest">
+              <span class="text-muted">PROPOSAL ✓</span>
+              <span class="text-forest font-bold">DESIGN</span>
+              <span class="text-muted opacity-60">SPECS</span>
+            </div>
+            <div class="w-48 flex flex-col gap-1">
+              <span class="text-[11px] text-ink">Reviewing design.md</span>
+            </div>
+            <div class="w-24 text-right flex flex-col items-end gap-1">
+              <div class="flex items-center gap-1.5 mono-font text-[10px] text-forest font-bold justify-end tabular">
+                <span class="dot-mint breathe-live"></span>
+                <span>LIVE 1.8s</span>
+              </div>
+              <div class="text-[10px] mono-font text-muted tabular">15m 42s</div>
+            </div>
+          </div>
+
+          <!-- Queued Item 1 (Still — visually distinct from breathing active row) -->
+          <div class="relative bg-paper border-b border-hairline px-6 py-4 flex items-center gap-4 opacity-85">
+            <div class="absolute left-0 top-0 bottom-0 w-[3px] bar-gold"></div>
+            <div class="w-24 flex flex-col gap-1">
+              <span class="mono-font text-[12px] font-bold text-ink">SAC-346</span>
+              <span class="mono-font text-[10px] text-muted">polestr</span>
+            </div>
+            <div class="flex-1 pr-4">
+              <div class="text-[13px] text-ink">Multi-currency VAT export CSV with ECB rates</div>
+            </div>
+            <div class="w-28 flex flex-col gap-1 mono-font text-[9px] uppercase tracking-widest">
+              <span class="text-muted">SPECS ✓</span>
+              <span class="text-ink font-bold">BUILD</span>
+            </div>
+            <div class="w-48 flex flex-col gap-1">
+              <span class="mono-font text-[9px] font-bold border chip-gold px-1.5 py-0.5 w-max">QUEUED #1 · BEHIND SAC-345</span>
+            </div>
+            <div class="w-24 text-right flex flex-col items-end gap-1">
+              <div class="text-[10px] mono-font text-muted">—</div>
+              <div class="text-[10px] mono-font text-muted tabular">Wait: 4m 12s</div>
+            </div>
+          </div>
+
+          <!-- Queued Item 2 -->
+          <div class="relative bg-paper px-6 py-4 flex items-center gap-4 opacity-85">
+            <div class="absolute left-0 top-0 bottom-0 w-[3px] bar-gold"></div>
+            <div class="w-24 flex flex-col gap-1">
+              <span class="mono-font text-[12px] font-bold text-ink">SAC-348</span>
+              <span class="mono-font text-[10px] text-muted">hatchery-test</span>
+            </div>
+            <div class="flex-1 pr-4">
+              <div class="text-[13px] text-ink">Verify Testing queue &amp; adversarial QA pass</div>
+            </div>
+            <div class="w-28 flex flex-col gap-1 mono-font text-[9px] uppercase tracking-widest">
+              <span class="text-ink font-bold">EXPLORATORY QA</span>
+            </div>
+            <div class="w-48 flex flex-col gap-1">
+              <span class="mono-font text-[9px] font-bold border chip-gold px-1.5 py-0.5 w-max">QUEUED #2 · VERIFYING SAC-341</span>
+            </div>
+            <div class="w-24 text-right flex flex-col items-end gap-1">
+              <div class="text-[10px] mono-font text-muted">—</div>
+              <div class="text-[10px] mono-font text-muted tabular">Wait: 1m 05s</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Recently Moved -->
+      <div>
+        <div class="px-6 py-3 border-b border-hairline mono-font text-[12px] font-bold tracking-widest text-ink uppercase">
+          Recently Moved <span class="text-muted tabular">(1)</span>
+        </div>
+        <div class="px-6 py-4 flex items-center gap-4 bg-paper opacity-65">
+          <div class="w-24 flex flex-col gap-1">
+            <span class="mono-font text-[12px] font-bold text-ink">SAC-341</span>
+            <span class="mono-font text-[10px] text-muted">hatchery-test</span>
+          </div>
+          <div class="flex-1 pr-4">
+            <div class="text-[13px] text-ink">Prevent duplicate webhook dispatch on Linear retry burst</div>
+          </div>
+          <div class="w-28 flex flex-col gap-1 mono-font text-[9px] uppercase tracking-widest">
+            <span class="text-muted font-bold border border-hairline px-1.5 py-0.5 inline-block w-max">IN TESTING</span>
+          </div>
+          <div class="w-48 text-[11px] text-muted">
+            PR #29 auto-merged
+          </div>
+          <div class="w-24 text-right text-[10px] mono-font text-muted tabular">
+            18m ago · 4m 18s
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- Right Column (38%): Inspection Sheet -->
+    <div class="w-[38%] bg-paper p-6 overflow-y-auto relative">
+
+      <!-- The Active Sheet Container -->
+      <div class="bg-surface border border-hairline relative min-h-full flex flex-col">
+        <!-- L-shaped corner registration markers -->
+        <div class="corner-tl"></div>
+        <div class="corner-tr"></div>
+        <div class="corner-bl"></div>
+        <div class="corner-br"></div>
+
+        <!-- Sheet Header -->
+        <div class="p-6 border-b border-hairline">
+          <div class="mb-4">
+            <div class="flex flex-wrap items-center gap-2 mb-2.5">
+              <span class="mono-font text-[14px] font-bold text-forest mr-1">SAC-345</span>
+              <a href="#linear-sac-345" id="sheet-link-linear" class="artifact-chip border border-hairline text-ink hover-border-strong transition-colors">
+                <span>Linear</span>
+                <svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M9 7h8v8"/></svg>
+              </a>
+              <a href="#proposal-pr-41" id="sheet-link-proposal" class="artifact-chip border border-hairline text-ink hover-border-strong transition-colors">
+                <span>Proposal #41</span>
+                <svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M9 7h8v8"/></svg>
+              </a>
+              <span class="artifact-chip border border-dashed border-hairline text-muted opacity-60">Design —</span>
+              <span class="artifact-chip border border-dashed border-hairline text-muted opacity-60">Code —</span>
+            </div>
+            <h2 class="display-font text-[22px] font-bold leading-tight w-full text-ink">
+              Per-project Firecracker rootfs overlay &amp; image cache
+            </h2>
+          </div>
+
+          <!-- Overview Metadata Strip: Single Live Dot, Duration, Cost & Quiet Token Count -->
+          <div class="flex flex-wrap items-center gap-3 mono-font text-[10px] text-muted uppercase bg-paper border border-hairline px-3 py-2 tabular">
+            <div class="flex items-center gap-2 text-forest font-bold border-r border-hairline pr-3">
+              <span class="dot-mint breathe-live"></span>
+              <span>LIVE · 1.8S AGO</span>
+            </div>
+            <span class="text-ink font-medium">15M 42S</span>
+            <span>·</span>
+            <span class="text-ink font-bold">$0.38</span>
+            <span class="text-muted">142K TOK</span>
+          </div>
+        </div>
+
+        <!-- 5-Phase Horizontal Index (Clickable full-run history) -->
+        <div class="flex border-b border-hairline mono-font text-[11px] font-bold tracking-wider uppercase">
+          <div class="flex-1 py-3 text-center border-r border-hairline text-forest cursor-pointer hover-subtle transition-colors">
+            PROPOSAL ✓
+          </div>
+          <div class="flex-1 py-3 text-center border-r border-hairline bg-forest cursor-pointer">
+            DESIGN
+          </div>
+          <div class="flex-1 py-3 text-center border-r border-hairline text-muted cursor-pointer hover-ink transition-colors">
+            SPECS
+          </div>
+          <div class="flex-1 py-3 text-center border-r border-hairline text-muted cursor-pointer hover-ink transition-colors">
+            BUILD
+          </div>
+          <div class="flex-1 py-3 text-center text-muted cursor-pointer hover-ink transition-colors">
+            FINAL PR
+          </div>
+        </div>
+
+        <!-- Design Phase Ledger (Per-Step Model & Cost) -->
+        <div class="p-6 border-b border-hairline">
+          <h3 class="mono-font text-[12px] font-bold text-ink uppercase mb-4 tracking-widest">
+            Design Phase Ledger
+          </h3>
+
+          <div class="flex flex-col gap-3.5 relative">
+            <div class="absolute left-[7px] top-[14px] bottom-[14px] w-[1px] border-l border-hairline z-0"></div>
+
+            <!-- Step 1 -->
+            <div class="flex items-start gap-3 relative z-10">
+              <div class="step-check mt-0.5">
+                <iconify-icon icon="lucide:check" width="10"></iconify-icon>
+              </div>
+              <div class="flex-1 min-w-0">
+                <div class="flex justify-between items-center gap-2">
+                  <span class="text-[14px] font-medium text-ink">Drafted design.md</span>
+                  <span class="mono-font text-[11px] text-muted tabular">4m 12s</span>
+                </div>
+                <div class="mono-font text-[11px] text-muted mt-0.5 truncate tabular">
+                  openspec/changes/sac-345/design.md · claude-opus-4-6 · $0.14
+                </div>
+              </div>
+            </div>
+
+            <!-- Step 2: Adversary Feedback Foldable Drawer -->
+            <div class="flex items-start gap-3 relative z-10">
+              <div class="step-check mt-0.5">
+                <iconify-icon icon="lucide:check" width="10"></iconify-icon>
+              </div>
+              <details class="flex-1 border border-hairline bg-surface group min-w-0">
+                <summary class="p-2.5 flex justify-between items-center gap-2 cursor-pointer list-none hover-subtle transition-colors">
+                  <div class="flex items-center gap-2 min-w-0">
+                    <iconify-icon icon="lucide:chevron-right" width="14" class="text-muted disclosure-chevron group-open:rotate-90 shrink-0"></iconify-icon>
+                    <span class="text-[13px] font-medium text-ink truncate">Adversary Feedback · 6 findings addressed</span>
+                  </div>
+                  <span class="mono-font text-[10px] text-muted shrink-0 tabular">gemini-3.1-pro · $0.05</span>
+                </summary>
+                <div class="p-3 border-t border-hairline max-h-40 overflow-y-auto text-[13px] text-ink flex flex-col gap-2.5 bg-subtle">
+                  <div class="flex gap-2.5">
+                    <span class="mono-font text-[10px] text-muted font-bold mt-0.5 w-3 tabular">1.</span>
+                    <span class="italic">"Rollback behaviour unspecified if ext4 overlay promotion fails mid-swap."</span>
+                  </div>
+                  <div class="flex gap-2.5">
+                    <span class="mono-font text-[10px] text-muted font-bold mt-0.5 w-3 tabular">2.</span>
+                    <span class="italic">"Disk free-space check (12 GiB minimum) must run before sparse copy."</span>
+                  </div>
+                  <div class="flex gap-2.5">
+                    <span class="mono-font text-[10px] text-muted font-bold mt-0.5 w-3 tabular">3.</span>
+                    <span class="italic">"Cache invalidation logic missing for stale rootfs images."</span>
+                  </div>
+                  <div class="flex gap-2.5">
+                    <span class="mono-font text-[10px] text-muted font-bold mt-0.5 w-3 tabular">4.</span>
+                    <span class="italic">"Concurrent VM boots might race on the same base image."</span>
+                  </div>
+                  <div class="flex gap-2.5">
+                    <span class="mono-font text-[10px] text-muted font-bold mt-0.5 w-3 tabular">5.</span>
+                    <span class="italic">"Missing timeout for image download from registry."</span>
+                  </div>
+                  <div class="flex gap-2.5">
+                    <span class="mono-font text-[10px] text-muted font-bold mt-0.5 w-3 tabular">6.</span>
+                    <span class="italic">"Need to handle ENOSPC gracefully during overlay creation."</span>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <!-- Step 3 -->
+            <div class="flex items-start gap-3 relative z-10">
+              <div class="step-check mt-0.5">
+                <iconify-icon icon="lucide:check" width="10"></iconify-icon>
+              </div>
+              <div class="flex-1 min-w-0">
+                <div class="flex justify-between items-center gap-2">
+                  <span class="text-[14px] font-medium text-ink">Revised design.md</span>
+                  <span class="mono-font text-[11px] text-muted tabular">7m 45s</span>
+                </div>
+                <div class="mono-font text-[11px] text-muted mt-0.5 tabular">
+                  <span class="text-forest">+92</span> <span style="color: var(--coral-ink);">-18</span> lines · claude-opus-4-6 · $0.16
+                </div>
+              </div>
+            </div>
+
+            <!-- Step 4 (Active: outer square steady, inner 5x5 square breathes) -->
+            <div class="flex items-start gap-3 relative z-10">
+              <div class="step-active mt-0.5">
+                <div class="step-active-inner breathe-live"></div>
+              </div>
+              <div class="flex-1 min-w-0">
+                <div class="flex justify-between items-center gap-2">
+                  <span class="text-[14px] font-bold text-forest">Adversary Review — Running now</span>
+                  <span class="mono-font text-[11px] text-forest font-bold tabular">1m 26s</span>
+                </div>
+                <div class="mono-font text-[11px] text-muted mt-0.5 tabular">
+                  gemini-3.1-pro · step 7 · $0.03
+                </div>
+              </div>
+            </div>
+
+            <!-- Step 5 (Pending) -->
+            <div class="flex items-start gap-3 relative z-10 opacity-50">
+              <div class="step-pending mt-0.5"></div>
+              <div class="flex-1">
+                <span class="text-[14px] text-ink">Open [Design] PR</span>
+              </div>
+            </div>
+
+          </div>
+        </div>
+
+        <!-- Live Activity (Semantic Only — Mechanical Paper-Tape Feed) -->
+        <div class="flex-1 flex flex-col stream-panel">
+          <div class="flex items-center gap-2 border-b stream-border px-4 py-2 mono-font text-[10px] font-bold tracking-widest uppercase">
+            <span class="dot-mint breathe-live"></span>
+            <span>LIVE ACTIVITY</span>
+          </div>
+
+          <div class="p-4 flex-1 mono-font text-[11px] leading-relaxed overflow-y-auto font-medium tabular">
+            <div class="flex gap-4 mb-2">
+              <span class="stream-muted">06:05:04</span>
+              <span style="color: var(--gold-bar);" class="w-14 shrink-0">FOCUS</span>
+              <span>Verifying atomic os.Rename rollback and 12 GiB statfs pre-check</span>
+            </div>
+            <div class="flex gap-4 mb-2">
+              <span class="stream-muted">06:05:18</span>
+              <span style="color: var(--mint);" class="w-14 shrink-0">READ</span>
+              <span>3 files: design.md, vm.go, staging-and-self-hosting.md</span>
+            </div>
+            <div class="flex gap-4 stream-entry">
+              <span class="stream-muted">06:05:31</span>
+              <span style="color: var(--mint);" class="w-14 shrink-0">VERIFY</span>
+              <span>openspec validate sac-345 --strict</span>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </main>
+</div>
+
+</body>
+</html>

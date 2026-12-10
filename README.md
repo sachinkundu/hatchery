@@ -82,6 +82,8 @@ For Staging/Prod Hatchet tenant isolation, drain-gated promotion, per-project Fi
 
 For the planned Mobbin-grounded UI/UX designer workflow, visual `[Proposal]`/`[Design]` mockup PRs, and animated `.webp` motion verification, see [`docs/ui-ux-mobbin-flow.md`](docs/ui-ux-mobbin-flow.md).
 
+For the planned on-demand Factory Cockpit UI (`cmd/hatchery-ui` behind tailnet-only Tailscale Serve), live sandbox `stream-json` bridge, and Technical Instrument Motion specification, see [`docs/factory-cockpit.md`](docs/factory-cockpit.md) and the approved Light/Dark reference blueprint [`docs/designs/factory-cockpit/cockpit-blueprint.html`](docs/designs/factory-cockpit/cockpit-blueprint.html).
+
 ## Development & Testing
 
 ```bash
