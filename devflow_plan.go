@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
@@ -260,6 +261,9 @@ func executeArtifactPRStage(
 			return state, fmt.Errorf("%s: auto-merge %s PR #%d: %w", cfg.kind, cfg.label, pr.Number, err)
 		}
 		state.Trace = append(state.Trace, fmt.Sprintf("gate:%s:auto-approve", cfg.kind), fmt.Sprintf("%s-pr:merged", cfg.kind))
+		if err := maybeSnapshotApprovedDesign(ctx, rt, &state, cfg); err != nil {
+			return state, fmt.Errorf("%s: snapshot approved design bundle: %w", cfg.kind, err)
+		}
 		return state, nil
 	}
 
@@ -545,6 +549,42 @@ func publishArtifactDesignBundle(
 	return true, nil
 }
 
+func maybeSnapshotApprovedDesign(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState, cfg artifactStageConfig) error {
+	if cfg.kind != "design" || !state.HasIOSMobbinUIDesign() {
+		return nil
+	}
+	return snapshotApprovedDesignBundle(ctx, rt, state)
+}
+
+func snapshotApprovedDesignBundle(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState) error {
+	if !state.HasIOSMobbinUIDesign() || strings.TrimSpace(state.WorkspaceJobID) == "" || rt.sandbox == nil {
+		return nil
+	}
+	if !slices.Contains(state.Trace, "design-pr:visuals-published") {
+		return nil
+	}
+	spec := designVisualBundleSpec("design")
+	spec.StageName = "snapshot-approved-design"
+	bundle, newJobID, found, err := extractVisualBundle(ctx, rt, state.WorkspaceJobID, state.effectiveRootfsImage(), spec, 1)
+	if newJobID != "" {
+		state.WorkspaceJobID = newJobID
+	}
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	cleanB64, err := packCleanVisualBundle(bundle, spec.effectiveMarkdownFile())
+	if err != nil {
+		return fmt.Errorf("pack approved design bundle: %w", err)
+	}
+	state.ApprovedDesignBundleB64 = cleanB64
+	state.HasApprovedDesignMockups = true
+	state.Trace = append(state.Trace, "design:approved-bundle-saved")
+	return nil
+}
+
 func observeArtifactPRSurface(
 	ctx hatchet.DurableContext,
 	rt devFlowRuntime,
@@ -575,14 +615,9 @@ func observeArtifactPRSurface(
 			_ = rt.moveLinear(ctx, state.IssueID, "Canceled", "", "")
 			return state, fmt.Errorf("dev-flow aborted: %s PR #%d closed without merging", cfg.kind, prNumber)
 		case prActionApproved:
-			state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:approved", cfg.kind))
-			if !activity.PR.Merged {
-				if err := provider.MergePR(ctx, state.Repo, prNumber); err != nil {
-					return state, fmt.Errorf("%s-review: merge approved PR #%d: %w", cfg.kind, prNumber, err)
-				}
-				state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:merged", cfg.kind))
+			if err := completeApprovedArtifactPR(ctx, rt, provider, &state, cfg, prNumber, activity.PR.Merged, decision.Summary); err != nil {
+				return state, err
 			}
-			ctx.Log(fmt.Sprintf("[%s-review] %s; advancing workflow", cfg.kind, decision.Summary))
 			return state, nil
 		case prActionFeedback:
 			if err := handleArtifactPRFeedbackRound(ctx, rt, in, provider, &state, cfg, decision); err != nil {
@@ -590,6 +625,30 @@ func observeArtifactPRSurface(
 			}
 		}
 	}
+}
+
+func completeApprovedArtifactPR(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	provider forge.Provider,
+	state *devFlowState,
+	cfg artifactStageConfig,
+	prNumber int,
+	alreadyMerged bool,
+	summary string,
+) error {
+	state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:approved", cfg.kind))
+	if !alreadyMerged {
+		if err := provider.MergePR(ctx, state.Repo, prNumber); err != nil {
+			return fmt.Errorf("%s-review: merge approved PR #%d: %w", cfg.kind, prNumber, err)
+		}
+		state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:merged", cfg.kind))
+	}
+	if err := maybeSnapshotApprovedDesign(ctx, rt, state, cfg); err != nil {
+		return fmt.Errorf("%s-review: snapshot approved design bundle: %w", cfg.kind, err)
+	}
+	ctx.Log(fmt.Sprintf("[%s-review] %s; advancing workflow", cfg.kind, summary))
+	return nil
 }
 
 func handleArtifactPRFeedbackRound(

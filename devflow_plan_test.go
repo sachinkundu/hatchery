@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 )
 
@@ -438,4 +439,300 @@ func TestArtifactPRZeroOverheadNoOpWhenNoDesignBundle(t *testing.T) {
 	if slices.Contains(state.Trace, "proposal-pr:visuals-published") {
 		t.Fatalf("trace should not contain visuals-published: %v", state.Trace)
 	}
+}
+
+func TestDesignApprovalSnapshotsApprovedBundle_AutoApproveAndHumanApprove(t *testing.T) {
+	iosUIDesign := linear.UIDesignConfig{
+		Enabled:          true,
+		Platform:         "ios",
+		Provider:         "mobbin",
+		DesignSystemPath: "docs/design-system.md",
+	}
+
+	t.Run("auto-approve snapshots design bundle and skips proposal", func(t *testing.T) {
+		propRawBundle := buildTestDemoBundleB64(t, map[string][]byte{
+			"walkthrough.md":   []byte("## Proposal\n\n![Dir A](assets/dir-a.png)\n"),
+			"assets/dir-a.png": []byte("png-dir-a"),
+		})
+		// Include an ignored traversal entry and non-media file in raw VM output to confirm
+		// snapshotApprovedDesignBundle re-packs ONLY clean validated entries.
+		designRawBundle := buildTestDemoBundleB64(t, map[string][]byte{
+			"walkthrough.md":                  []byte("## Approved Design\n\n![States](assets/states-grid.png)\n\n![Spring](assets/sheet-spring-motion.webp)\n"),
+			"assets/states-grid.png":          []byte("png-approved-states"),
+			"assets/sheet-spring-motion.webp": []byte("webp-approved-spring"),
+			"../escape.png":                   []byte("ignored-escape"),
+			"assets/scratch.txt":              []byte("ignored-text"),
+		})
+
+		var stages []string
+		var snapshotResumeFrom string
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				stages = append(stages, call.stage)
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "openspec-bootstrap", "design-sync-base":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base111\n"}, nil
+				case "propose", "design":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"})}, nil
+				case "proposal-review", "design-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Approved"}`})}, nil
+				case "push-proposal":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=prop1\nHAS_VISUAL_BUNDLE=true\n"}, nil
+				case "proposal-design-bundle":
+					return microvm.Result{ID: id, State: "completed", Stdout: "VISUAL_BUNDLE_B64=" + propRawBundle + "\n"}, nil
+				case "push-design":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=dsgn1\nHAS_VISUAL_BUNDLE=true\n"}, nil
+				case "design-design-bundle":
+					return microvm.Result{ID: id, State: "completed", Stdout: "VISUAL_BUNDLE_B64=" + designRawBundle + "\n"}, nil
+				case "snapshot-approved-design":
+					snapshotResumeFrom = call.req.ResumeFrom
+					return microvm.Result{ID: id, State: "completed", Stdout: "VISUAL_BUNDLE_B64=" + designRawBundle + "\n"}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  &fakeLinearClient{},
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+		}
+		in := devFlowInput{
+			IssueID:       "SAC-412",
+			Title:         "iOS Approved Design Handoff",
+			Repo:          "sachin/hatchery-ios-test",
+			GitProvider:   "forgejo",
+			GitRemote:     "https://forgejo.local/sachin/hatchery-ios-test.git",
+			BaseBranch:    "main",
+			MaxPlanCycles: 1,
+			WaitForHuman:  false,
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-412",
+				Title:          "iOS Approved Design Handoff",
+				Repo:           "sachin/hatchery-ios-test",
+				GitProvider:    "forgejo",
+				GitRemote:      "https://forgejo.local/sachin/hatchery-ios-test.git",
+				BaseBranch:     "main",
+				UIDesign:       iosUIDesign,
+				WorkspaceJobID: "job-intake-1",
+			},
+		}
+
+		propState, err := handleProposeAndReview(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("handleProposeAndReview: %v", err)
+		}
+		if propState.HasApprovedDesignMockups || propState.ApprovedDesignBundleB64 != "" {
+			t.Fatalf("proposal approval must not snapshot design mockups: has=%v len=%d", propState.HasApprovedDesignMockups, len(propState.ApprovedDesignBundleB64))
+		}
+		if slices.Contains(stages, "snapshot-approved-design") {
+			t.Fatalf("snapshot-approved-design should not run during propose-and-review: %v", stages)
+		}
+
+		ctx.parentState = propState
+		designState, err := handleDesignAndReview(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("handleDesignAndReview: %v", err)
+		}
+		if !designState.HasApprovedDesignMockups || designState.ApprovedDesignBundleB64 == "" {
+			t.Fatalf("expected approved design bundle saved on auto-approve: has=%v len=%d", designState.HasApprovedDesignMockups, len(designState.ApprovedDesignBundleB64))
+		}
+		if !slices.Contains(designState.Trace, "design:approved-bundle-saved") {
+			t.Fatalf("trace missing design:approved-bundle-saved: %v", designState.Trace)
+		}
+		if snapshotResumeFrom != "job-design-design-bundle-1" {
+			t.Fatalf("snapshot ResumeFrom = %q, want job-design-design-bundle-1", snapshotResumeFrom)
+		}
+		if err := validateApprovedDesignArchive(designState.ApprovedDesignBundleB64, designWalkthroughFile); err != nil {
+			t.Fatalf("re-encoded approved bundle failed strict validation: %v", err)
+		}
+		unpacked, err := unpackVisualBundle(designState.ApprovedDesignBundleB64, designWalkthroughFile)
+		if err != nil {
+			t.Fatalf("unpackVisualBundle(saved): %v", err)
+		}
+		if !strings.Contains(unpacked.DemoMarkdown, "## Approved Design") || len(unpacked.Assets) != 2 {
+			t.Fatalf("unexpected unpacked approved bundle: md=%q assets=%d", unpacked.DemoMarkdown, len(unpacked.Assets))
+		}
+		if unpacked.Assets[0].Name != "sheet-spring-motion.webp" || unpacked.Assets[1].Name != "states-grid.png" {
+			t.Fatalf("expected deterministically sorted clean assets, got %+v", unpacked.Assets)
+		}
+	})
+
+	t.Run("human PR approval after feedback captures latest revised bundle", func(t *testing.T) {
+		bundleV1 := buildTestDemoBundleB64(t, map[string][]byte{
+			"walkthrough.md": []byte("## Design v1\n\n![v1](assets/v1.png)\n"),
+			"assets/v1.png":  []byte("png-v1"),
+		})
+		bundleV2 := buildTestDemoBundleB64(t, map[string][]byte{
+			"walkthrough.md":        []byte("## Design v2 Approved\n\n![v2](assets/v2.png)\n\n![Motion v2](assets/v2-motion.webp)\n"),
+			"assets/v2.png":         []byte("png-v2"),
+			"assets/v2-motion.webp": []byte("webp-v2"),
+		})
+
+		t0 := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+		fg := &fakeForgeProvider{
+			prResp: forge.PullRequest{
+				Number:  72,
+				HTMLURL: "https://forgejo.local/sachin/hatchery-ios-test/pulls/72",
+				State:   "open",
+			},
+			activitySteps: []forge.PRActivity{
+				{
+					PR: forge.PullRequest{Number: 72, State: "open", HeadSHA: "sha-v1"},
+					Reviews: []forge.PRReview{
+						{ID: 1, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "Use calmer spring curve", SubmittedAt: t0},
+					},
+				},
+				{
+					PR: forge.PullRequest{Number: 72, State: "open", HeadSHA: "sha-v2"},
+					Reviews: []forge.PRReview{
+						{ID: 1, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "Use calmer spring curve", SubmittedAt: t0},
+						{ID: 2, Author: "sachin", State: forge.ReviewStateApproved, Body: "Ship it!", SubmittedAt: t0.Add(time.Minute)},
+					},
+				},
+			},
+		}
+
+		var snapshotResumeFrom string
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "design-sync-base":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base\n"}, nil
+				case "design":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "design"})}, nil
+				case "design-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Approved"}`})}, nil
+				case "push-design":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=sha-v1\nHAS_VISUAL_BUNDLE=true\n"}, nil
+				case "push-design-feedback":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=sha-v2\nHAS_VISUAL_BUNDLE=true\n"}, nil
+				case "design-design-bundle":
+					if call.cycle == 1 {
+						return microvm.Result{ID: id, State: "completed", Stdout: "VISUAL_BUNDLE_B64=" + bundleV1 + "\n"}, nil
+					}
+					return microvm.Result{ID: id, State: "completed", Stdout: "VISUAL_BUNDLE_B64=" + bundleV2 + "\n"}, nil
+				case "snapshot-approved-design":
+					snapshotResumeFrom = call.req.ResumeFrom
+					return microvm.Result{ID: id, State: "completed", Stdout: "VISUAL_BUNDLE_B64=" + bundleV2 + "\n"}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  &fakeLinearClient{},
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-412",
+				Title:          "Human-approved iOS design",
+				Repo:           "sachin/hatchery-ios-test",
+				GitProvider:    "forgejo",
+				GitRemote:      "https://forgejo.local/sachin/hatchery-ios-test.git",
+				BaseBranch:     "main",
+				UIDesign:       iosUIDesign,
+				WorkspaceJobID: "job-prop-1",
+			},
+		}
+
+		state, err := handleDesignAndReview(ctx, devFlowInput{
+			IssueID:       "SAC-412",
+			BotUsername:   "hatchery-bot",
+			WaitForHuman:  true,
+			MaxPlanCycles: 1,
+		}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleDesignAndReview: %v", err)
+		}
+		if !state.HasApprovedDesignMockups || state.ApprovedDesignBundleB64 == "" {
+			t.Fatalf("expected approved design bundle saved on human approval: has=%v len=%d", state.HasApprovedDesignMockups, len(state.ApprovedDesignBundleB64))
+		}
+		if snapshotResumeFrom != "job-design-design-bundle-2" {
+			t.Fatalf("snapshot ResumeFrom = %q, want job-design-design-bundle-2", snapshotResumeFrom)
+		}
+		if !slices.Contains(state.Trace, "design:approved-bundle-saved") {
+			t.Fatalf("trace missing design:approved-bundle-saved: %v", state.Trace)
+		}
+		unpacked, err := unpackVisualBundle(state.ApprovedDesignBundleB64, designWalkthroughFile)
+		if err != nil {
+			t.Fatalf("unpackVisualBundle: %v", err)
+		}
+		if !strings.Contains(unpacked.DemoMarkdown, "## Design v2 Approved") || len(unpacked.Assets) != 2 {
+			t.Fatalf("expected v2 approved bundle, got md=%q assets=%d", unpacked.DemoMarkdown, len(unpacked.Assets))
+		}
+	})
+
+	t.Run("zero-overhead no-op on iOS ui_impact=false without published visuals", func(t *testing.T) {
+		var stages []string
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				stages = append(stages, call.stage)
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "design-sync-base":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base\n"}, nil
+				case "design":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "headless swiftdata migration"})}, nil
+				case "design-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Approved"}`})}, nil
+				case "push-design":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=dsgn-noui\n"}, nil
+				default:
+					t.Fatalf("unexpected extra stage %q on ui_impact=false iOS run", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  &fakeLinearClient{},
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-412",
+				Title:          "SwiftData schema migration",
+				Repo:           "sachin/hatchery-ios-test",
+				GitProvider:    "forgejo",
+				GitRemote:      "https://forgejo.local/sachin/hatchery-ios-test.git",
+				BaseBranch:     "main",
+				UIDesign:       iosUIDesign,
+				WorkspaceJobID: "job-prop-1",
+			},
+		}
+
+		state, err := handleDesignAndReview(ctx, devFlowInput{
+			IssueID:       "SAC-412",
+			MaxPlanCycles: 1,
+			WaitForHuman:  false,
+		}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleDesignAndReview(ui_impact=false): %v", err)
+		}
+		if state.HasApprovedDesignMockups || state.ApprovedDesignBundleB64 != "" {
+			t.Fatalf("expected no approved design bundle on ui_impact=false, got has=%v len=%d", state.HasApprovedDesignMockups, len(state.ApprovedDesignBundleB64))
+		}
+		if slices.Contains(state.Trace, "design:approved-bundle-saved") {
+			t.Fatalf("trace should not contain design:approved-bundle-saved: %v", state.Trace)
+		}
+		wantStages := []string{"design-sync-base", "design", "design-review", "push-design"}
+		if !slices.Equal(stages, wantStages) {
+			t.Fatalf("stages = %v, want %v", stages, wantStages)
+		}
+	})
 }

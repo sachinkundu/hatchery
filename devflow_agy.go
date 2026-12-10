@@ -397,6 +397,29 @@ func buildCodeCheckoutCommand(cloneURL, branch, authorName, authorEmail, setupCm
 	return strings.Join(lines, "\n")
 }
 
+const approvedDesignDirPath = ".hatchery/design/approved"
+
+func buildMaterializeApprovedDesignCommand(cleanBundleB64 string) string {
+	trimmedB64 := strings.TrimSpace(cleanBundleB64)
+	walkthroughPath := approvedDesignDirPath + "/" + designWalkthroughFile
+	lines := []string{
+		"set -eu",
+		excludeHatcheryDirLine(),
+		`pre_status=$(git status --porcelain)`,
+		`tmp_tar="${TMPDIR:-/tmp}/hatchery-approved-design-$$.tar.gz"`,
+		`trap 'rm -f "$tmp_tar"' EXIT`,
+		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, shellQuote(approvedDesignDirPath), shellQuote(approvedDesignDirPath)),
+		`base64 -d <<'HATCHERY_APPROVED_DESIGN_EOF' > "$tmp_tar"`,
+		trimmedB64,
+		`HATCHERY_APPROVED_DESIGN_EOF`,
+		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, shellQuote(approvedDesignDirPath)),
+		fmt.Sprintf(`if [ ! -s %s ]; then echo "approved design materialization missing %s" >&2; exit 1; fi`, shellQuote(walkthroughPath), walkthroughPath),
+		`post_status=$(git status --porcelain)`,
+		`if [ "$pre_status" != "$post_status" ]; then echo "approved design materialization modified tracked git status:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
+	}
+	return strings.Join(lines, "\n")
+}
+
 func openSpecChangeID(issueID string) string {
 	return strings.ToLower(strings.TrimSpace(issueID))
 }
