@@ -808,3 +808,164 @@ func TestDeployStagingIsActiveFailure(t *testing.T) {
 		t.Errorf("stderr = %q, want mention of hatchery-staging.service", stderr)
 	}
 }
+
+func writeRecordedGoStub(t *testing.T, dir, name, markerFile, label string) string {
+	t.Helper()
+	body := `printf '%s\n' ` + shellQuote(label) + ` >> ` + shellQuote(markerFile) + `
+out=""
+pkg=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) pkg="$1"; shift ;;
+  esac
+done
+printf '#!/usr/bin/env bash\necho "stub:%s:%s"\n' ` + shellQuote(label) + ` "$pkg" > "$out"
+`
+	return writeStubScript(t, dir, name, body)
+}
+
+func buildRestrictedPathWithoutGo(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir restricted PATH dir: %v", err)
+	}
+	for _, tool := range []string{
+		"bash", "git", "rsync", "tar", "mkdir", "rmdir", "rm", "mv", "chmod",
+		"date", "mktemp", "dirname", "basename", "env", "sleep", "flock",
+	} {
+		p, err := exec.LookPath(tool)
+		if err != nil {
+			continue
+		}
+		if err := os.Symlink(p, filepath.Join(dir, tool)); err != nil {
+			t.Fatalf("symlink %s: %v", tool, err)
+		}
+	}
+	return dir
+}
+
+func TestDeployStagingGoBinaryFallbackAndOverride(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	initFixtureRepo(t, srcDir, false)
+
+	restrictedPath := buildRestrictedPathWithoutGo(t, filepath.Join(tmp, "bin-no-go"))
+	markerFile := filepath.Join(tmp, "go-invocations.log")
+	fallbackGo := writeRecordedGoStub(t, tmp, "fallback-go", markerFile, "fallback")
+	overrideGo := writeRecordedGoStub(t, tmp, "override-go", markerFile, "override")
+
+	t.Run("falls back when go is missing from PATH and HATCHERY_GO is unset", func(t *testing.T) {
+		_ = os.Remove(markerFile)
+		stagingDir := filepath.Join(tmp, "staging-fallback")
+		lockFile := filepath.Join(tmp, "deploy-fallback.lock")
+		systemctlStub := writeSystemctlStub(t, tmp, filepath.Join(tmp, "sys-fallback.log"), 0)
+
+		stdout, stderr, err := runDeploy(t, map[string]string{
+			"PATH":                    restrictedPath,
+			"HATCHERY_GO":             "",
+			"HATCHERY_GO_FALLBACK":    fallbackGo,
+			"HATCHERY_SRC_DIR":        srcDir,
+			"HATCHERY_STAGING_DIR":    stagingDir,
+			"HATCHERY_SYSTEMCTL":      systemctlStub,
+			"HATCHERY_LOCK_FILE":      lockFile,
+			"HATCHERY_NO_FETCH":       "1",
+			"HATCHERY_SETTLE_SECONDS": "0",
+		}, "--ref=HEAD")
+		if err != nil {
+			t.Fatalf("fallback deploy failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		got, err := os.ReadFile(markerFile)
+		if err != nil {
+			t.Fatalf("read marker file: %v", err)
+		}
+		if strings.TrimSpace(string(got)) != "fallback\nfallback" {
+			t.Errorf("go invocations = %q, want two fallback calls", string(got))
+		}
+	})
+
+	t.Run("explicit HATCHERY_GO overrides PATH and fallback", func(t *testing.T) {
+		_ = os.Remove(markerFile)
+		stagingDir := filepath.Join(tmp, "staging-override")
+		lockFile := filepath.Join(tmp, "deploy-override.lock")
+		systemctlStub := writeSystemctlStub(t, tmp, filepath.Join(tmp, "sys-override.log"), 0)
+
+		stdout, stderr, err := runDeploy(t, map[string]string{
+			"PATH":                    restrictedPath,
+			"HATCHERY_GO":             overrideGo,
+			"HATCHERY_GO_FALLBACK":    fallbackGo,
+			"HATCHERY_SRC_DIR":        srcDir,
+			"HATCHERY_STAGING_DIR":    stagingDir,
+			"HATCHERY_SYSTEMCTL":      systemctlStub,
+			"HATCHERY_LOCK_FILE":      lockFile,
+			"HATCHERY_NO_FETCH":       "1",
+			"HATCHERY_SETTLE_SECONDS": "0",
+		}, "--ref=HEAD")
+		if err != nil {
+			t.Fatalf("override deploy failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		got, err := os.ReadFile(markerFile)
+		if err != nil {
+			t.Fatalf("read marker file: %v", err)
+		}
+		if strings.TrimSpace(string(got)) != "override\noverride" {
+			t.Errorf("go invocations = %q, want two override calls", string(got))
+		}
+	})
+
+	t.Run("explicit nonexistent HATCHERY_GO does not silently fall back", func(t *testing.T) {
+		_ = os.Remove(markerFile)
+		stagingDir := filepath.Join(tmp, "staging-bad-override")
+		lockFile := filepath.Join(tmp, "deploy-bad-override.lock")
+		systemctlStub := writeSystemctlStub(t, tmp, filepath.Join(tmp, "sys-bad-override.log"), 0)
+
+		_, _, err := runDeploy(t, map[string]string{
+			"PATH":                    restrictedPath,
+			"HATCHERY_GO":             filepath.Join(tmp, "missing-go"),
+			"HATCHERY_GO_FALLBACK":    fallbackGo,
+			"HATCHERY_SRC_DIR":        srcDir,
+			"HATCHERY_STAGING_DIR":    stagingDir,
+			"HATCHERY_SYSTEMCTL":      systemctlStub,
+			"HATCHERY_LOCK_FILE":      lockFile,
+			"HATCHERY_NO_FETCH":       "1",
+			"HATCHERY_SETTLE_SECONDS": "0",
+		}, "--ref=HEAD")
+		if err == nil {
+			t.Fatal("expected failure when explicit HATCHERY_GO does not exist")
+		}
+		if _, statErr := os.Stat(markerFile); !os.IsNotExist(statErr) {
+			t.Errorf("fallback go should not have been called when explicit HATCHERY_GO was set")
+		}
+	})
+
+	t.Run("PATH go wins over fallback when HATCHERY_GO is unset", func(t *testing.T) {
+		_ = os.Remove(markerFile)
+		pathWithGo := buildRestrictedPathWithoutGo(t, filepath.Join(tmp, "bin-with-go"))
+		writeRecordedGoStub(t, pathWithGo, "go", markerFile, "path-go")
+		stagingDir := filepath.Join(tmp, "staging-path-go")
+		lockFile := filepath.Join(tmp, "deploy-path-go.lock")
+		systemctlStub := writeSystemctlStub(t, tmp, filepath.Join(tmp, "sys-path-go.log"), 0)
+
+		stdout, stderr, err := runDeploy(t, map[string]string{
+			"PATH":                    pathWithGo,
+			"HATCHERY_GO":             "",
+			"HATCHERY_GO_FALLBACK":    fallbackGo,
+			"HATCHERY_SRC_DIR":        srcDir,
+			"HATCHERY_STAGING_DIR":    stagingDir,
+			"HATCHERY_SYSTEMCTL":      systemctlStub,
+			"HATCHERY_LOCK_FILE":      lockFile,
+			"HATCHERY_NO_FETCH":       "1",
+			"HATCHERY_SETTLE_SECONDS": "0",
+		}, "--ref=HEAD")
+		if err != nil {
+			t.Fatalf("PATH go deploy failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		got, err := os.ReadFile(markerFile)
+		if err != nil {
+			t.Fatalf("read marker file: %v", err)
+		}
+		if strings.TrimSpace(string(got)) != "path-go\npath-go" {
+			t.Errorf("go invocations = %q, want two path-go calls", string(got))
+		}
+	})
+}

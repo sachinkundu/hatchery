@@ -52,7 +52,7 @@ Firecracker guests boot with **no host directory mounts** and a single virtio-ne
 1. `/dev/vda` (`rootfs.ext4`, read-only): Guest supervisor (`/init`), BusyBox, `bash`, Go toolchain, `git`, `agy` CLI, `openspec`, `termshot`, and CA certificates.
 2. `/dev/vdb` (`source.img`, read-only, `0600`): Length-prefixed JSON `GuestInput`, optional runtime secrets (deleted on VM exit), and optional workspace tar bundle (up to 256 MiB).
 3. `/dev/vdc` (`result.img`, read/write): Final `GuestResult` frame, 512-byte heartbeat/progress sector, 8 MiB `stdout` and 8 MiB `stderr` buffers, and optional compressed `workspace.tar.gz` export (up to 128 MiB).
-4. `/dev/vdd` (`workspace.ext4`, read/write): 2 GiB ext4 workspace disk (reflink/sparse copy), synced periodically and retained for `resume_from`.
+4. `/dev/vdd` (`workspace.ext4`, read/write): 8 GiB sparse ext4 workspace disk (reflink/sparse copy), synced periodically and retained for `resume_from`.
 
 ## Deployment
 

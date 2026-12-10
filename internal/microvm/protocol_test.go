@@ -34,6 +34,32 @@ func TestValidJobID(t *testing.T) {
 	}
 }
 
+func TestValidWorkspaceSize(t *testing.T) {
+	if WorkspaceBytes != 8<<30 {
+		t.Fatalf("WorkspaceBytes = %d, want %d", WorkspaceBytes, int64(8<<30))
+	}
+	if LegacyWorkspaceBytes != 2<<30 {
+		t.Fatalf("LegacyWorkspaceBytes = %d, want %d", LegacyWorkspaceBytes, int64(2<<30))
+	}
+	cases := []struct {
+		size int64
+		want bool
+	}{
+		{8 << 30, true},
+		{2 << 30, true},
+		{-1, false},
+		{0, false},
+		{1 << 30, false},
+		{4 << 30, false},
+		{16 << 30, false},
+	}
+	for _, tc := range cases {
+		if got := ValidWorkspaceSize(tc.size); got != tc.want {
+			t.Errorf("ValidWorkspaceSize(%d) = %v, want %v", tc.size, got, tc.want)
+		}
+	}
+}
+
 func TestValidImageName(t *testing.T) {
 	cases := []struct {
 		name string

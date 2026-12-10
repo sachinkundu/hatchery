@@ -98,6 +98,7 @@ func serve() error {
 	if err := jobs.recover(); err != nil {
 		return fmt.Errorf("recover job records: %w", err)
 	}
+	warnWorkspaceTemplateSize(stateDir, log.Printf)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", jobs.runnerStatus)

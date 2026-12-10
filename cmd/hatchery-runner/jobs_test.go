@@ -611,3 +611,127 @@ func TestCustomRootfsImageValidationAndRunnerStatus(t *testing.T) {
 		t.Fatalf("post-completion /status body = %s", got)
 	}
 }
+
+func TestWorkspaceSizeCompatibilityAndDescribeArtifacts(t *testing.T) {
+	setupRunnerDirs(t)
+	srv := &jobServer{checkSpaceFn: func() error { return nil }}
+
+	makeSparseWorkspace := func(t *testing.T, jobID string, size int64) string {
+		t.Helper()
+		dir := filepath.Join(jobsDir, jobID)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "workspace.ext4")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(size); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	cases := []struct {
+		name     string
+		jobID    string
+		size     int64
+		wantOK   bool
+		wantWork string
+	}{
+		{
+			name:     "current 8 GiB workspace",
+			jobID:    testJobID1,
+			size:     microvm.WorkspaceBytes,
+			wantOK:   true,
+			wantWork: "workspace.ext4",
+		},
+		{
+			name:     "legacy 2 GiB workspace",
+			jobID:    testJobID2,
+			size:     microvm.LegacyWorkspaceBytes,
+			wantOK:   true,
+			wantWork: "workspace.ext4",
+		},
+		{
+			name:     "invalid 0-byte workspace",
+			jobID:    testJobIDCancel,
+			size:     0,
+			wantOK:   false,
+			wantWork: "",
+		},
+		{
+			name:     "invalid 4 GiB workspace",
+			jobID:    testJobIDArt,
+			size:     4 << 30,
+			wantOK:   false,
+			wantWork: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := makeSparseWorkspace(t, tc.jobID, tc.size)
+			_, _, err := srv.validateStartResources(microvm.Request{
+				Command:    "echo ok",
+				ResumeFrom: tc.jobID,
+			})
+			if tc.wantOK && err != nil {
+				t.Fatalf("validateStartResources(ResumeFrom=%s) unexpected error: %v", tc.jobID, err)
+			}
+			if !tc.wantOK && !errors.Is(err, errWorkspace) {
+				t.Fatalf("validateStartResources(ResumeFrom=%s) err = %v, want errWorkspace", tc.jobID, err)
+			}
+
+			res := describeArtifacts(microvm.Result{ArtifactDir: dir})
+			if res.Workspace != tc.wantWork {
+				t.Fatalf("describeArtifacts().Workspace = %q, want %q", res.Workspace, tc.wantWork)
+			}
+		})
+	}
+
+	// A directory named workspace.ext4 must be rejected by both checks.
+	dirJob := filepath.Join(jobsDir, testJobIDDone)
+	if err := os.MkdirAll(filepath.Join(dirJob, "workspace.ext4"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := srv.validateStartResources(microvm.Request{Command: "echo ok", ResumeFrom: testJobIDDone}); !errors.Is(err, errWorkspace) {
+		t.Fatalf("directory workspace validateStartResources err = %v, want errWorkspace", err)
+	}
+	if res := describeArtifacts(microvm.Result{ArtifactDir: dirJob}); res.Workspace != "" {
+		t.Fatalf("directory workspace describeArtifacts().Workspace = %q, want empty", res.Workspace)
+	}
+
+	// warnWorkspaceTemplateSize stays silent for 8 GiB and warns for legacy 2 GiB templates.
+	tplDir := t.TempDir()
+	var warnings []string
+	capture := func(format string, _ ...any) { warnings = append(warnings, format) }
+	warnWorkspaceTemplateSize(tplDir, capture) // missing template is ignored
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warning for missing template: %v", warnings)
+	}
+	tplPath := filepath.Join(tplDir, "workspace.ext4")
+	if err := os.WriteFile(tplPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(tplPath, microvm.LegacyWorkspaceBytes); err != nil {
+		t.Fatal(err)
+	}
+	warnWorkspaceTemplateSize(tplDir, capture)
+	if len(warnings) != 1 {
+		t.Fatalf("expected 1 warning for legacy 2 GiB template, got %d", len(warnings))
+	}
+	warnings = nil
+	if err := os.Truncate(tplPath, microvm.WorkspaceBytes); err != nil {
+		t.Fatal(err)
+	}
+	warnWorkspaceTemplateSize(tplDir, capture)
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warning for 8 GiB template: %v", warnings)
+	}
+}
