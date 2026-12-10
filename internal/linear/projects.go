@@ -80,6 +80,7 @@ type ProjectConfig struct {
 	CodeRunner    string            `json:"code_runner,omitempty"`    // "firecracker" (default) or "macos"
 	CIMode        string            `json:"ci_mode,omitempty"`        // "forge" (default) or "local"
 	Env           string            `json:"env,omitempty"`            // "prod" (default) or "staging"
+	StagingCD     bool              `json:"staging_cd,omitempty"`     // deploy origin/main to Staging before Done/Testing
 	SetupCommand  string            `json:"setup_command,omitempty"`  // optional command run once after checkout on code_runner
 	VerifyCommand string            `json:"verify_command,omitempty"` // verification command used by ci_mode=local and agent prompts
 	DeveloperDir  string            `json:"developer_dir,omitempty"`  // optional Xcode DEVELOPER_DIR for code_runner=macos
@@ -168,7 +169,7 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 	if cfg.CIMode != "" && cfg.CIMode != "forge" && cfg.CIMode != "local" {
 		return ProjectConfig{}, fmt.Errorf("linear: project %q has unsupported ci_mode %q", name, cfg.CIMode)
 	}
-	env, err := resolveProjectEnv(name, cfg.Env)
+	env, err := resolveProjectEnv(name, cfg.Env, cfg.StagingCD)
 	if err != nil {
 		return ProjectConfig{}, err
 	}
@@ -189,10 +190,15 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 	return cfg, nil
 }
 
-func resolveProjectEnv(name, raw string) (string, error) {
+func resolveProjectEnv(name, raw string, stagingCD bool) (string, error) {
 	env := strings.ToLower(strings.TrimSpace(raw))
 	switch env {
-	case "", EnvProd, EnvStaging:
+	case "", EnvProd:
+		return env, nil
+	case EnvStaging:
+		if stagingCD {
+			return "", fmt.Errorf("linear: project %q cannot enable staging_cd with env %q", name, EnvStaging)
+		}
 		return env, nil
 	default:
 		return "", fmt.Errorf("linear: project %q has unsupported env %q", name, env)

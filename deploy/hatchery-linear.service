@@ -5,6 +5,7 @@ After=network-online.target docker.service
 
 [Service]
 DynamicUser=yes
+SupplementaryGroups=hatchery-vm
 WorkingDirectory=/opt/hatchery
 LoadCredential=hatchet-token:/etc/hatchery/hatchet-token
 # Prerequisite: provision /etc/hatchery/hatchet-staging-token (mode 0600; may be empty to disable staging routing) before installing/restarting this unit.

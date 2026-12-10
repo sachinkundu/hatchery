@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -22,8 +24,9 @@ import (
 )
 
 const (
-	defaultListenAddr = "127.0.0.1:8100"
-	shutdownTimeout   = 10 * time.Second
+	defaultListenAddr    = "127.0.0.1:8100"
+	defaultStagingCDSock = "/run/hatchery-cd.sock"
+	shutdownTimeout      = 10 * time.Second
 )
 
 type hatchetAdapter struct {
@@ -270,6 +273,9 @@ func run(ctx context.Context) error {
 		stagingDispatcher: stagingDisp,
 		replayWindow:      linear.DefaultWebhookReplayWindow,
 	}
+	if hasStagingCDProject(cfg.projects) {
+		b.cdSyncer = newCDSyncer(os.Getenv("HATCHERY_CD_SOCK"))
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.listenAddr,
@@ -345,4 +351,45 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+func hasStagingCDProject(projects map[string]linear.ProjectConfig) bool {
+	for _, cfg := range projects {
+		if cfg.StagingCD {
+			return true
+		}
+	}
+	return false
+}
+
+func newCDSyncer(sockPath string) func(ctx context.Context) {
+	sock := strings.TrimSpace(sockPath)
+	if sock == "" {
+		sock = defaultStagingCDSock
+	}
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, "unix", sock)
+			},
+		},
+	}
+	return func(ctx context.Context) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://cd/sync-main", http.NoBody)
+		if err != nil {
+			log.Printf("staging CD sync-main request failed: %v", err)
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Printf("staging CD sync-main nudge failed: %v", err)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode != http.StatusOK {
+			log.Printf("staging CD sync-main returned HTTP %d", resp.StatusCode)
+		}
+	}
 }

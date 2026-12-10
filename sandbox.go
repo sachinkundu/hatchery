@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -19,11 +20,112 @@ import (
 )
 
 const (
-	sandboxScheduleLimit = 2 * microvm.RunLimit
-	sandboxTaskLimit     = 2*microvm.RunLimit + 5*time.Minute
-	sandboxPollInterval  = 2 * time.Second
-	ensureImageTimeout   = 20 * time.Minute
+	sandboxScheduleLimit   = 2 * microvm.RunLimit
+	sandboxTaskLimit       = 2*microvm.RunLimit + 5*time.Minute
+	sandboxPollInterval    = 2 * time.Second
+	ensureImageTimeout     = 20 * time.Minute
+	defaultStagingCDSock   = "/run/hatchery-cd.sock"
+	stagingCDDeployTimeout = 35 * time.Minute
 )
+
+type stagingCDDeployer interface {
+	DeployStaging(ctx context.Context, minSHA string) (string, error)
+}
+
+type httpStagingCDClient struct {
+	client  *http.Client
+	baseURL string
+}
+
+type stagingCDDeployRequest struct {
+	MinSHA string `json:"min_sha,omitempty"`
+	Force  bool   `json:"force,omitempty"`
+}
+
+type stagingCDDeployResponse struct {
+	Status          string `json:"status"`
+	SHA             string `json:"sha"`
+	Version         string `json:"version"`
+	AlreadyDeployed bool   `json:"already_deployed"`
+	Error           string `json:"error,omitempty"`
+}
+
+func newStagingCDClient() stagingCDDeployer {
+	sockPath := strings.TrimSpace(os.Getenv("HATCHERY_CD_SOCK"))
+	if sockPath == "" {
+		sockPath = defaultStagingCDSock
+	}
+	return httpStagingCDClient{
+		baseURL: "http://cd",
+		client: &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					var dialer net.Dialer
+					return dialer.DialContext(ctx, "unix", sockPath)
+				},
+			},
+			Timeout: stagingCDDeployTimeout,
+		},
+	}
+}
+
+func (c httpStagingCDClient) DeployStaging(ctx context.Context, minSHA string) (string, error) {
+	if c.client == nil {
+		return "", errors.New("staging CD client is not configured")
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(c.baseURL), "/")
+	if baseURL == "" {
+		baseURL = "http://cd"
+	}
+	payload, err := json.Marshal(stagingCDDeployRequest{
+		MinSHA: strings.TrimSpace(minSHA),
+	})
+	if err != nil {
+		return "", fmt.Errorf("encode deploy-staging request: %w", err)
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, stagingCDDeployTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL+"/deploy-staging", bytes.NewReader(payload))
+	if err != nil {
+		return "", fmt.Errorf("build deploy-staging request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	reqClient := *c.client
+	reqClient.Timeout = 0
+	resp, err := reqClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("contact staging CD daemon: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+	if err != nil {
+		return "", fmt.Errorf("read deploy-staging response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		var errResp stagingCDDeployResponse
+		if json.Unmarshal(raw, &errResp) == nil && strings.TrimSpace(errResp.Error) != "" {
+			return "", fmt.Errorf("staging CD (%s): %s", resp.Status, strings.TrimSpace(errResp.Error))
+		}
+		return "", fmt.Errorf("staging CD (%s): %s", resp.Status, strings.TrimSpace(string(raw)))
+	}
+
+	var result stagingCDDeployResponse
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return "", fmt.Errorf("decode deploy-staging response: %w", err)
+	}
+	version := strings.TrimSpace(result.Version)
+	if version == "" {
+		version = strings.TrimSpace(result.SHA)
+	}
+	if version == "" {
+		return "", errors.New("staging CD returned empty version")
+	}
+	return version, nil
+}
 
 type workspaceInput = microvm.StepInput
 

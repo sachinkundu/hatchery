@@ -353,7 +353,42 @@ func TestProjectConfig_DockerfileValidationAndNormalization(t *testing.T) {
 	if !ok {
 		t.Fatal("deploy/projects.example.json missing hatchery project")
 	}
-	if hatcheryCfg.Dockerfile != "deploy/ci.Dockerfile" || hatcheryCfg.Env != EnvProd {
+	if hatcheryCfg.Dockerfile != "deploy/ci.Dockerfile" || hatcheryCfg.Env != EnvProd || !hatcheryCfg.StagingCD {
 		t.Fatalf("unexpected hatchery example config: %+v", hatcheryCfg)
+	}
+	if exampleProjects["hatchery-test"].StagingCD || exampleProjects["polestr"].StagingCD {
+		t.Fatalf("only hatchery should enable staging_cd in projects.example.json")
+	}
+}
+
+func TestProjectConfig_StagingCDParsing(t *testing.T) {
+	raw := `{
+		"projects": {
+			"hatchery": {
+				"repo": "sachin/hatchery",
+				"git_remote": "https://forgejo.local/sachin/hatchery.git",
+				"staging_cd": true
+			},
+			"other": {
+				"repo": "sachin/other",
+				"git_remote": "https://forgejo.local/sachin/other.git"
+			}
+		}
+	}`
+	projects, err := ParseProjectRegistry([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseProjectRegistry: %v", err)
+	}
+	if !projects["hatchery"].StagingCD {
+		t.Fatal("expected hatchery.StagingCD = true")
+	}
+	if projects["other"].StagingCD {
+		t.Fatal("expected other.StagingCD = false")
+	}
+
+	// staging_cd: true with env: "staging" must fail closed at load time.
+	badRaw := `{"projects":{"bad":{"repo":"sachin/hatchery","git_remote":"https://forgejo.local/sachin/hatchery.git","env":"staging","staging_cd":true}}}`
+	if _, err := ParseProjectRegistry([]byte(badRaw)); err == nil || !strings.Contains(err.Error(), "cannot enable staging_cd") {
+		t.Fatalf("expected staging_cd+env=staging validation error, got %v", err)
 	}
 }

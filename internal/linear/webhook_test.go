@@ -494,3 +494,51 @@ func TestClassifyIssueEvent_DockerfilePropagation(t *testing.T) {
 		t.Fatalf("default Trigger.Dockerfile = %q, want empty", defaultRes.Trigger.Dockerfile)
 	}
 }
+
+func TestClassifyIssueEvent_PropagatesStagingCD(t *testing.T) {
+	cfg := RouterConfig{
+		AppActorID:    "app-1",
+		TriggerStates: []string{"Todo"},
+		Projects: map[string]ProjectConfig{
+			"hatchery": {
+				Repo:      "sachin/hatchery",
+				StagingCD: true,
+			},
+			"hatchery-test": {
+				Repo: "sachin/hatchery-test",
+			},
+		},
+	}
+	ev := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       &WebhookActor{ID: "human-1", Type: "user"},
+		UpdatedFrom: map[string]any{"stateId": "st-backlog"},
+	}
+
+	devIssue := WebhookIssueData{
+		ID:         "uuid-cd-1",
+		Identifier: "SAC-447",
+		Title:      "Enable staging CD",
+		State:      &WorkflowState{ID: "st-todo", Name: "Todo"},
+		Project:    &Project{ID: "p-hatchery", Name: "hatchery"},
+	}
+	devRes := ClassifyIssueEvent(ev, devIssue, cfg)
+	if devRes.Kind != ActionTriggerFlow || devRes.Trigger == nil || !devRes.Trigger.StagingCD {
+		t.Fatalf("dev trigger = %+v, want StagingCD=true", devRes.Trigger)
+	}
+
+	bugIssue := devIssue
+	bugIssue.Labels = []IssueLabel{{ID: "l-bug", Name: "Bug"}}
+	bugRes := ClassifyIssueEvent(ev, bugIssue, cfg)
+	if bugRes.Kind != ActionTriggerBugFlow || bugRes.Trigger == nil || !bugRes.Trigger.StagingCD {
+		t.Fatalf("bug trigger = %+v, want StagingCD=true", bugRes.Trigger)
+	}
+
+	otherIssue := devIssue
+	otherIssue.Project = &Project{ID: "p-test", Name: "hatchery-test"}
+	otherRes := ClassifyIssueEvent(ev, otherIssue, cfg)
+	if otherRes.Kind != ActionTriggerFlow || otherRes.Trigger == nil || otherRes.Trigger.StagingCD {
+		t.Fatalf("other trigger = %+v, want StagingCD=false", otherRes.Trigger)
+	}
+}

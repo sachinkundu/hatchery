@@ -1,0 +1,11 @@
+[Unit]
+Description=Hatchery Staging CD daemon socket
+
+[Socket]
+ListenStream=/run/hatchery-cd.sock
+SocketMode=0660
+SocketGroup=hatchery-vm
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

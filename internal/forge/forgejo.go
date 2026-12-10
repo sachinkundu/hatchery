@@ -76,13 +76,14 @@ func NewForgejoClient(cfg ForgejoConfig) (*ForgejoClient, error) {
 }
 
 type forgejoPR struct {
-	Number  int    `json:"number"`
-	Title   string `json:"title"`
-	HTMLURL string `json:"html_url"`
-	Draft   bool   `json:"draft"`
-	State   string `json:"state"`
-	Merged  bool   `json:"merged"`
-	Head    struct {
+	Number         int    `json:"number"`
+	Title          string `json:"title"`
+	HTMLURL        string `json:"html_url"`
+	Draft          bool   `json:"draft"`
+	State          string `json:"state"`
+	Merged         bool   `json:"merged"`
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	Head           struct {
 		Ref string `json:"ref"`
 		SHA string `json:"sha"`
 	} `json:"head"`
@@ -93,15 +94,16 @@ type forgejoPR struct {
 
 func (p forgejoPR) toPullRequest() PullRequest {
 	return PullRequest{
-		Number:  p.Number,
-		Title:   p.Title,
-		HTMLURL: p.HTMLURL,
-		Head:    p.Head.Ref,
-		HeadSHA: p.Head.SHA,
-		Base:    p.Base.Ref,
-		Draft:   p.Draft || hasWIPPrefix(p.Title),
-		State:   p.State,
-		Merged:  p.Merged,
+		Number:         p.Number,
+		Title:          p.Title,
+		HTMLURL:        p.HTMLURL,
+		Head:           p.Head.Ref,
+		HeadSHA:        p.Head.SHA,
+		MergeCommitSHA: strings.TrimSpace(p.MergeCommitSHA),
+		Base:           p.Base.Ref,
+		Draft:          p.Draft || hasWIPPrefix(p.Title),
+		State:          p.State,
+		Merged:         p.Merged,
 	}
 }
 

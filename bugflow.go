@@ -68,6 +68,7 @@ func handleBugIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (
 	in := raw.withBugDefaults()
 	state := newBugFlowState(in)
 	state.Dockerfile = rt.resolveProjectDockerfile(state.Repo, state.Dockerfile)
+	state.StagingCD = state.StagingCD || rt.resolveProjectStagingCD(state.Repo)
 
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
@@ -550,6 +551,7 @@ func autoMergeBugPR(ctx hatchet.Context, provider forge.Provider, hasForge bool,
 	if err := provider.MergePR(ctx, state.Repo, state.PRNumber); err != nil {
 		return fmt.Errorf("merge-pr: auto-merge PR #%d: %w", state.PRNumber, err)
 	}
+	refreshMergedPRHeadSHA(ctx, provider, forge.PullRequest{}, state)
 	state.PRApproved = true
 	state.AutoMerged = true
 	state.Trace = append(state.Trace, "pr:auto-merged")
@@ -567,6 +569,12 @@ func handleBugConclude(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task
 			return state, fmt.Errorf("conclude: move issue to Concluding: %w", err)
 		}
 		state.Trace = append(state.Trace, "linear:Concluding")
+	}
+
+	if !state.ShortCircuited {
+		if err := rt.deployToStagingIfEnabled(ctx, &state); err != nil {
+			return state, err
+		}
 	}
 
 	state.Report = formatBugFlowCompletionReport(state)

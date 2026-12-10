@@ -40,6 +40,7 @@ func newBugFlowState(in devFlowInput) devFlowState {
 		VerifyCommand: strings.TrimSpace(in.VerifyCommand),
 		DeveloperDir:  strings.TrimSpace(in.DeveloperDir),
 		Dockerfile:    strings.TrimSpace(in.Dockerfile),
+		StagingCD:     in.StagingCD,
 	}
 }
 
@@ -331,6 +332,9 @@ func formatBugFlowCompletionReport(state devFlowState) string {
 	}
 	writeBugRegressionTestLine(&b, state)
 	writeBugPRLine(&b, state)
+	if stagingVer := strings.TrimSpace(state.StagingVersion); stagingVer != "" {
+		fmt.Fprintf(&b, "- **Staging Deployment:** `%s` live on `hatchery-staging.service`\n", stagingVer)
+	}
 	fmt.Fprintf(
 		&b,
 		"- **Cycles:** `impl_cycles=%d`, `ci_cycles=%d`, `pr_feedback_cycles=%d`\n\n",

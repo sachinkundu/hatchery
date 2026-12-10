@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1186,5 +1187,112 @@ func TestBridge_StagingFailsClosedWithoutStagingDispatcher(t *testing.T) {
 	// Critical invariant: ZERO calls ever leaked to production dispatcher!
 	if prodDisp.totalCalls() != 0 {
 		t.Fatalf("prod dispatcher received %d calls on staging fail-closed events, want 0", prodDisp.totalCalls())
+	}
+}
+
+func TestBridge_ForgePRMergedNudgesCDSyncOnlyForStagingCDRepos(t *testing.T) {
+	forgeSecret := []byte("forge-secret")
+	disp := &fakeDispatcher{}
+	syncCh := make(chan struct{}, 4)
+
+	b := &bridge{
+		forgeWebhookSecret: forgeSecret,
+		router: linear.RouterConfig{
+			Projects: map[string]linear.ProjectConfig{
+				"hatchery": {
+					Repo:        "sachin/hatchery",
+					BotUsername: "hatchery-bot",
+					Env:         linear.EnvProd,
+					StagingCD:   true,
+				},
+				"polestr": {
+					Repo:        "sachin/polestr",
+					BotUsername: "hatchery-bot",
+					Env:         linear.EnvProd,
+					StagingCD:   false,
+				},
+			},
+		},
+		dispatcher: disp,
+		cdSyncer: func(_ context.Context) {
+			syncCh <- struct{}{}
+		},
+	}
+	h := b.handler()
+
+	sendForgejo := func(event, body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/forgejo", bytes.NewBufferString(body))
+		req.Header.Set(forge.ForgejoSignatureHeader, sign([]byte(body), forgeSecret))
+		req.Header.Set(forge.ForgejoEventHeader, event)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, body = %s", event, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 1. Merged PR on staging_cd=false repo must NOT trigger cdSyncer.
+	sendForgejo("pull_request", `{"action":"closed","repository":{"full_name":"sachin/polestr"},"sender":{"login":"sachin"},"pull_request":{"number":10,"merged":true}}`)
+	// 2. Closed (unmerged) PR on staging_cd=true repo must NOT trigger cdSyncer.
+	sendForgejo("pull_request", `{"action":"closed","repository":{"full_name":"sachin/hatchery"},"sender":{"login":"sachin"},"pull_request":{"number":11,"merged":false}}`)
+	// 3. Approved (not yet merged) PR on staging_cd=true repo must NOT trigger cdSyncer.
+	sendForgejo("pull_request_approved", `{"repository":{"full_name":"sachin/hatchery"},"sender":{"login":"sachin"},"pull_request":{"number":12}}`)
+
+	select {
+	case <-syncCh:
+		t.Fatal("unexpected cdSyncer call before merged PR on staging_cd=true repo")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 4. Merged PR on staging_cd=true repo triggers cdSyncer asynchronously.
+	sendForgejo("pull_request", `{"action":"closed","repository":{"full_name":"sachin/hatchery"},"sender":{"login":"sachin"},"pull_request":{"number":12,"merged":true}}`)
+
+	select {
+	case <-syncCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cdSyncer nudge on merged PR for staging_cd=true repo")
+	}
+
+	// Verify hasStagingCDProject and newCDSyncer against a real unix socket.
+	if !hasStagingCDProject(b.router.Projects) {
+		t.Fatal("expected hasStagingCDProject = true")
+	}
+	if hasStagingCDProject(map[string]linear.ProjectConfig{"polestr": {Repo: "sachin/polestr"}}) {
+		t.Fatal("expected hasStagingCDProject = false")
+	}
+
+	sockDir, err := os.MkdirTemp("/tmp", "hcd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "cd.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	hitCh := make(chan string, 1)
+	unixSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hitCh <- r.Method + " " + r.URL.Path
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok","action":"pending_ci"}`))
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = unixSrv.Serve(ln) }()
+	defer func() { _ = unixSrv.Close() }()
+
+	syncer := newCDSyncer(sockPath)
+	syncer(context.Background())
+
+	select {
+	case got := <-hitCh:
+		if got != "POST /sync-main" {
+			t.Fatalf("cdSyncer request = %q, want POST /sync-main", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for newCDSyncer POST /sync-main")
 	}
 }
