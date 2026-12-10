@@ -2,6 +2,7 @@ package microvm
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -48,6 +49,7 @@ const (
 	CredentialAgy     = "agy"
 	CredentialForgejo = "forgejo"
 	CredentialGitHub  = "github"
+	CredentialMelious = "melious"
 )
 
 func ValidJobID(id string) bool { return jobIDPattern.MatchString(id) }
@@ -65,7 +67,7 @@ func ValidImageName(name string) bool {
 
 // ValidCredential reports whether name is a supported runtime credential profile.
 func ValidCredential(name string) bool {
-	return name == CredentialAgy || name == CredentialForgejo || name == CredentialGitHub
+	return name == CredentialAgy || name == CredentialForgejo || name == CredentialGitHub || name == CredentialMelious
 }
 
 // StepJobID constructs a per-step sandbox job ID of the form
@@ -313,4 +315,125 @@ func WriteFrame(w interface {
 		return err
 	}
 	return w.Sync()
+}
+
+type openCodeConfig struct {
+	Update      bool                        `json:"update"`
+	Share       string                      `json:"share"`
+	Automations bool                        `json:"automations"`
+	Providers   map[string]openCodeProvider `json:"providers"`
+	Agents      map[string]openCodeAgent    `json:"agents"`
+}
+
+type openCodeProvider struct {
+	Package  string                   `json:"package"`
+	Name     string                   `json:"name"`
+	Env      []string                 `json:"env"`
+	Settings openCodeProviderSettings `json:"settings"`
+	Models   map[string]openCodeModel `json:"models"`
+}
+
+type openCodeProviderSettings struct {
+	BaseURL string `json:"baseURL"`
+	APIKey  string `json:"apiKey"`
+}
+
+type openCodeModel struct {
+	Name         string               `json:"name"`
+	Capabilities openCodeCapabilities `json:"capabilities"`
+}
+
+type openCodeCapabilities struct {
+	Tools  bool     `json:"tools"`
+	Input  []string `json:"input"`
+	Output []string `json:"output"`
+}
+
+type openCodeAgent struct {
+	Mode        string               `json:"mode"`
+	Description string               `json:"description"`
+	Permissions []openCodePermission `json:"permissions"`
+}
+
+type openCodePermission struct {
+	Action   string `json:"action"`
+	Resource string `json:"resource"`
+	Effect   string `json:"effect"`
+}
+
+// OpenCodeMeliousConfigJSON returns the ephemeral OpenCode v2.4.2 JSON
+// configuration for the Melious provider and read-only reviewer agent.
+// API keys are referenced via {env:MELIOUS_API_KEY} so raw secrets never touch disk.
+func OpenCodeMeliousConfigJSON() ([]byte, error) {
+	cfg := openCodeConfig{
+		Update:      false,
+		Share:       "disabled",
+		Automations: false,
+		Providers: map[string]openCodeProvider{
+			"melious": {
+				Package: "@ai-sdk/openai-compatible",
+				Name:    "Melious",
+				Env:     []string{"MELIOUS_API_KEY"},
+				Settings: openCodeProviderSettings{ //nolint:gosec // OpenCode runtime env-var placeholder, not a hardcoded secret
+					BaseURL: "https://api.melious.ai/v1",
+					APIKey:  "{env:MELIOUS_API_KEY}",
+				},
+				Models: map[string]openCodeModel{
+					"glm-5.3": {
+						Name:         "GLM 5.3",
+						Capabilities: openCodeCapabilities{Tools: true, Input: []string{"text"}, Output: []string{"text"}},
+					},
+					"glm-5.3-flash": {
+						Name:         "GLM 5.3 Flash",
+						Capabilities: openCodeCapabilities{Tools: true, Input: []string{"text", "image"}, Output: []string{"text"}},
+					},
+					"kimi-k2.7-code": {
+						Name:         "Kimi K2.7 Code",
+						Capabilities: openCodeCapabilities{Tools: true, Input: []string{"text", "image"}, Output: []string{"text"}},
+					},
+					"kimi-k2.6": {
+						Name:         "Kimi K2.6",
+						Capabilities: openCodeCapabilities{Tools: true, Input: []string{"text", "image"}, Output: []string{"text"}},
+					},
+				},
+			},
+		},
+		Agents: map[string]openCodeAgent{
+			"reviewer": {
+				Mode:        "primary",
+				Description: "Read-only Hatchery reviewer",
+				Permissions: reviewerPermissions(),
+			},
+		},
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+func reviewerPermissions() []openCodePermission {
+	return []openCodePermission{
+		{Action: "*", Resource: "*", Effect: "allow"},
+		{Action: "edit", Resource: "*", Effect: "deny"},
+		{Action: "write", Resource: "*", Effect: "deny"},
+		{Action: "patch", Resource: "*", Effect: "deny"},
+		{Action: "multiedit", Resource: "*", Effect: "deny"},
+		{Action: "todowrite", Resource: "*", Effect: "deny"},
+		{Action: "question", Resource: "*", Effect: "deny"},
+		{Action: "browser", Resource: "*", Effect: "deny"},
+		{Action: "shell", Resource: "git commit*", Effect: "deny"},
+		{Action: "shell", Resource: "git push*", Effect: "deny"},
+		{Action: "shell", Resource: "git reset*", Effect: "deny"},
+		{Action: "shell", Resource: "git checkout*", Effect: "deny"},
+		{Action: "shell", Resource: "git clean*", Effect: "deny"},
+		{Action: "shell", Resource: "git apply*", Effect: "deny"},
+		{Action: "shell", Resource: "git am*", Effect: "deny"},
+		{Action: "shell", Resource: "rm *", Effect: "deny"},
+		{Action: "shell", Resource: "mv *", Effect: "deny"},
+		{Action: "shell", Resource: "cp *", Effect: "deny"},
+		{Action: "shell", Resource: "sed -i*", Effect: "deny"},
+		{Action: "shell", Resource: "tee *", Effect: "deny"},
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -234,7 +235,126 @@ func TestValidateStepInput(t *testing.T) {
 	if err := validateStepInput(microvm.StepInput{Command: "ok", Credentials: []string{"agy", "agy"}}); err == nil {
 		t.Fatal("expected error for duplicate credential")
 	}
-	if err := validateStepInput(microvm.StepInput{Command: "ok", Credentials: []string{"agy", "forgejo"}}); err != nil {
+	if err := validateStepInput(microvm.StepInput{Command: "ok", Credentials: []string{"agy", "forgejo", "melious"}}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
+}
+
+func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
+	origReader := readKeychainSecret
+	t.Cleanup(func() { readKeychainSecret = origReader })
+
+	t.Run("loads melious from env and writes opencode.json", func(t *testing.T) {
+		t.Setenv("HATCHERY_MELIOUS_API_KEY", "sk-mel-env-secret")
+		readKeychainSecret = func(_, _ string) (string, error) {
+			return "", errors.New("should not query keychain when env set")
+		}
+		runtimeDir := t.TempDir()
+		env, redact, err := prepareJobEnv(microvm.StepInput{
+			Command:     "opencode run --standalone hi",
+			Model:       "melious/glm-5.3-flash",
+			Credentials: []string{microvm.CredentialMelious},
+		}, t.TempDir(), runtimeDir)
+		if err != nil {
+			t.Fatalf("prepareJobEnv: %v", err)
+		}
+		if !slices.Contains(redact, "sk-mel-env-secret") {
+			t.Fatalf("redact = %v, missing MELIOUS_API_KEY", redact)
+		}
+		wantCfg := filepath.Join(runtimeDir, "opencode.json")
+		if !slices.Contains(env, "MELIOUS_API_KEY=sk-mel-env-secret") || !slices.Contains(env, "OPENCODE_CONFIG="+wantCfg) {
+			t.Fatalf("missing melious env vars in %v", env)
+		}
+		info, err := os.Stat(wantCfg)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("opencode.json stat = (%v, %v), want 0600", info, err)
+		}
+		raw, err := os.ReadFile(wantCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "sk-mel-env-secret") {
+			t.Fatal("opencode.json must not embed raw MELIOUS_API_KEY")
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("invalid opencode.json: %v", err)
+		}
+	})
+
+	t.Run("loads melious from keychain user account then empty fallback", func(t *testing.T) {
+		t.Setenv("HATCHERY_MELIOUS_API_KEY", "")
+		t.Setenv("USER", "alice")
+		readKeychainSecret = func(service, account string) (string, error) {
+			if service == meliousKeychainService && account == "alice" {
+				return "sk-mel-user-keychain", nil
+			}
+			return "", errors.New("not found")
+		}
+		env, redact, err := prepareJobEnv(microvm.StepInput{
+			Command:     "echo ok",
+			Credentials: []string{microvm.CredentialMelious},
+		}, t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatalf("prepareJobEnv user keychain: %v", err)
+		}
+		if !slices.Contains(env, "MELIOUS_API_KEY=sk-mel-user-keychain") || !slices.Contains(redact, "sk-mel-user-keychain") {
+			t.Fatalf("unexpected user keychain result: redact=%v", redact)
+		}
+
+		// Fallback to empty account when USER lookup misses.
+		readKeychainSecret = func(service, account string) (string, error) {
+			if service == meliousKeychainService && account == "" {
+				return "sk-mel-fallback-keychain", nil
+			}
+			return "", errors.New("not found")
+		}
+		env, redact, err = prepareJobEnv(microvm.StepInput{
+			Command:     "echo ok",
+			Credentials: []string{microvm.CredentialMelious},
+		}, t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatalf("prepareJobEnv fallback keychain: %v", err)
+		}
+		if !slices.Contains(env, "MELIOUS_API_KEY=sk-mel-fallback-keychain") || !slices.Contains(redact, "sk-mel-fallback-keychain") {
+			t.Fatalf("unexpected fallback keychain result: redact=%v", redact)
+		}
+
+		// Missing everywhere returns error.
+		readKeychainSecret = func(_, _ string) (string, error) {
+			return "", errors.New("not found")
+		}
+		if _, _, err := prepareJobEnv(microvm.StepInput{
+			Command:     "echo ok",
+			Credentials: []string{microvm.CredentialMelious},
+		}, t.TempDir(), t.TempDir()); err == nil {
+			t.Fatal("expected error when melious credential is missing")
+		}
+	})
+
+	t.Run("ensureLocalBinPath ensures both .local/bin and .opencode/bin", func(t *testing.T) {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			t.Skip("no user home dir")
+		}
+		localBin := filepath.Join(home, ".local", "bin")
+		opencodeBin := filepath.Join(home, ".opencode", "bin")
+
+		got1 := ensureLocalBinPath([]string{"PATH=/usr/bin:/bin"})
+		if got1[0] != "PATH="+localBin+":"+opencodeBin+":/usr/bin:/bin" {
+			t.Errorf("neither present: got %q", got1[0])
+		}
+		got2 := ensureLocalBinPath([]string{"PATH=" + localBin + ":/usr/bin"})
+		if got2[0] != "PATH="+opencodeBin+":"+localBin+":/usr/bin" {
+			t.Errorf("only localBin present: got %q", got2[0])
+		}
+		got3 := ensureLocalBinPath([]string{"PATH=" + localBin + ":" + opencodeBin + ":/usr/bin"})
+		if got3[0] != "PATH="+localBin+":"+opencodeBin+":/usr/bin" {
+			t.Errorf("both present mutated PATH: got %q", got3[0])
+		}
+		got4 := ensureLocalBinPath([]string{"FOO=bar"})
+		if len(got4) != 2 || !strings.HasPrefix(got4[1], "PATH="+localBin+":"+opencodeBin+":") {
+			t.Errorf("absent PATH: got %v", got4)
+		}
+	})
 }

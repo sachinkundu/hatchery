@@ -33,6 +33,7 @@ type harnessBinarySpec struct {
 var requiredHarnessSpecs = []harnessBinarySpec{
 	{srcName: "init", dstRel: "init"},
 	{srcName: "agy", dstRel: "usr/bin/agy"},
+	{srcName: "opencode", dstRel: "usr/bin/opencode"},
 	{srcName: "openspec", dstRel: "usr/bin/openspec"},
 	{srcName: "termshot", dstRel: "usr/bin/termshot"},
 }
@@ -46,7 +47,7 @@ type OverlayConfig struct {
 	DNSServer    string
 }
 
-// ApplyOverlay installs the 4 Hatchery guest harness binaries, optional
+// ApplyOverlay installs the 5 Hatchery guest harness binaries, optional
 // openspec-skills and busybox, runtime mountpoint directories, OCI image.env,
 // UID/GID 1000 hatchery account entries, CA bundle, resolv.conf, and hosts.
 func ApplyOverlay(stageRoot string, cfg OverlayConfig) error {

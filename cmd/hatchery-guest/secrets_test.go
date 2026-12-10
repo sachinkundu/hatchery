@@ -3,9 +3,11 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -347,10 +349,114 @@ func TestSeedOpenSpecSkills(t *testing.T) {
 	for _, rel := range []string{
 		filepath.Join(".agents", "skills", "openspec-apply-change", "SKILL.md"),
 		filepath.Join(".gemini", "config", "skills", "openspec-apply-change", "SKILL.md"),
+		filepath.Join(".config", "opencode", "skills", "openspec-apply-change", "SKILL.md"),
 	} {
 		data, err := os.ReadFile(filepath.Join(home, rel))
 		if err != nil || string(data) != "# Apply" {
 			t.Fatalf("read seeded skill %s = (%q, %v)", rel, data, err)
 		}
 	}
+}
+
+func TestPrepareRuntimeEnvMeliousAndOpenCodeConfig(t *testing.T) {
+	t.Run("melious only writes ephemeral opencode.json and single HOME", func(t *testing.T) {
+		dir := t.TempDir()
+		input := microvm.GuestInput{
+			Request: microvm.Request{
+				Command: "opencode run --standalone hi",
+				Model:   "melious/glm-5.3",
+			},
+			Secrets: map[string]string{
+				"MELIOUS_API_KEY": "sk-mel-test-secret",
+				"GIT_TOKEN":       "ghs-install-token-xyz",
+			},
+		}
+		env, err := prepareRuntimeEnv(dir, input)
+		if err != nil {
+			t.Fatalf("prepareRuntimeEnv: %v", err)
+		}
+
+		wantHome := filepath.Join(dir, "home")
+		wantCfg := filepath.Join(wantHome, ".config", "opencode", "opencode.json")
+		homeCount := 0
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "HOME=") {
+				homeCount++
+			}
+		}
+		if homeCount != 1 {
+			t.Fatalf("HOME entries = %d, want 1; env=%v", homeCount, env)
+		}
+		for _, want := range []string{
+			"MELIOUS_API_KEY=sk-mel-test-secret",
+			"HOME=" + wantHome,
+			"OPENCODE_CONFIG=" + wantCfg,
+		} {
+			if !slices.Contains(env, want) {
+				t.Errorf("env missing %q: %v", want, env)
+			}
+		}
+
+		info, err := os.Stat(wantCfg)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("opencode.json stat = (%v, %v), want 0600", info, err)
+		}
+		raw, err := os.ReadFile(wantCfg)
+		if err != nil {
+			t.Fatalf("read opencode.json: %v", err)
+		}
+		if strings.Contains(string(raw), "sk-mel-test-secret") {
+			t.Fatal("opencode.json must not embed raw MELIOUS_API_KEY")
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("invalid opencode.json: %v", err)
+		}
+		if _, ok := doc["providers"]; !ok {
+			t.Fatalf("opencode.json missing providers: %s", raw)
+		}
+		if _, ok := doc["agents"]; !ok {
+			t.Fatalf("opencode.json missing agents: %s", raw)
+		}
+
+		// Redaction must include both MELIOUS_API_KEY and GIT_TOKEN.
+		redact := redactValuesForGuest(input.Secrets)
+		if !slices.Contains(redact, "sk-mel-test-secret") || !slices.Contains(redact, "ghs-install-token-xyz") {
+			t.Fatalf("redactValuesForGuest = %v, want MELIOUS_API_KEY and GIT_TOKEN", redact)
+		}
+	})
+
+	t.Run("agy and melious together emit single HOME and both config files", func(t *testing.T) {
+		dir := t.TempDir()
+		env, err := prepareRuntimeEnv(dir, microvm.GuestInput{
+			Request: microvm.Request{Command: "echo ok"},
+			Secrets: map[string]string{
+				"AGY_OAUTH_TOKEN": "oauth-secret-both",
+				"MELIOUS_API_KEY": "sk-mel-secret-both",
+			},
+		})
+		if err != nil {
+			t.Fatalf("prepareRuntimeEnv: %v", err)
+		}
+		homeCount := 0
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "HOME=") {
+				homeCount++
+			}
+		}
+		if homeCount != 1 {
+			t.Fatalf("HOME entries = %d, want 1; env=%v", homeCount, env)
+		}
+		tokenPath := filepath.Join(dir, "home", ".gemini", "antigravity-cli", "antigravity-oauth-token")
+		if _, err := os.Stat(tokenPath); err != nil {
+			t.Fatalf("missing agy token file: %v", err)
+		}
+		cfgPath := filepath.Join(dir, "home", ".config", "opencode", "opencode.json")
+		if _, err := os.Stat(cfgPath); err != nil {
+			t.Fatalf("missing opencode.json: %v", err)
+		}
+		if !slices.Contains(env, "OPENCODE_CONFIG="+cfgPath) {
+			t.Fatalf("env missing OPENCODE_CONFIG=%s", cfgPath)
+		}
+	})
 }

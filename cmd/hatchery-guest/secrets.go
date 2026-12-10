@@ -22,6 +22,7 @@ const (
 var allowedSecretKeys = []string{
 	"AGY_OAUTH_TOKEN",
 	"GEMINI_API_KEY",
+	"MELIOUS_API_KEY",
 	"FORGEJO_TOKEN",
 	"FORGEJO_USER",
 	"GIT_TOKEN",
@@ -90,16 +91,11 @@ func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, erro
 			env = append(env, key+"="+value)
 		}
 	}
-	if token := input.Secrets["AGY_OAUTH_TOKEN"]; token != "" {
-		homeDir, err := writeAgyOAuthToken(baseDir, token)
-		if err != nil {
-			return nil, err
-		}
-		if err := seedOpenSpecSkills(homeDir, defaultSkillsStore); err != nil {
-			return nil, err
-		}
-		env = append(env, "HOME="+homeDir)
+	agentEnv, err := prepareAgentHomeEnv(baseDir, input.Secrets)
+	if err != nil {
+		return nil, err
 	}
+	env = append(env, agentEnv...)
 	if input.Secrets["FORGEJO_TOKEN"] != "" || input.Secrets["GIT_TOKEN"] != "" {
 		askPass, err := executil.WriteGitAskPass(baseDir)
 		if err != nil {
@@ -113,27 +109,88 @@ func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, erro
 	return env, nil
 }
 
-func writeAgyOAuthToken(baseDir, token string) (string, error) {
-	homeDir := filepath.Join(baseDir, "home")
-	cliDir := filepath.Join(homeDir, ".gemini", "antigravity-cli")
-	if err := os.MkdirAll(cliDir, 0700); err != nil {
-		return "", fmt.Errorf("create agy config dir: %w", err)
+func prepareAgentHomeEnv(baseDir string, secrets map[string]string) ([]string, error) {
+	agyToken := secrets["AGY_OAUTH_TOKEN"]
+	meliousKey := secrets["MELIOUS_API_KEY"]
+	if agyToken == "" && meliousKey == "" {
+		return nil, nil
 	}
-	tokenPath := filepath.Join(cliDir, "antigravity-oauth-token")
-	if err := os.WriteFile(tokenPath, []byte(token), 0600); err != nil {
-		return "", fmt.Errorf("write agy oauth token: %w", err)
+	homeDir, err := ensureGuestHome(baseDir)
+	if err != nil {
+		return nil, err
 	}
-	for _, p := range []string{homeDir, filepath.Join(homeDir, ".gemini"), cliDir, tokenPath} {
-		if err := chownGuest(p); err != nil {
-			return "", fmt.Errorf("chown agy path: %w", err)
+	var env []string
+	if agyToken != "" {
+		if err := writeAgyOAuthToken(homeDir, agyToken); err != nil {
+			return nil, err
 		}
+	}
+	if meliousKey != "" {
+		cfgPath, err := writeOpenCodeConfig(homeDir)
+		if err != nil {
+			return nil, err
+		}
+		env = append(env, "OPENCODE_CONFIG="+cfgPath)
+	}
+	if err := seedOpenSpecSkills(homeDir, defaultSkillsStore); err != nil {
+		return nil, err
+	}
+	return append(env, "HOME="+homeDir), nil
+}
+
+func ensureGuestHome(baseDir string) (string, error) {
+	homeDir := filepath.Join(baseDir, "home")
+	if err := os.MkdirAll(homeDir, 0700); err != nil {
+		return "", fmt.Errorf("create guest home dir: %w", err)
+	}
+	if err := chownGuest(homeDir); err != nil {
+		return "", fmt.Errorf("chown guest home dir: %w", err)
 	}
 	return homeDir, nil
 }
 
+func writeAgyOAuthToken(homeDir, token string) error {
+	cliDir := filepath.Join(homeDir, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(cliDir, 0700); err != nil {
+		return fmt.Errorf("create agy config dir: %w", err)
+	}
+	tokenPath := filepath.Join(cliDir, "antigravity-oauth-token")
+	if err := os.WriteFile(tokenPath, []byte(token), 0600); err != nil {
+		return fmt.Errorf("write agy oauth token: %w", err)
+	}
+	for _, p := range []string{homeDir, filepath.Join(homeDir, ".gemini"), cliDir, tokenPath} {
+		if err := chownGuest(p); err != nil {
+			return fmt.Errorf("chown agy path: %w", err)
+		}
+	}
+	return nil
+}
+
+func writeOpenCodeConfig(homeDir string) (string, error) {
+	cfgDir := filepath.Join(homeDir, ".config", "opencode")
+	if err := os.MkdirAll(cfgDir, 0700); err != nil {
+		return "", fmt.Errorf("create opencode config dir: %w", err)
+	}
+	data, err := microvm.OpenCodeMeliousConfigJSON()
+	if err != nil {
+		return "", fmt.Errorf("marshal opencode config: %w", err)
+	}
+	cfgPath := filepath.Join(cfgDir, "opencode.json")
+	if err := os.WriteFile(cfgPath, data, 0600); err != nil {
+		return "", fmt.Errorf("write opencode config: %w", err)
+	}
+	for _, p := range []string{homeDir, filepath.Join(homeDir, ".config"), cfgDir, cfgPath} {
+		if err := chownGuest(p); err != nil {
+			return "", fmt.Errorf("chown opencode path: %w", err)
+		}
+	}
+	return cfgPath, nil
+}
+
 // seedOpenSpecSkills symlinks pre-baked OpenSpec skills from skillsStore into
-// the ephemeral guest HOME directory (.agents/skills and .gemini/config/skills)
-// so agy discovers them without modifying the cloned target repository.
+// the ephemeral guest HOME directory (.agents/skills, .gemini/config/skills,
+// and .config/opencode/skills) so agy and opencode discover them without
+// modifying the cloned target repository.
 func seedOpenSpecSkills(homeDir, skillsStore string) error {
 	entries, err := os.ReadDir(skillsStore)
 	if err != nil {
@@ -145,6 +202,7 @@ func seedOpenSpecSkills(homeDir, skillsStore string) error {
 	targets := []string{
 		filepath.Join(homeDir, ".agents", "skills"),
 		filepath.Join(homeDir, ".gemini", "config", "skills"),
+		filepath.Join(homeDir, ".config", "opencode", "skills"),
 	}
 	for _, dstRoot := range targets {
 		if err := os.MkdirAll(dstRoot, 0755); err != nil { //nolint:gosec // guest user skill discovery directory
@@ -165,8 +223,12 @@ func seedOpenSpecSkills(homeDir, skillsStore string) error {
 	for _, dir := range []string{
 		filepath.Join(homeDir, ".agents"),
 		filepath.Join(homeDir, ".agents", "skills"),
+		filepath.Join(homeDir, ".gemini"),
 		filepath.Join(homeDir, ".gemini", "config"),
 		filepath.Join(homeDir, ".gemini", "config", "skills"),
+		filepath.Join(homeDir, ".config"),
+		filepath.Join(homeDir, ".config", "opencode"),
+		filepath.Join(homeDir, ".config", "opencode", "skills"),
 	} {
 		if err := chownGuest(dir); err != nil {
 			return fmt.Errorf("chown skills dir %s: %w", dir, err)
@@ -186,8 +248,8 @@ func redactValuesForGuest(secrets map[string]string) []string {
 	if len(secrets) == 0 {
 		return nil
 	}
-	sensitive := make(map[string]string, 3)
-	for _, key := range []string{"AGY_OAUTH_TOKEN", "GEMINI_API_KEY", "FORGEJO_TOKEN"} {
+	sensitive := make(map[string]string, 5)
+	for _, key := range []string{"AGY_OAUTH_TOKEN", "GEMINI_API_KEY", "MELIOUS_API_KEY", "FORGEJO_TOKEN", "GIT_TOKEN"} {
 		if v := secrets[key]; v != "" {
 			sensitive[key] = v
 		}

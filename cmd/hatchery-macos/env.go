@@ -26,6 +26,7 @@ const (
 	githubBotKeychainService  = "hatchery-github"
 	githubBotKeychainAccount  = "x-access-token"
 	githubFallbackService     = "github"
+	meliousKeychainService    = "hatchery-melious"
 )
 
 // readKeychainSecret is overridable in unit tests.
@@ -81,43 +82,66 @@ func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir string) ([]stri
 
 	secrets := make(map[string]string)
 	for _, cred := range input.Credentials {
-		switch cred {
-		case microvm.CredentialAgy:
-			// macOS agy authenticates directly via the user's macOS Keychain.
-		case microvm.CredentialForgejo:
-			user, token, err := loadForgejoCredential()
-			if err != nil {
-				return nil, nil, err
-			}
-			askPass, err := executil.WriteGitAskPass(runtimeDir)
-			if err != nil {
-				return nil, nil, err
-			}
-			secrets["FORGEJO_TOKEN"] = token
-			env = setEnvVar(env, "FORGEJO_USER", user)
-			env = setEnvVar(env, "FORGEJO_TOKEN", token)
-			env = setEnvVar(env, "GIT_USER", user)
-			env = setEnvVar(env, "GIT_TOKEN", token)
-			env = setEnvVar(env, "GIT_ASKPASS", askPass)
-			env = setEnvVar(env, "GIT_TERMINAL_PROMPT", "0")
-		case microvm.CredentialGitHub:
-			user, token, err := loadGitHubCredential()
-			if err != nil {
-				return nil, nil, err
-			}
-			askPass, err := executil.WriteGitAskPass(runtimeDir)
-			if err != nil {
-				return nil, nil, err
-			}
-			secrets["GIT_TOKEN"] = token
-			env = setEnvVar(env, "GIT_USER", user)
-			env = setEnvVar(env, "GIT_TOKEN", token)
-			env = setEnvVar(env, "GIT_ASKPASS", askPass)
-			env = setEnvVar(env, "GIT_TERMINAL_PROMPT", "0")
+		var err error
+		env, err = applyMacCredential(env, secrets, cred, runtimeDir)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 
 	return env, microvm.RedactValues(secrets), nil
+}
+
+func applyMacCredential(env []string, secrets map[string]string, cred, runtimeDir string) ([]string, error) {
+	switch cred {
+	case microvm.CredentialAgy:
+		// macOS agy authenticates directly via the user's macOS Keychain.
+		return env, nil
+	case microvm.CredentialMelious:
+		key, err := loadMeliousCredential()
+		if err != nil {
+			return nil, err
+		}
+		cfgPath, err := writeMacOpenCodeConfig(runtimeDir)
+		if err != nil {
+			return nil, err
+		}
+		secrets["MELIOUS_API_KEY"] = key
+		env = setEnvVar(env, "MELIOUS_API_KEY", key)
+		return setEnvVar(env, "OPENCODE_CONFIG", cfgPath), nil
+	case microvm.CredentialForgejo:
+		user, token, err := loadForgejoCredential()
+		if err != nil {
+			return nil, err
+		}
+		askPass, err := executil.WriteGitAskPass(runtimeDir)
+		if err != nil {
+			return nil, err
+		}
+		secrets["FORGEJO_TOKEN"] = token
+		env = setEnvVar(env, "FORGEJO_USER", user)
+		env = setEnvVar(env, "FORGEJO_TOKEN", token)
+		env = setEnvVar(env, "GIT_USER", user)
+		env = setEnvVar(env, "GIT_TOKEN", token)
+		env = setEnvVar(env, "GIT_ASKPASS", askPass)
+		return setEnvVar(env, "GIT_TERMINAL_PROMPT", "0"), nil
+	case microvm.CredentialGitHub:
+		user, token, err := loadGitHubCredential()
+		if err != nil {
+			return nil, err
+		}
+		askPass, err := executil.WriteGitAskPass(runtimeDir)
+		if err != nil {
+			return nil, err
+		}
+		secrets["GIT_TOKEN"] = token
+		env = setEnvVar(env, "GIT_USER", user)
+		env = setEnvVar(env, "GIT_TOKEN", token)
+		env = setEnvVar(env, "GIT_ASKPASS", askPass)
+		return setEnvVar(env, "GIT_TERMINAL_PROMPT", "0"), nil
+	default:
+		return env, nil
+	}
 }
 
 func loadForgejoCredential() (string, string, error) {
@@ -140,6 +164,33 @@ func loadForgejoCredential() (string, string, error) {
 	}
 	return "", "", fmt.Errorf("forgejo credential not found in macOS Keychain (tried service=%s account=%s and service=%s)",
 		forgejoBotKeychainService, forgejoBotKeychainAccount, forgejoFallbackService)
+}
+
+func loadMeliousCredential() (string, error) {
+	if key := strings.TrimSpace(os.Getenv("HATCHERY_MELIOUS_API_KEY")); key != "" {
+		return key, nil
+	}
+	if user := strings.TrimSpace(os.Getenv("USER")); user != "" {
+		if key, err := readKeychainSecret(meliousKeychainService, user); err == nil && key != "" {
+			return key, nil
+		}
+	}
+	if key, err := readKeychainSecret(meliousKeychainService, ""); err == nil && key != "" {
+		return key, nil
+	}
+	return "", fmt.Errorf("melious credential not found in macOS Keychain (tried service=%s)", meliousKeychainService)
+}
+
+func writeMacOpenCodeConfig(runtimeDir string) (string, error) {
+	data, err := microvm.OpenCodeMeliousConfigJSON()
+	if err != nil {
+		return "", fmt.Errorf("marshal opencode config: %w", err)
+	}
+	cfgPath := filepath.Join(runtimeDir, "opencode.json")
+	if err := os.WriteFile(cfgPath, data, 0600); err != nil {
+		return "", fmt.Errorf("write opencode config: %w", err)
+	}
+	return cfgPath, nil
 }
 
 func loadGitHubCredential() (string, string, error) {
@@ -236,19 +287,36 @@ func ensureLocalBinPath(env []string) []string {
 	if err != nil || home == "" {
 		return env
 	}
-	localBin := filepath.Join(home, ".local", "bin")
+	required := []string{
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".opencode", "bin"),
+	}
+	sep := string(os.PathListSeparator)
 	for i, kv := range env {
 		if val, ok := strings.CutPrefix(kv, "PATH="); ok {
-			for entry := range strings.SplitSeq(val, string(os.PathListSeparator)) {
-				if entry == localBin {
-					return env
-				}
+			missing := missingPathEntries(val, required)
+			if len(missing) == 0 {
+				return env
 			}
-			env[i] = "PATH=" + localBin + string(os.PathListSeparator) + val
+			env[i] = "PATH=" + strings.Join(missing, sep) + sep + val
 			return env
 		}
 	}
-	return append(env, "PATH="+localBin+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+	return append(env, "PATH="+strings.Join(required, sep)+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+}
+
+func missingPathEntries(pathVal string, required []string) []string {
+	present := make(map[string]struct{})
+	for entry := range strings.SplitSeq(pathVal, string(os.PathListSeparator)) {
+		present[entry] = struct{}{}
+	}
+	var missing []string
+	for _, dir := range required {
+		if _, ok := present[dir]; !ok {
+			missing = append(missing, dir)
+		}
+	}
+	return missing
 }
 
 func setEnvVar(env []string, key, value string) []string {
