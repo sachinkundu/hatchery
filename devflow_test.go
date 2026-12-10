@@ -4069,3 +4069,117 @@ func TestParseReviewVerdictInvalidJSONEscapesAndOpenCodeContract(t *testing.T) {
 		}
 	})
 }
+
+func TestDevFlowIntake_UIDesignWiring(t *testing.T) {
+	iosDesign := linear.UIDesignConfig{
+		Enabled:           true,
+		Platform:          linear.UIPlatformIOS,
+		Provider:          linear.UIProviderMobbin,
+		DesignSystemPath:  "docs/design-system.md",
+		ScreensPath:       "docs/screens.md",
+		MobbinCollections: []string{"Polestr UI & Motion References"},
+		MockupViewport:    linear.DefaultMockupViewport,
+	}
+
+	makeRuntime := func() devFlowRuntime {
+		return devFlowRuntime{
+			sandbox: &fakeSandboxRunner{},
+			linear:  &fakeLinearClient{},
+			projects: map[string]linear.ProjectConfig{
+				"polestr": {
+					Repo:     "sachin/polestr",
+					UIDesign: iosDesign,
+				},
+				"hatchery-test": {
+					Repo: "sachin/hatchery-test",
+				},
+			},
+		}
+	}
+
+	t.Run("fallback to project registry when input ui_design is omitted", func(t *testing.T) {
+		rt := makeRuntime()
+		st, err := handleIntake(&fakeDurableContext{}, devFlowInput{
+			IssueID:   "SAC-406",
+			Title:     "iOS design wiring",
+			Repo:      "sachin/polestr",
+			GitRemote: "https://forgejo.local/sachin/polestr.git",
+		}, rt)
+		if err != nil {
+			t.Fatalf("handleIntake: %v", err)
+		}
+		if !st.HasIOSMobbinUIDesign() {
+			t.Fatalf("expected st.HasIOSMobbinUIDesign() == true, got state.UIDesign=%+v", st.UIDesign)
+		}
+		if st.UIDesign.DesignSystemPath != "docs/design-system.md" ||
+			st.UIDesign.ScreensPath != "docs/screens.md" ||
+			!slices.Equal(st.UIDesign.MobbinCollections, iosDesign.MobbinCollections) ||
+			st.UIDesign.EffectiveViewport() != linear.DefaultMockupViewport {
+			t.Fatalf("unexpected resolved state.UIDesign: %+v", st.UIDesign)
+		}
+	})
+
+	t.Run("explicit input ui_design overrides registry including provider none", func(t *testing.T) {
+		rt := makeRuntime()
+		st, err := handleIntake(&fakeDurableContext{}, devFlowInput{
+			IssueID:   "SAC-406",
+			Title:     "Override ui_design to none",
+			Repo:      "sachin/polestr",
+			GitRemote: "https://forgejo.local/sachin/polestr.git",
+			UIDesign: linear.UIDesignConfig{
+				Enabled:  false,
+				Platform: linear.UIPlatformIOS,
+				Provider: linear.UIProviderNone,
+			},
+		}, rt)
+		if err != nil {
+			t.Fatalf("handleIntake: %v", err)
+		}
+		if st.HasIOSMobbinUIDesign() || st.UIDesign.Provider != linear.UIProviderNone {
+			t.Fatalf("expected explicit provider=none override, got %+v", st.UIDesign)
+		}
+
+		explicitCustom := linear.UIDesignConfig{
+			Enabled:        true,
+			Platform:       linear.UIPlatformIOS,
+			Provider:       linear.UIProviderMobbin,
+			MockupViewport: "430x932",
+		}
+		stCustom, err := handleIntake(&fakeDurableContext{}, devFlowInput{
+			IssueID:   "SAC-406",
+			Title:     "Explicit iOS ui_design on unlisted repo",
+			Repo:      "sachin/custom-ios",
+			GitRemote: "https://forgejo.local/sachin/custom-ios.git",
+			UIDesign:  explicitCustom,
+		}, rt)
+		if err != nil {
+			t.Fatalf("handleIntake custom: %v", err)
+		}
+		if !stCustom.HasIOSMobbinUIDesign() || stCustom.UIDesign.EffectiveViewport() != "430x932" {
+			t.Fatalf("unexpected custom state.UIDesign: %+v", stCustom.UIDesign)
+		}
+	})
+
+	t.Run("non-iOS project leaves UIDesign empty and omitted in JSON", func(t *testing.T) {
+		rt := makeRuntime()
+		st, err := handleIntake(&fakeDurableContext{}, devFlowInput{
+			IssueID:   "SAC-406",
+			Title:     "Non-iOS backend ticket",
+			Repo:      "sachin/hatchery-test",
+			GitRemote: "https://forgejo.local/sachin/hatchery-test.git",
+		}, rt)
+		if err != nil {
+			t.Fatalf("handleIntake: %v", err)
+		}
+		if st.HasIOSMobbinUIDesign() {
+			t.Fatalf("expected non-iOS HasIOSMobbinUIDesign() == false, got %+v", st.UIDesign)
+		}
+		rawState, err := json.Marshal(st)
+		if err != nil {
+			t.Fatalf("marshal devFlowState: %v", err)
+		}
+		if strings.Contains(string(rawState), `"ui_design"`) {
+			t.Fatalf("expected zero devFlowState.UIDesign to omit ui_design JSON key, got %s", rawState)
+		}
+	})
+}

@@ -4,6 +4,9 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -540,5 +543,77 @@ func TestClassifyIssueEvent_PropagatesStagingCD(t *testing.T) {
 	otherRes := ClassifyIssueEvent(ev, otherIssue, cfg)
 	if otherRes.Kind != ActionTriggerFlow || otherRes.Trigger == nil || otherRes.Trigger.StagingCD {
 		t.Fatalf("other trigger = %+v, want StagingCD=false", otherRes.Trigger)
+	}
+}
+
+func TestClassifyIssueEvent_UIDesignPropagation(t *testing.T) {
+	polestrUI := UIDesignConfig{
+		Enabled:           true,
+		Platform:          UIPlatformIOS,
+		Provider:          UIProviderMobbin,
+		DesignSystemPath:  "docs/design-system.md",
+		ScreensPath:       "docs/screens.md",
+		MobbinCollections: []string{"Polestr UI & Motion References"},
+		MockupViewport:    DefaultMockupViewport,
+	}
+	cfg := RouterConfig{
+		AppActorID:    "app-1",
+		TriggerStates: []string{"Todo"},
+		Projects: map[string]ProjectConfig{
+			"polestr": {
+				Repo:     "sachin/polestr",
+				UIDesign: polestrUI,
+			},
+			"hatchery-test": {
+				Repo: "sachin/hatchery-test",
+			},
+		},
+	}
+	ev := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       &WebhookActor{ID: "human-1", Type: "user"},
+		UpdatedFrom: map[string]any{"stateId": "st-backlog"},
+	}
+
+	iosIssue := WebhookIssueData{
+		ID:         "uuid-ui-1",
+		Identifier: "SAC-406",
+		Title:      "Redesign workout summary screen",
+		State:      &WorkflowState{ID: "st-todo", Name: "Todo"},
+		Project:    &Project{ID: "p-polestr", Name: "polestr"},
+	}
+	devRes := ClassifyIssueEvent(ev, iosIssue, cfg)
+	if devRes.Kind != ActionTriggerFlow || devRes.Trigger == nil {
+		t.Fatalf("got %+v, want ActionTriggerFlow", devRes)
+	}
+	if !devRes.Trigger.UIDesign.HasIOSMobbinUIDesign() ||
+		devRes.Trigger.UIDesign.DesignSystemPath != "docs/design-system.md" ||
+		devRes.Trigger.UIDesign.ScreensPath != "docs/screens.md" ||
+		devRes.Trigger.UIDesign.MockupViewport != DefaultMockupViewport ||
+		!slices.Equal(devRes.Trigger.UIDesign.MobbinCollections, polestrUI.MobbinCollections) {
+		t.Fatalf("unexpected dev Trigger.UIDesign: %+v", devRes.Trigger.UIDesign)
+	}
+	// Mutating trigger collections must not mutate registry slice.
+	devRes.Trigger.UIDesign.MobbinCollections[0] = "mutated"
+	if cfg.Projects["polestr"].UIDesign.MobbinCollections[0] != "Polestr UI & Motion References" {
+		t.Fatalf("registry MobbinCollections was aliased/mutated: %#v", cfg.Projects["polestr"].UIDesign.MobbinCollections)
+	}
+
+	nonIOSIssue := iosIssue
+	nonIOSIssue.Project = &Project{ID: "p-test", Name: "hatchery-test"}
+	nonIOSRes := ClassifyIssueEvent(ev, nonIOSIssue, cfg)
+	if nonIOSRes.Kind != ActionTriggerFlow || nonIOSRes.Trigger == nil {
+		t.Fatalf("got %+v, want ActionTriggerFlow", nonIOSRes)
+	}
+	if nonIOSRes.Trigger.UIDesign.HasIOSMobbinUIDesign() {
+		t.Fatalf("non-iOS Trigger.UIDesign unexpectedly enabled: %+v", nonIOSRes.Trigger.UIDesign)
+	}
+	encodedNonIOS, err := json.Marshal(nonIOSRes.Trigger)
+	if err != nil {
+		t.Fatalf("marshal non-iOS TriggerPayload: %v", err)
+	}
+	if strings.Contains(string(encodedNonIOS), `"ui_design"`) {
+		t.Fatalf("expected zero UIDesign to be omitted via omitzero, got %s", encodedNonIOS)
 	}
 }
