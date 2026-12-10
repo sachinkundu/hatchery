@@ -29,3 +29,14 @@ Address every human review comment, inline diff comment, and change request care
 2. Whenever code, observable behavior, or human-requested demo presentation changes (or demo verification feedback is present), update `.hatchery/demo/run.sh` (and `{{ .ChangeDir }}/demo-plan.md` only if the human explicitly asked to change the demo scenarios) and run `sh .hatchery/demo/run.sh` so `.hatchery/demo/demo.md` and `.hatchery/demo/assets/*` cleanly and visually prove the updated behavior (keep `.hatchery/` out of git commits, and keep `.hatchery/demo/demo.md` free of test counts, `make check` logs, or code changelogs).
 3. If the human only asked a question and no code or demo changes are required, do not make unnecessary edits.
 4. Commit your repository changes (excluding `.hatchery/`) or leave clean changes ready to commit, and return a concise Markdown reply answering the human reviewer's feedback.
+{{- if .HasApprovedDesignMockups }}
+
+iOS Approved Design & Token Guardrails:
+- When revising SwiftUI UI code, re-check `.hatchery/design/approved/walkthrough.md`, `.hatchery/design/approved/assets/*` (via `read_file`), and {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system guide{{ end }} so semantic design tokens, shared components, SwiftUI springs/transitions, `sensoryFeedback` haptics, Dynamic Type rules, and `@Environment(\.accessibilityReduceMotion)` fallbacks remain intact (unless the human reviewer explicitly requested departing from the approved mockup).
+- When refreshing `.hatchery/demo/run.sh`, keep Simulator commands serialized with `/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock` and regenerate both keyframe `.png` states and inline animated `.webp` clips (`.hatchery/demo/assets/<slug>-motion.webp`) so `.hatchery/demo/demo.md` visually proves the updated UI and motion.
+{{- end }}
+{{- if .IOSUIDesignEnabled }}
+
+iOS Mobbin Pattern Research (Optional on UI Polish Feedback):
+- When human Code PR feedback asks for an alternate iOS UX pattern, layout variation, or micro-interaction polish, you may consult iOS Mobbin MCP tools (read the Mobbin `best-practices` and `search` skills first): inspect curated iOS Mobbin collections via `list_collections` and `get_collection_contents`{{- if .MobbinCollections }} (configured collections: `{{ .MobbinCollections }}`){{- end }}, then run **iOS-filtered** `search_flows` and `search_screens` queries (never desktop web `search_sections`). Apply any adopted pattern strictly using {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system{{ end }} tokens.
+{{- end }}

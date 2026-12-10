@@ -205,30 +205,38 @@ type SpecTasksReviewerData struct {
 
 // DemoPlannerData holds variables for demo_planner.tmpl (independent end-user demo plan).
 type DemoPlannerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	Repo             string
-	BaseBranch       string
-	ChangeID         string
-	ChangeDir        string
-	CodeRunner       string
-	Feedback         string
+	IssueID                  string
+	Title                    string
+	IssueDescription         string
+	Repo                     string
+	BaseBranch               string
+	ChangeID                 string
+	ChangeDir                string
+	CodeRunner               string
+	Feedback                 string
+	IOSUIDesignEnabled       bool
+	DesignSystemPath         string
+	MobbinCollections        []string
+	HasApprovedDesignMockups bool
 }
 
 // ImplementerData holds variables for implementer.tmpl (apply-change over tasks.md + demo-plan.md).
 type ImplementerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	ChangeID         string
-	ChangeDir        string
-	DemoPlanFile     string
-	CodeRunner       string
-	Feedback         string
-	VerifyCommand    string
-	Branch           string
-	BaseBranch       string
+	IssueID                  string
+	Title                    string
+	IssueDescription         string
+	ChangeID                 string
+	ChangeDir                string
+	DemoPlanFile             string
+	CodeRunner               string
+	Feedback                 string
+	VerifyCommand            string
+	Branch                   string
+	BaseBranch               string
+	IOSUIDesignEnabled       bool
+	DesignSystemPath         string
+	MobbinCollections        []string
+	HasApprovedDesignMockups bool
 }
 
 // CodeReviewerData holds variables for code_reviewer.tmpl (multi-agent review subsystem over PR patch).
@@ -249,16 +257,20 @@ type CodeReviewerData struct {
 
 // DemoVerifierData holds variables for demo_verifier.tmpl (multimodal clean-slate demo verifier).
 type DemoVerifierData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	Repo             string
-	Branch           string
-	BaseBranch       string
-	ChangeID         string
-	ChangeDir        string
-	CodeRunner       string
-	Cycle            int
+	IssueID                  string
+	Title                    string
+	IssueDescription         string
+	Repo                     string
+	Branch                   string
+	BaseBranch               string
+	ChangeID                 string
+	ChangeDir                string
+	CodeRunner               string
+	Cycle                    int
+	IOSUIDesignEnabled       bool
+	DesignSystemPath         string
+	MobbinCollections        []string
+	HasApprovedDesignMockups bool
 }
 
 // ArchiverData holds variables for archiver.tmpl (post-PR-approval openspec archive-change on BaseBranch).
@@ -289,20 +301,24 @@ type CIFixerData struct {
 
 // PRFeedbackData holds variables for pr_feedback.tmpl.
 type PRFeedbackData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	ChangeID         string
-	ChangeDir        string
-	DemoPlanFile     string
-	CodeRunner       string
-	PRURL            string
-	Branch           string
-	BaseBranch       string
-	PRFeedback       string
-	ReviewFeedback   string
-	DemoFeedback     string
-	VerifyCommand    string
+	IssueID                  string
+	Title                    string
+	IssueDescription         string
+	ChangeID                 string
+	ChangeDir                string
+	DemoPlanFile             string
+	CodeRunner               string
+	PRURL                    string
+	Branch                   string
+	BaseBranch               string
+	PRFeedback               string
+	ReviewFeedback           string
+	DemoFeedback             string
+	VerifyCommand            string
+	IOSUIDesignEnabled       bool
+	DesignSystemPath         string
+	MobbinCollections        []string
+	HasApprovedDesignMockups bool
 }
 
 // BugReproducerData holds variables for bug_reproducer.tmpl (OpenSpec-aware TDD red phase).

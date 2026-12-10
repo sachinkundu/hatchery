@@ -17,8 +17,10 @@ import (
 	"time"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
+	"hatchery/internal/prompts"
 )
 
 func buildTestDemoBundleB64(t *testing.T, files map[string][]byte) string {
@@ -770,4 +772,157 @@ func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
 	if !parseBoolMarker(string(emptyOut), "VISUAL_BUNDLE_EMPTY=") {
 		t.Fatalf("expected VISUAL_BUNDLE_EMPTY=true, got:\n%s", string(emptyOut))
 	}
+}
+
+func TestDevFlowPromptDataPropagatesIOSUIDesignAndApprovedMockups(t *testing.T) {
+	renderer := mustTestPrompts(t)
+
+	t.Run("iOS Mobbin enabled with approved design mockups", func(t *testing.T) {
+		cols := []string{"Polestr UI & Motion References", "iOS Motion"}
+		st := devFlowState{
+			IssueID:          "SAC-415",
+			Title:            "Interactive Streak Sheet",
+			IssueDescription: "Build streak sheet with SwiftUI spring and haptics",
+			Repo:             "sachin/polestr",
+			BaseBranch:       "main",
+			Branch:           "hatchery/sac-415",
+			PRURL:            "https://forgejo.local/sachin/polestr/pulls/42",
+			CodeRunner:       "macos",
+			VerifyCommand:    "swift test",
+			UIDesign: linear.UIDesignConfig{
+				Enabled:           true,
+				Platform:          linear.UIPlatformIOS,
+				Provider:          linear.UIProviderMobbin,
+				DesignSystemPath:  "docs/design-system.md",
+				MobbinCollections: cols,
+			},
+			HasApprovedDesignMockups: true,
+		}
+
+		dp := st.demoPlannerPromptData("add dark mode state")
+		impl := st.implementerPromptData("tighten spring bounce")
+		fb := st.prFeedbackPromptData("try segmented control", "fix spacing", "re-record clip")
+		dv := st.demoVerifierPromptData(2)
+
+		// Mutate original state slice to confirm defensive slices.Clone isolation.
+		st.UIDesign.MobbinCollections[0] = "MUTATED"
+		wantCols := []string{"Polestr UI & Motion References", "iOS Motion"}
+
+		if !dp.IOSUIDesignEnabled || dp.DesignSystemPath != "docs/design-system.md" || !slices.Equal(dp.MobbinCollections, wantCols) || !dp.HasApprovedDesignMockups {
+			t.Fatalf("unexpected DemoPlannerData UI design fields: %+v", dp)
+		}
+		if !impl.IOSUIDesignEnabled || impl.DesignSystemPath != "docs/design-system.md" || !slices.Equal(impl.MobbinCollections, wantCols) || !impl.HasApprovedDesignMockups {
+			t.Fatalf("unexpected ImplementerData UI design fields: %+v", impl)
+		}
+		if !fb.IOSUIDesignEnabled || fb.DesignSystemPath != "docs/design-system.md" || !slices.Equal(fb.MobbinCollections, wantCols) || !fb.HasApprovedDesignMockups {
+			t.Fatalf("unexpected PRFeedbackData UI design fields: %+v", fb)
+		}
+		if !dv.IOSUIDesignEnabled || dv.DesignSystemPath != "docs/design-system.md" || !slices.Equal(dv.MobbinCollections, wantCols) || !dv.HasApprovedDesignMockups {
+			t.Fatalf("unexpected DemoVerifierData UI design fields: %+v", dv)
+		}
+
+		// Render all 4 templates end-to-end with populated devFlowState data.
+		dpOut, err := renderer.Render(prompts.DemoPlanner, dp)
+		if err != nil || !strings.Contains(dpOut, "/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock") || !strings.Contains(dpOut, ".hatchery/design/approved/") {
+			t.Fatalf("Render(DemoPlanner) = (%q, %v)", dpOut, err)
+		}
+		implOut, err := renderer.Render(prompts.Implementer, impl)
+		if err != nil || !strings.Contains(implOut, ".hatchery/design/approved/walkthrough.md") || !strings.Contains(implOut, "`docs/design-system.md`") {
+			t.Fatalf("Render(Implementer) = (%q, %v)", implOut, err)
+		}
+		fbOut, err := renderer.Render(prompts.PRFeedback, fb)
+		if err != nil || !strings.Contains(fbOut, ".hatchery/design/approved/walkthrough.md") || !strings.Contains(fbOut, "Polestr UI & Motion References") {
+			t.Fatalf("Render(PRFeedback) = (%q, %v)", fbOut, err)
+		}
+		dvOut, err := renderer.Render(prompts.DemoVerifier, dv)
+		if err != nil || !strings.Contains(dvOut, "Criterion 5 — iOS Design Fidelity, Motion Smoothness & Craft") || !strings.Contains(dvOut, ".hatchery/design/approved/assets/*") {
+			t.Fatalf("Render(DemoVerifier) = (%q, %v)", dvOut, err)
+		}
+	})
+
+	t.Run("iOS Mobbin enabled with ui_impact false (no approved mockups)", func(t *testing.T) {
+		st := devFlowState{
+			IssueID:    "SAC-415",
+			Title:      "Headless SwiftData migration",
+			Repo:       "sachin/polestr",
+			BaseBranch: "main",
+			Branch:     "hatchery/sac-415",
+			CodeRunner: "macos",
+			UIDesign: linear.UIDesignConfig{
+				Enabled:          true,
+				Platform:         linear.UIPlatformIOS,
+				Provider:         linear.UIProviderMobbin,
+				DesignSystemPath: "docs/design-system.md",
+			},
+			HasApprovedDesignMockups: false,
+		}
+
+		dp := st.demoPlannerPromptData("")
+		impl := st.implementerPromptData("")
+		fb := st.prFeedbackPromptData("looks good", "", "")
+		dv := st.demoVerifierPromptData(1)
+
+		if !dp.IOSUIDesignEnabled || dp.HasApprovedDesignMockups ||
+			!impl.IOSUIDesignEnabled || impl.HasApprovedDesignMockups ||
+			!fb.IOSUIDesignEnabled || fb.HasApprovedDesignMockups ||
+			!dv.IOSUIDesignEnabled || dv.HasApprovedDesignMockups {
+			t.Fatalf("expected IOSUIDesignEnabled=true and HasApprovedDesignMockups=false across all 4 prompt structs")
+		}
+
+		dvOut, err := renderer.Render(prompts.DemoVerifier, dv)
+		if err != nil || strings.Contains(dvOut, "Criterion 5") || strings.Contains(dvOut, ".hatchery/design/approved") {
+			t.Fatalf("ui_impact=false DemoVerifier should omit Criterion 5 and approved mockups, got err=%v:\n%s", err, dvOut)
+		}
+	})
+
+	t.Run("non-iOS disabled leaves IOSUIDesignEnabled and HasApprovedDesignMockups false", func(t *testing.T) {
+		st := devFlowState{
+			IssueID:    "SAC-415",
+			Title:      "Backend queue worker",
+			Repo:       "sachin/hatchery-test",
+			BaseBranch: "main",
+			Branch:     "hatchery/sac-415",
+			CodeRunner: "firecracker",
+			UIDesign: linear.UIDesignConfig{
+				Enabled:           false,
+				Platform:          "web",
+				Provider:          linear.UIProviderNone,
+				DesignSystemPath:  "docs/design-system.md",
+				MobbinCollections: []string{"Should Not Appear"},
+			},
+			HasApprovedDesignMockups: false,
+		}
+
+		dp := st.demoPlannerPromptData("")
+		impl := st.implementerPromptData("")
+		fb := st.prFeedbackPromptData("rename flag", "", "")
+		dv := st.demoVerifierPromptData(1)
+
+		if dp.IOSUIDesignEnabled || dp.HasApprovedDesignMockups ||
+			impl.IOSUIDesignEnabled || impl.HasApprovedDesignMockups ||
+			fb.IOSUIDesignEnabled || fb.HasApprovedDesignMockups ||
+			dv.IOSUIDesignEnabled || dv.HasApprovedDesignMockups {
+			t.Fatalf("expected non-iOS prompt structs to have IOSUIDesignEnabled=false and HasApprovedDesignMockups=false")
+		}
+
+		for _, tc := range []struct {
+			name prompts.Name
+			data any
+		}{
+			{prompts.DemoPlanner, dp},
+			{prompts.Implementer, impl},
+			{prompts.PRFeedback, fb},
+			{prompts.DemoVerifier, dv},
+		} {
+			out, err := renderer.Render(tc.name, tc.data)
+			if err != nil {
+				t.Fatalf("Render(%s non-iOS): %v", tc.name, err)
+			}
+			for _, forbidden := range []string{"/usr/bin/lockf", "recordVideo", "libwebp", ".hatchery/design/approved", "Criterion 5", "Should Not Appear", "Mobbin"} {
+				if strings.Contains(out, forbidden) {
+					t.Errorf("non-iOS %s unexpectedly contained %q:\n%s", tc.name, forbidden, out)
+				}
+			}
+		}
+	})
 }

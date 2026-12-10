@@ -29,3 +29,14 @@ Design a crisp, end-user **Demo Plan** so a human reviewing the Code PR can visu
      - `.svg` diagrams/charts may also be produced in `.hatchery/demo/assets/` when helpful, keeping total visual assets `<= 5`.
    - **## PR Walkthrough Contract (`.hatchery/demo/demo.md`)**: Specify the concise human-facing Markdown walkthrough referencing every asset via relative `![Caption](assets/<slug>.png)` links. Explicitly forbid unit test counts (`go test`, `swift test`, `pytest`, "N tests passed"), `make check` / CI / linter bragging, and file-by-file implementation changelogs — CI already enforces those.
 3. Modify ONLY `{{ .ChangeDir }}/demo-plan.md` (do NOT edit application source code, tests, or other OpenSpec artifacts). Ensure `openspec validate {{ .ChangeID }} --strict` still passes (when `openspec` is installed) and summarize the planned demo scenarios.
+{{- if .IOSUIDesignEnabled }}
+
+iOS UI/UX Simulator Animated `.webp` Demo & State Coverage Plan:
+1. Check `ui_impact` in `{{ .ChangeDir }}/.openspec.yaml` first. If `ui_impact: false` (pure SwiftData/persistence, networking, parser, or headless Swift domain logic), skip animated `.webp` Simulator recording and use standard headless Swift verification (e.g. `termshot` `.png` captures) with zero Simulator overhead.
+2. When `ui_impact` is not `false` (on `code_runner: "macos"`), require `{{ .ChangeDir }}/demo-plan.md` to specify BOTH downscaled iPhone 16 Simulator keyframe `.png` captures (`sips -Z 1280`) AND **1–2 deterministic inline animated `.webp` live transition clips** (`<= 8 MiB`, 2–5 seconds, 24–30fps), keeping total visual assets within Forgejo's 6-attachment cap:
+   - Wrap Simulator commands in `.hatchery/demo/run.sh` with `/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock` so `com.hatchery.ios-worker` and `com.forgejo.macos-runner` serialize cleanly onto the single iPhone 16 Simulator without contention.
+   - Record deterministic SwiftUI transitions via `xcrun simctl io "$UDID" recordVideo` driven by an XCUITest interaction harness or deterministic launch-argument/deep-link state transitions, and transcode via `ffmpeg` (`ffmpeg -y -i <clip.mov> -vcodec libwebp -loop 0 -r 24 -q:v 75 -an .hatchery/demo/assets/<slug>-motion.webp`, scaling width if needed to stay `<= 8 MiB`) into `.hatchery/demo/assets/<slug>-motion.webp` embedded inline (`![Caption](assets/<slug>-motion.webp)`) in `.hatchery/demo/demo.md`.
+{{- if .HasApprovedDesignMockups }}
+   - Because approved `[Design]` mockups exist in `.hatchery/design/approved/`{{- if .DesignSystemPath }} (grounded in `{{ .DesignSystemPath }}`){{- end }}, require visual captures covering every designed state (Default, Active/Expanded, Empty, Loading/Skeleton, Error/Offline, Dark/Light) plus the specified SwiftUI motion/transitions so `demo-verify` can audit them side-by-side against `.hatchery/design/approved/assets/*`.
+{{- end }}
+{{- end }}
