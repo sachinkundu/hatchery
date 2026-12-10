@@ -555,3 +555,82 @@ func TestDevFlowPlanDemoHotReloadsModels(t *testing.T) {
 		t.Fatalf("plan-demo seenModels = %v, want [melious/glm-5.3 gemini-4-carbon-high]", seenModels)
 	}
 }
+
+func TestDemoVerifyMeliousFlashOpenCodeDispatch(t *testing.T) {
+	modelsPath := filepath.Join(t.TempDir(), "models.json")
+	cfg := models.DefaultConfig()
+	cfg.Envs[models.EnvProd] = models.EnvRouting{ActiveProfile: models.ProfileMeliousReviews}
+	saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+	var demoVerifyCall recordedSandboxCall
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "demo-run":
+				return microvm.Result{ID: "job-demo-run-1", State: "completed"}, nil
+			case "demo-verify":
+				demoVerifyCall = call
+				return microvm.Result{
+					ID:    "job-demo-verify-1",
+					State: "completed",
+					Stdout: strings.Join([]string{
+						`{"type":"step_start","timestamp":1710000000000,"sessionID":"ses_dv_1"}`,
+						`{"type":"tool_use","timestamp":1710000000400,"sessionID":"ses_dv_1","part":{"id":"p1","type":"tool","callID":"c1","tool":"read","state":{"status":"completed","input":{"filePath":".hatchery/demo/demo.md"},"output":"# Demo","time":{"start":1710000000200,"end":1710000000400}}}}`,
+						`{"type":"text","timestamp":1710000001000,"sessionID":"ses_dv_1","part":{"id":"p2","type":"text","text":"` + "```json\\n{\\\"verdict\\\":\\\"approve\\\",\\\"summary\\\":\\\"Screenshot matches demo-plan.md\\\"}\\n```" + `"}}`,
+						`{"type":"step_finish","timestamp":1710000001500,"sessionID":"ses_dv_1","part":{"id":"p3","type":"step-finish","reason":"stop","tokens":{"input":800,"output":35}}}`,
+					}, "\n"),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox:    sb,
+		prompts:    mustTestPrompts(t),
+		modelsFile: modelsPath,
+		workerEnv:  models.EnvProd,
+	}
+	resolvedIn, err := rt.resolveDevFlowInput(devFlowInput{IssueID: "SAC-442", Repo: "sachin/hatchery-test"}, "sachin/hatchery-test")
+	if err != nil {
+		t.Fatalf("resolveDevFlowInput: %v", err)
+	}
+	st := &devFlowState{
+		IssueID:        "SAC-442",
+		Repo:           "sachin/hatchery-test",
+		WorkspaceJobID: "job-impl-1",
+	}
+	verdict, err := runSandboxedDemoVerify(&fakeDurableContext{}, rt, resolvedIn, st, 1, "In Progress")
+	if err != nil {
+		t.Fatalf("runSandboxedDemoVerify: %v", err)
+	}
+	if verdict.Verdict != "approve" || verdict.Summary != "Screenshot matches demo-plan.md" {
+		t.Fatalf("unexpected demo-verify verdict: %+v", verdict)
+	}
+	if demoVerifyCall.req.Model != "melious/glm-5.3-flash" {
+		t.Fatalf("demo-verify req.Model = %q, want melious/glm-5.3-flash", demoVerifyCall.req.Model)
+	}
+	if !slices.Equal(demoVerifyCall.req.Credentials, []string{microvm.CredentialMelious}) {
+		t.Fatalf("demo-verify req.Credentials = %v, want [%s]", demoVerifyCall.req.Credentials, microvm.CredentialMelious)
+	}
+	if !strings.Contains(demoVerifyCall.req.Command, "--agent reviewer") || !strings.Contains(demoVerifyCall.req.Command, `opencode "$@"`) {
+		t.Fatalf("demo-verify command should invoke opencode reviewer:\n%s", demoVerifyCall.req.Command)
+	}
+	promptText := decodePromptFromCommand(t, demoVerifyCall.req.Command)
+	if !strings.Contains(promptText, "## Required JSON Output Contract") || !strings.Contains(promptText, reviewVerdictSchema) {
+		t.Fatalf("demo-verify prompt missing strict JSON schema contract:\n%s", promptText)
+	}
+
+	// Modality guardrail: text-only melious/glm-5.3 must fail closed on demo-verify.
+	if _, _, err := runAgyStepWithAuthEscalation(&fakeDurableContext{}, rt, resolvedIn, st, agyStepSpec{
+		Stage:  "demo-verify",
+		Cycle:  1,
+		Model:  "melious/glm-5.3",
+		Mode:   agyModePlan,
+		Prompt: "verify screenshot",
+	}); err == nil || !strings.Contains(err.Error(), "image") {
+		t.Fatalf("expected modality error for text-only model on demo-verify, got: %v", err)
+	}
+}

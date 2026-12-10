@@ -19,6 +19,7 @@ import (
 
 	"hatchery/internal/langfuse"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 	"hatchery/internal/prompts"
 	"hatchery/internal/trajectory"
 )
@@ -33,6 +34,7 @@ type templateHasher interface {
 
 type agyTelemetryEvent struct {
 	Spec       agyStepSpec
+	Runner     string
 	Attempt    int
 	StartTime  time.Time
 	EndTime    time.Time
@@ -160,6 +162,9 @@ func persistATIFNonFatal(
 	if trajDir == "" || jobID == "" {
 		return
 	}
+	if strings.TrimSpace(traj.AgentName) == "" {
+		traj.AgentName = resolveTelemetryAgentName(traj, evt.Runner, evt.Spec.Model)
+	}
 	doc := trajectory.BuildATIF(traj, trajectory.BuildOptions{
 		Model:         evt.Spec.Model,
 		Prompt:        evt.Spec.Prompt,
@@ -192,13 +197,14 @@ func emitAgySpans(
 	if stageName == "" {
 		stageName = "run"
 	}
+	agentName := resolveTelemetryAgentName(traj, evt.Runner, evt.Spec.Model)
 	tracer := rt.activeTracer()
-	agentCtx, agentSpan := tracer.Start(baseCtx, "agy."+stageName, trace.WithTimestamp(startTime))
+	agentCtx, agentSpan := tracer.Start(baseCtx, agentName+"."+stageName, trace.WithTimestamp(startTime))
 
 	modelName := resolveTelemetryModel(evt.Spec.Model, traj)
-	agentSpan.SetAttributes(buildAgentSpanAttributes(evt, traj, workflowRunID, jobID, promptSHA, modelName)...)
+	agentSpan.SetAttributes(buildAgentSpanAttributes(evt, traj, agentName, workflowRunID, jobID, promptSHA, modelName)...)
 
-	emitChildStepSpans(agentCtx, tracer, traj.Steps, modelName, startTime)
+	emitChildStepSpans(agentCtx, tracer, agentName, traj.Steps, modelName, startTime)
 
 	if evt.AttemptErr != nil {
 		agentSpan.SetStatus(codes.Error, trajectory.Sanitize(evt.AttemptErr.Error()))
@@ -211,6 +217,19 @@ func emitAgySpans(
 		return sc.TraceID().String()
 	}
 	return traceIDFromContext(baseCtx)
+}
+
+func resolveTelemetryAgentName(traj trajectory.Parsed, runner, specModel string) string {
+	if name := trajectory.Sanitize(strings.TrimSpace(traj.AgentName)); name != "" {
+		return name
+	}
+	if r := trajectory.Sanitize(strings.TrimSpace(runner)); r != "" {
+		return r
+	}
+	if prov, _, _ := models.NormalizeModelID(specModel); prov == models.ProviderMelious {
+		return models.RunnerOpenCode
+	}
+	return models.RunnerAgy
 }
 
 func normalizeSpanWindow(start, end time.Time, steps []trajectory.Step) (time.Time, time.Time) {
@@ -246,7 +265,7 @@ func resolveTelemetryModel(specModel string, traj trajectory.Parsed) string {
 func buildAgentSpanAttributes(
 	evt agyTelemetryEvent,
 	traj trajectory.Parsed,
-	workflowRunID, jobID, promptSHA, modelName string,
+	agentName, workflowRunID, jobID, promptSHA, modelName string,
 ) []attribute.KeyValue {
 	convID := traj.ConversationID
 	if convID == "" {
@@ -255,6 +274,7 @@ func buildAgentSpanAttributes(
 
 	attrs := []attribute.KeyValue{
 		attribute.String("langfuse.observation.type", "agent"),
+		attribute.String("hatchery.agent", agentName),
 		attribute.String("hatchery.stage", evt.Spec.Stage),
 		attribute.Int("hatchery.cycle", evt.Spec.Cycle),
 		attribute.Int("hatchery.attempt", evt.Attempt),
@@ -350,6 +370,7 @@ func selectAgentSpanOutput(parsed agyJSONOutput, traj trajectory.Parsed) string 
 func emitChildStepSpans(
 	parentCtx context.Context,
 	tracer trace.Tracer,
+	agentName string,
 	steps []trajectory.Step,
 	modelName string,
 	startTime time.Time,
@@ -365,7 +386,7 @@ func emitChildStepSpans(
 
 		switch step.Type {
 		case "agent_response":
-			emitGenerationStepSpan(parentCtx, tracer, step, modelName, stepStart, stepEnd)
+			emitGenerationStepSpan(parentCtx, tracer, agentName, step, modelName, stepStart, stepEnd)
 		case "tool":
 			emitToolStepSpan(parentCtx, tracer, step, stepStart, stepEnd)
 		case "subagent":
@@ -377,11 +398,12 @@ func emitChildStepSpans(
 func emitGenerationStepSpan(
 	parentCtx context.Context,
 	tracer trace.Tracer,
+	agentName string,
 	step trajectory.Step,
 	modelName string,
 	stepStart, stepEnd time.Time,
 ) {
-	_, span := tracer.Start(parentCtx, fmt.Sprintf("agy.turn.%d", step.Index), trace.WithTimestamp(stepStart))
+	_, span := tracer.Start(parentCtx, fmt.Sprintf("%s.turn.%d", agentName, step.Index), trace.WithTimestamp(stepStart))
 	attrs := []attribute.KeyValue{
 		attribute.String("langfuse.observation.type", "generation"),
 		attribute.Int("hatchery.step_index", step.Index),
