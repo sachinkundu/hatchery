@@ -4,7 +4,7 @@
 >
 > **Approved Visual Blueprint:** [`docs/designs/factory-cockpit/cockpit-blueprint.html`](designs/factory-cockpit/cockpit-blueprint.html) (Light & Dark Technical Blueprint with live theme switch and Instrument Motion CSS primitives; Superdesign canvas: [Light v3](https://p.superdesign.dev/draft/c81d1a3a-f605-4d28-b04f-0e31a04a78ec) · [Dark](https://p.superdesign.dev/draft/c18dee78-d28a-4f9c-969c-962b07519355))
 
-This document specifies Hatchery's read-only, on-demand **Factory Cockpit** (`cmd/hatchery-ui`), the **live sandbox stream bridge** (`sandbox.go`, `cmd/hatchery-macos`, `internal/trajectory`, Hatchet Durable Streams), the **self-contained Factory domain abstraction**, and the **Technical Instrument Motion** visual-accent system.
+This document specifies Hatchery's on-demand **Factory Cockpit** (`cmd/hatchery-ui` — read-only for teammates, with an admin-gated **Model Routing** switcher for allowlisted Tailscale admins), the **live sandbox stream bridge** (`sandbox.go`, `cmd/hatchery-macos`, `internal/trajectory`, Hatchet Durable Streams), the **self-contained Factory domain abstraction**, and the **Technical Instrument Motion** visual-accent system. See also [`docs/model-routing-and-opencode.md`](model-routing-and-opencode.md) for the shared `internal/models` catalog and dual-runner (`agy` + `opencode`) architecture.
 
 ---
 
@@ -51,7 +51,7 @@ flowchart LR
 - **Coarse Milestone Logs:** Continue emitting concise single-line phase/sub-step transitions via `ctx.Log` so Hatchet's native Logs tab also stays informative for operators.
 
 ### Redacted Semantic Event Model (Zero Raw Output Exposed)
-`trajectory.StreamAccumulator` (`internal/trajectory`) reuses `trajectory.Sanitize` and `step_update` decoding to emit compact, secret-scrubbed semantic events (`internal/cockpit/stream.go`) — **never** streaming raw `stdout.log` bytes to the Cockpit UI:
+`trajectory.StreamAccumulator` (`internal/trajectory`) auto-detects both `agy --output-format stream-json` and `opencode run --format json` NDJSON streams, reusing `trajectory.Sanitize` (including `MELIOUS_API_KEY` / `sk-mel-*` redaction) to emit compact, secret-scrubbed semantic events (`internal/cockpit/stream.go`) — **never** streaming raw `stdout.log` bytes to the Cockpit UI:
 
 | Event Kind | Payload Summary | UI Rendering |
 | --- | --- | --- |
@@ -64,8 +64,8 @@ flowchart LR
 | `HEARTBEAT` | `live` (`<15s`), `thinking` (`15s–60s` with healthy VM heartbeat), `stalled` (`>60s` without guest progress), or `queued` (`position`, `blocking_issue_id`) | Drives header/row status dot and motion cadence |
 
 ### Per-Model USD Cost Estimator (`internal/cockpit/cost.go`)
-Because every Hatchery stage can run a different model (`Proposer`, `Designer`, `DesignReviewer`, `Implementer`, `Reviewer`, `DemoVerifier`), the overview strip **never** displays a single misleading model name. Instead:
-- Each completed or active ledger step carries its actual `model` ID and computed USD cost (derived from `TokenUsage` — input, output, thinking, and cache-read tokens — against a configurable pricing table with safe fallback when a model is unlisted).
+Because every Hatchery stage can run a different model and runner (`Proposer`, `Designer`, `DesignReviewer`, `Implementer`, `Reviewer`, `DemoVerifier` across `agy` Google AI Ultra and `opencode` Melious), the overview strip **never** displays a single misleading model name. Instead:
+- Each completed or active ledger step carries its actual `model` ID and computed USD cost (derived from `TokenUsage` — input, output, thinking, and cache-read tokens — sourced directly from the shared `internal/models` pricing catalog covering Gemini 4, Claude 5.5, and Melious `glm-5.3`, `glm-5.3-flash`, `kimi-k2.7-code`, and `kimi-k2.6`, with safe fallback when a model is unlisted).
 - The issue overview strip displays the **summed run cost** (`$0.38`) alongside quiet total tokens (`142K TOK`) and elapsed duration (`15M 42S`).
 
 ---
@@ -86,7 +86,7 @@ A teammate with access **only** to **Linear**, **Git PRs (Forgejo/GitHub)**, and
   - **Self-Contained Failure & Demo Visibility:** Failing `openspec validate`, failing CI check summaries, `Needs Human` escalation reasons, and demo verification outcomes surface directly in the phase ledger.
 - **External Links Strictly to Product Surfaces:**
   - Right-column sheet header shows compact, uniform `22px` horizontal micro-links strictly for **Linear** and **Git PRs** (`Linear ↗`, `Proposal #41 ↗`, `Design #44 ↗` or dashed `Design —`, `Code #48 ↗` or dashed `Code —`). Zero primary links to Hatchet or Langfuse.
-- **V1 Scope Boundary:** Read-only visibility only. Interactive agent steering (queueing notes, `cancel` + `workspace.ext4` + `agy --resume`) is explicitly deferred to V2.
+- **V1 Scope Boundary:** Teammates get strictly read-only visibility across all workflow runs and active model assignments. Allowlisted Tailscale admins (`HATCHERY_UI_ADMINS`, matched against `Tailscale-User-Login`) additionally get the **Admin Model Routing (`MODELS`) drawer** to switch active profiles and per-role/per-project model overrides via atomic writes to `/var/lib/hatchery-config/models.json` (zero API keys or Git/Linear write secrets in `hatchery-ui`). Interactive agent steering (queueing notes, `cancel` + `workspace.ext4` + `agy --resume`) remains explicitly deferred to V2.
 
 ---
 
@@ -95,8 +95,8 @@ A teammate with access **only** to **Linear**, **Git PRs (Forgejo/GitHub)**, and
 | Dimension | `hatchery-linear.service` (`:8100`) | `hatchery-ui.service` (`:8110`) |
 | --- | --- | --- |
 | **Network Exposure** | Public **Tailscale Funnel** (`/webhooks/linear`, `/webhooks/github`) | Strictly **Tailscale Serve** (tailnet-only HTTPS, NEVER Funnel) |
-| **Authentication** | HMAC-SHA256 webhook signatures | Fail-closed `Tailscale-User-Login` identity header (`--dev-local` opt-in strictly for `127.0.0.1` dev) |
-| **Credentials** | Linear OAuth + webhook secrets + Hatchet dispatch tokens | Read-only Hatchet Prod/Staging tokens + `projects.json` / `projects-staging.json` (zero Git/Linear write secrets in V1) |
+| **Authentication** | HMAC-SHA256 webhook signatures | Fail-closed `Tailscale-User-Login` identity header (`HATCHERY_UI_ADMINS` gates `PUT /api/v1/admin/models`; `--dev-local` opt-in strictly for `127.0.0.1` dev) |
+| **Credentials** | Linear OAuth + webhook secrets + Hatchet dispatch tokens | Read-only Hatchet Prod/Staging tokens + `projects.json` / `projects-staging.json` + non-secret `StateDirectory=hatchery-config` (`models.json` RW); zero API keys, OAuth, or Git/Linear write secrets |
 | **Deployment** | Coupled to webhook bridge & `promote-prod.sh` | Independent `<1s` zero-drain restarts anytime via `deploy/deploy-ui.sh` while Production runs are mid-flight |
 
 ### HTTP & SSE API Surface (`cmd/hatchery-ui`)
@@ -105,6 +105,8 @@ A teammate with access **only** to **Linear**, **Git PRs (Forgejo/GitHub)**, and
 - `GET /api/v1/runs/{id}?env=prod|staging` — full clickable multi-phase ledger, uniform artifact links, overview cost/token rollup, per-step model/cost entries, and foldable adversary findings.
 - `GET /api/v1/stream/floor?env=prod|staging` — Server-Sent Events pushing slot handoffs, floor status changes, and heartbeat ticks.
 - `GET /api/v1/stream/runs/{id}?env=prod|staging&cursor=<n>` — cursor-resumable SSE bridged directly from Hatchet Durable Stream `cockpit:run:<id>` (honoring `Last-Event-ID` on reconnect).
+- `GET /api/v1/models?env=prod|staging` — returns active profile, effective per-role models (`AGY` / `OPENCODE` runner badge, modality tags, per-1M token pricing), model catalog, `version`, and `is_admin` boolean for the current `Tailscale-User-Login`.
+- `PUT /api/v1/admin/models?env=prod|staging` — admin-only (`403 Forbidden` unless `Tailscale-User-Login` matches `HATCHERY_UI_ADMINS` or `--dev-local` on `127.0.0.1`); validates modality guardrails (`demo_verifier` requires `image` input modality) and optimistic concurrency `version` (`409 Conflict` on stale writes), then atomically persists `/var/lib/hatchery-config/models.json` (`internal/models.SaveAtomic`) so the next workflow run picks up the new routing with zero restarts.
 - `GET /` — embedded static web application (`go:embed`, self-hosted/bundled fonts & CSS so the UI loads instantaneously on tailnet with zero runtime external CDN dependency).
 
 ---
@@ -134,6 +136,10 @@ Canonical HTML/CSS reference: [`docs/designs/factory-cockpit/cockpit-blueprint.h
 - **Uniform `22px` Artifact Micro-Links:** Every chip in the artifact row (`Linear ↗`, `Proposal #41 ↗`, `Design —`, `Code —`) enforces fixed `height: 22px`, `inline-flex`, `items-center`, `leading-none`, `box-sizing: border-box`, and fixed `10×10` inline SVG arrows (no fallback Unicode checkmark glyphs that distort line-box height).
 - **Single Status Indicator:** Exactly one `8×8` square dot precedes `LIVE · 1.8S AGO` (never paired with a second text square `■`).
 - **Simple Persistent Theme Switch:** Flat `1px`-bordered `LIGHT | DARK` control in the top header persisted in `localStorage` with `prefers-color-scheme` initial fallback.
+- **Admin Model Routing Drawer (`MODELS`):** When `is_admin == true`, a compact `1px`-bordered `MODELS · <ACTIVE_PROFILE>` control appears in the top header beside the VM slot pills and `LIGHT | DARK` switch. Clicking opens a Swiss Blueprint slide-over sheet scoped to the active `PROD | STAGING` tenant with:
+  - 1-click preset profile pills (`MELIOUS REVIEWS`, `ALL ULTRA`, etc.);
+  - Per-role model dropdown matrix (`Planner`, `Plan Reviewer`, `Demo Planner`, `Implementer`, `Code / Bug Reviewer`, `Demo Verifier [VISION]`, `CI Fixer`, `Exploratory QA`, `Compounder`) displaying runner badge (`AGY` / `OPENCODE`), tabular per-1M pricing, and modality enforcement (text-only models like `melious/glm-5.3` disabled for `demo_verifier`, highlighting vision-capable `melious/glm-5.3-flash` / `ultra/gemini-4-carbon-high`);
+  - Optional per-project override selector and explicit save confirmation with optimistic concurrency feedback.
 
 ---
 
@@ -154,18 +160,19 @@ Static design mockups cannot show liveness. Hatchery Cockpit uses a restrained *
 
 ## 6. Delivery Breakdown (`SAC-419`)
 
-Work is decomposed in Linear under **[SAC-419](https://linear.app/sachinkundu/issue/SAC-419/epic-on-demand-factory-cockpit-hatchery-ui-live-sandbox-stream-bridge)** into 4 Features and 9 focused delivery slices (all initialized in `Backlog` so `hatchery-linear` never auto-triggers parent tickets):
+Work is decomposed in Linear under **[SAC-419](https://linear.app/sachinkundu/issue/SAC-419/epic-on-demand-factory-cockpit-hatchery-ui-live-sandbox-stream-bridge)** into 4 Features and 10 focused delivery slices (all initialized in `Backlog` so `hatchery-linear` never auto-triggers parent tickets):
 
 1. **Feature 1 — Live Sandbox Stream Tailing, Incremental Semantic Parser & Per-Model Cost Estimator:**
-   - `Slice 1.1`: Incremental `stream-json` semantic event accumulator, secret scrubber & per-model USD cost estimator (`internal/trajectory`, `internal/cockpit`).
+   - `Slice 1.1`: Incremental `stream-json` (`agy` + `opencode`) semantic event accumulator, secret scrubber & shared `internal/models` per-model USD cost estimator (`internal/trajectory`, `internal/cockpit`).
    - `Slice 1.2`: `2s` HTTP `Range` `stdout.log` tailing & Hatchet Durable Stream publishing across Firecracker and macOS runners (`sandbox.go`, `devflow_agy.go`, `cmd/hatchery-macos`).
-2. **Feature 2 — Self-Contained Factory Domain Projection & Read-Only Cockpit Server (`cmd/hatchery-ui`):**
+2. **Feature 2 — Self-Contained Factory Domain Projection & Cockpit Server (`cmd/hatchery-ui`):**
    - `Slice 2.1`: Factory domain projector, clickable phase/ledger mapper, slot-queue resolver & dual-tenant Prod/Staging reader (`internal/cockpit`).
-   - `Slice 2.2`: `cmd/hatchery-ui` HTTP/SSE server on `127.0.0.1:8110` with fail-closed `Tailscale-User-Login` auth & cursor-resumable SSE streams.
-3. **Feature 3 — Technical Blueprint Web UI, Light/Dark Themes & Instrument Motion System:**
+   - `Slice 2.2`: `cmd/hatchery-ui` HTTP/SSE server on `127.0.0.1:8110` with fail-closed `Tailscale-User-Login` auth, cursor-resumable SSE streams, and `HATCHERY_UI_ADMINS`-gated `GET/PUT /api/v1/admin/models`.
+3. **Feature 3 — Technical Blueprint Web UI, Light/Dark Themes, Instrument Motion & Admin Model Switcher:**
    - `Slice 3.1`: Swiss Tabular Dispatch Floor, 100+ project searchable combobox & Light/Dark Blueprint shell (`cmd/hatchery-ui/web`).
    - `Slice 3.2`: Self-contained Issue Inspection Sheet, uniform `22px` artifact micro-links, foldable `<details>` Adversary Feedback drawer & semantic `LIVE ACTIVITY` feed.
    - `Slice 3.3`: Technical Instrument Motion (active-only breathing, 3-state heartbeat cadence, tape entry, slot handoff, tabular cost transitions & `prefers-reduced-motion`).
+   - `Slice 3.4`: Admin Model Routing drawer (`MODELS` header pill, 1-click `PROD`/`STAGING` profile switcher, per-role `AGY`/`OPENCODE` dropdown matrix & `[VISION]` modality guardrails).
 4. **Feature 4 — Systemd Service, Drain-Free UI Deployer & Live Tailscale Serve Rollout:**
-   - `Slice 4.1`: `deploy/hatchery-ui.service`, drain-free `deploy/deploy-ui.sh` & `Makefile` cross-OS CI integration.
-   - `Slice 4.2 [Ops]`: Provision `hatchery-ui.service` behind Tailscale Serve on `homedesktop` & live E2E streaming + motion verification.
+   - `Slice 4.1`: `deploy/hatchery-ui.service` (with `StateDirectory=hatchery-config` + `HATCHERY_UI_ADMINS`, zero API keys), drain-free `deploy/deploy-ui.sh` & `Makefile` cross-OS CI integration.
+   - `Slice 4.2 [Ops]`: Provision `hatchery-ui.service` behind Tailscale Serve on `homedesktop` & live E2E streaming, motion, and admin model-switching verification.

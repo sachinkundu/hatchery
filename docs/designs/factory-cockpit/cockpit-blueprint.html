@@ -379,6 +379,12 @@ details > summary::-webkit-details-marker { display: none; }
         <span class="dot-idle"></span>
         <span>MACOS/IOS: IDLE</span>
       </div>
+      <button type="button" onclick="toggleModelsDrawer(true)" class="flex items-center gap-1.5 px-2.5 py-1 bg-surface border border-hairline hover-border-strong cursor-pointer transition-colors text-[10px] font-bold tracking-widest uppercase" aria-label="Open Admin Model Routing">
+        <iconify-icon icon="lucide:sliders-horizontal" width="12" class="text-forest"></iconify-icon>
+        <span class="text-ink">MODELS</span>
+        <span class="text-muted">·</span>
+        <span class="text-forest">MELIOUS</span>
+      </button>
       <div class="flex items-center border border-hairline bg-surface p-0.5 text-[10px] font-bold tracking-widest" role="group" aria-label="Theme switch">
         <button type="button" onclick="document.documentElement.classList.remove('dark')" class="theme-pill-light px-2 py-0.5 uppercase cursor-pointer transition-colors">LIGHT</button>
         <button type="button" onclick="document.documentElement.classList.add('dark')" class="theme-pill-dark px-2 py-0.5 uppercase cursor-pointer transition-colors">DARK</button>
@@ -774,6 +780,126 @@ details > summary::-webkit-details-marker { display: none; }
     </div>
   </main>
 </div>
+
+<!-- Admin Model Routing Slide-Over Drawer (Visible to HATCHERY_UI_ADMINS only) -->
+<div id="models-drawer" class="hidden fixed inset-0 z-50 flex justify-end" style="background-color: rgba(29, 29, 27, 0.32);" onclick="if (event.target === this) toggleModelsDrawer(false)">
+  <aside class="relative w-full max-w-xl h-full bg-surface border-l border-hairline flex flex-col overflow-hidden">
+    <div class="corner-tl"></div>
+    <div class="corner-bl"></div>
+
+    <!-- Drawer Header -->
+    <div class="flex-none px-6 py-4 border-b border-hairline flex items-center justify-between bg-paper">
+      <div class="flex items-center gap-3">
+        <span class="px-2 py-0.5 bg-forest mono-font text-[10px] font-bold tracking-widest uppercase">PROD</span>
+        <h2 class="display-font text-[16px] font-bold uppercase tracking-tight text-ink">Admin Model Routing</h2>
+        <span class="mono-font text-[10px] text-muted uppercase tracking-wider">models.json · v1</span>
+      </div>
+      <button type="button" onclick="toggleModelsDrawer(false)" class="px-2 py-1 border border-hairline bg-surface mono-font text-[10px] font-bold uppercase tracking-widest text-muted hover-ink hover-border-strong cursor-pointer">
+        ESC / CLOSE
+      </button>
+    </div>
+
+    <!-- Quick Profile Switcher -->
+    <div class="flex-none px-6 py-4 border-b border-hairline bg-surface">
+      <div class="mono-font text-[10px] font-bold tracking-widest text-muted uppercase mb-2.5">Active Routing Profile (Takes Effect Next Run · Zero Restarts)</div>
+      <div class="flex items-center gap-2 mono-font text-[11px] font-bold tracking-wider uppercase">
+        <button type="button" class="px-3 py-1.5 bg-forest border border-hairline cursor-pointer">MELIOUS REVIEWS</button>
+        <button type="button" class="px-3 py-1.5 bg-paper border border-hairline text-muted hover-ink hover-border-strong cursor-pointer">ALL ULTRA</button>
+        <button type="button" class="px-3 py-1.5 bg-paper border border-hairline text-muted hover-ink hover-border-strong cursor-pointer">ALL MELIOUS</button>
+      </div>
+    </div>
+
+    <!-- Per-Role Model Matrix -->
+    <div class="flex-1 overflow-y-auto px-6 py-4 space-y-2.5">
+      <div class="flex items-center justify-between mono-font text-[10px] font-bold tracking-widest text-muted uppercase pb-1 border-b border-hairline">
+        <span>Role &amp; Modality Gate</span>
+        <span>Runner · Model · Rate / 1M</span>
+      </div>
+
+      <div class="flex items-center justify-between py-2 border-b border-hairline gap-3">
+        <div>
+          <div class="text-[13px] font-semibold text-ink">Planner (Propose / Design / Specs)</div>
+          <div class="mono-font text-[10px] text-muted uppercase">AGY · Google AI Ultra</div>
+        </div>
+        <div class="flex items-center gap-2 mono-font text-[11px] tabular">
+          <span class="px-1.5 py-0.5 border border-hairline bg-paper text-[10px] text-muted">AGY</span>
+          <span class="px-2 py-1 border border-hairline bg-paper text-ink font-medium">ultra/gemini-4-carbon-high</span>
+          <span class="text-muted text-[10px]">$1.25/$10</span>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between py-2 border-b border-hairline gap-3">
+        <div>
+          <div class="text-[13px] font-semibold text-ink">Plan Reviewer &amp; Demo Planner</div>
+          <div class="mono-font text-[10px] text-muted uppercase">OPENCODE · Melious EU API</div>
+        </div>
+        <div class="flex items-center gap-2 mono-font text-[11px] tabular">
+          <span class="px-1.5 py-0.5 border border-hairline bg-forest text-[10px]">OPENCODE</span>
+          <span class="px-2 py-1 border border-hairline bg-paper text-ink font-medium">melious/glm-5.3</span>
+          <span class="text-forest text-[10px]">$1.08/$3.24</span>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between py-2 border-b border-hairline gap-3">
+        <div>
+          <div class="text-[13px] font-semibold text-ink">Implementer &amp; CI Fixer</div>
+          <div class="mono-font text-[10px] text-muted uppercase">AGY · Google AI Ultra</div>
+        </div>
+        <div class="flex items-center gap-2 mono-font text-[11px] tabular">
+          <span class="px-1.5 py-0.5 border border-hairline bg-paper text-[10px] text-muted">AGY</span>
+          <span class="px-2 py-1 border border-hairline bg-paper text-ink font-medium">ultra/gemini-4-neon-high</span>
+          <span class="text-muted text-[10px]">$0.50/$3.00</span>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between py-2 border-b border-hairline gap-3">
+        <div>
+          <div class="text-[13px] font-semibold text-ink">Code &amp; Bug Reviewer</div>
+          <div class="mono-font text-[10px] text-muted uppercase">OPENCODE · Melious EU API · Read-Only</div>
+        </div>
+        <div class="flex items-center gap-2 mono-font text-[11px] tabular">
+          <span class="px-1.5 py-0.5 border border-hairline bg-forest text-[10px]">OPENCODE</span>
+          <span class="px-2 py-1 border border-hairline bg-paper text-ink font-medium">melious/glm-5.3</span>
+          <span class="text-forest text-[10px]">$1.08/$3.24</span>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between py-2 border-b border-hairline gap-3">
+        <div>
+          <div class="flex items-center gap-2">
+            <span class="text-[13px] font-semibold text-ink">Demo Verifier</span>
+            <span class="px-1.5 py-0.5 border chip-gold mono-font text-[9px] font-bold uppercase tracking-wider">VISION REQUIRED</span>
+          </div>
+          <div class="mono-font text-[10px] text-muted uppercase">Text-only models (glm-5.3) blocked by guardrail</div>
+        </div>
+        <div class="flex items-center gap-2 mono-font text-[11px] tabular">
+          <span class="px-1.5 py-0.5 border border-hairline bg-forest text-[10px]">OPENCODE</span>
+          <span class="px-2 py-1 border border-hairline bg-paper text-ink font-medium">melious/glm-5.3-flash</span>
+          <span class="text-forest text-[10px]">$0.11/$0.43</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Drawer Footer -->
+    <div class="flex-none px-6 py-3.5 border-t border-hairline bg-paper flex items-center justify-between mono-font text-[10px] uppercase tracking-wider">
+      <span class="text-muted">Atomic write · /var/lib/hatchery-config/models.json</span>
+      <button type="button" onclick="toggleModelsDrawer(false)" class="px-3.5 py-1.5 bg-forest font-bold tracking-widest cursor-pointer">
+        SAVE PROD ROUTING
+      </button>
+    </div>
+  </aside>
+</div>
+
+<script>
+function toggleModelsDrawer(open) {
+  const el = document.getElementById('models-drawer');
+  if (!el) return;
+  el.classList.toggle('hidden', !open);
+}
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') toggleModelsDrawer(false);
+});
+</script>
 
 </body>
 </html>
