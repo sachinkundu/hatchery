@@ -260,7 +260,8 @@ func appendOpenCodeJSONContract(prompt, jsonSchema string) string {
 	return strings.TrimRight(prompt, "\n") + "\n\n" +
 		"## Required JSON Output Contract\n" +
 		"Your final assistant message MUST be a single valid JSON object conforming strictly to the following JSON Schema.\n" +
-		"Do NOT wrap the JSON in markdown code fences and do NOT include any prose, commentary, or explanation before or after the JSON object.\n\n" +
+		"Do NOT wrap the JSON in markdown code fences and do NOT include any prose, commentary, or explanation before or after the JSON object.\n" +
+		"Escape every literal backslash inside JSON string values as \\\\ (for example, write \\\\[ and \\\\d, never \\[ or \\d).\n\n" +
 		schema + "\n"
 }
 
@@ -731,7 +732,7 @@ func unmarshalReviewVerdict(cleaned string) (reviewVerdict, error) {
 
 func unmarshalJSONObjectWithFallback[T any](cleaned string, valid func(T) bool) (T, error) {
 	var direct T
-	directErr := json.Unmarshal([]byte(cleaned), &direct)
+	directErr := unmarshalJSONCandidate(cleaned, &direct)
 	if directErr == nil {
 		return direct, nil
 	}
@@ -744,7 +745,7 @@ func unmarshalJSONObjectWithFallback[T any](cleaned string, valid func(T) bool) 
 			continue
 		}
 		var candidate T
-		if err := json.Unmarshal([]byte(line), &candidate); err == nil && valid(candidate) {
+		if err := unmarshalJSONCandidate(line, &candidate); err == nil && valid(candidate) {
 			return candidate, nil
 		}
 	}
@@ -753,6 +754,96 @@ func unmarshalJSONObjectWithFallback[T any](cleaned string, valid func(T) bool) 
 	}
 	var zero T
 	return zero, directErr
+}
+
+func unmarshalJSONCandidate[T any](raw string, dst *T) error {
+	var candidate T
+	err := json.Unmarshal([]byte(raw), &candidate)
+	if err == nil {
+		*dst = candidate
+		return nil
+	}
+	repaired := repairInvalidJSONStringEscapes(raw)
+	if repaired == raw {
+		return err
+	}
+	var repairedCandidate T
+	if repairErr := json.Unmarshal([]byte(repaired), &repairedCandidate); repairErr == nil {
+		*dst = repairedCandidate
+		return nil
+	}
+	return err
+}
+
+func repairInvalidJSONStringEscapes(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inString := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !inString {
+			b.WriteByte(ch)
+			if ch == '"' {
+				inString = true
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			b.WriteByte(ch)
+			inString = false
+		case '\\':
+			i += writeRepairedJSONEscape(&b, s, i)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
+}
+
+func writeRepairedJSONEscape(b *strings.Builder, s string, i int) int {
+	if i+1 >= len(s) {
+		b.WriteString(`\\`)
+		return 0
+	}
+	next := s[i+1]
+	if isValidJSONSimpleEscape(next) {
+		b.WriteByte('\\')
+		b.WriteByte(next)
+		return 1
+	}
+	if next == 'u' && hasFourASCIIHexDigits(s, i+2) {
+		b.WriteString(s[i : i+6])
+		return 5
+	}
+	b.WriteString(`\\`)
+	b.WriteByte(next)
+	return 1
+}
+
+func isValidJSONSimpleEscape(b byte) bool {
+	switch b {
+	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		return true
+	default:
+		return false
+	}
+}
+
+func hasFourASCIIHexDigits(s string, start int) bool {
+	if start+4 > len(s) {
+		return false
+	}
+	for j := start; j < start+4; j++ {
+		if !isASCIIHexDigit(s[j]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
 func unmarshalFencedJSON[T any](text string, valid func(T) bool) (T, bool) {
@@ -775,7 +866,7 @@ func unmarshalFencedJSON[T any](text string, valid func(T) bool) (T, bool) {
 			break
 		}
 		var candidate T
-		if err := json.Unmarshal([]byte(strings.TrimSpace(inner)), &candidate); err == nil && valid(candidate) {
+		if err := unmarshalJSONCandidate(strings.TrimSpace(inner), &candidate); err == nil && valid(candidate) {
 			best = candidate
 			found = true
 		}
@@ -793,9 +884,8 @@ func unmarshalEmbeddedJSONObject[T any](text string, valid func(T) bool) (T, boo
 		if text[i] != '{' {
 			continue
 		}
-		dec := json.NewDecoder(strings.NewReader(text[i:]))
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
+		raw, advance, ok := decodeEmbeddedJSONRaw(text[i:])
+		if !ok {
 			continue
 		}
 		var candidate T
@@ -803,11 +893,29 @@ func unmarshalEmbeddedJSONObject[T any](text string, valid func(T) bool) (T, boo
 			best = candidate
 			found = true
 		}
-		if advance := int(dec.InputOffset()) - 1; advance > 0 {
+		if advance > 0 {
 			i += advance
 		}
 	}
 	return best, found
+}
+
+func decodeEmbeddedJSONRaw(text string) (json.RawMessage, int, bool) {
+	dec := json.NewDecoder(strings.NewReader(text))
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err == nil {
+		return raw, int(dec.InputOffset()) - 1, true
+	}
+	repaired := repairInvalidJSONStringEscapes(text)
+	if repaired == text {
+		return nil, 0, false
+	}
+	repairedDec := json.NewDecoder(strings.NewReader(repaired))
+	var repairedRaw json.RawMessage
+	if err := repairedDec.Decode(&repairedRaw); err != nil {
+		return nil, 0, false
+	}
+	return repairedRaw, 0, true
 }
 
 func stripJSONFences(raw string) string {
