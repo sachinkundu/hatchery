@@ -251,6 +251,16 @@ func TestExtractTarStream_SafeAndRejectsTraversal(t *testing.T) {
 		{hdr: tar.Header{Name: "readonly/data.txt", Typeflag: tar.TypeReg, Mode: 0444, Size: 4}, body: "data"},
 		{hdr: tar.Header{Name: "etc/abs-link", Typeflag: tar.TypeSymlink, Linkname: "/usr/bin/tool"}},
 	}
+	const systemdSlicePath = `usr/lib/systemd/system/system-systemd\x2dcryptsetup.slice`
+	if os.PathSeparator == '/' {
+		entries = append(entries, struct {
+			hdr  tar.Header
+			body string
+		}{
+			hdr:  tar.Header{Name: systemdSlicePath, Typeflag: tar.TypeReg, Mode: 0644, Size: 7},
+			body: "[Slice]",
+		})
+	}
 	for _, e := range entries {
 		if err := tw.WriteHeader(&e.hdr); err != nil {
 			t.Fatal(err)
@@ -278,6 +288,12 @@ func TestExtractTarStream_SafeAndRejectsTraversal(t *testing.T) {
 	if err != nil || string(gotRO) != "data" {
 		t.Fatalf("readonly file read: got=%q err=%v", gotRO, err)
 	}
+	if os.PathSeparator == '/' {
+		gotSlice, err := os.ReadFile(filepath.Join(dst, systemdSlicePath))
+		if err != nil || string(gotSlice) != "[Slice]" {
+			t.Fatalf("systemd backslash slice read: got=%q err=%v", gotSlice, err)
+		}
+	}
 
 	// Reject tar-slip path traversal, symlink escape, and hardlink escape.
 	badCases := []struct {
@@ -285,7 +301,8 @@ func TestExtractTarStream_SafeAndRejectsTraversal(t *testing.T) {
 		hdr  tar.Header
 	}{
 		{name: "dotdot-reg", hdr: tar.Header{Name: "../escape.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: 1}},
-		{name: "backslash", hdr: tar.Header{Name: `a\b.txt`, Typeflag: tar.TypeReg, Mode: 0644, Size: 1}},
+		{name: "backslash-dotdot-leading", hdr: tar.Header{Name: `..\escape.txt`, Typeflag: tar.TypeReg, Mode: 0644, Size: 1}},
+		{name: "backslash-dotdot-nested", hdr: tar.Header{Name: `a\..\b.txt`, Typeflag: tar.TypeReg, Mode: 0644, Size: 1}},
 		{name: "symlink-escape", hdr: tar.Header{Name: "a/link", Typeflag: tar.TypeSymlink, Linkname: "../../../etc/passwd"}},
 		{name: "hardlink-escape", hdr: tar.Header{Name: "a/hard", Typeflag: tar.TypeLink, Linkname: "../../etc/passwd"}},
 	}
@@ -452,6 +469,36 @@ func TestExtractTarGzFileAndSymlinkLoop(t *testing.T) {
 	_ = ltw.Close()
 	if err := ExtractTarStream(&loopTar, filepath.Join(dir, "loop")); err == nil {
 		t.Error("expected error for symlink loop")
+	}
+}
+
+func TestExtractTarGzFile_RejectsBackslash(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "backslash.tar.gz")
+	f, err := os.Create(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	if err := tw.WriteHeader(&tar.Header{Name: `a\b.txt`, Typeflag: tar.TypeReg, Mode: 0644, Size: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ExtractTarGzFile(archive, filepath.Join(dir, "out"), 1<<20); err == nil {
+		t.Fatal("expected ExtractTarGzFile to reject backslash filename")
 	}
 }
 
