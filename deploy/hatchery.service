@@ -7,6 +7,7 @@ After=docker.service hatchery-runner.socket
 [Service]
 DynamicUser=yes
 StateDirectory=hatchery-trajectories hatchery-evals
+BindReadOnlyPaths=-/var/lib/hatchery-config
 SupplementaryGroups=hatchery-vm docker
 WorkingDirectory=/opt/hatchery
 LoadCredential=hatchet-token:/etc/hatchery/hatchet-token
@@ -25,6 +26,7 @@ Environment=HATCHET_CLIENT_HOST_PORT=127.0.0.1:8092
 Environment=HATCHET_CLIENT_TLS_STRATEGY=none
 Environment=HATCHERY_LANGFUSE_BASE_URL=http://127.0.0.1:8094
 Environment=HATCHERY_TRAJECTORY_DIR=/var/lib/hatchery-trajectories
+Environment=HATCHERY_MODELS_FILE=/var/lib/hatchery-config/models.json
 Environment=HATCHERY_PROMPTS_DIR=/opt/hatchery/prompts
 Environment=HATCHERY_EVALS_DIR=/opt/hatchery/evals
 Environment=HATCHERY_EVALS_JOBS_DIR=/var/lib/hatchery-evals/jobs

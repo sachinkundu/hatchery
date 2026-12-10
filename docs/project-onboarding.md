@@ -89,18 +89,19 @@ Every repository managed by Hatchery should satisfy these local conventions befo
 
 ### Layer 5 — Worker Runtime Preflight
 
-- **Linux (`homedesktop`):** Confirm `hatchery.service`, `hatchery-linear.service`, and `hatchery-runner.socket` are `active`.
+- **Linux (`homedesktop`):** Confirm `hatchery.service`, `hatchery-linear.service`, and `hatchery-runner.socket` are `active`, `/etc/hatchery/melious-api-key` (`0600`) is provisioned for `hatchery-runner.service`, and `/var/lib/hatchery-config/models.json` (`0644`, template `deploy/models.example.json`) is present (mounted read-only via `BindReadOnlyPaths=-/var/lib/hatchery-config` in both `hatchery.service` and `hatchery-staging.service`).
 - **macOS (`code_runner: "macos"`):**
-  1. Confirm `com.hatchery.ios-worker` is running (`launchctl list | grep hatchery`) and heartbeating in `~/Library/Logs/hatchery-macos.log`.
+  1. Confirm `com.hatchery.ios-worker` (Prod) — and `com.hatchery.ios-worker-staging` (`deploy/com.hatchery.ios-worker-staging.plist`, `HATCHET_PROFILE=staging`) when testing Staging — is running (`launchctl list | grep hatchery`) and heartbeating in `~/Library/Logs/hatchery-macos.log` (or `~/Library/Logs/hatchery-macos-staging.log`).
   2. Confirm `xcode-select -p` matches `developer_dir` (`/Applications/Xcode.app/Contents/Developer`).
-  3. Confirm macOS Keychain holds the `hatchet` profile token and `hatchery-forgejo` (`account=hatchery-bot`) credential:
+  3. Confirm macOS Keychain holds the `hatchet` profile token, `hatchery-forgejo` (`account=hatchery-bot`), and `hatchery-melious` (for `CredentialMelious` / `opencode` review stages):
      ```bash
      security find-generic-password -s hatchery-forgejo -a hatchery-bot >/dev/null && echo "OK"
+     security find-generic-password -s hatchery-melious >/dev/null && echo "OK"
      ```
   4. Verify every required tool resolves inside the exact LaunchAgent `PATH` from [`deploy/com.hatchery.ios-worker.plist`](../deploy/com.hatchery.ios-worker.plist):
      ```bash
-     PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-       zsh -c 'for c in agy openspec termshot xcodegen swiftformat swiftlint periphery gitleaks semgrep sonar-scanner jq sips xcrun xcodebuild; do printf "%-15s %s\n" "$c" "$(command -v "$c" || echo MISSING)"; done'
+     PATH="$HOME/.opencode/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+       zsh -c 'for c in agy opencode openspec termshot xcodegen swiftformat swiftlint periphery gitleaks semgrep sonar-scanner jq sips xcrun xcodebuild; do printf "%-15s %s\n" "$c" "$(command -v "$c" || echo MISSING)"; done'
      ```
   5. Confirm the target iOS Simulator (`iPhone 16`) is available via `xcrun simctl list devices available`.
 
@@ -125,16 +126,16 @@ Every repository managed by Hatchery should satisfy these local conventions befo
    - Key name (`"polestr"`): matched case-insensitively against the Linear **Project Name**.
    - `host`: inherits `git_provider`, `git_remote`, `vm_git_remote`, `bot_username`, and `git_author` from `hosts.<name>`.
    - `env`: `"prod"` (default when omitted) or `"staging"` (validated fail-closed). Projects marked `"staging"` route webhooks to the Staging Hatchet tenant, must also be mirrored into `/etc/hatchery/projects-staging.json` (`0600`), and require restarting `hatchery-staging.service` in addition to `hatchery-linear.service`.
-   - `staging_cd`: optional boolean (`false` by default), reserved for the self-hosted `hatchery` repository so Production `conclude` gates Linear `Done`/`Testing` transitions on `/run/hatchery-cd.sock` `POST /deploy-staging` (and `hatchery-linear` nudges `POST /sync-main` on merged PR webhooks).
+   - `staging_cd`: optional boolean (`false` by default). Note that `hatchery` itself is **not** registered in `/etc/hatchery/projects.json` (infrastructure/compiler changes are developed locally, merged to Forgejo `main`, continuously deployed to Staging via `hatchery-cd`, verified on `hatchery-test` / `hatchery-ios-test`, and promoted via `deploy/promote-prod.sh`).
    - `code_runner`: `"firecracker"` (default) or `"macos"`.
    - `ci_mode`: `"forge"` (default, waits for Forgejo/GitHub CI) or `"local"` (runs `verify_command` inside the worker).
-   - `dockerfile`: optional relative path to a Dockerfile inside the repository (e.g., `"deploy/ci.Dockerfile"`) used to build and cache a per-project Firecracker `ext4` rootfs via `POST /images/ensure` (ignored when `code_runner: "macos"`). Paths are validated fail-closed (no leading `/`, `..`, `\`, or NUL). When omitted, Firecracker projects auto-detect `.hatchery/Dockerfile` if present or fall back to Hatchery's default `rootfs.ext4`. When explicitly configured, a missing file fails intake with HTTP 400. In `dev-flow` and `bug-flow`, active project images are automatically refreshed after agent code pushes (cache hit when unchanged; fails fast if a Dockerfile edit breaks the build).
+   - `dockerfile`: optional relative path to a Dockerfile inside the repository (e.g., `"deploy/ci.Dockerfile"`) used to build and cache a per-project Firecracker `ext4` rootfs (`hatchery-rootfs-v2` 5-binary harness: `init`, `agy`, `opencode`, `openspec`, `termshot`) via `POST /images/ensure` (ignored when `code_runner: "macos"`). Paths are validated fail-closed (no leading `/`, `..`, `\`, or NUL). When omitted, Firecracker projects auto-detect `.hatchery/Dockerfile` if present or fall back to Hatchery's default `rootfs.ext4`. When explicitly configured, a missing file fails intake with HTTP 400. In `dev-flow` and `bug-flow`, active project images are automatically refreshed after agent code pushes (cache hit when unchanged; fails fast if a Dockerfile edit breaks the build).
    - `setup_command`: optional shell command run once after checkout (e.g., `make generate` on macOS, or `go mod download` on Firecracker). When a Firecracker project uses a custom `dockerfile` or `.hatchery/Dockerfile`, `setup_command` is automatically deferred to run inside the resolved project rootfs image rather than the minimal default rootfs.
    - `verify_command`: injected into agent prompts (`implement`, `code-review`, `ci-fix`, `pr-feedback`, `bug-flow`) and executed by `ci_mode: "local"`.
    - `developer_dir`: optional `DEVELOPER_DIR` validated under `/Applications/` or `/Library/Developer/` on `hatchery-macos`.
 
 2. **Restart Affected Systemd Services (Mandatory):**
-   [`deploy/hatchery-linear.service`](../deploy/hatchery-linear.service) and [`deploy/hatchery.service`](../deploy/hatchery.service) load `/etc/hatchery/projects.json` via systemd `LoadCredential=projects.json:/etc/hatchery/projects.json` (and [`deploy/hatchery-staging.service`](../deploy/hatchery-staging.service) loads `/etc/hatchery/projects-staging.json`), which snapshots the file into a per-unit private tmpfs at service start. Editing the file does **not** hot-reload. Check that no workflow is mid-flight, then restart `hatchery-linear.service` and `hatchery.service` (plus `hatchery-staging.service` whenever `"env": "staging"` entries change):
+   [`deploy/hatchery-linear.service`](../deploy/hatchery-linear.service) and [`deploy/hatchery.service`](../deploy/hatchery.service) load `/etc/hatchery/projects.json` via systemd `LoadCredential=projects.json:/etc/hatchery/projects.json` (and [`deploy/hatchery-staging.service`](../deploy/hatchery-staging.service) loads `/etc/hatchery/projects-staging.json`), which snapshots the file into a per-unit private tmpfs at service start. Editing `projects.json` does **not** hot-reload (unlike `/var/lib/hatchery-config/models.json`, which hot-reloads per workflow run with zero restarts). Check that no workflow is mid-flight, then restart `hatchery-linear.service` and `hatchery.service` (plus `hatchery-staging.service` whenever `"env": "staging"` entries change):
    ```bash
    ssh homedesktop 'sudo systemctl restart hatchery-linear.service hatchery.service && systemctl is-active hatchery-linear.service hatchery.service'
    # If updating /etc/hatchery/projects-staging.json for a staging project:

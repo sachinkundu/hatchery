@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.hatchery.ios-worker-staging</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/sachin/.local/bin/hatchery-macos</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/sachin/.opencode/bin:/Users/sachin/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HATCHET_CLIENT_SERVER_URL</key>
+        <string>https://homedesktop.tailde98db.ts.net:8450</string>
+        <key>HATCHET_CLIENT_HOST_PORT</key>
+        <string>homedesktop.tailde98db.ts.net:8451</string>
+        <key>HATCHET_CLIENT_TLS_STRATEGY</key>
+        <string>tls</string>
+        <key>HATCHET_PROFILE</key>
+        <string>staging</string>
+        <key>HATCHERY_GITHUB_APP_ID</key>
+        <string>6088597</string>
+        <key>HATCHERY_GITHUB_INSTALLATION_ID</key>
+        <string>189931120</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>/Users/sachin/Library/Logs/hatchery-macos-staging.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/sachin/Library/Logs/hatchery-macos-staging.log</string>
+</dict>
+</plist>

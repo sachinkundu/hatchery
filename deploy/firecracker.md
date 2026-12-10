@@ -1,6 +1,6 @@
 # Hatchery Firecracker setup on homedesktop
 
-`sandbox-job` runs a command in a fresh workspace or a copy of a saved workspace. The worker uses its systemd dynamic user and the `hatchery-vm` group to reach the runner over `/run/hatchery-runner.sock`. Firecracker runs under its own `hatchery-vmm` account through the jailer. The guests boot a read-only image with Go, BusyBox, `git`, `agy` CLI, and the host CA bundle, and attach to a NAT-isolated TAP interface (`hatchery-tap0`) for controlled outbound internet access. [Firecracker host guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) · [Jailer reference](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
+`sandbox-job` runs a command in a fresh workspace or a copy of a saved workspace. The worker uses its systemd dynamic user and the `hatchery-vm` group to reach the runner over `/run/hatchery-runner.sock`. Firecracker runs under its own `hatchery-vmm` account through the jailer. The guests boot a read-only image with Go, BusyBox, `git`, `agy` CLI, `opencode` CLI, `openspec`, `termshot`, and the host CA bundle, and attach to a NAT-isolated TAP interface (`hatchery-tap0`) for controlled outbound internet access. [Firecracker host guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) · [Jailer reference](https://github.com/firecracker-microvm/firecracker/blob/main/docs/jailer.md)
 
 ## Server defaults
 
@@ -73,9 +73,11 @@ sudo mv -T /var/lib/hatchery-firecracker/workspace.next /var/lib/hatchery-firecr
 sudo install -m 0755 "$stage/hatchery" /opt/hatchery/hatchery.next
 sudo mv -T /opt/hatchery/hatchery.next /opt/hatchery/hatchery
 sudo install -d -m 0700 /etc/hatchery
-for cred in agy-oauth-token forgejo-token; do
+for cred in agy-oauth-token melious-api-key forgejo-token; do
   sudo test -f "/etc/hatchery/$cred" || sudo install -m 0600 /dev/null "/etc/hatchery/$cred"
 done
+sudo install -d -m 0755 /var/lib/hatchery-config
+sudo test -f /var/lib/hatchery-config/models.json || sudo install -m 0644 deploy/models.example.json /var/lib/hatchery-config/models.json
 sudo install -m 0644 deploy/hatchery{,-net,-runner}.service deploy/hatchery-runner.socket /etc/systemd/system/
 sudo systemd-analyze verify /etc/systemd/system/hatchery{,-net,-runner}.service /etc/systemd/system/hatchery-runner.socket
 sudo systemctl daemon-reload
@@ -130,9 +132,10 @@ The Hatchet run ID is the sandbox job ID by default. Multi-step workflows (or `s
 ./deploy/sync-agy-oauth.sh
 ```
 
+- `/etc/hatchery/melious-api-key` (`0600`, root-only; loaded exclusively by `hatchery-runner.service`, never by `hatchery.service` or `hatchery-staging.service`) — injected as `MELIOUS_API_KEY` when `"credentials": ["melious"]` (`CredentialMelious`) is requested, writing an ephemeral `0600` OpenCode config on RAM-only `tmpfs` at `/run/hatchery/home/.config/opencode/opencode.json` referencing `{env:MELIOUS_API_KEY}` and symlinking OpenSpec skills into `.agents/skills` and `.config/opencode/skills`.
 - `/etc/hatchery/forgejo-token` (`0600`, root-only) — injected as `FORGEJO_TOKEN` with an ephemeral `tmpfs` `GIT_ASKPASS` helper (`/run/hatchery/git-askpass`) when `"credentials": ["forgejo"]` is requested.
 
-Secrets are written only to the per-VM `0600` `source.img` (deleted on VM exit), never baked into `rootfs.ext4`, never written to `/work` (`workspace.ext4` / `workspace.tar.gz`), never stored in `job.json`, and redacted (`[REDACTED]`, including nested JSON `access_token`, `refresh_token`, and `id_token` fields) from guest logs and error strings. Pass `"model": "<model-id>"` in a sandbox request to expose `HATCHERY_MODEL` and `AGY_MODEL` for that step. If the OAuth token expires or is revoked, re-run `./deploy/sync-agy-oauth.sh` on Mac and resume any paused **Needs Human** workflow in Linear.
+Secrets are written only to the per-VM `0600` `source.img` (deleted on VM exit), never baked into `rootfs.ext4`, never stored in `/var/lib/hatchery-config`, never written to `/work` (`workspace.ext4` / `workspace.tar.gz`), never stored in `job.json`, and redacted (`[REDACTED]`, including nested JSON `access_token`, `refresh_token`, `id_token` fields and `MELIOUS_API_KEY` / `sk-mel-*` tokens) from guest logs and error strings. Pass `"model": "<model-id>"` in a sandbox request to expose `HATCHERY_MODEL` and `AGY_MODEL` for that step (workflow stages hot-resolve provider, runner `agy`/`opencode`, and model per run from `/var/lib/hatchery-config/models.json`). If the OAuth token expires or is revoked, re-run `./deploy/sync-agy-oauth.sh` on Mac and resume any paused **Needs Human** workflow in Linear.
 
 On homedesktop, retrieve artifacts by run ID. Log downloads work while the job is running. The compressed workspace archive becomes available after the command exits, when it fits within the archive limit. If the process was interrupted or the archive exceeds its cap, use the saved workspace disk through `resume_from`.
 
@@ -170,9 +173,9 @@ sudo curl --fail --silent --show-error --unix-socket /run/hatchery-runner.sock \
 
 ### Per-project Dockerfile rootfs builder & LRU cache
 
-`hatchery-runner` builds content-addressed `<repo-slug>-<hash16>.ext4` rootfs images from a project's Dockerfile (`.hatchery/Dockerfile` by convention, or an explicit relative path such as `deploy/ci.Dockerfile`), overlaying Hatchery's 4-binary guest harness (`init`, `agy`, `openspec` + `openspec-skills/`, `termshot`, plus optional `busybox`), `/etc/hatchery/image.env`, UID/GID `1000` `hatchery`, host CA bundle, and `/etc/resolv.conf`.
+`hatchery-runner` builds content-addressed `<repo-slug>-<hash16>.ext4` rootfs images (schema `hatchery-rootfs-v2`) from a project's Dockerfile (`.hatchery/Dockerfile` by convention, or an explicit relative path such as `deploy/ci.Dockerfile`), overlaying Hatchery's 5-binary guest harness (`init`, `agy`, `opencode`, `openspec` + `openspec-skills/`, `termshot`, plus optional `busybox`), `/etc/hatchery/image.env`, UID/GID `1000` `hatchery`, host CA bundle, and `/etc/resolv.conf`.
 
-1. **Stage the 4-binary guest harness on `homedesktop`** (requires Docker daemon for project builds and `e2fsprogs`/`mkfs.ext4`):
+1. **Stage the 5-binary guest harness on `homedesktop`** (requires Docker daemon for project builds and `e2fsprogs`/`mkfs.ext4`):
 
 ```bash
 sudo deploy/build-guest.sh --export-harness /var/lib/hatchery-firecracker/harness

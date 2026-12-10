@@ -349,15 +349,16 @@ func TestProjectConfig_DockerfileValidationAndNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadProjectRegistry(deploy/projects.example.json): %v", err)
 	}
-	hatcheryCfg, ok := exampleProjects["hatchery"]
-	if !ok {
-		t.Fatal("deploy/projects.example.json missing hatchery project")
+	if _, ok := exampleProjects["hatchery"]; ok {
+		t.Fatal("deploy/projects.example.json must not register hatchery as a Hatchery-managed project")
 	}
-	if hatcheryCfg.Dockerfile != "deploy/ci.Dockerfile" || hatcheryCfg.Env != EnvProd || !hatcheryCfg.StagingCD {
-		t.Fatalf("unexpected hatchery example config: %+v", hatcheryCfg)
+	if len(exampleProjects) != 3 {
+		t.Fatalf("deploy/projects.example.json project count = %d, want 3 (hatchery-test, hatchery-ios-test, polestr)", len(exampleProjects))
 	}
-	if exampleProjects["hatchery-test"].StagingCD || exampleProjects["polestr"].StagingCD {
-		t.Fatalf("only hatchery should enable staging_cd in projects.example.json")
+	for name, cfg := range exampleProjects {
+		if cfg.StagingCD {
+			t.Fatalf("deploy/projects.example.json project %q unexpectedly enabled staging_cd", name)
+		}
 	}
 }
 
