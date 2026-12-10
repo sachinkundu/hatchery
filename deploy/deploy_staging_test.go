@@ -188,7 +188,7 @@ func TestDeployStagingHelp(t *testing.T) {
 			if err != nil {
 				t.Fatalf("deploy-staging.sh %s failed: %v\nstderr: %s", flag, err, stderr)
 			}
-			for _, want := range []string{"Usage:", "--ref", "--dry-run"} {
+			for _, want := range []string{"Usage:", "--ref", "--force", "--dry-run", "HATCHERY_STAGING_PREV_DIR"} {
 				if !strings.Contains(stdout, want) {
 					t.Errorf("help output missing %q:\n%s", want, stdout)
 				}
@@ -201,6 +201,7 @@ func TestDeployStagingDryRun(t *testing.T) {
 	tmp := t.TempDir()
 	srcDir := filepath.Join(tmp, "src")
 	stagingDir := filepath.Join(tmp, "staging")
+	stagingPrevDir := filepath.Join(tmp, "staging-prev")
 	lockFile := filepath.Join(tmp, "locks", "deploy.lock")
 	systemctlLog := filepath.Join(tmp, "systemctl.log")
 
@@ -208,18 +209,23 @@ func TestDeployStagingDryRun(t *testing.T) {
 	systemctlStub := writeSystemctlStub(t, tmp, systemctlLog, 0)
 
 	stdout, stderr, err := runDeploy(t, map[string]string{
-		"HATCHERY_SRC_DIR":     srcDir,
-		"HATCHERY_STAGING_DIR": stagingDir,
-		"HATCHERY_SYSTEMCTL":   systemctlStub,
-		"HATCHERY_LOCK_FILE":   lockFile,
-		"HATCHERY_NO_FETCH":    "1",
-	}, "--dry-run", "--ref=HEAD")
+		"HATCHERY_SRC_DIR":          srcDir,
+		"HATCHERY_STAGING_DIR":      stagingDir,
+		"HATCHERY_STAGING_PREV_DIR": stagingPrevDir,
+		"HATCHERY_SYSTEMCTL":        systemctlStub,
+		"HATCHERY_LOCK_FILE":        lockFile,
+		"HATCHERY_NO_FETCH":         "1",
+	}, "--dry-run", "--force", "--ref=HEAD")
 	if err != nil {
 		t.Fatalf("--dry-run failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
 
 	expectedFragments := []string{
 		sha,
+		"force:",
+		"--force",
+		"staging_prev_dir:",
+		stagingPrevDir,
 		filepath.Join(stagingDir, "hatchery.next"),
 		filepath.Join(stagingDir, "hatchery-linear.next"),
 		filepath.Join(stagingDir, "prompts/"),
@@ -235,6 +241,9 @@ func TestDeployStagingDryRun(t *testing.T) {
 
 	if _, err := os.Stat(stagingDir); !os.IsNotExist(err) {
 		t.Errorf("expected staging dir %s not to be created during --dry-run, stat err=%v", stagingDir, err)
+	}
+	if _, err := os.Stat(stagingPrevDir); !os.IsNotExist(err) {
+		t.Errorf("expected staging prev dir %s not to be created during --dry-run, stat err=%v", stagingPrevDir, err)
 	}
 	if _, err := os.Stat(lockFile); !os.IsNotExist(err) {
 		t.Errorf("expected lock file %s not to be created during --dry-run, stat err=%v", lockFile, err)
@@ -650,14 +659,21 @@ func TestDeployStagingFailClosedErrors(t *testing.T) {
 
 	baseEnv := func(staging, goBin string) map[string]string {
 		return map[string]string{
-			"HATCHERY_SRC_DIR":        srcDir,
-			"HATCHERY_STAGING_DIR":    staging,
-			"HATCHERY_GO":             goBin,
-			"HATCHERY_SYSTEMCTL":      systemctlStub,
-			"HATCHERY_LOCK_FILE":      lockFile,
-			"HATCHERY_NO_FETCH":       "1",
-			"HATCHERY_SETTLE_SECONDS": "0",
+			"HATCHERY_SRC_DIR":          srcDir,
+			"HATCHERY_STAGING_DIR":      staging,
+			"HATCHERY_STAGING_PREV_DIR": filepath.Join(tmp, "staging-prev"),
+			"HATCHERY_GO":               goBin,
+			"HATCHERY_SYSTEMCTL":        systemctlStub,
+			"HATCHERY_LOCK_FILE":        lockFile,
+			"HATCHERY_NO_FETCH":         "1",
+			"HATCHERY_SETTLE_SECONDS":   "0",
 		}
+	}
+
+	withPrevDir := func(prev string) map[string]string {
+		e := baseEnv(stagingDir, goStub)
+		e["HATCHERY_STAGING_PREV_DIR"] = prev
+		return e
 	}
 
 	invalidSettleEnv := baseEnv(stagingDir, goStub)
@@ -752,6 +768,36 @@ func TestDeployStagingFailClosedErrors(t *testing.T) {
 			env:     baseEnv(stagingDir, goFailSecond),
 			args:    []string{"--ref", "HEAD"},
 			errHint: "simulated go build failure",
+		},
+		{
+			name:    "staging prev dir targets root",
+			env:     withPrevDir("/"),
+			args:    []string{"--ref", "HEAD"},
+			errHint: "unsafe HATCHERY_STAGING_PREV_DIR",
+		},
+		{
+			name:    "staging prev dir overlaps hardcoded production root",
+			env:     withPrevDir("/opt/hatchery/prev"),
+			args:    []string{"--ref", "HEAD"},
+			errHint: "unsafe HATCHERY_STAGING_PREV_DIR",
+		},
+		{
+			name:    "staging prev dir overlaps src dir",
+			env:     withPrevDir(prodDir),
+			args:    []string{"--ref", "HEAD"},
+			errHint: "unsafe HATCHERY_STAGING_PREV_DIR",
+		},
+		{
+			name:    "staging prev dir overlaps staging dir",
+			env:     withPrevDir(filepath.Join(stagingDir, "prev")),
+			args:    []string{"--ref", "HEAD"},
+			errHint: "unsafe HATCHERY_STAGING_PREV_DIR",
+		},
+		{
+			name:    "staging prev dir contains relative traversal",
+			env:     withPrevDir(filepath.Join(tmp, "missing") + "/../staging-prev"),
+			args:    []string{"--ref", "HEAD"},
+			errHint: "unsafe HATCHERY_STAGING_PREV_DIR",
 		},
 	}
 
@@ -968,4 +1014,349 @@ func TestDeployStagingGoBinaryFallbackAndOverride(t *testing.T) {
 			t.Errorf("go invocations = %q, want two path-go calls", string(got))
 		}
 	})
+}
+
+func commitFixturePromptChange(t *testing.T, srcDir, content, msg string) string {
+	t.Helper()
+	const relPath = "prompts/hello.tmpl"
+	writeRepoFile(t, srcDir, relPath, content)
+	runGit(t, srcDir, "add", relPath)
+	runGit(t, srcDir, "commit", "-m", msg)
+	return runGit(t, srcDir, "rev-parse", "HEAD")
+}
+
+func TestDeployStagingIdempotentSameSHASkipAndForce(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	stagingDir := filepath.Join(tmp, "staging")
+	stagingPrevDir := filepath.Join(tmp, "staging-prev")
+	lockFile := filepath.Join(tmp, "deploy.lock")
+	systemctlLog := filepath.Join(tmp, "systemctl.log")
+	goLog := filepath.Join(tmp, "go.log")
+
+	sha1 := initFixtureRepo(t, srcDir, false)
+	goStub := writeRecordedGoStub(t, tmp, "go-stub", goLog, "build")
+	systemctlActive := writeSystemctlStub(t, tmp, systemctlLog, 0)
+	inactiveDir := filepath.Join(tmp, "inactive-stub")
+	if err := os.MkdirAll(inactiveDir, 0o755); err != nil {
+		t.Fatalf("mkdir inactive-stub: %v", err)
+	}
+	systemctlInactive := writeSystemctlStub(t, inactiveDir, filepath.Join(tmp, "systemctl-inactive.log"), 3)
+
+	baseEnv := func(sysBin string) map[string]string {
+		return map[string]string{
+			"HATCHERY_SRC_DIR":          srcDir,
+			"HATCHERY_STAGING_DIR":      stagingDir,
+			"HATCHERY_STAGING_PREV_DIR": stagingPrevDir,
+			"HATCHERY_GO":               goStub,
+			"HATCHERY_SYSTEMCTL":        sysBin,
+			"HATCHERY_LOCK_FILE":        lockFile,
+			"HATCHERY_NO_FETCH":         "1",
+			"HATCHERY_SETTLE_SECONDS":   "0",
+		}
+	}
+
+	// First deploy builds and restarts.
+	stdout, stderr, err := runDeploy(t, baseEnv(systemctlActive), "--ref", sha1)
+	if err != nil {
+		t.Fatalf("first deploy failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+
+	// Reset logs and re-run at the exact same SHA without --force -> fast-path skip.
+	_ = os.Remove(goLog)
+	_ = os.Remove(systemctlLog)
+	stdout, stderr, err = runDeploy(t, baseEnv(systemctlActive), "--ref", sha1)
+	if err != nil {
+		t.Fatalf("idempotent re-deploy failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	wantSkip := "Staging already at " + sha1 + "; nothing to deploy"
+	if !strings.Contains(stdout, wantSkip) {
+		t.Errorf("stdout = %q, want substring %q", stdout, wantSkip)
+	}
+	if _, statErr := os.Stat(goLog); !os.IsNotExist(statErr) {
+		t.Errorf("expected zero go build invocations on idempotent fast-path")
+	}
+	sysBytes, err := os.ReadFile(systemctlLog)
+	if err != nil {
+		t.Fatalf("read systemctl log: %v", err)
+	}
+	if got := strings.TrimSpace(string(sysBytes)); got != "is-active --quiet hatchery-staging.service" {
+		t.Errorf("systemctl log on fast-path = %q, want only is-active check", got)
+	}
+
+	// Re-run at the exact same SHA with --force -> bypasses fast-path, rebuilds and restarts.
+	_ = os.Remove(goLog)
+	_ = os.Remove(systemctlLog)
+	stdout, stderr, err = runDeploy(t, baseEnv(systemctlActive), "--force", "--ref", sha1)
+	if err != nil {
+		t.Fatalf("--force re-deploy failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	goBytes, err := os.ReadFile(goLog)
+	if err != nil {
+		t.Fatalf("read go log after --force: %v", err)
+	}
+	if got := strings.TrimSpace(string(goBytes)); got != "build\nbuild" {
+		t.Errorf("go invocations after --force = %q, want two builds", got)
+	}
+	sysBytes, err = os.ReadFile(systemctlLog)
+	if err != nil {
+		t.Fatalf("read systemctl log after --force: %v", err)
+	}
+	if !strings.Contains(string(sysBytes), "restart hatchery-staging.service") {
+		t.Errorf("expected restart on --force, got:\n%s", string(sysBytes))
+	}
+
+	// If service is NOT active at the same SHA, fast-path must NOT skip (attempts rebuild + restart).
+	_ = os.Remove(goLog)
+	_, stderr, err = runDeploy(t, baseEnv(systemctlInactive), "--ref", sha1)
+	if err == nil {
+		t.Fatal("expected failure when inactive systemctl stub fails post-restart is-active")
+	}
+	if !strings.Contains(stderr, "rollback-staging.sh") {
+		t.Errorf("stderr = %q, want rollback-staging.sh hint", stderr)
+	}
+	if _, statErr := os.Stat(goLog); statErr != nil {
+		t.Errorf("expected go build to run when staging service was inactive: %v", statErr)
+	}
+}
+
+func TestDeployStagingSnapshotAndUnverifiedProtection(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	stagingDir := filepath.Join(tmp, "staging")
+	stagingPrevDir := filepath.Join(tmp, "staging-prev")
+	lockFile := filepath.Join(tmp, "deploy.lock")
+	systemctlLog := filepath.Join(tmp, "systemctl.log")
+
+	sha1 := initFixtureRepo(t, srcDir, true)
+	sha2 := commitFixturePromptChange(t, srcDir, "prompt-v2\n", "commit v2")
+	sha3 := commitFixturePromptChange(t, srcDir, "prompt-v3-broken\n", "commit v3")
+	sha4 := commitFixturePromptChange(t, srcDir, "prompt-v4-fixed\n", "commit v4")
+
+	goStub := writeGoBuildStub(t, tmp, "")
+	systemctlActive := writeSystemctlStub(t, tmp, systemctlLog, 0)
+	failActiveDir := filepath.Join(tmp, "fail-active-stub")
+	if err := os.MkdirAll(failActiveDir, 0o755); err != nil {
+		t.Fatalf("mkdir fail-active-stub: %v", err)
+	}
+	systemctlFailActive := writeSystemctlStub(t, failActiveDir, filepath.Join(tmp, "sys-fail.log"), 3)
+
+	envFor := func(sysBin string) map[string]string {
+		return map[string]string{
+			"HATCHERY_SRC_DIR":          srcDir,
+			"HATCHERY_STAGING_DIR":      stagingDir,
+			"HATCHERY_STAGING_PREV_DIR": stagingPrevDir,
+			"HATCHERY_GO":               goStub,
+			"HATCHERY_SYSTEMCTL":        sysBin,
+			"HATCHERY_LOCK_FILE":        lockFile,
+			"HATCHERY_NO_FETCH":         "1",
+			"HATCHERY_SETTLE_SECONDS":   "0",
+		}
+	}
+
+	// 1. Deploy sha1 (first-time deploy: no prior staging to snapshot).
+	if stdout, stderr, err := runDeploy(t, envFor(systemctlActive), "--ref", sha1); err != nil {
+		t.Fatalf("deploy sha1 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if _, err := os.Stat(stagingPrevDir); !os.IsNotExist(err) {
+		t.Errorf("expected stagingPrevDir not to exist after first deploy, stat err=%v", err)
+	}
+	// Seed a runtime evals cache inside staging to verify snapshot excludes runtime caches.
+	writeRepoFile(t, stagingDir, "evals/.venv/runtime.txt", "do-not-snapshot\n")
+
+	// 2. Deploy sha2 -> snapshots sha1 into stagingPrevDir and clears .deploy-unverified.
+	if stdout, stderr, err := runDeploy(t, envFor(systemctlActive), "--ref", sha2); err != nil {
+		t.Fatalf("deploy sha2 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	prevVer, err := os.ReadFile(filepath.Join(stagingPrevDir, "VERSION"))
+	if err != nil {
+		t.Fatalf("read prev VERSION after sha2: %v", err)
+	}
+	if !strings.HasPrefix(string(prevVer), sha1+" ") {
+		t.Errorf("prev VERSION = %q, want prefix %q", string(prevVer), sha1+" ")
+	}
+	if _, err := os.Stat(filepath.Join(stagingPrevDir, ".deploy-unverified")); !os.IsNotExist(err) {
+		t.Errorf("expected .deploy-unverified to be removed after healthy deploy, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stagingPrevDir, "evals", ".venv")); !os.IsNotExist(err) {
+		t.Errorf("expected runtime evals/.venv to be excluded from snapshot, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stagingDir, "evals", ".venv", "runtime.txt")); err != nil {
+		t.Errorf("expected live staging evals/.venv/runtime.txt to be preserved: %v", err)
+	}
+
+	// 3. Deploy sha3 with failing is-active -> snapshots sha2, leaves .deploy-unverified intact, prints rollback hint.
+	_, stderr, err := runDeploy(t, envFor(systemctlFailActive), "--ref", sha3)
+	if err == nil {
+		t.Fatal("expected sha3 deploy to fail when is-active fails")
+	}
+	if !strings.Contains(stderr, "deploy/rollback-staging.sh") || !strings.Contains(stderr, stagingPrevDir) {
+		t.Errorf("stderr = %q, want rollback hint with %s", stderr, stagingPrevDir)
+	}
+	prevVer, err = os.ReadFile(filepath.Join(stagingPrevDir, "VERSION"))
+	if err != nil {
+		t.Fatalf("read prev VERSION after failed sha3: %v", err)
+	}
+	if !strings.HasPrefix(string(prevVer), sha2+" ") {
+		t.Errorf("prev VERSION = %q, want known-good %q", string(prevVer), sha2+" ")
+	}
+	if _, err := os.Stat(filepath.Join(stagingPrevDir, ".deploy-unverified")); err != nil {
+		t.Errorf("expected .deploy-unverified to remain intact after failed deploy: %v", err)
+	}
+
+	// 4. Deploy sha4 (healthy) while .deploy-unverified exists -> MUST preserve known-good sha2 in prev, then clear marker.
+	stdout, stderr, err := runDeploy(t, envFor(systemctlActive), "--ref", sha4)
+	if err != nil {
+		t.Fatalf("deploy sha4 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "preserving existing rollback snapshot") {
+		t.Errorf("expected warning preserving rollback snapshot in stderr, got:\n%s", stderr)
+	}
+	prevVer, err = os.ReadFile(filepath.Join(stagingPrevDir, "VERSION"))
+	if err != nil {
+		t.Fatalf("read prev VERSION after sha4: %v", err)
+	}
+	if !strings.HasPrefix(string(prevVer), sha2+" ") {
+		t.Errorf("prev VERSION = %q, want preserved known-good %q (must not overwrite with broken sha3)", string(prevVer), sha2+" ")
+	}
+	if _, err := os.Stat(filepath.Join(stagingPrevDir, ".deploy-unverified")); !os.IsNotExist(err) {
+		t.Errorf("expected .deploy-unverified to be cleared once sha4 became active, stat err=%v", err)
+	}
+	curVer, err := os.ReadFile(filepath.Join(stagingDir, "VERSION"))
+	if err != nil {
+		t.Fatalf("read staging VERSION after sha4: %v", err)
+	}
+	if !strings.HasPrefix(string(curVer), sha4+" ") {
+		t.Errorf("staging VERSION = %q, want prefix %q", string(curVer), sha4+" ")
+	}
+}
+
+func TestDeployStagingClearsRolledBackSHA(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	stagingDir := filepath.Join(tmp, "staging")
+	stagingPrevDir := filepath.Join(tmp, "staging-prev")
+	lockFile := filepath.Join(tmp, "deploy.lock")
+	systemctlLog := filepath.Join(tmp, "systemctl.log")
+
+	sha1 := initFixtureRepo(t, srcDir, false)
+	sha2 := commitFixturePromptChange(t, srcDir, "prompt-v2\n", "commit v2")
+	sha3 := commitFixturePromptChange(t, srcDir, "prompt-v3\n", "commit v3")
+
+	goStub := writeGoBuildStub(t, tmp, "")
+	systemctlActive := writeSystemctlStub(t, tmp, systemctlLog, 0)
+
+	env := map[string]string{
+		"HATCHERY_SRC_DIR":          srcDir,
+		"HATCHERY_STAGING_DIR":      stagingDir,
+		"HATCHERY_STAGING_PREV_DIR": stagingPrevDir,
+		"HATCHERY_GO":               goStub,
+		"HATCHERY_SYSTEMCTL":        systemctlActive,
+		"HATCHERY_LOCK_FILE":        lockFile,
+		"HATCHERY_NO_FETCH":         "1",
+		"HATCHERY_SETTLE_SECONDS":   "0",
+	}
+
+	// Deploy sha1, then pin sha2 as rolled back.
+	if stdout, stderr, err := runDeploy(t, env, "--ref", sha1); err != nil {
+		t.Fatalf("deploy sha1 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	pinPath := filepath.Join(stagingDir, ".rolled-back-sha")
+	writeRepoFile(t, stagingDir, ".rolled-back-sha", sha2+"\n")
+
+	// Deploying newer sha3 clears .rolled-back-sha (pinned sha2 != sha3).
+	if stdout, stderr, err := runDeploy(t, env, "--ref", sha3); err != nil {
+		t.Fatalf("deploy sha3 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if _, err := os.Stat(pinPath); !os.IsNotExist(err) {
+		t.Errorf("expected .rolled-back-sha to be removed when deploying newer sha3, stat err=%v", err)
+	}
+
+	// Re-pin sha3 and re-deploy sha3 with --force -> clears .rolled-back-sha.
+	writeRepoFile(t, stagingDir, ".rolled-back-sha", sha3+"\n")
+	if stdout, stderr, err := runDeploy(t, env, "--force", "--ref", sha3); err != nil {
+		t.Fatalf("--force deploy sha3 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if _, err := os.Stat(pinPath); !os.IsNotExist(err) {
+		t.Errorf("expected .rolled-back-sha to be removed on --force, stat err=%v", err)
+	}
+
+	// Re-pin sha2 while currently on sha3, and deploy sha2 WITHOUT --force -> keeps .rolled-back-sha.
+	writeRepoFile(t, stagingDir, ".rolled-back-sha", sha2+"\n")
+	if stdout, stderr, err := runDeploy(t, env, "--ref", sha2); err != nil {
+		t.Fatalf("deploy sha2 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if _, err := os.Stat(pinPath); err != nil {
+		t.Errorf("expected .rolled-back-sha matching deployed sha without --force to remain, stat err=%v", err)
+	}
+}
+
+func TestDeployStagingSyncFailureAbortsWithRollbackHint(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	stagingDir := filepath.Join(tmp, "staging")
+	stagingPrevDir := filepath.Join(tmp, "staging-prev")
+	lockFile := filepath.Join(tmp, "deploy.lock")
+	systemctlLog := filepath.Join(tmp, "systemctl.log")
+
+	sha1 := initFixtureRepo(t, srcDir, false)
+	sha2 := commitFixturePromptChange(t, srcDir, "prompt-v2\n", "commit v2")
+	goStub := writeGoBuildStub(t, tmp, "")
+	systemctlStub := writeSystemctlStub(t, tmp, systemctlLog, 0)
+
+	baseEnv := map[string]string{
+		"HATCHERY_SRC_DIR":          srcDir,
+		"HATCHERY_STAGING_DIR":      stagingDir,
+		"HATCHERY_STAGING_PREV_DIR": stagingPrevDir,
+		"HATCHERY_GO":               goStub,
+		"HATCHERY_SYSTEMCTL":        systemctlStub,
+		"HATCHERY_LOCK_FILE":        lockFile,
+		"HATCHERY_NO_FETCH":         "1",
+		"HATCHERY_SETTLE_SECONDS":   "0",
+	}
+
+	// First deploy establishes a valid known-good staging installation.
+	if stdout, stderr, err := runDeploy(t, baseEnv, "--ref", sha1); err != nil {
+		t.Fatalf("deploy sha1 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+
+	// Build a PATH where rsync fails when syncing into stagingDir/prompts (after snapshot succeeds).
+	fakeBinDir := filepath.Join(tmp, "fake-bin")
+	if err := os.MkdirAll(fakeBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake-bin: %v", err)
+	}
+	realRsync, err := exec.LookPath("rsync")
+	if err != nil {
+		t.Skip("rsync not installed in environment")
+	}
+	failingRsyncBody := `dst="${!#}"
+if [[ "$dst" == ` + shellQuote(filepath.Join(stagingDir, "prompts")) + `* ]]; then
+  echo "simulated rsync failure" >&2
+  exit 23
+fi
+exec ` + shellQuote(realRsync) + ` "$@"
+`
+	writeStubScript(t, fakeBinDir, "rsync", failingRsyncBody)
+
+	_ = os.Remove(systemctlLog)
+	failEnv := make(map[string]string, len(baseEnv)+1)
+	maps.Copy(failEnv, baseEnv)
+	failEnv["PATH"] = fakeBinDir + string(os.PathListSeparator) + os.Getenv("PATH")
+
+	_, stderr, err := runDeploy(t, failEnv, "--ref", sha2)
+	if err == nil {
+		t.Fatal("expected non-zero exit when rsync fails during prompts sync")
+	}
+	if !strings.Contains(stderr, "failed to sync prompts/") {
+		t.Errorf("stderr = %q, want sync failure message", stderr)
+	}
+	if !strings.Contains(stderr, "deploy/rollback-staging.sh") {
+		t.Errorf("stderr = %q, want rollback-staging.sh hint", stderr)
+	}
+	if _, statErr := os.Stat(filepath.Join(stagingPrevDir, ".deploy-unverified")); statErr != nil {
+		t.Errorf("expected .deploy-unverified to remain intact after sync failure: %v", statErr)
+	}
+	if _, statErr := os.Stat(systemctlLog); !os.IsNotExist(statErr) {
+		t.Errorf("expected zero systemctl restart calls after prompts sync failure")
+	}
 }
