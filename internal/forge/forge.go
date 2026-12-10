@@ -22,15 +22,16 @@ const (
 
 // PullRequest describes a pull request on a Git forge.
 type PullRequest struct {
-	Number  int    `json:"number"`
-	Title   string `json:"title"`
-	HTMLURL string `json:"html_url"`
-	Head    string `json:"head"`
-	HeadSHA string `json:"head_sha,omitempty"`
-	Base    string `json:"base"`
-	Draft   bool   `json:"draft"`
-	State   string `json:"state"`
-	Merged  bool   `json:"merged"`
+	Number         int    `json:"number"`
+	Title          string `json:"title"`
+	HTMLURL        string `json:"html_url"`
+	Head           string `json:"head"`
+	HeadSHA        string `json:"head_sha,omitempty"`
+	MergeCommitSHA string `json:"merge_commit_sha,omitempty"`
+	Base           string `json:"base"`
+	Draft          bool   `json:"draft"`
+	State          string `json:"state"`
+	Merged         bool   `json:"merged"`
 }
 
 // ReviewState represents the outcome of a pull request review on a Git forge.

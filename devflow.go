@@ -1168,6 +1168,9 @@ func observePRSurface(
 					return state, fmt.Errorf("pr-review: merge approved PR #%d: %w", state.PRNumber, err)
 				}
 				state.Trace = append(state.Trace, "pr:merged")
+				refreshMergedPRHeadSHA(ctx, provider, forge.PullRequest{}, &state)
+			} else {
+				refreshMergedPRHeadSHA(ctx, provider, activity.PR, &state)
 			}
 			ctx.Log(fmt.Sprintf("[pr-review] %s; proceeding to archive-change", decision.Summary))
 			return state, nil
@@ -1177,6 +1180,34 @@ func observePRSurface(
 			}
 		}
 	}
+}
+
+func refreshMergedPRHeadSHA(ctx context.Context, provider forge.Provider, pr forge.PullRequest, state *devFlowState) {
+	if sha := strings.TrimSpace(pr.MergeCommitSHA); sha != "" {
+		state.HeadSHA = sha
+		return
+	}
+	if sha := fetchMergedPRSHA(ctx, provider, state.Repo, state.PRNumber); sha != "" {
+		state.HeadSHA = sha
+		return
+	}
+	if sha := strings.TrimSpace(pr.HeadSHA); sha != "" {
+		state.HeadSHA = sha
+	}
+}
+
+func fetchMergedPRSHA(ctx context.Context, provider forge.Provider, repo string, prNumber int) string {
+	if provider == nil || prNumber <= 0 {
+		return ""
+	}
+	refreshed, err := provider.GetPR(ctx, repo, prNumber)
+	if err != nil {
+		return ""
+	}
+	if sha := strings.TrimSpace(refreshed.MergeCommitSHA); sha != "" {
+		return sha
+	}
+	return strings.TrimSpace(refreshed.HeadSHA)
 }
 
 func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {

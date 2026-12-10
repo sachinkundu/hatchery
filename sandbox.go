@@ -25,7 +25,7 @@ const (
 	sandboxPollInterval    = 2 * time.Second
 	ensureImageTimeout     = 20 * time.Minute
 	defaultStagingCDSock   = "/run/hatchery-cd.sock"
-	stagingCDDeployTimeout = 25 * time.Minute
+	stagingCDDeployTimeout = 35 * time.Minute
 )
 
 type stagingCDDeployer interface {

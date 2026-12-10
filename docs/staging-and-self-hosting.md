@@ -107,7 +107,7 @@ Every green commit on `sachin/hatchery` `main` is continuously deployed to `hatc
 - **Background sync for direct/manual merges:** `deploy/hatchery-cd-sync.timer` + `deploy/hatchery-cd-sync.service` call `POST /sync-main` every 60 seconds, and `hatchery-linear.service` (with `SupplementaryGroups=hatchery-vm`) sends a best-effort async `POST /sync-main` nudge whenever a `pull_request` `merged` webhook arrives for a `staging_cd: true` repository. Once CI is verified, `hatchery-cd` detaches deploy/rollback script execution from the caller HTTP context so a short nudge timeout cannot abort a Staging deploy mid-build.
 - **Host installation on `homedesktop`:**
   ```bash
-  CGO_ENABLED=0 go build -trimpath -o /usr/local/libexec/hatchery/hatchery-cd ./cmd/hatchery-cd
+  CGO_ENABLED=0 go build -trimpath -o /tmp/hatchery-cd ./cmd/hatchery-cd && sudo install -m 0755 /tmp/hatchery-cd /usr/local/libexec/hatchery/hatchery-cd && rm -f /tmp/hatchery-cd
   sudo install -m 0644 deploy/hatchery-cd.{socket,service} deploy/hatchery-cd-sync.{service,timer} /etc/systemd/system/
   sudo systemctl daemon-reload && sudo systemctl enable --now hatchery-cd.socket hatchery-cd-sync.timer
   ```

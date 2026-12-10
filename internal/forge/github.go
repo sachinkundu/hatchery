@@ -61,14 +61,15 @@ func NewGitHubClient(cfg GitHubConfig) (*GitHubClient, error) {
 }
 
 type githubPRPayload struct {
-	NodeID  string `json:"node_id"`
-	Number  int    `json:"number"`
-	Title   string `json:"title"`
-	HTMLURL string `json:"html_url"`
-	Draft   bool   `json:"draft"`
-	State   string `json:"state"`
-	Merged  bool   `json:"merged"`
-	Head    struct {
+	NodeID         string `json:"node_id"`
+	Number         int    `json:"number"`
+	Title          string `json:"title"`
+	HTMLURL        string `json:"html_url"`
+	Draft          bool   `json:"draft"`
+	State          string `json:"state"`
+	Merged         bool   `json:"merged"`
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	Head           struct {
 		Ref string `json:"ref"`
 		SHA string `json:"sha"`
 	} `json:"head"`
@@ -79,15 +80,16 @@ type githubPRPayload struct {
 
 func (p githubPRPayload) toPullRequest() PullRequest {
 	return PullRequest{
-		Number:  p.Number,
-		Title:   p.Title,
-		HTMLURL: p.HTMLURL,
-		Head:    p.Head.Ref,
-		HeadSHA: p.Head.SHA,
-		Base:    p.Base.Ref,
-		Draft:   p.Draft,
-		State:   p.State,
-		Merged:  p.Merged,
+		Number:         p.Number,
+		Title:          p.Title,
+		HTMLURL:        p.HTMLURL,
+		Head:           p.Head.Ref,
+		HeadSHA:        p.Head.SHA,
+		MergeCommitSHA: strings.TrimSpace(p.MergeCommitSHA),
+		Base:           p.Base.Ref,
+		Draft:          p.Draft,
+		State:          p.State,
+		Merged:         p.Merged,
 	}
 }
 

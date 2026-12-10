@@ -551,6 +551,7 @@ func autoMergeBugPR(ctx hatchet.Context, provider forge.Provider, hasForge bool,
 	if err := provider.MergePR(ctx, state.Repo, state.PRNumber); err != nil {
 		return fmt.Errorf("merge-pr: auto-merge PR #%d: %w", state.PRNumber, err)
 	}
+	refreshMergedPRHeadSHA(ctx, provider, forge.PullRequest{}, state)
 	state.PRApproved = true
 	state.AutoMerged = true
 	state.Trace = append(state.Trace, "pr:auto-merged")

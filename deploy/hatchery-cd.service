@@ -5,7 +5,13 @@ After=hatchery-cd.socket
 
 [Service]
 ExecStart=/usr/local/libexec/hatchery/hatchery-cd
+CacheDirectory=hatchery-cd
+RuntimeDirectory=hatchery-cd
+RuntimeDirectoryMode=0700
 LoadCredential=forgejo-token:/etc/hatchery/forgejo-token
+Environment=HOME=/root
+Environment=GOCACHE=/var/cache/hatchery-cd/go-build
+Environment=GOMODCACHE=/var/cache/hatchery-cd/gomod
 Environment=HATCHERY_FORGEJO_URL=http://127.0.0.1:8098
 Environment=HATCHERY_CD_REPO=sachin/hatchery
 Environment=HATCHERY_SRC_DIR=/opt/hatchery/src

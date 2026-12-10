@@ -500,6 +500,25 @@ func TestHandleSyncMain_AllBranches(t *testing.T) {
 		}
 	})
 
+	t.Run("returns deploy_in_progress noop immediately when deployMu is held", func(t *testing.T) {
+		srv := newTestCDServer(t, &fakeCIChecker{}, &fakeCmdRunner{})
+		srv.deployMu.Lock()
+		defer srv.deployMu.Unlock()
+
+		rec := httptest.NewRecorder()
+		srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sync-main", http.NoBody))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("locked sync-main status = %d, want 200", rec.Code)
+		}
+		var resp syncMainResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode locked sync-main: %v", err)
+		}
+		if resp.Action != "noop" || resp.Reason != "deploy_in_progress" {
+			t.Fatalf("unexpected locked sync-main resp: %+v", resp)
+		}
+	})
+
 	t.Run("errors on bad body, nil CI, GetCIStatus error, and deploy failure", func(t *testing.T) {
 		var srv *cdServer
 		var deployed bool
@@ -679,25 +698,59 @@ func TestHelpersAndExecRunner(t *testing.T) {
 		t.Fatalf("execCmdRunner echo = (%q, %v)", string(out), err)
 	}
 
-	// Verify canceled context terminates the process group cleanly.
+	// Verify SIGTERM-ignoring grandchild is terminated via process-group SIGKILL after killWaitDelay.
+	start := time.Now()
 	cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	if _, err := (execCmdRunner{}).Run(cancelCtx, "sh", "-c", "sleep 5"); err == nil {
-		t.Fatal("expected canceled sleep command to fail")
+	if _, err := (execCmdRunner{killWaitDelay: 100 * time.Millisecond}).Run(cancelCtx, "sh", "-c", "trap '' TERM; sleep 30"); err == nil {
+		t.Fatal("expected SIGTERM-ignoring command to fail on timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("SIGTERM-ignoring grandchild took %s to die, want <2s via SIGKILL", elapsed)
 	}
 
-	// Verify runDeployScript detaches from caller cancellation once invoked.
+	// Verify buildSubprocessEnv configures safe.directory, GIT_TERMINAL_PROMPT=0, GIT_ASKPASS, and redaction works.
+	srcDir := t.TempDir()
+	env, envCleanup, err := buildSubprocessEnv(cdConfig{
+		srcDir:       srcDir,
+		forgejoToken: "local-sample-cred",
+	})
+	if err != nil {
+		t.Fatalf("buildSubprocessEnv: %v", err)
+	}
+	defer envCleanup()
+	envMap := make(map[string]string, len(env))
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
+	if envMap["GIT_TERMINAL_PROMPT"] != "0" || envMap["GIT_CONFIG_COUNT"] != "1" || envMap["GIT_CONFIG_KEY_0"] != "safe.directory" || envMap["GIT_CONFIG_VALUE_0"] != canonicalSafeDir(srcDir) {
+		t.Fatalf("unexpected git env overrides: %v", envMap)
+	}
+	if envMap["FORGEJO_TOKEN"] != "local-sample-cred" || envMap["GIT_ASKPASS"] == "" {
+		t.Fatalf("expected GIT_ASKPASS and FORGEJO_TOKEN in env")
+	}
+	if info, statErr := os.Stat(envMap["GIT_ASKPASS"]); statErr != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected 0700 git-askpass helper, err=%v mode=%v", statErr, info)
+	}
+
+	// Verify runDeployScript detaches from caller cancellation and redacts secrets from command errors.
 	canceledParent, cancelParent := context.WithCancel(context.Background())
 	cancelParent()
 	var sawActiveCtx bool
 	srv := newTestCDServer(t, nil, ctxCheckRunner{onRun: func(ctx context.Context) {
 		sawActiveCtx = ctx.Err() == nil
 	}})
+	srv.secrets = []string{"local-sample-cred"}
 	if _, err := srv.runDeployScript(canceledParent, testMainSHA, false); err != nil {
 		t.Fatalf("runDeployScript with canceled caller ctx: %v", err)
 	}
 	if !sawActiveCtx {
 		t.Fatal("expected runDeployScript to execute under a non-canceled detached context")
+	}
+	redactedErr := srv.formatCommandError("git fetch", errors.New("exit 128"), []byte("fatal: local-sample-cred rejected"))
+	if strings.Contains(redactedErr, "local-sample-cred") {
+		t.Fatalf("expected secret redacted from command error, got %q", redactedErr)
 	}
 
 	long := bytes.Repeat([]byte("a"), maxErrorOutputBytes+50)
@@ -718,7 +771,7 @@ func TestHelpersAndExecRunner(t *testing.T) {
 	}
 
 	// Invalid Forgejo URL fails newCDServer.
-	if _, err := newCDServer(cdConfig{forgejoURL: "://bad-url", forgejoToken: "tok"}); err == nil {
+	if _, _, err := newCDServer(cdConfig{forgejoURL: "://bad-url", forgejoToken: "tok"}); err == nil {
 		t.Fatal("expected error for invalid forgejoURL")
 	}
 }

@@ -1393,4 +1393,28 @@ func TestBugFlowConclude_StagingCDGate(t *testing.T) {
 			t.Fatal("expected handleBugIntake to resolve StagingCD=true from project registry")
 		}
 	})
+
+	t.Run("autoMergeBugPR captures MergeCommitSHA onto state.HeadSHA for squash/rebase merges", func(t *testing.T) {
+		const branchSHA = "6666666666666666666666666666666666666666"
+		const mergeCommitSHA = "7777777777777777777777777777777777777777"
+		fg := &fakeForgeProvider{
+			prResp: forge.PullRequest{
+				Number:         77,
+				HeadSHA:        branchSHA,
+				MergeCommitSHA: mergeCommitSHA,
+				Merged:         true,
+			},
+		}
+		state := devFlowState{
+			Repo:     "sachin/hatchery",
+			PRNumber: 77,
+			HeadSHA:  branchSHA,
+		}
+		if err := autoMergeBugPR(&fakeDurableContext{}, fg, true, &state); err != nil {
+			t.Fatalf("autoMergeBugPR: %v", err)
+		}
+		if state.HeadSHA != mergeCommitSHA {
+			t.Fatalf("state.HeadSHA = %q, want merge_commit_sha %q", state.HeadSHA, mergeCommitSHA)
+		}
+	})
 }

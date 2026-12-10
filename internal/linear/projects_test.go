@@ -385,4 +385,10 @@ func TestProjectConfig_StagingCDParsing(t *testing.T) {
 	if projects["other"].StagingCD {
 		t.Fatal("expected other.StagingCD = false")
 	}
+
+	// staging_cd: true with env: "staging" must fail closed at load time.
+	badRaw := `{"projects":{"bad":{"repo":"sachin/hatchery","git_remote":"https://forgejo.local/sachin/hatchery.git","env":"staging","staging_cd":true}}}`
+	if _, err := ParseProjectRegistry([]byte(badRaw)); err == nil || !strings.Contains(err.Error(), "cannot enable staging_cd") {
+		t.Fatalf("expected staging_cd+env=staging validation error, got %v", err)
+	}
 }

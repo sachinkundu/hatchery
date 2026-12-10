@@ -1,5 +1,6 @@
 [Unit]
 Description=Sync Hatchery main branch to Staging via hatchery-cd
+Requires=hatchery-cd.socket
 After=hatchery-cd.socket
 
 [Service]

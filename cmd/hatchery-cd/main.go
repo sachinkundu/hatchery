@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"hatchery/internal/executil"
 	"hatchery/internal/forge"
 )
 
@@ -24,6 +25,7 @@ type cdConfig struct {
 	sockPath       string
 	forgejoURL     string
 	forgejoToken   string
+	forgejoUser    string
 	repo           string
 	srcDir         string
 	stagingDir     string
@@ -31,6 +33,7 @@ type cdConfig struct {
 	prodDir        string
 	deployScript   string
 	rollbackScript string
+	runtimeDir     string
 }
 
 func main() {
@@ -52,6 +55,7 @@ func loadCDConfig() (cdConfig, error) {
 		sockPath:       envOrDefault("HATCHERY_CD_SOCK", defaultSockPath),
 		forgejoURL:     envOrDefault("HATCHERY_FORGEJO_URL", defaultForgejoURL),
 		forgejoToken:   forgejoToken,
+		forgejoUser:    envOrDefault("FORGEJO_USER", "x-access-token"),
 		repo:           envOrDefault("HATCHERY_CD_REPO", defaultCDRepo),
 		srcDir:         srcDir,
 		stagingDir:     envOrDefault("HATCHERY_STAGING_DIR", defaultStagingDir),
@@ -59,21 +63,30 @@ func loadCDConfig() (cdConfig, error) {
 		prodDir:        envOrDefault("HATCHERY_PROD_DIR", defaultProdDir),
 		deployScript:   envOrDefault("HATCHERY_DEPLOY_SCRIPT", filepath.Join(srcDir, "deploy", "deploy-staging.sh")),
 		rollbackScript: envOrDefault("HATCHERY_ROLLBACK_SCRIPT", filepath.Join(srcDir, "deploy", "rollback-staging.sh")),
+		runtimeDir:     strings.TrimSpace(os.Getenv("RUNTIME_DIRECTORY")),
 	}, nil
 }
 
-func newCDServer(cfg cdConfig) (*cdServer, error) {
+func newCDServer(cfg cdConfig) (*cdServer, func(), error) {
 	var ci ciChecker
+	var secrets []string
 	if cfg.forgejoToken != "" {
 		client, err := forge.NewForgejoClient(forge.ForgejoConfig{
 			BaseURL: cfg.forgejoURL,
 			Token:   cfg.forgejoToken,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("init forgejo client: %w", err)
+			return nil, nil, fmt.Errorf("init forgejo client: %w", err)
 		}
 		ci = client
+		secrets = []string{cfg.forgejoToken}
 	}
+
+	subEnv, envCleanup, err := buildSubprocessEnv(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	return &cdServer{
 		repo:           cfg.repo,
 		srcDir:         cfg.srcDir,
@@ -83,8 +96,79 @@ func newCDServer(cfg cdConfig) (*cdServer, error) {
 		deployScript:   cfg.deployScript,
 		rollbackScript: cfg.rollbackScript,
 		ci:             ci,
-		runner:         execCmdRunner{},
-	}, nil
+		runner:         execCmdRunner{env: subEnv},
+		secrets:        secrets,
+	}, envCleanup, nil
+}
+
+func buildSubprocessEnv(cfg cdConfig) ([]string, func(), error) {
+	safeDir := canonicalSafeDir(cfg.srcDir)
+	overrides := map[string]string{
+		"GIT_TERMINAL_PROMPT": "0",
+		"GIT_CONFIG_COUNT":    "1",
+		"GIT_CONFIG_KEY_0":    "safe.directory",
+		"GIT_CONFIG_VALUE_0":  safeDir,
+	}
+	cleanup, err := configureGitAuthEnv(overrides, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return mergeEnv(os.Environ(), overrides), cleanup, nil
+}
+
+func configureGitAuthEnv(overrides map[string]string, cfg cdConfig) (func(), error) {
+	if cfg.forgejoToken == "" {
+		return func() {}, nil
+	}
+	authDir := cfg.runtimeDir
+	cleanup := func() {}
+	if authDir == "" {
+		tmpDir, err := os.MkdirTemp("", "hatchery-cd-auth-*")
+		if err != nil {
+			return nil, fmt.Errorf("create git-askpass dir: %w", err)
+		}
+		authDir = tmpDir
+		cleanup = func() { _ = os.RemoveAll(tmpDir) }
+	}
+	askPass, err := executil.WriteGitAskPass(authDir)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	user := strings.TrimSpace(cfg.forgejoUser)
+	if user == "" {
+		user = "x-access-token"
+	}
+	overrides["GIT_ASKPASS"] = askPass
+	overrides["FORGEJO_TOKEN"] = cfg.forgejoToken
+	overrides["FORGEJO_USER"] = user
+	return cleanup, nil
+}
+
+func canonicalSafeDir(srcDir string) string {
+	trimmed := strings.TrimSpace(srcDir)
+	if trimmed == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(trimmed); err == nil {
+		return resolved
+	}
+	return filepath.Clean(trimmed)
+}
+
+func mergeEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, replaced := overrides[key]; replaced {
+			continue
+		}
+		out = append(out, entry)
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
 }
 
 func openListener(sockPath string) (net.Listener, func(), error) {
@@ -117,10 +201,12 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	cdSrv, err := newCDServer(cfg)
+	cdSrv, envCleanup, err := newCDServer(cfg)
 	if err != nil {
 		return err
 	}
+	defer envCleanup()
+
 	ln, cleanup, err := openListener(cfg.sockPath)
 	if err != nil {
 		return err

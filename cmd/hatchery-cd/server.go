@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/microvm"
 )
 
 const (
@@ -32,9 +33,9 @@ const (
 
 	maxRequestBodyBytes   = 64 << 10
 	maxErrorOutputBytes   = 1024
-	deployWriteDeadline   = 25 * time.Minute
-	syncWriteDeadline     = 10 * time.Minute
-	rollbackWriteDeadline = 5 * time.Minute
+	deployWriteDeadline   = 35 * time.Minute
+	syncWriteDeadline     = 12 * time.Minute
+	rollbackWriteDeadline = 6 * time.Minute
 	deployScriptTimeout   = 10 * time.Minute
 	rollbackScriptTimeout = 5 * time.Minute
 	cmdKillWaitDelay      = 5 * time.Second
@@ -55,19 +56,81 @@ type cmdRunner interface {
 	Run(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
-type execCmdRunner struct{}
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
 
-func (execCmdRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // operator-configured git and deploy scripts
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}
+
+type execCmdRunner struct {
+	env           []string
+	killWaitDelay time.Duration
+}
+
+func (r execCmdRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	cmd.WaitDelay = cmdKillWaitDelay
-	return cmd.CombinedOutput()
+	cmd := exec.Command(name, args...) //nolint:gosec // operator-configured git and deploy scripts
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if len(r.env) > 0 {
+		cmd.Env = r.env
+	}
+	var out syncBuffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	waitDelay := r.killWaitDelay
+	if waitDelay <= 0 {
+		waitDelay = cmdKillWaitDelay
+	}
+	pgid := cmd.Process.Pid
+	waitDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-waitDone:
+			return
+		case <-ctx.Done():
+			_ = syscall.Kill(-pgid, syscall.SIGTERM)
+			timer := time.NewTimer(waitDelay)
+			defer timer.Stop()
+			select {
+			case <-waitDone:
+				return
+			case <-timer.C:
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}
+		}
+	}()
+
+	err := cmd.Wait()
+	close(waitDone)
+	<-watcherDone
+
+	if err != nil {
+		return out.Bytes(), err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return out.Bytes(), ctxErr
+	}
+	return out.Bytes(), nil
 }
 
 type cdServer struct {
@@ -81,6 +144,7 @@ type cdServer struct {
 	ci             ciChecker
 	runner         cmdRunner
 	waitCIOpts     forge.WaitCIOptions
+	secrets        []string
 
 	deployMu sync.Mutex
 }
@@ -109,7 +173,7 @@ type syncMainResponse struct {
 	Status  string `json:"status"`
 	Action  string `json:"action"`
 	Reason  string `json:"reason,omitempty"`
-	SHA     string `json:"sha"`
+	SHA     string `json:"sha,omitempty"`
 	Version string `json:"version,omitempty"`
 }
 
@@ -154,10 +218,12 @@ func (s *cdServer) handleDeployStaging(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(deployWriteDeadline))
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(deployWriteDeadline))
 
 	s.deployMu.Lock()
 	defer s.deployMu.Unlock()
+	_ = rc.SetWriteDeadline(time.Now().Add(deployWriteDeadline))
 
 	if s.ci == nil {
 		writeError(w, http.StatusBadGateway, "Forgejo CI checker is not configured")
@@ -225,10 +291,19 @@ func (s *cdServer) handleSyncMain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(syncWriteDeadline))
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(syncWriteDeadline))
 
-	s.deployMu.Lock()
+	if !s.deployMu.TryLock() {
+		writeJSON(w, http.StatusOK, syncMainResponse{
+			Status: "ok",
+			Action: "noop",
+			Reason: "deploy_in_progress",
+		})
+		return
+	}
 	defer s.deployMu.Unlock()
+	_ = rc.SetWriteDeadline(time.Now().Add(syncWriteDeadline))
 
 	if s.ci == nil {
 		writeError(w, http.StatusBadGateway, "Forgejo CI checker is not configured")
@@ -308,10 +383,12 @@ func (s *cdServer) handleRollbackStaging(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(rollbackWriteDeadline))
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(rollbackWriteDeadline))
 
 	s.deployMu.Lock()
 	defer s.deployMu.Unlock()
+	_ = rc.SetWriteDeadline(time.Now().Add(rollbackWriteDeadline))
 
 	// Detach from HTTP request cancellation once we commit to executing the script so a
 	// short-lived caller (such as a webhook nudge) cannot kill a staging rollback mid-swap.
@@ -320,7 +397,7 @@ func (s *cdServer) handleRollbackStaging(w http.ResponseWriter, r *http.Request)
 
 	out, err := s.execRunner().Run(scriptCtx, s.rollbackScript)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, formatCommandError("rollback-staging", err, out))
+		writeError(w, http.StatusInternalServerError, s.formatCommandError("rollback-staging", err, out))
 		return
 	}
 
@@ -358,11 +435,11 @@ func (s *cdServer) effectiveWaitCIOpts() forge.WaitCIOptions {
 func (s *cdServer) fetchMainSHA(ctx context.Context) (string, error) {
 	runner := s.execRunner()
 	if out, err := runner.Run(ctx, "git", "-C", s.srcDir, "fetch", "--prune", "origin"); err != nil {
-		return "", fmt.Errorf("%s", formatCommandError("git fetch origin", err, out))
+		return "", fmt.Errorf("%s", s.formatCommandError("git fetch origin", err, out))
 	}
 	out, err := runner.Run(ctx, "git", "-C", s.srcDir, "rev-parse", "--verify", "origin/main^{commit}")
 	if err != nil {
-		return "", fmt.Errorf("%s", formatCommandError("resolve origin/main", err, out))
+		return "", fmt.Errorf("%s", s.formatCommandError("resolve origin/main", err, out))
 	}
 	sha := strings.TrimSpace(string(out))
 	if !hexSHARegexp.MatchString(sha) {
@@ -373,7 +450,7 @@ func (s *cdServer) fetchMainSHA(ctx context.Context) (string, error) {
 
 func (s *cdServer) verifyAncestor(ctx context.Context, minSHA, mainSHA string) error {
 	if out, err := s.execRunner().Run(ctx, "git", "-C", s.srcDir, "merge-base", "--is-ancestor", minSHA, mainSHA); err != nil {
-		detail := trimOutput(out)
+		detail := s.redactOutput(trimOutput(out))
 		if detail != "" {
 			return fmt.Errorf("min_sha %s is not an ancestor of origin/main (%s): %s", minSHA, mainSHA, detail)
 		}
@@ -394,9 +471,24 @@ func (s *cdServer) runDeployScript(ctx context.Context, mainSHA string, force bo
 
 	out, err := s.execRunner().Run(scriptCtx, s.deployScript, args...)
 	if err != nil {
-		return "", fmt.Errorf("%s", formatCommandError("deploy-staging", err, out))
+		return "", fmt.Errorf("%s", s.formatCommandError("deploy-staging", err, out))
 	}
 	return readFirstLine(filepath.Join(s.stagingDir, "VERSION")), nil
+}
+
+func (s *cdServer) formatCommandError(action string, err error, out []byte) string {
+	detail := s.redactOutput(trimOutput(out))
+	if detail != "" {
+		return fmt.Sprintf("%s failed: %v (%s)", action, err, detail)
+	}
+	return fmt.Sprintf("%s failed: %v", action, err)
+}
+
+func (s *cdServer) redactOutput(text string) string {
+	if len(s.secrets) == 0 || text == "" {
+		return text
+	}
+	return microvm.RedactString(text, s.secrets)
 }
 
 func versionHasSHA(version, sha string) bool {
@@ -439,14 +531,6 @@ func formatFailedCISummary(sha string, status forge.CIStatus) string {
 		return fmt.Sprintf("Forgejo CI on %s did not succeed (state=%s: %s)", sha, status.State, summary)
 	}
 	return fmt.Sprintf("Forgejo CI on %s did not succeed (state=%s)", sha, status.State)
-}
-
-func formatCommandError(action string, err error, out []byte) string {
-	detail := trimOutput(out)
-	if detail != "" {
-		return fmt.Sprintf("%s failed: %v (%s)", action, err, detail)
-	}
-	return fmt.Sprintf("%s failed: %v", action, err)
 }
 
 func trimOutput(out []byte) string {
