@@ -1559,3 +1559,97 @@ func TestDeployBugFlowInputHasNoHardcodedModels(t *testing.T) {
 		t.Fatalf("deploy/bug-flow-input.json must not hardcode models so manual triggers honor models.json; got %+v", in.Models)
 	}
 }
+
+func TestBugReviewOpenCodeDispatchAndBuilderAgy(t *testing.T) {
+	modelsPath := filepath.Join(t.TempDir(), "models.json")
+	cfg := models.DefaultConfig()
+	cfg.Envs[models.EnvProd] = models.EnvRouting{ActiveProfile: models.ProfileMeliousReviews}
+	saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+	callsByStage := map[string]recordedSandboxCall{}
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			callsByStage[call.stage] = call
+			switch call.stage {
+			case "intake":
+				return microvm.Result{ID: "ws-intake", State: "completed", Stdout: "HEAD_SHA=aaaa1111\n"}, nil
+			case "reproduce":
+				return microvm.Result{
+					ID:     "ws-repro",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"status":"reproduced","summary":"reproduced","root_cause":"off by one","repro_test_path":"a_test.go","repro_command":"go test ./..."}`}),
+				}, nil
+			case "fix-bug":
+				return microvm.Result{
+					ID:     "ws-fix",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "fixed"}),
+				}, nil
+			case "open-pr":
+				return microvm.Result{ID: "ws-pr", State: "completed", Stdout: "HEAD_SHA=bbbb2222\n"}, nil
+			case "code-review":
+				return microvm.Result{
+					ID:    "ws-bug-rev",
+					State: "completed",
+					Stdout: strings.Join([]string{
+						`{"type":"step_start","timestamp":1710000000000,"sessionID":"ses_bug_rev"}`,
+						mustJSON(t, map[string]any{
+							"type":      "text",
+							"timestamp": 1710000001000,
+							"sessionID": "ses_bug_rev",
+							"part": map[string]any{
+								"id":   "p1",
+								"type": "text",
+								"text": "Reviewed fix:\n```json\n{\"verdict\":\"approve\",\"summary\":\"Regression test covers root cause\"}\n```",
+							},
+						}),
+						`{"type":"step_finish","timestamp":1710000001500,"sessionID":"ses_bug_rev","part":{"id":"p2","type":"step-finish","reason":"stop","tokens":{"input":400,"output":25}}}`,
+					}, "\n"),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox:    sb,
+		forge:      func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+		prompts:    mustTestPrompts(t),
+		modelsFile: modelsPath,
+		workerEnv:  models.EnvProd,
+	}
+	rawIn := devFlowInput{
+		IssueID:    "SAC-442-BUG",
+		Title:      "Bug review opencode",
+		Repo:       "sachin/hatchery-test",
+		GitRemote:  "http://forgejo.local/sachin/hatchery-test.git",
+		SkipLinear: true,
+	}
+	st, err := runTestBugFlowDAG(&fakeDurableContext{}, rawIn, rt)
+	if err != nil {
+		t.Fatalf("runTestBugFlowDAG: %v", err)
+	}
+	if !slices.Contains(st.Trace, "code-review:1:approve") {
+		t.Fatalf("expected approved bug-review trace, got %v", st.Trace)
+	}
+
+	for _, builderStage := range []string{"reproduce", "fix-bug"} {
+		call := callsByStage[builderStage]
+		if call.req.Model != "gemini-4-neon-high" || !slices.Equal(call.req.Credentials, []string{microvm.CredentialAgy}) {
+			t.Fatalf("%s req = (model=%q, creds=%v), want (gemini-4-neon-high, [agy])", builderStage, call.req.Model, call.req.Credentials)
+		}
+		if !strings.Contains(call.req.Command, `agy "$@"`) {
+			t.Fatalf("%s should run agy:\n%s", builderStage, call.req.Command)
+		}
+	}
+
+	revCall := callsByStage["code-review"]
+	if revCall.req.Model != "melious/glm-5.3" || !slices.Equal(revCall.req.Credentials, []string{microvm.CredentialMelious}) {
+		t.Fatalf("bug-review req = (model=%q, creds=%v), want (melious/glm-5.3, [melious])", revCall.req.Model, revCall.req.Credentials)
+	}
+	if !strings.Contains(revCall.req.Command, "--agent reviewer") || !strings.Contains(revCall.req.Command, `opencode "$@"`) {
+		t.Fatalf("bug-review should run opencode reviewer:\n%s", revCall.req.Command)
+	}
+}

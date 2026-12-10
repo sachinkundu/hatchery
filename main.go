@@ -119,10 +119,18 @@ func runStandaloneSandboxJob(
 	}
 	endTime := time.Now().UTC()
 
-	if slices.Contains(input.Credentials, microvm.CredentialAgy) {
+	if slices.Contains(input.Credentials, microvm.CredentialAgy) ||
+		slices.Contains(input.Credentials, microvm.CredentialMelious) {
 		recordStandaloneSandboxTelemetry(ctx, rt, input, cycle, startTime, endTime, res, err)
 	}
 	return res, err
+}
+
+func looksLikeAgentTrajectoryStream(stdout string) bool {
+	if strings.Contains(stdout, `"event":"init"`) || strings.Contains(stdout, `"event":"step_update"`) {
+		return true
+	}
+	return strings.Contains(stdout, `"sessionID"`) && strings.Contains(stdout, `"type"`)
 }
 
 func recordStandaloneSandboxTelemetry(
@@ -139,12 +147,16 @@ func recordStandaloneSandboxTelemetry(
 		return
 	}
 	parsed, parseErr := parseAgyOutput(stdout)
-	if parseErr != nil && !strings.Contains(stdout, `"event":"init"`) && !strings.Contains(stdout, `"event":"step_update"`) {
+	if parseErr != nil && !looksLikeAgentTrajectoryStream(stdout) {
 		return
 	}
 	stage := strings.TrimSpace(input.Stage)
 	if stage == "" {
 		stage = "sandbox-job"
+	}
+	runner := models.RunnerAgy
+	if slices.Contains(input.Credentials, microvm.CredentialMelious) && !slices.Contains(input.Credentials, microvm.CredentialAgy) {
+		runner = models.RunnerOpenCode
 	}
 	recordAgyAttemptTelemetry(ctx, rt, agyTelemetryEvent{
 		Spec: agyStepSpec{
@@ -154,6 +166,7 @@ func recordStandaloneSandboxTelemetry(
 			Prompt:       input.Command,
 			PromptSHA256: sha256Hex(input.Command),
 		},
+		Runner:     runner,
 		Attempt:    0,
 		StartTime:  startTime,
 		EndTime:    endTime,

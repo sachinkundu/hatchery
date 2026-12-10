@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -3553,4 +3555,412 @@ func TestDeployDevFlowInputHasNoHardcodedModels(t *testing.T) {
 	if in.Models != (devFlowModels{}) {
 		t.Fatalf("deploy/dev-flow-input.json must not hardcode models so manual triggers honor models.json; got %+v", in.Models)
 	}
+}
+
+func decodePromptFromCommand(t *testing.T, cmd string) string {
+	t.Helper()
+	const marker = "printf '%s' '"
+	_, rest, ok := strings.Cut(cmd, marker)
+	if !ok {
+		t.Fatalf("command missing base64 prompt payload:\n%s", cmd)
+	}
+	b64, _, ok := strings.Cut(rest, "'")
+	if !ok {
+		t.Fatalf("unterminated base64 prompt payload:\n%s", cmd)
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		t.Fatalf("decode prompt base64: %v", err)
+	}
+	return string(raw)
+}
+
+func TestOpenCodeDispatchAndReadOnlyGuardrails(t *testing.T) {
+	t.Run("routes melious/glm-5.3 reviews to opencode reviewer and ultra builders to agy", func(t *testing.T) {
+		var calls []recordedSandboxCall
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				calls = append(calls, call)
+				if call.stage == "implement" {
+					return microvm.Result{
+						ID:     "ws-impl",
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "implemented"}),
+					}, nil
+				}
+				return microvm.Result{
+					ID:    "ws-" + call.stage,
+					State: "completed",
+					Stdout: strings.Join([]string{
+						`{"type":"step_start","timestamp":1710000000000,"sessionID":"ses_rev"}`,
+						`{"type":"text","timestamp":1710000001000,"sessionID":"ses_rev","part":{"id":"p1","type":"text","text":"{\"verdict\":\"approve\",\"summary\":\"LGTM\"}"}}`,
+						`{"type":"step_finish","timestamp":1710000001500,"sessionID":"ses_rev","part":{"id":"p2","type":"step-finish","reason":"stop","tokens":{"input":100,"output":20}}}`,
+					}, "\n"),
+				}, nil
+			},
+		}
+		rt := devFlowRuntime{sandbox: sb, prompts: mustTestPrompts(t)}
+		ctx := &fakeDurableContext{}
+		st := &devFlowState{IssueID: "SAC-442", Repo: "sachin/hatchery-test"}
+
+		for _, stage := range []string{"proposal-review", "code-review"} {
+			_, out, err := runAgyStepWithAuthEscalation(ctx, rt, devFlowInput{IssueID: "SAC-442"}, st, agyStepSpec{
+				Stage:      stage,
+				Cycle:      1,
+				Model:      "melious/glm-5.3",
+				Mode:       agyModePlan,
+				Prompt:     "Review changes for " + stage,
+				JSONSchema: reviewVerdictSchema,
+			})
+			if err != nil {
+				t.Fatalf("%s failed: %v", stage, err)
+			}
+			verdict, err := parseAgyReviewVerdict(out)
+			if err != nil || verdict.Verdict != "approve" {
+				t.Fatalf("%s verdict = (%+v, %v)", stage, verdict, err)
+			}
+		}
+
+		// Builder step with qualified ultra/* model must dispatch agy with CredentialAgy and stripped slug.
+		if _, _, err := runAgyStepWithAuthEscalation(ctx, rt, devFlowInput{IssueID: "SAC-442"}, st, agyStepSpec{
+			Stage:  "implement",
+			Cycle:  1,
+			Model:  "ultra/gemini-4-neon-high",
+			Mode:   agyModeAuto,
+			Prompt: "Implement feature",
+		}); err != nil {
+			t.Fatalf("implement failed: %v", err)
+		}
+
+		if len(calls) != 3 {
+			t.Fatalf("captured %d calls, want 3", len(calls))
+		}
+		for i, wantStage := range []string{"proposal-review", "code-review"} {
+			call := calls[i]
+			if call.stage != wantStage {
+				t.Fatalf("call[%d].stage = %q, want %q", i, call.stage, wantStage)
+			}
+			if call.req.Model != "melious/glm-5.3" {
+				t.Fatalf("%s req.Model = %q, want melious/glm-5.3", wantStage, call.req.Model)
+			}
+			if !slices.Equal(call.req.Credentials, []string{microvm.CredentialMelious}) {
+				t.Fatalf("%s req.Credentials = %v, want [%s]", wantStage, call.req.Credentials, microvm.CredentialMelious)
+			}
+			for _, wantFrag := range []string{
+				"run --standalone --format json --auto --archived",
+				"--agent reviewer",
+				`--model "$HATCHERY_MODEL"`,
+				`opencode "$@" "$(cat "$prompt_file")"`,
+				"read-only reviewer step mutated tracked workspace files",
+			} {
+				if !strings.Contains(call.req.Command, wantFrag) {
+					t.Fatalf("%s command missing %q:\n%s", wantStage, wantFrag, call.req.Command)
+				}
+			}
+			promptText := decodePromptFromCommand(t, call.req.Command)
+			if !strings.Contains(promptText, "## Required JSON Output Contract") || !strings.Contains(promptText, reviewVerdictSchema) {
+				t.Fatalf("%s prompt missing strict JSON schema contract:\n%s", wantStage, promptText)
+			}
+		}
+
+		implCall := calls[2]
+		if implCall.req.Model != "gemini-4-neon-high" {
+			t.Fatalf("implement req.Model = %q, want stripped slug gemini-4-neon-high", implCall.req.Model)
+		}
+		if !slices.Equal(implCall.req.Credentials, []string{microvm.CredentialAgy}) {
+			t.Fatalf("implement req.Credentials = %v, want [%s]", implCall.req.Credentials, microvm.CredentialAgy)
+		}
+		if !strings.Contains(implCall.req.Command, "--output-format stream-json") || !strings.Contains(implCall.req.Command, `agy "$@"`) {
+			t.Fatalf("implement command should invoke agy:\n%s", implCall.req.Command)
+		}
+		if strings.Contains(implCall.req.Command, "opencode") || strings.Contains(implCall.req.Command, "--agent reviewer") {
+			t.Fatalf("implement command must not invoke opencode or reviewer agent:\n%s", implCall.req.Command)
+		}
+	})
+
+	t.Run("read-only reviewer shell guard rejects tracked file mutation", func(t *testing.T) {
+		repoDir := t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repoDir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init")
+		runGit("config", "user.name", "Test")
+		runGit("config", "user.email", "test@example.com")
+		tracked := filepath.Join(repoDir, "tracked.txt")
+		if err := os.WriteFile(tracked, []byte("original\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "tracked.txt")
+		runGit("commit", "-m", "init")
+
+		binDir := t.TempDir()
+		fakeOpenCode := filepath.Join(binDir, "opencode")
+		if err := os.WriteFile(fakeOpenCode, []byte("#!/bin/sh\necho '{\"type\":\"step_start\",\"sessionID\":\"ses_1\",\"timestamp\":1}'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+
+		reviewCmd := buildOpenCodeCommand("inspect repo", agyModePlan, reviewVerdictSchema)
+		execShell := func(extraEnv []string) ([]byte, error) {
+			c := exec.Command("sh", "-c", reviewCmd)
+			c.Dir = repoDir
+			c.Env = append(os.Environ(), append([]string{"PATH=" + binDir + ":" + os.Getenv("PATH"), "TMPDIR=" + t.TempDir()}, extraEnv...)...)
+			return c.CombinedOutput()
+		}
+
+		if out, err := execShell(nil); err != nil {
+			t.Fatalf("clean read-only review failed: %v\n%s", err, out)
+		}
+
+		// Now make fake opencode mutate tracked.txt; guard must reject it.
+		if err := os.WriteFile(fakeOpenCode, []byte("#!/bin/sh\necho mutated >> tracked.txt\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		out, err := execShell(nil)
+		if err == nil {
+			t.Fatalf("expected read-only guard to reject tracked file mutation, output:\n%s", out)
+		}
+		if !strings.Contains(string(out), "read-only reviewer step mutated tracked workspace files") {
+			t.Fatalf("unexpected error output:\n%s", out)
+		}
+	})
+}
+
+func TestParseOpenCodeOutputAndVerdicts(t *testing.T) {
+	t.Run("plain JSON verdict from multi-turn opencode NDJSON", func(t *testing.T) {
+		ndjson := strings.Join([]string{
+			`{"type":"step_start","timestamp":1710000000000,"sessionID":"ses_plain_1"}`,
+			`{"type":"tool_use","timestamp":1710000000500,"sessionID":"ses_plain_1","part":{"id":"prt_t1","type":"tool","callID":"call_1","tool":"read","state":{"status":"completed","input":{"filePath":"devflow_agy.go"},"output":"package main","time":{"start":1710000000200,"end":1710000000500}}}}`,
+			`{"type":"text","timestamp":1710000000800,"sessionID":"ses_plain_1","part":{"id":"prt_1","type":"text","text":"Checking implementation..."}}`,
+			`{"type":"step_finish","timestamp":1710000001000,"sessionID":"ses_plain_1","part":{"id":"prt_f1","type":"step-finish","reason":"tool-calls","tokens":{"input":500,"output":30,"reasoning":10,"cache":{"read":100,"write":0}}}}`,
+			`{"type":"step_start","timestamp":1710000001100,"sessionID":"ses_plain_1"}`,
+			`{"type":"text","timestamp":1710000002000,"sessionID":"ses_plain_1","part":{"id":"prt_2","type":"text","text":"{\"verdict\":\"approve\",\"summary\":\"Clean implementation\"}"}}`,
+			`{"type":"step_finish","timestamp":1710000002500,"sessionID":"ses_plain_1","part":{"id":"prt_f2","type":"step-finish","reason":"stop","tokens":{"input":600,"output":40,"reasoning":15,"cache":{"read":200,"write":0}}}}`,
+		}, "\n")
+
+		out, err := parseAgyOutput(ndjson)
+		if err != nil {
+			t.Fatalf("parseAgyOutput: %v", err)
+		}
+		if out.ConversationID != "ses_plain_1" || out.Status != "SUCCESS" || out.NumTurns != 2 || out.FinishedReason != "stop" {
+			t.Fatalf("unexpected opencode output envelope: %+v", out)
+		}
+		if out.DurationSeconds != 2.5 {
+			t.Fatalf("DurationSeconds = %v, want 2.5", out.DurationSeconds)
+		}
+		if out.Usage == nil || out.Usage.InputTokens != 1100 || out.Usage.OutputTokens != 70 || out.Usage.ThinkingTokens != 25 || out.Usage.CacheReadTokens != 300 {
+			t.Fatalf("unexpected Usage: %+v", out.Usage)
+		}
+		verdict, err := parseAgyReviewVerdict(out)
+		if err != nil || verdict.Verdict != "approve" || verdict.Summary != "Clean implementation" {
+			t.Fatalf("parseAgyReviewVerdict = (%+v, %v)", verdict, err)
+		}
+	})
+
+	t.Run("fenced json verdict with leading and trailing prose", func(t *testing.T) {
+		respText := "I audited the diff carefully. Here is my verdict:\n\n```json\n{\n  \"verdict\": \"revise\",\n  \"summary\": \"Nil dereference in handler\",\n  \"findings\": [\n    {\"category\": \"correctness\", \"severity\": \"high\", \"path\": \"devflow_agy.go\", \"line\": 42, \"title\": \"Guard nil state\", \"message\": \"Check state != nil before dereferencing\"}\n  ]\n}\n```\n\nPlease fix before re-running review."
+		textEvent := mustJSON(t, map[string]any{
+			"type":      "text",
+			"timestamp": 1710000001000,
+			"sessionID": "ses_fenced_1",
+			"part": map[string]any{
+				"id":   "prt_1",
+				"type": "text",
+				"text": respText,
+			},
+		})
+		ndjson := strings.Join([]string{
+			`{"type":"step_start","timestamp":1710000000000,"sessionID":"ses_fenced_1"}`,
+			textEvent,
+			`{"type":"step_finish","timestamp":1710000002000,"sessionID":"ses_fenced_1","part":{"id":"prt_2","type":"step-finish","reason":"stop","tokens":{"input":200,"output":80}}}`,
+		}, "\n")
+
+		out, err := parseAgyOutput(ndjson)
+		if err != nil {
+			t.Fatalf("parseAgyOutput: %v", err)
+		}
+		verdict, err := parseAgyReviewVerdict(out)
+		if err != nil {
+			t.Fatalf("parseAgyReviewVerdict: %v", err)
+		}
+		if verdict.Verdict != "revise" || verdict.Summary != "Nil dereference in handler" || len(verdict.Findings) != 1 {
+			t.Fatalf("unexpected fenced verdict: %+v", verdict)
+		}
+		if verdict.Findings[0].Path != "devflow_agy.go" || verdict.Findings[0].Line != 42 {
+			t.Fatalf("unexpected finding: %+v", verdict.Findings[0])
+		}
+	})
+
+	t.Run("unfenced multi-line JSON object surrounded by explanation prose", func(t *testing.T) {
+		raw := "Note: ignore {non-json braces} above.\n{\n  \"verdict\": \"revise\",\n  \"summary\": \"Missing edge-case test\",\n  \"issues\": [\"Add 401 auth test\"]\n}\nLet me know once addressed."
+		verdict, err := parseAgyReviewVerdict(agyJSONOutput{Response: raw})
+		if err != nil {
+			t.Fatalf("parseAgyReviewVerdict: %v", err)
+		}
+		if verdict.Verdict != "revise" || verdict.Summary != "Missing edge-case test" || !slices.Equal(verdict.Issues, []string{"Add 401 auth test"}) {
+			t.Fatalf("unexpected prose-wrapped verdict: %+v", verdict)
+		}
+	})
+
+	t.Run("opencode error turn returns ERROR status and formatted message", func(t *testing.T) {
+		ndjson := `{"type":"error","timestamp":1710000000500,"sessionID":"ses_err_1","error":{"name":"APIError","data":{"message":"401 Unauthorized: invalid API key"}}}`
+		out, err := parseAgyOutput(ndjson)
+		if err != nil {
+			t.Fatalf("parseAgyOutput(error): %v", err)
+		}
+		if out.ConversationID != "ses_err_1" || out.Status != "ERROR" || !strings.Contains(out.Error, "401 Unauthorized") {
+			t.Fatalf("unexpected opencode error output: %+v", out)
+		}
+	})
+}
+
+func TestMeliousAuthErrorDetectionVsAgyOAuthEscalation(t *testing.T) {
+	t.Run("isMeliousAuthErrorMessage distinguishes auth errors from ordinary failures", func(t *testing.T) {
+		for _, msg := range []string{
+			"APIError: 401 Unauthorized",
+			"AI_APICallError: 403 Forbidden",
+			"HTTP status 401 from https://api.melious.ai/v1/chat/completions",
+			"Invalid API key provided",
+			"melious credential not found in macOS Keychain (tried service=hatchery-melious)",
+			"requested sandbox credential is not configured: melious-api-key",
+		} {
+			if !isMeliousAuthErrorMessage(msg) {
+				t.Fatalf("expected isMeliousAuthErrorMessage(%q) == true", msg)
+			}
+		}
+		for _, msg := range []string{
+			"devflow.go:401: undefined: missingSymbol",
+			"expected status 403 got 200 in unit test",
+			"compilation failed: exit status 1",
+		} {
+			if isMeliousAuthErrorMessage(msg) {
+				t.Fatalf("expected isMeliousAuthErrorMessage(%q) == false", msg)
+			}
+		}
+	})
+
+	t.Run("Melious 401 fails fast without WaitForHuman and escalates with Melious guidance with WaitForHuman", func(t *testing.T) {
+		melious401Stdout := `{"type":"error","timestamp":1710000000500,"sessionID":"ses_401","error":{"name":"APIError","data":{"message":"401 Unauthorized: invalid api key"}}}`
+		attempts := 0
+		sb := &fakeSandboxRunner{
+			runFn: func(_ recordedSandboxCall) (microvm.Result, error) {
+				attempts++
+				if attempts == 1 {
+					return microvm.Result{ID: "ws-401", State: "completed", Stdout: melious401Stdout}, nil
+				}
+				return microvm.Result{
+					ID:    "ws-ok",
+					State: "completed",
+					Stdout: strings.Join([]string{
+						`{"type":"step_start","timestamp":1710000000000,"sessionID":"ses_ok"}`,
+						`{"type":"text","timestamp":1710000001000,"sessionID":"ses_ok","part":{"id":"p1","type":"text","text":"{\"verdict\":\"approve\",\"summary\":\"ok\"}"}}`,
+						`{"type":"step_finish","timestamp":1710000001500,"sessionID":"ses_ok","part":{"id":"p2","type":"step-finish","reason":"stop"}}`,
+					}, "\n"),
+				}, nil
+			},
+		}
+		lin := &fakeLinearClient{}
+		rt := devFlowRuntime{sandbox: sb, linear: lin, prompts: mustTestPrompts(t)}
+
+		// Without WaitForHuman: fails immediately with Melious guidance (not agy sync script).
+		_, _, err := runAgyStepWithAuthEscalation(&fakeDurableContext{}, rt, devFlowInput{
+			IssueID:      "SAC-442",
+			WaitForHuman: false,
+		}, &devFlowState{IssueID: "SAC-442"}, agyStepSpec{
+			Stage: "code-review",
+			Cycle: 1,
+			Model: "melious/glm-5.3",
+			Mode:  agyModePlan,
+		})
+		if err == nil {
+			t.Fatal("expected Melious auth failure error")
+		}
+		if !strings.Contains(err.Error(), "/etc/hatchery/melious-api-key") ||
+			!strings.Contains(err.Error(), "hatchery-runner.service") ||
+			!strings.Contains(err.Error(), "hatchery-melious") {
+			t.Fatalf("expected actionable Melious guidance in error, got: %v", err)
+		}
+		if strings.Contains(err.Error(), "sync-agy-oauth.sh") {
+			t.Fatalf("Melious auth error must not mention agy OAuth script: %v", err)
+		}
+
+		// With WaitForHuman: escalates to Linear with meliousAuthEscalationComment, then retries and succeeds.
+		attempts = 0
+		gateCtx := &fakeDurableContext{
+			waitResults: []humanGateResponse{{Action: "resume"}},
+		}
+		st := &devFlowState{IssueID: "SAC-442"}
+		_, out, err := runAgyStepWithAuthEscalation(gateCtx, rt, devFlowInput{
+			IssueID:      "SAC-442",
+			WaitForHuman: true,
+		}, st, agyStepSpec{
+			Stage:        "code-review",
+			Cycle:        1,
+			Model:        "melious/glm-5.3",
+			Mode:         agyModePlan,
+			RestoreState: "In Progress",
+		})
+		if err != nil || out.Status != "SUCCESS" {
+			t.Fatalf("expected Melious auth escalation recovery, got (%+v, %v)", out, err)
+		}
+		if len(lin.moves) < 2 || lin.moves[0].state != "Needs Human" {
+			t.Fatalf("expected Needs Human escalation move, got %+v", lin.moves)
+		}
+		if !strings.Contains(lin.moves[0].comment.Body, "/etc/hatchery/melious-api-key") ||
+			!strings.Contains(lin.moves[0].comment.Body, "hatchery-melious") {
+			t.Fatalf("unexpected Melious escalation comment:\n%s", lin.moves[0].comment.Body)
+		}
+		if strings.Contains(lin.moves[0].comment.Body, "sync-agy-oauth.sh") {
+			t.Fatalf("Melious escalation comment must not cite agy OAuth script:\n%s", lin.moves[0].comment.Body)
+		}
+	})
+
+	t.Run("agy OAuth expiry still escalates with agy sync-agy-oauth.sh guidance", func(t *testing.T) {
+		lin := &fakeLinearClient{}
+		attempts := 0
+		sb := &fakeSandboxRunner{
+			runFn: func(_ recordedSandboxCall) (microvm.Result, error) {
+				attempts++
+				if attempts == 1 {
+					return microvm.Result{
+						ID:     "ws-agy-auth",
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "ERROR", Error: "authentication failed or timed out"}),
+					}, nil
+				}
+				return microvm.Result{
+					ID:     "ws-agy-ok",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"}),
+				}, nil
+			},
+		}
+		rt := devFlowRuntime{sandbox: sb, linear: lin, prompts: mustTestPrompts(t)}
+		gateCtx := &fakeDurableContext{
+			waitResults: []humanGateResponse{{Action: "resume"}},
+		}
+		_, out, err := runAgyStepWithAuthEscalation(gateCtx, rt, devFlowInput{
+			IssueID:      "SAC-442",
+			WaitForHuman: true,
+		}, &devFlowState{IssueID: "SAC-442"}, agyStepSpec{
+			Stage:        "implement",
+			Cycle:        1,
+			Model:        "ultra/gemini-4-neon-high",
+			Mode:         agyModeAuto,
+			RestoreState: "In Progress",
+		})
+		if err != nil || out.Status != "SUCCESS" {
+			t.Fatalf("expected agy auth recovery, got (%+v, %v)", out, err)
+		}
+		if len(lin.moves) == 0 || !strings.Contains(lin.moves[0].comment.Body, "./deploy/sync-agy-oauth.sh") {
+			t.Fatalf("expected agy OAuth escalation comment, got %+v", lin.moves)
+		}
+		if strings.Contains(lin.moves[0].comment.Body, "melious-api-key") {
+			t.Fatalf("agy escalation comment must not mention Melious:\n%s", lin.moves[0].comment.Body)
+		}
+	})
 }

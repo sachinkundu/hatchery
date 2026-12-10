@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 	"hatchery/internal/prompts"
 	"hatchery/internal/trajectory"
 )
@@ -28,7 +30,35 @@ const (
 		"To refresh the token from macOS, run:\n" +
 		"```bash\n./deploy/sync-agy-oauth.sh\n```\n\n" +
 		"Then reply `/resume auth` on this issue to retry from the last saved workspace (or `/abort auth` to stop)."
+
+	meliousAuthEscalationComment = "Sandboxed `opencode` (Melious) invocation failed due to a missing, revoked, or unauthorized `MELIOUS_API_KEY` (HTTP 401/403).\n\n" +
+		"On Linux (`homedesktop`), verify `/etc/hatchery/melious-api-key` (`0600`) and restart `hatchery-runner.service`:\n" +
+		"```bash\nsudo systemctl restart hatchery-runner.service\n```\n\n" +
+		"On macOS/iOS workers, update the `hatchery-melious` credential in macOS Keychain:\n" +
+		"```bash\nsecurity add-generic-password -s hatchery-melious -a \"$USER\" -w '<key>' -U\n```\n\n" +
+		"Then reply `/resume auth` on this issue to retry from the last saved workspace (or `/abort auth` to stop)."
 )
+
+var stageToModelRole = map[string]string{
+	"propose":            models.RoleProposer,
+	"proposal-review":    models.RoleProposalReviewer,
+	"design":             models.RoleDesigner,
+	"design-review":      models.RoleDesignReviewer,
+	"specs-tasks":        models.RoleSpecTasks,
+	"specs-tasks-review": models.RoleSpecTasksReviewer,
+	"plan-demo":          models.RoleDemoPlanner,
+	"implement":          models.RoleImplementer,
+	"pr-feedback":        models.RoleImplementer,
+	"code-review":        models.RoleCodeReviewer,
+	"demo-verify":        models.RoleDemoVerifier,
+	"openspec-archive":   models.RoleArchiver,
+	"ci-fix":             models.RoleCIFixer,
+	"reproduce":          models.RoleBugReproducer,
+	"fix-bug":            models.RoleBugFixer,
+	"explore":            models.RoleExploratoryTester,
+	"verify-bug":         models.RoleBugVerifier,
+	"propose-compound":   models.RoleCompounder,
+}
 
 type sandboxRunner interface {
 	RunStep(ctx hatchet.Context, stage string, cycle int, req microvm.Request) (microvm.Result, error)
@@ -147,6 +177,7 @@ type agyStepSpec struct {
 	Cycle         int
 	Model         string
 	Mode          string
+	Credentials   []string
 	PromptName    prompts.Name
 	PromptSHA256  string
 	Prompt        string
@@ -157,6 +188,13 @@ type agyStepSpec struct {
 	IssueID       string
 	Repo          string
 	WorkflowRunID string
+}
+
+type preparedAgentStep struct {
+	Runner     string
+	Credential string
+	Model      string
+	Command    string
 }
 
 type agyJSONOutput struct {
@@ -212,6 +250,110 @@ func buildAgyCommand(prompt, mode, jsonSchema string) string {
 	}
 	parts = append(parts, `agy "$@"`)
 	return strings.Join(parts, "\n")
+}
+
+func appendOpenCodeJSONContract(prompt, jsonSchema string) string {
+	schema := strings.TrimSpace(jsonSchema)
+	if schema == "" {
+		return prompt
+	}
+	return strings.TrimRight(prompt, "\n") + "\n\n" +
+		"## Required JSON Output Contract\n" +
+		"Your final assistant message MUST be a single valid JSON object conforming strictly to the following JSON Schema.\n" +
+		"Do NOT wrap the JSON in markdown code fences and do NOT include any prose, commentary, or explanation before or after the JSON object.\n\n" +
+		schema + "\n"
+}
+
+func buildOpenCodeCommand(prompt, mode, jsonSchema string) string {
+	effectivePrompt := appendOpenCodeJSONContract(prompt, jsonSchema)
+	promptB64 := base64.StdEncoding.EncodeToString([]byte(effectivePrompt))
+	isReadOnly := strings.TrimSpace(mode) == agyModePlan
+
+	parts := []string{
+		"set -eu",
+		`prompt_file="${TMPDIR:-/work/.hatchery}/hatchery-prompt.txt"`,
+		`mkdir -p "$(dirname "$prompt_file")"`,
+		fmt.Sprintf(`printf '%%s' %s | base64 -d > "$prompt_file"`, shellQuote(promptB64)),
+	}
+	if isReadOnly {
+		parts = append(parts,
+			`hatchery_ro_before=""`,
+			`if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then hatchery_ro_before="$(git diff HEAD -- . ':!.hatchery' 2>/dev/null | cksum || true)"; fi`,
+		)
+	}
+	parts = append(parts, `set -- run --standalone --format json --auto --archived`)
+	if isReadOnly {
+		parts = append(parts, `set -- "$@" --agent reviewer`)
+	}
+	parts = append(parts,
+		`if [ -n "${HATCHERY_MODEL:-}" ]; then set -- "$@" --model "$HATCHERY_MODEL"; fi`,
+		`opencode "$@" "$(cat "$prompt_file")"`,
+	)
+	if isReadOnly {
+		parts = append(parts,
+			`if [ -n "$hatchery_ro_before" ]; then hatchery_ro_after="$(git diff HEAD -- . ':!.hatchery' 2>/dev/null | cksum || true)"; if [ "$hatchery_ro_after" != "$hatchery_ro_before" ]; then echo "read-only reviewer step mutated tracked workspace files" >&2; exit 1; fi; fi`,
+		)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func roleForStepSpec(spec agyStepSpec) string {
+	stage := strings.TrimSpace(spec.Stage)
+	if stage == "code-review" && strings.TrimSpace(spec.Workflow) == "bug-flow" {
+		return models.RoleBugReviewer
+	}
+	if role, ok := stageToModelRole[stage]; ok {
+		return role
+	}
+	return models.RoleImplementer
+}
+
+func prepareAgentStep(rt devFlowRuntime, spec agyStepSpec) (preparedAgentStep, error) {
+	if strings.TrimSpace(spec.Model) == "" {
+		return preparedAgentStep{
+			Runner:     models.RunnerAgy,
+			Credential: microvm.CredentialAgy,
+			Command:    buildAgyCommand(spec.Prompt, spec.Mode, spec.JSONSchema),
+		}, nil
+	}
+
+	rm, err := rt.resolveExecutionModel(roleForStepSpec(spec), spec.Model)
+	if err != nil {
+		return preparedAgentStep{}, err
+	}
+
+	switch rm.Runner {
+	case models.RunnerAgy:
+		return preparedAgentStep{
+			Runner:     models.RunnerAgy,
+			Credential: cmp.Or(rm.Credential, microvm.CredentialAgy),
+			Model:      rm.Slug,
+			Command:    buildAgyCommand(spec.Prompt, spec.Mode, spec.JSONSchema),
+		}, nil
+	case models.RunnerOpenCode:
+		return preparedAgentStep{
+			Runner:     models.RunnerOpenCode,
+			Credential: cmp.Or(rm.Credential, microvm.CredentialMelious),
+			Model:      rm.ID,
+			Command:    buildOpenCodeCommand(spec.Prompt, spec.Mode, spec.JSONSchema),
+		}, nil
+	default:
+		return preparedAgentStep{}, fmt.Errorf("unsupported agent runner %q for model %q", rm.Runner, spec.Model)
+	}
+}
+
+func mergeStepCredentials(primary string, extra []string) []string {
+	creds := make([]string, 0, 1+len(extra))
+	if trimmed := strings.TrimSpace(primary); trimmed != "" {
+		creds = append(creds, trimmed)
+	}
+	for _, c := range extra {
+		trimmed := strings.TrimSpace(c)
+		if trimmed != "" && !slices.Contains(creds, trimmed) {
+			creds = append(creds, trimmed)
+		}
+	}
+	return creds
 }
 
 func excludeHatcheryDirLine() string {
@@ -482,6 +624,10 @@ func parseAgyOutput(stdout string) (agyJSONOutput, error) {
 		return agyJSONOutput{}, errors.New("agy produced empty stdout")
 	}
 
+	if parsed, ok := parseOpenCodeOutput(trimmed); ok {
+		return parsed, nil
+	}
+
 	if direct, ok := unmarshalAgyEnvelope(trimmed); ok {
 		return direct, nil
 	}
@@ -497,6 +643,24 @@ func parseAgyOutput(stdout string) (agyJSONOutput, error) {
 		}
 	}
 	return agyJSONOutput{}, fmt.Errorf("could not parse agy JSON output: %s", truncateText(trimmed, 240))
+}
+
+func parseOpenCodeOutput(trimmed string) (agyJSONOutput, bool) {
+	traj := trajectory.Parse(trimmed)
+	if traj.AgentName != models.RunnerOpenCode || traj.Result == nil {
+		return agyJSONOutput{}, false
+	}
+	return agyJSONOutput{
+		ConversationID:   traj.Result.ConversationID,
+		Status:           strings.ToUpper(strings.TrimSpace(traj.Result.Status)),
+		Response:         traj.Result.Response,
+		StructuredOutput: traj.Result.StructuredOutput,
+		Error:            traj.Result.Error,
+		DurationSeconds:  traj.Result.DurationSeconds,
+		NumTurns:         traj.Result.NumTurns,
+		Usage:            traj.Result.Usage,
+		FinishedReason:   traj.Result.FinishedReason,
+	}, true
 }
 
 func unmarshalAgyEnvelope(raw string) (agyJSONOutput, bool) {
@@ -556,24 +720,94 @@ func parseReviewVerdict(raw string) (reviewVerdict, error) {
 }
 
 func unmarshalReviewVerdict(cleaned string) (reviewVerdict, error) {
-	var verdict reviewVerdict
-	if err := json.Unmarshal([]byte(cleaned), &verdict); err == nil {
-		return verdict, nil
+	verdict, err := unmarshalJSONObjectWithFallback(cleaned, func(v reviewVerdict) bool {
+		return strings.TrimSpace(v.Verdict) != ""
+	})
+	if err != nil {
+		return reviewVerdict{}, fmt.Errorf("parse reviewer verdict JSON: %w", err)
+	}
+	return verdict, nil
+}
+
+func unmarshalJSONObjectWithFallback[T any](cleaned string, valid func(T) bool) (T, error) {
+	var direct T
+	directErr := json.Unmarshal([]byte(cleaned), &direct)
+	if directErr == nil {
+		return direct, nil
+	}
+	if candidate, ok := unmarshalFencedJSON(cleaned, valid); ok {
+		return candidate, nil
 	}
 	for _, rawLine := range slices.Backward(strings.Split(cleaned, "\n")) {
 		line := strings.TrimSpace(rawLine)
 		if !strings.HasPrefix(line, "{") {
 			continue
 		}
-		var candidate reviewVerdict
-		if err := json.Unmarshal([]byte(line), &candidate); err == nil && candidate.Verdict != "" {
+		var candidate T
+		if err := json.Unmarshal([]byte(line), &candidate); err == nil && valid(candidate) {
 			return candidate, nil
 		}
 	}
-	if err := json.Unmarshal([]byte(cleaned), &verdict); err != nil {
-		return reviewVerdict{}, fmt.Errorf("parse reviewer verdict JSON: %w", err)
+	if candidate, ok := unmarshalEmbeddedJSONObject(cleaned, valid); ok {
+		return candidate, nil
 	}
-	return verdict, nil
+	var zero T
+	return zero, directErr
+}
+
+func unmarshalFencedJSON[T any](text string, valid func(T) bool) (T, bool) {
+	var (
+		best  T
+		found bool
+	)
+	rest := text
+	for {
+		_, afterOpen, ok := strings.Cut(rest, "```")
+		if !ok {
+			break
+		}
+		_, body, ok := strings.Cut(afterOpen, "\n")
+		if !ok {
+			break
+		}
+		inner, remaining, ok := strings.Cut(body, "```")
+		if !ok {
+			break
+		}
+		var candidate T
+		if err := json.Unmarshal([]byte(strings.TrimSpace(inner)), &candidate); err == nil && valid(candidate) {
+			best = candidate
+			found = true
+		}
+		rest = remaining
+	}
+	return best, found
+}
+
+func unmarshalEmbeddedJSONObject[T any](text string, valid func(T) bool) (T, bool) {
+	var (
+		best  T
+		found bool
+	)
+	for i := 0; i < len(text); i++ {
+		if text[i] != '{' {
+			continue
+		}
+		dec := json.NewDecoder(strings.NewReader(text[i:]))
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			continue
+		}
+		var candidate T
+		if err := json.Unmarshal(raw, &candidate); err == nil && valid(candidate) {
+			best = candidate
+			found = true
+		}
+		if advance := int(dec.InputOffset()) - 1; advance > 0 {
+			i += advance
+		}
+	}
+	return best, found
 }
 
 func stripJSONFences(raw string) string {
@@ -624,6 +858,101 @@ func isAgyAuthErrorMessage(msg string) bool {
 		strings.Contains(lower, "invalid_grant")
 }
 
+func isMeliousAuthFailure(res microvm.Result, stdout, stderr string, runErr error) bool {
+	if isSandboxPreconditionFailed(runErr) {
+		return true
+	}
+	if runErr != nil && isMeliousAuthErrorMessage(runErr.Error()) {
+		return true
+	}
+	if parsed, err := parseAgyOutput(stdout); err == nil {
+		if strings.EqualFold(parsed.Status, "ERROR") && isMeliousAuthErrorMessage(parsed.Error) {
+			return true
+		}
+	}
+	return isMeliousAuthErrorMessage(stderr) || isMeliousAuthErrorMessage(res.Error)
+}
+
+func isMeliousAuthErrorMessage(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return false
+	}
+	if isAgyAuthErrorMessage(lower) {
+		return true
+	}
+	for _, needle := range []string{
+		"unauthorized",
+		"forbidden",
+		"invalid api key",
+		"invalid_api_key",
+		"incorrect api key",
+		"missing api key",
+		"melious_api_key",
+		"melious-api-key",
+		"melious credential not found",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return hasHTTPAuthStatusCode(lower)
+}
+
+func hasHTTPAuthStatusCode(lower string) bool {
+	if !strings.Contains(lower, "401") && !strings.Contains(lower, "403") {
+		return false
+	}
+	for _, ctxWord := range []string{
+		"http",
+		"api",
+		"auth",
+		"key",
+		"token",
+		"melious",
+		"credential",
+		"permission",
+		"denied",
+		"error 401",
+		"error 403",
+		"statuscode",
+		"status_code",
+	} {
+		if strings.Contains(lower, ctxWord) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStepAuthFailure(runner string, res microvm.Result, stdout, stderr string, runErr error) bool {
+	if runner == models.RunnerOpenCode {
+		return isMeliousAuthFailure(res, stdout, stderr, runErr)
+	}
+	return isAgyAuthFailure(res, stdout, stderr, runErr)
+}
+
+func isStepAuthErrorMessage(runner, msg string) bool {
+	if runner == models.RunnerOpenCode {
+		return isMeliousAuthErrorMessage(msg)
+	}
+	return isAgyAuthErrorMessage(msg)
+}
+
+func authFailureError(runner, stage string) error {
+	if runner == models.RunnerOpenCode {
+		return fmt.Errorf("opencode %s authentication failed (verify /etc/hatchery/melious-api-key on hatchery-runner.service or macOS Keychain hatchery-melious)", stage)
+	}
+	return fmt.Errorf("agy %s authentication failed (refresh token via ./deploy/sync-agy-oauth.sh)", stage)
+}
+
+func authEscalationMessage(runner string) string {
+	if runner == models.RunnerOpenCode {
+		return meliousAuthEscalationComment
+	}
+	return authEscalationComment
+}
+
 func runAgyStepWithAuthEscalation(
 	ctx hatchet.DurableContext,
 	rt devFlowRuntime,
@@ -645,15 +974,18 @@ func runAgyStepWithAuthEscalation(
 	if spec.PromptSHA256 == "" {
 		spec.PromptSHA256 = rt.promptTemplateSHA256(spec.PromptName, spec.Prompt)
 	}
-	cmd := buildAgyCommand(spec.Prompt, spec.Mode, spec.JSONSchema)
+	prep, err := prepareAgentStep(rt, spec)
+	if err != nil {
+		return microvm.Result{}, agyJSONOutput{}, err
+	}
 
 	for attempt := 0; ; attempt++ {
-		res, parsed, authFailed, err := executeAgyAttempt(ctx, rt, spec, cmd, attempt)
+		res, parsed, authFailed, err := executeAgentAttempt(ctx, rt, spec, prep, attempt)
 		if authFailed {
 			if !in.WaitForHuman {
-				return res, parsed, fmt.Errorf("agy %s authentication failed (refresh token via ./deploy/sync-agy-oauth.sh)", spec.Stage)
+				return res, parsed, authFailureError(prep.Runner, spec.Stage)
 			}
-			if escErr := escalateAuthGate(ctx, rt, in, state, spec.RestoreState); escErr != nil {
+			if escErr := escalateAuthGateWithComment(ctx, rt, in, state, spec.RestoreState, authEscalationMessage(prep.Runner)); escErr != nil {
 				return res, parsed, escErr
 			}
 			continue
@@ -673,10 +1005,13 @@ func runExploratoryAgyStep(
 	if spec.PromptSHA256 == "" {
 		spec.PromptSHA256 = rt.promptTemplateSHA256(spec.PromptName, spec.Prompt)
 	}
-	cmd := buildAgyCommand(spec.Prompt, spec.Mode, spec.JSONSchema)
-	res, parsed, authFailed, err := executeAgyAttempt(ctx, rt, spec, cmd, 0)
+	prep, err := prepareAgentStep(rt, spec)
+	if err != nil {
+		return microvm.Result{}, agyJSONOutput{}, err
+	}
+	res, parsed, authFailed, err := executeAgentAttempt(ctx, rt, spec, prep, 0)
 	if authFailed {
-		return res, parsed, fmt.Errorf("agy %s authentication failed (refresh token via ./deploy/sync-agy-oauth.sh)", spec.Stage)
+		return res, parsed, authFailureError(prep.Runner, spec.Stage)
 	}
 	return res, parsed, err
 }
@@ -688,16 +1023,34 @@ func executeAgyAttempt(
 	cmd string,
 	attempt int,
 ) (microvm.Result, agyJSONOutput, bool, error) {
+	prep, err := prepareAgentStep(rt, spec)
+	if err != nil {
+		return microvm.Result{}, agyJSONOutput{}, false, err
+	}
+	if strings.TrimSpace(cmd) != "" {
+		prep.Command = cmd
+	}
+	return executeAgentAttempt(ctx, rt, spec, prep, attempt)
+}
+
+func executeAgentAttempt(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	spec agyStepSpec,
+	prep preparedAgentStep,
+	attempt int,
+) (microvm.Result, agyJSONOutput, bool, error) {
 	stage := spec.Stage
 	if attempt > 0 {
 		stage = fmt.Sprintf("%s-a%d", spec.Stage, attempt)
 	}
+	runnerLabel := cmp.Or(prep.Runner, models.RunnerAgy)
 	req := microvm.Request{
-		Command:     cmd,
+		Command:     prep.Command,
 		ResumeFrom:  spec.ResumeFrom,
 		Image:       spec.Image,
-		Model:       spec.Model,
-		Credentials: []string{microvm.CredentialAgy},
+		Model:       prep.Model,
+		Credentials: mergeStepCredentials(prep.Credential, spec.Credentials),
 	}
 	startTime := time.Now().UTC()
 	res, runErr := rt.sandbox.RunStep(ctx, stage, spec.Cycle, req)
@@ -712,26 +1065,31 @@ func executeAgyAttempt(
 	)
 
 	switch {
-	case runErr != nil && isAgyAuthFailure(res, stdout, stderr, runErr):
+	case runErr != nil && isStepAuthFailure(runnerLabel, res, stdout, stderr, runErr):
 		authFailed = true
 		finalErr = runErr
 	case runErr != nil:
-		finalErr = fmt.Errorf("agy %s step failed: %w", spec.Stage, runErr)
+		finalErr = fmt.Errorf("%s %s step failed: %w", runnerLabel, spec.Stage, runErr)
 	case parseErr != nil:
-		finalErr = fmt.Errorf("agy %s output: %w", spec.Stage, parseErr)
-	case strings.EqualFold(parsed.Status, "ERROR") && isAgyAuthErrorMessage(parsed.Error):
+		finalErr = fmt.Errorf("%s %s output: %w", runnerLabel, spec.Stage, parseErr)
+	case strings.EqualFold(parsed.Status, "ERROR") && isStepAuthErrorMessage(runnerLabel, parsed.Error):
 		authFailed = true
 		outParsed = parsed
 		finalErr = errors.New(parsed.Error)
 	case strings.EqualFold(parsed.Status, "ERROR"):
 		outParsed = parsed
-		finalErr = fmt.Errorf("agy %s returned error: %s", spec.Stage, parsed.Error)
+		finalErr = fmt.Errorf("%s %s returned error: %s", runnerLabel, spec.Stage, parsed.Error)
 	default:
 		outParsed = parsed
 	}
 
+	telemetrySpec := spec
+	if prep.Model != "" {
+		telemetrySpec.Model = prep.Model
+	}
 	recordAgyAttemptTelemetry(ctx, rt, agyTelemetryEvent{
-		Spec:       spec,
+		Spec:       telemetrySpec,
+		Runner:     runnerLabel,
 		Attempt:    attempt,
 		StartTime:  startTime,
 		EndTime:    endTime,
@@ -754,8 +1112,18 @@ func escalateAuthGate(
 	state *devFlowState,
 	restoreState string,
 ) error {
+	return escalateAuthGateWithComment(ctx, rt, in, state, restoreState, authEscalationComment)
+}
+
+func escalateAuthGateWithComment(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	restoreState, comment string,
+) error {
 	rt = rt.withLinearFor(in.SkipLinear || state.SkipLinear)
-	if err := rt.moveLinear(ctx, state.IssueID, "Needs Human", "Hatchery", authEscalationComment); err != nil {
+	if err := rt.moveLinear(ctx, state.IssueID, "Needs Human", "Hatchery", comment); err != nil {
 		return fmt.Errorf("move issue to Needs Human for auth escalation: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:Needs Human")

@@ -745,10 +745,13 @@ func runCompoundAgyStep(ctx hatchet.Context, rt devFlowRuntime, spec agyStepSpec
 	if spec.PromptSHA256 == "" {
 		spec.PromptSHA256 = rt.promptTemplateSHA256(spec.PromptName, spec.Prompt)
 	}
-	cmd := buildAgyCommand(spec.Prompt, spec.Mode, spec.JSONSchema)
-	res, parsed, authFailed, err := executeAgyAttempt(ctx, rt, spec, cmd, 0)
+	prep, err := prepareAgentStep(rt, spec)
+	if err != nil {
+		return microvm.Result{}, agyJSONOutput{}, err
+	}
+	res, parsed, authFailed, err := executeAgentAttempt(ctx, rt, spec, prep, 0)
 	if authFailed {
-		return res, parsed, fmt.Errorf("agy %s authentication failed (refresh token via ./deploy/sync-agy-oauth.sh)", spec.Stage)
+		return res, parsed, authFailureError(prep.Runner, spec.Stage)
 	}
 	return res, parsed, err
 }
@@ -768,7 +771,7 @@ func parseCompoundProposal(raw string) (compoundProposal, error) {
 	if cleaned == "" {
 		return compoundProposal{}, errors.New("empty compound proposal response")
 	}
-	prop, err := unmarshalJSONWithLineFallback(cleaned, func(p compoundProposal) bool {
+	prop, err := unmarshalJSONObjectWithFallback(cleaned, func(p compoundProposal) bool {
 		return p.Summary != "" || p.TargetLayer != "" || len(p.ChangedFiles) > 0
 	})
 	if err != nil {

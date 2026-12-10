@@ -22,6 +22,7 @@ import (
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
+	"hatchery/internal/prompts"
 )
 
 type fakeLangfuseMiner struct {
@@ -1006,5 +1007,81 @@ func TestCompoundFlowDynamicModelHotReloadPrecedenceAndFallback(t *testing.T) {
 	pf, ef := runOnce(missingRT, compoundFlowInput{DryRun: true})
 	if pf != defaultCompoundModel || ef != defaultCompoundModel {
 		t.Fatalf("missing models.json fallback = (%q, %q), want %q", pf, ef, defaultCompoundModel)
+	}
+}
+
+func TestCompoundOpenCodeDispatchAndAuthError(t *testing.T) {
+	var proposeCall recordedSandboxCall
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			proposeCall = call
+			if call.cycle == 2 {
+				return microvm.Result{
+					ID:     "ws-comp-401",
+					State:  "completed",
+					Stdout: `{"type":"error","timestamp":1710000000500,"sessionID":"ses_c401","error":{"name":"APIError","data":{"message":"401 Unauthorized: invalid api key"}}}`,
+				}, nil
+			}
+			propJSON := `{"summary":"Tighten AGENTS.md","target_layer":"repo_instructions","changed_files":["AGENTS.md"],"rationale":"Avoid recurring lint failure"}`
+			return microvm.Result{
+				ID:    "ws-comp-1",
+				State: "completed",
+				Stdout: strings.Join([]string{
+					`{"type":"step_start","timestamp":1710000000000,"sessionID":"ses_comp_1"}`,
+					mustJSON(t, map[string]any{
+						"type":      "text",
+						"timestamp": 1710000001000,
+						"sessionID": "ses_comp_1",
+						"part": map[string]any{
+							"id":   "p1",
+							"type": "text",
+							"text": "Applied fix.\n\n```json\n" + propJSON + "\n```",
+						},
+					}),
+					`{"type":"step_finish","timestamp":1710000001500,"sessionID":"ses_comp_1","part":{"id":"p2","type":"step-finish","reason":"stop","tokens":{"input":300,"output":45}}}`,
+				}, "\n"),
+			}, nil
+		},
+	}
+	rt := devFlowRuntime{sandbox: sb, prompts: mustTestPrompts(t)}
+
+	_, out, err := runCompoundAgyStep(&fakeDurableContext{}, rt, agyStepSpec{
+		Stage:      "propose-compound",
+		Cycle:      1,
+		Model:      "melious/glm-5.3",
+		Mode:       agyModeAuto,
+		Prompt:     "Propose compound improvement",
+		JSONSchema: prompts.CompoundProposalSchema,
+	})
+	if err != nil {
+		t.Fatalf("runCompoundAgyStep(melious): %v", err)
+	}
+	if proposeCall.req.Model != "melious/glm-5.3" || !slices.Equal(proposeCall.req.Credentials, []string{microvm.CredentialMelious}) {
+		t.Fatalf("unexpected compound req: model=%q creds=%v", proposeCall.req.Model, proposeCall.req.Credentials)
+	}
+	if !strings.Contains(proposeCall.req.Command, `opencode "$@"`) {
+		t.Fatalf("expected opencode command:\n%s", proposeCall.req.Command)
+	}
+	if strings.Contains(proposeCall.req.Command, "--agent reviewer") {
+		t.Fatalf("compounder auto step must not pass --agent reviewer:\n%s", proposeCall.req.Command)
+	}
+	promptText := decodePromptFromCommand(t, proposeCall.req.Command)
+	if !strings.Contains(promptText, prompts.CompoundProposalSchema) {
+		t.Fatalf("compounder opencode prompt missing CompoundProposalSchema:\n%s", promptText)
+	}
+	prop, err := parseAgyCompoundProposal(out)
+	if err != nil || prop.Summary != "Tighten AGENTS.md" || !slices.Equal(prop.ChangedFiles, []string{"AGENTS.md"}) {
+		t.Fatalf("parseAgyCompoundProposal = (%+v, %v)", prop, err)
+	}
+
+	// Melious 401 surfaces Melious operator guidance rather than agy OAuth script.
+	_, _, err = runCompoundAgyStep(&fakeDurableContext{}, rt, agyStepSpec{
+		Stage: "propose-compound",
+		Cycle: 2,
+		Model: "melious/glm-5.3",
+		Mode:  agyModeAuto,
+	})
+	if err == nil || !strings.Contains(err.Error(), "/etc/hatchery/melious-api-key") || !strings.Contains(err.Error(), "hatchery-melious") {
+		t.Fatalf("expected Melious auth guidance error, got: %v", err)
 	}
 }
