@@ -1,0 +1,42 @@
+schema: spec-driven
+
+context: |
+  Hatchery is a Go software factory running on Hatchet (control plane, Firecracker microVM runner, and Linear/Forgejo webhook bridge on homedesktop, plus an optional macOS/iOS worker).
+  Key invariants every change must uphold:
+  - Hatchet DAG & state compatibility: Hatchet persists durable checkpoints and reads upstream outputs by DAG task name (ctx.ParentOutput). Renaming or removing a DAG task node or making an incompatible state-struct change breaks in-flight Prod runs and MUST be rolled out via Staging E2E (hatchery-test) followed by drain-gated deploy/promote-prod.sh (0 active Prod runs). Keep bug-flow, exploratory-flow, and compound-flow separate from dev-flow changes unless explicitly scoped.
+  - Self-hosting & security boundaries: Firecracker VMs run isolated with no host/LAN/Docker/Tailscale network access and no access to /etc/hatchery or /opt/hatchery. Never log, echo, or pass secrets/tokens on CLI argv, and never commit high-entropy fake tokens or JWT literals in tests (gitleaks CI gate).
+  - Strict Go quality & complexity limits (.golangci.yml): funlen <= 100 lines / 60 statements (ignoring comments), gocognit <= 20, gocyclo <= 15, nestif <= 5, plus gosec, errorlint, bodyclose, modernize, revive, and nolintlint (require specific linter + explanation). Keep production functions small and decomposed; cross-compile cleanly for both linux and darwin.
+  - Clean-replay .hatchery/ invariant: .hatchery/ is gitignored. Any .hatchery/demo/run.sh must run hermetic verification (e.g., targeted Go tests, CLI outputs, or dry-run traces), render visual proof screenshots via termshot into .hatchery/demo/assets/, and leave git status --porcelain completely clean outside .hatchery/.
+  - Single-command local verification gate: make check runs fmt-check, lint (linux+darwin), vet (linux+darwin), build (linux+darwin), test (-race + cross-OS test-compile), tidy-check, and eval-check (when uv is present). Run make security (govulncheck) whenever dependencies change.
+
+rules:
+  proposal:
+    - State Why, What Changes, Capabilities (exact existing paths under openspec/specs/ or new kebab-case capability names), and Impact concisely.
+    - Explicitly call out whether any Hatchet DAG task name, workflow state JSON contract, prompt template, systemd unit, or project-registry schema changes (and note Staging E2E -> drain-gated promote-prod.sh rollout when applicable).
+    - Keep scope strictly to the requested workflow/subsystem; do not bundle unrelated bug-flow, exploratory-flow, or compound-flow changes with dev-flow work unless requested.
+    - State explicit non-goals / out-of-scope boundaries.
+  design:
+    - Reference proposal.md for motivation rather than restating it; focus on concrete Go package boundaries, state contracts, error/cancellation handling, and security invariants.
+    - Call out how functions stay within .golangci.yml limits (funlen <= 100/60, gocognit <= 20, gocyclo <= 15, nestif <= 5) and cross-OS (linux + darwin) build constraints.
+    - Include a Rollout / Migration note whenever a Hatchet DAG node name, persisted state field, prompt template, or systemd credential changes (Staging deploy -> E2E on hatchery-test -> drain-gated promote-prod.sh).
+    - Do not leave unresolved Open Questions that affect specs or task breakdown.
+  specs:
+    - Express externally observable behavior (workflow state transitions, Linear/Forgejo events, CLI/HTTP contracts, error/fail-closed behavior) rather than internal helper names.
+    - Use exact four-hashtag scenarios (`#### Scenario:`) with explicit GIVEN/WHEN/THEN steps and concise requirement descriptions (<= 500 characters) so `openspec validate --strict` passes cleanly.
+    - Include failure, edge-case, and fail-closed scenarios (e.g., missing credentials, invalid config, canceled context, busy runner).
+  tasks:
+    - Group small, dependency-ordered checkbox tasks (`- [ ] X.Y ...`) where each task includes its concrete verification step (targeted `go test -race` or `make check`).
+    - Land unit tests and relevant documentation updates (such as `docs/dev-flow.md` or `AGENTS.md`) inside the same task group that changes behavior.
+    - Include a final verification task confirming `make check` exits 0 and `git status --porcelain` has no stray untracked or generated artifacts.
+
+operations:
+  apply:
+    guidance:
+      - Implement incrementally while honoring `.golangci.yml` complexity limits (`funlen <= 100/60`, `gocognit <= 20`, `gocyclo <= 15`, `nestif <= 5`, `gosec`, `errorlint`, `bodyclose`, `modernize`, `revive`, `nolintlint`) instead of suppressing lint warnings.
+      - Use clearly synthetic, low-entropy placeholder values (e.g., `"test-token"`, `"example-secret"`) in unit tests so `gitleaks` never flags test fixtures.
+      - Ensure `.hatchery/demo/run.sh` produces crisp visual proof with `termshot` and leaves `git status --porcelain` completely clean outside `.hatchery/`.
+      - Run `make check` (and `make security` if `go.mod`/`go.sum` changed) before finishing, and keep `openspec/changes/<change-id>/` active (do not run `openspec archive` during apply).
+  archive:
+    guidance:
+      - Sync all delta specs cleanly into `openspec/specs/<capability>/spec.md` with no leftover delta headers before archiving.
+      - Run `openspec validate --all --strict` after archiving and confirm only files under `openspec/` were modified.
