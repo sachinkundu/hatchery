@@ -98,6 +98,7 @@ func runStandaloneSandboxJob(
 		Command:     input.Command,
 		Bundle:      input.Bundle,
 		ResumeFrom:  input.ResumeFrom,
+		Image:       input.Image,
 		Model:       input.Model,
 		Credentials: input.Credentials,
 	}

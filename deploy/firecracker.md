@@ -131,6 +131,26 @@ sudo curl --fail --silent --show-error --unix-socket /run/hatchery-runner.sock \
 
 Cancel the run from the Hatchet dashboard to stop an active job. The runner also exposes `POST /jobs/<id>/cancel` on the local socket for direct submissions.
 
+### Custom rootfs images and runner status
+
+To boot a Firecracker `sandbox-job` (or `PUT /jobs/<id>`) with an alternate read-only rootfs instead of the default `/var/lib/hatchery-firecracker/rootfs.ext4`, install the `.ext4` image under `/var/lib/hatchery-firecracker/images/` readable by `hatchery-vmm` (`0444`, atomically via `mv -T`):
+
+```bash
+sudo cp --sparse=always /path/to/custom-go.ext4 /var/lib/hatchery-firecracker/images/custom-go.ext4.next
+sudo chmod 0444 /var/lib/hatchery-firecracker/images/custom-go.ext4.next
+sudo mv -T /var/lib/hatchery-firecracker/images/custom-go.ext4.next /var/lib/hatchery-firecracker/images/custom-go.ext4
+```
+
+Then pass `"image": "custom-go.ext4"` alongside `"command"` in the `sandbox-job` input or `PUT /jobs/<id>` payload. Image names must match `^[a-z0-9][a-z0-9._-]{0,127}\.ext4$` with no `..` or `/` segments (invalid names return HTTP `400`; missing, empty, or non-regular files return HTTP `404`). The runner hard-links the selected image into the per-VM jail as read-only `rootfs.ext4`.
+
+Query the runner's live busy state and active image over the local socket with `GET /status`:
+
+```bash
+sudo curl --fail --silent --show-error --unix-socket /run/hatchery-runner.sock \
+  http://runner/status
+# {"status":"ok","busy":false,"active_job_id":"","active_image":""}
+```
+
 ## Verify
 
 Run a known program through the runner from homedesktop to check image boot, compilation, and result transport.

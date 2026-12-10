@@ -10,18 +10,29 @@ import (
 	"net/http"
 	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"time"
 )
 
+const defaultStateDir = "/var/lib/hatchery-firecracker"
+
 var (
-	stateDir = "/var/lib/hatchery-firecracker"
-	jailBase = stateDir + "/jails"
-	jailDir  = jailBase + "/firecracker"
-	jobsDir  = stateDir + "/jobs"
-	inboxDir = stateDir + "/inbox"
-	libexec  = "/usr/local/libexec/hatchery"
+	stateDir  = defaultStateDir
+	jailBase  = stateDir + "/jails"
+	jailDir   = jailBase + "/firecracker"
+	jobsDir   = stateDir + "/jobs"
+	inboxDir  = stateDir + "/inbox"
+	imagesDir = stateDir + "/images"
+	libexec   = "/usr/local/libexec/hatchery"
 )
+
+func imagesPath() string {
+	if stateDir != defaultStateDir {
+		return filepath.Join(stateDir, "images")
+	}
+	return imagesDir
+}
 
 func main() {
 	if err := serve(); err != nil {
@@ -53,7 +64,7 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	for _, dir := range []string{jailDir, jobsDir, inboxDir} {
+	for _, dir := range []string{jailDir, jobsDir, inboxDir, imagesPath()} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return err
 		}
@@ -64,6 +75,7 @@ func serve() error {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", jobs.runnerStatus)
 	mux.HandleFunc("PUT /jobs/{id}", jobs.submit)
 	mux.HandleFunc("GET /jobs/{id}", jobs.status)
 	mux.HandleFunc("POST /jobs/{id}/cancel", jobs.cancel)

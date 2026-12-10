@@ -282,3 +282,105 @@ func TestVMConfigNetworkInterface(t *testing.T) {
 		t.Fatalf("unexpected network interface: %+v", nic)
 	}
 }
+
+func TestPrepareJailRootfsLinking(t *testing.T) {
+	origState := stateDir
+	base := t.TempDir()
+	stateDir = base
+	t.Cleanup(func() { stateDir = origState })
+
+	vmlinuxSrc := filepath.Join(base, "vmlinux")
+	defaultRootfsSrc := filepath.Join(base, "rootfs.ext4")
+	workspaceTemplate := filepath.Join(base, "workspace.ext4")
+	customImagesDir := filepath.Join(base, "images")
+	customRootfsSrc := filepath.Join(customImagesDir, "custom-go.ext4")
+
+	if err := os.MkdirAll(customImagesDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for path, content := range map[string]string{
+		vmlinuxSrc:        "kernel-bytes",
+		defaultRootfsSrc:  "default-rootfs-bytes",
+		workspaceTemplate: "workspace-bytes",
+		customRootfsSrc:   "custom-rootfs-bytes",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(defaultRootfsSrc, filepath.Join(customImagesDir, "symlink.ext4")); err != nil {
+		t.Fatal(err)
+	}
+
+	vmlinuxInfo, err := os.Stat(vmlinuxSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultRootfsInfo, err := os.Stat(defaultRootfsSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	customRootfsInfo, err := os.Stat(customRootfsSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := &jobServer{vmmUID: os.Getuid(), vmmGID: os.Getgid()}
+
+	t.Run("default rootfs hard-linked when Image is empty", func(t *testing.T) {
+		artifacts := t.TempDir()
+		root := filepath.Join(t.TempDir(), "root")
+		disk, err := srv.prepareJail(context.Background(), artifacts, root, microvm.Request{Command: "echo hi"}, "", nil)
+		if err != nil {
+			t.Fatalf("prepareJail default: %v", err)
+		}
+		defer disk.Close()
+
+		gotKernel, err := os.Stat(filepath.Join(root, "vmlinux"))
+		if err != nil || !os.SameFile(vmlinuxInfo, gotKernel) {
+			t.Fatalf("vmlinux not hard-linked to stateDir/vmlinux (err=%v)", err)
+		}
+		gotRootfs, err := os.Stat(filepath.Join(root, "rootfs.ext4"))
+		if err != nil || !os.SameFile(defaultRootfsInfo, gotRootfs) {
+			t.Fatalf("rootfs.ext4 not hard-linked to stateDir/rootfs.ext4 (err=%v)", err)
+		}
+	})
+
+	t.Run("custom rootfs hard-linked from stateDir/images when Image is set", func(t *testing.T) {
+		artifacts := t.TempDir()
+		root := filepath.Join(t.TempDir(), "root")
+		disk, err := srv.prepareJail(context.Background(), artifacts, root, microvm.Request{Command: "echo hi", Image: "custom-go.ext4"}, "", nil)
+		if err != nil {
+			t.Fatalf("prepareJail custom: %v", err)
+		}
+		defer disk.Close()
+
+		gotKernel, err := os.Stat(filepath.Join(root, "vmlinux"))
+		if err != nil || !os.SameFile(vmlinuxInfo, gotKernel) {
+			t.Fatalf("vmlinux not hard-linked to stateDir/vmlinux (err=%v)", err)
+		}
+		gotRootfs, err := os.Stat(filepath.Join(root, "rootfs.ext4"))
+		if err != nil || !os.SameFile(customRootfsInfo, gotRootfs) {
+			t.Fatalf("rootfs.ext4 not hard-linked to stateDir/images/custom-go.ext4 (err=%v)", err)
+		}
+		if os.SameFile(defaultRootfsInfo, gotRootfs) {
+			t.Fatal("rootfs.ext4 unexpectedly linked to default rootfs.ext4")
+		}
+	})
+
+	t.Run("missing custom image returns errRootfsImage", func(t *testing.T) {
+		artifacts := t.TempDir()
+		root := filepath.Join(t.TempDir(), "root")
+		if _, err := srv.prepareJail(context.Background(), artifacts, root, microvm.Request{Command: "echo hi", Image: "missing.ext4"}, "", nil); !errors.Is(err, errRootfsImage) {
+			t.Fatalf("prepareJail missing image err = %v, want errRootfsImage", err)
+		}
+	})
+
+	t.Run("symlink custom image returns errRootfsImage", func(t *testing.T) {
+		artifacts := t.TempDir()
+		root := filepath.Join(t.TempDir(), "root")
+		if _, err := srv.prepareJail(context.Background(), artifacts, root, microvm.Request{Command: "echo hi", Image: "symlink.ext4"}, "", nil); !errors.Is(err, errRootfsImage) {
+			t.Fatalf("prepareJail symlink image err = %v, want errRootfsImage", err)
+		}
+	})
+}
