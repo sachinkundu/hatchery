@@ -19,6 +19,10 @@ func TestSanitizeAndTruncate(t *testing.T) {
 	lfPk := "pk-lf-" + "testPublicKey12345"
 	linAPI := "lin_api_" + "testLinearKey12345"
 	linOAuth := "lin_oauth_" + "testLinearOAuth123"
+	melKey := "sk-mel-" + "testMeliousKey98765"
+	melEnvVal := "melEnvSecretValue42"
+	melQuotedVal := "melQuoted Secret 99"
+	melSingleVal := "melSingleSecret77"
 	bearerVal := "ya29." + strings.Repeat("t", 16)
 	b64Creds := base64.StdEncoding.EncodeToString([]byte("user:pass"))
 	bearer := "Bearer " + bearerVal
@@ -32,10 +36,15 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		"gh2=" + ghPat,
 		"lf=" + lfSk + "," + lfPk,
 		"lin=" + linAPI + "," + linOAuth,
+		"mel=" + melKey,
+		"env1=MELIOUS_API_KEY=" + melEnvVal + "; echo ok",
+		`env2=export MELIOUS_API_KEY="` + melQuotedVal + `"`,
+		`env3=export MELIOUS_API_KEY='` + melSingleVal + `'`,
+		"prose=MELIOUS_API_KEY is loaded from systemd credentials",
 		"url=https://gituser:" + urlSecret + "@forgejo.local/owner/repo.git",
-		`json={"access_token":"tok123","refresh_token":"ref456","id_token":"id789","client_secret":"sec000","api_key":"key111","password":"pw222"}`,
-		`escaped={\"access_token\":\"escTok\",\"authorization\":\"escAuth\"}`,
-		`query=https://api.example.com/cb?access_token=qtok&client_secret=qsec&ok=keepme`,
+		`json={"access_token":"tok123","refresh_token":"ref456","id_token":"id789","client_secret":"sec000","api_key":"key111","melious_api_key":"meljson123","password":"pw222"}`,
+		`escaped={\"access_token\":\"escTok\",\"melious_api_key\":\"escMel\",\"authorization\":\"escAuth\"}`,
+		`query=https://api.example.com/cb?access_token=qtok&client_secret=qsec&melious_api_key=qmel&ok=keepme`,
 	}, "\n")
 
 	got := Sanitize(input)
@@ -48,17 +57,24 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		lfPk,
 		linAPI,
 		linOAuth,
+		melKey,
+		melEnvVal,
+		melQuotedVal,
+		melSingleVal,
 		urlSecret,
 		"tok123",
 		"ref456",
 		"id789",
 		"sec000",
 		"key111",
+		"meljson123",
 		"pw222",
 		"escTok",
+		"escMel",
 		"escAuth",
 		"qtok",
 		"qsec",
+		"qmel",
 	} {
 		if strings.Contains(got, forbidden) {
 			t.Fatalf("Sanitize failed to scrub %q in:\n%s", forbidden, got)
@@ -67,26 +83,39 @@ func TestSanitizeAndTruncate(t *testing.T) {
 	if !strings.Contains(got, "ok=keepme") {
 		t.Fatalf("Sanitize removed benign query param: %s", got)
 	}
+	if !strings.Contains(got, "MELIOUS_API_KEY is loaded from systemd credentials") {
+		t.Fatalf("Sanitize broke non-secret MELIOUS_API_KEY prose: %s", got)
+	}
+	if !strings.Contains(got, "; echo ok") {
+		t.Fatalf("Sanitize consumed trailing shell command after MELIOUS_API_KEY assignment: %s", got)
+	}
 
 	nested := map[string]any{
-		"Access-Token":  "rawSecretValue",
-		"Authorization": "rawHeader",
+		"Access-Token":    "rawSecretValue",
+		"Authorization":   "rawHeader",
+		"MELIOUS_API_KEY": "rawMeliousEnvKey",
+		"melious-api-key": "rawMeliousDashKey",
 		"nested": map[string]any{
-			"api_key": "nestedKey",
-			"safe":    "value with " + lfSk,
+			"api_key":         "nestedKey",
+			"melious_api_key": "nestedMeliousKey",
+			"safe":            "value with " + lfSk + " and " + melKey,
 		},
 		"items":   []any{"hello " + linAPI, 42},
 		"strings": []string{"token " + ghTok},
 	}
 	cleanMap := SanitizeMap(nested)
-	if cleanMap["Access-Token"] != RedactedPlaceholder || cleanMap["Authorization"] != RedactedPlaceholder {
+	if cleanMap["Access-Token"] != RedactedPlaceholder || cleanMap["Authorization"] != RedactedPlaceholder ||
+		cleanMap["MELIOUS_API_KEY"] != RedactedPlaceholder || cleanMap["melious-api-key"] != RedactedPlaceholder {
 		t.Fatalf("expected direct secret keys masked, got %#v", cleanMap)
 	}
 	rawClean, err := json.Marshal(cleanMap)
 	if err != nil {
 		t.Fatalf("marshal cleanMap: %v", err)
 	}
-	for _, secret := range []string{"rawSecretValue", "rawHeader", "nestedKey", lfSk, linAPI, ghTok} {
+	for _, secret := range []string{
+		"rawSecretValue", "rawHeader", "rawMeliousEnvKey", "rawMeliousDashKey",
+		"nestedKey", "nestedMeliousKey", lfSk, linAPI, ghTok, melKey,
+	} {
 		if strings.Contains(string(rawClean), secret) {
 			t.Fatalf("SanitizeMap leaked %q: %s", secret, string(rawClean))
 		}
