@@ -698,7 +698,7 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 				}, nil
 			case "demo-plan-validate":
 				return microvm.Result{ID: id, State: "completed"}, nil
-			case "open-pr":
+			case "open-wip-pr":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=bbbb2222\n"}, nil
 			case "implement":
 				return microvm.Result{
@@ -815,12 +815,15 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	}
 
 	ctx.parentState = state
-	state, err = handleOpenPR(ctx, in, nil, rt)
+	state, err = handleOpenWIPPR(ctx, in, nil, rt)
 	if err != nil {
-		t.Fatalf("handleOpenPR: %v", err)
+		t.Fatalf("handleOpenWIPPR: %v", err)
 	}
 	if state.PRNumber != 44 || !strings.Contains(state.PRURL, "/pulls/44") || state.HeadSHA != "bbbb2222" {
-		t.Fatalf("unexpected open-pr state: %+v", state)
+		t.Fatalf("unexpected open-wip-pr state: %+v", state)
+	}
+	if !slices.Contains(state.Trace, "open-wip-pr:"+state.PRURL) {
+		t.Fatalf("expected open-wip-pr trace entry in %v", state.Trace)
 	}
 	if len(fg.createdPRs) != 3 || fg.createdPRs[0].Head != "hatchery/sac-299-proposal" || fg.createdPRs[1].Head != "hatchery/sac-299-design" || !fg.createdPRs[2].Draft || fg.createdPRs[2].Head != "hatchery/sac-299" {
 		t.Fatalf("unexpected CreateDraftPR calls: %+v", fg.createdPRs)
@@ -858,6 +861,11 @@ func TestDevFlowFirstHalfWiredEndToEnd(t *testing.T) {
 	wantStates := []string{"Planning", "Plan Review", "Planning", "Plan Review", "Planning", "In Progress"}
 	if !slices.Equal(gotStates, wantStates) {
 		t.Fatalf("linear moves = %v, want %v", gotStates, wantStates)
+	}
+	inProgressMove := lin.moves[len(lin.moves)-1]
+	wantComment := formatOpenWIPPRComment(state)
+	if inProgressMove.comment.CreateAsUser != "Hatchery" || inProgressMove.comment.Body != wantComment {
+		t.Fatalf("In Progress move comment = %+v, want persona=Hatchery body=%q", inProgressMove.comment, wantComment)
 	}
 }
 
@@ -1707,8 +1715,8 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 	if _, err := waitHumanGate(errCtx, devFlowInput{WaitForHuman: true}, "ENG-9", "plan", &trace); !errors.Is(err, wantErr) {
 		t.Fatalf("waitHumanGate err = %v, want %v", err, wantErr)
 	}
-	if _, err := handleOpenPR(errCtx, devFlowInput{}, &hatchet.Task{}, devFlowRuntime{sandbox: &fakeSandboxRunner{}, forge: func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil }}); !errors.Is(err, wantErr) {
-		t.Fatalf("handleOpenPR parent err = %v, want %v", err, wantErr)
+	if _, err := handleOpenWIPPR(errCtx, devFlowInput{}, &hatchet.Task{}, devFlowRuntime{sandbox: &fakeSandboxRunner{}, forge: func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil }}); !errors.Is(err, wantErr) {
+		t.Fatalf("handleOpenWIPPR parent err = %v, want %v", err, wantErr)
 	}
 	if _, err := handleConclude(errCtx, devFlowInput{}, &hatchet.Task{}, devFlowRuntime{}); !errors.Is(err, wantErr) {
 		t.Fatalf("handleConclude parent err = %v, want %v", err, wantErr)
@@ -1844,11 +1852,11 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 				return microvm.Result{ID: id, State: "completed"}, nil
 			case "push-proposal", "push-design":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=plan001\n"}, nil
-			case "open-pr":
+			case "open-wip-pr":
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=open001\n"}, nil
 			case "archive-checkout":
-				if call.req.ResumeFrom != "linux-open-pr-1" {
-					t.Fatalf("archive-checkout ResumeFrom = %q, want linux-open-pr-1", call.req.ResumeFrom)
+				if call.req.ResumeFrom != "linux-open-wip-pr-1" {
+					t.Fatalf("archive-checkout ResumeFrom = %q, want linux-open-wip-pr-1", call.req.ResumeFrom)
 				}
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=main001\n"}, nil
 			case "openspec-archive":
@@ -1939,9 +1947,9 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		t.Fatalf("plan-demo: %v", err)
 	}
 	ctx.parentState = state
-	state, err = handleOpenPR(ctx, in, nil, rt)
+	state, err = handleOpenWIPPR(ctx, in, nil, rt)
 	if err != nil {
-		t.Fatalf("open-pr: %v", err)
+		t.Fatalf("open-wip-pr: %v", err)
 	}
 	ctx.parentState = state
 	state, err = runTestImplementationDAG(ctx, in, rt)
@@ -1975,7 +1983,7 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		"design-sync-base", "design", "design-review", "push-design",
 		"specs-sync-base", "specs-tasks", "openspec-validate", "specs-tasks-review",
 		"plan-demo", "demo-plan-validate",
-		"open-pr",
+		"open-wip-pr",
 		"archive-checkout", "openspec-archive", "archive-push",
 	}
 	wantMac := []string{
@@ -2085,7 +2093,7 @@ func TestDevFlow_ProjectRootfsImagePropagationAndRefresh(t *testing.T) {
 					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"})}, nil
 				case "proposal-review", "design-review", "specs-tasks-review", "code-review", "demo-verify":
 					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"ok"}`)})}, nil
-				case "push-proposal", "push-design", "open-pr", "push-pr", "push-ci-fix":
+				case "push-proposal", "push-design", "open-wip-pr", "push-pr", "push-ci-fix":
 					return microvm.Result{ID: id, State: "completed", Stdout: fmt.Sprintf("HEAD_SHA=%s\n", id)}, nil
 				case "verify-ci":
 					verifyAttempts++
@@ -2148,9 +2156,9 @@ func TestDevFlow_ProjectRootfsImagePropagationAndRefresh(t *testing.T) {
 			t.Fatalf("plan-demo: %v", err)
 		}
 		ctx.parentState = state
-		state, err = handleOpenPR(ctx, in, nil, rt)
+		state, err = handleOpenWIPPR(ctx, in, nil, rt)
 		if err != nil {
-			t.Fatalf("open-pr: %v", err)
+			t.Fatalf("open-wip-pr: %v", err)
 		}
 		ctx.parentState = state
 		state, err = runTestImplementationDAG(ctx, in, rt)
@@ -2200,7 +2208,7 @@ func TestDevFlow_ProjectRootfsImagePropagationAndRefresh(t *testing.T) {
 			case "openspec-bootstrap", "propose", "proposal-review", "push-proposal",
 				"design-sync-base", "design", "design-review", "push-design",
 				"specs-sync-base", "specs-tasks", "openspec-validate", "specs-tasks-review",
-				"plan-demo", "demo-plan-validate", "open-pr", "implement", "push-pr":
+				"plan-demo", "demo-plan-validate", "open-wip-pr", "implement", "push-pr":
 				if call.req.Image != imgV1 {
 					t.Errorf("stage %s cycle %d Image=%q, want %s", call.stage, call.cycle, call.req.Image, imgV1)
 				}
@@ -2302,5 +2310,379 @@ func TestDevFlow_ProjectRootfsImagePropagationAndRefresh(t *testing.T) {
 		if got := st.effectiveRootfsImage(); got != "" {
 			t.Fatalf("effectiveRootfsImage for macos = %q, want empty", got)
 		}
+	})
+}
+
+func TestDevFlowDAGRegistersOpenWIPPR(t *testing.T) {
+	client := newTestHatchetClient(t)
+	wf, tasks := buildDevFlow(client, devFlowRuntime{})
+	if wf == nil {
+		t.Fatal("buildDevFlow returned nil workflow")
+	}
+
+	got := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		got = append(got, task.GetName())
+	}
+	want := []string{
+		"intake",
+		"propose-and-review",
+		"design-and-review",
+		"specs-and-tasks",
+		"plan-demo",
+		"open-wip-pr",
+		"apply-change",
+		"code-review",
+		"ci-and-fix",
+		"pr-review",
+		"archive-change",
+		"conclude",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("dev-flow DAG tasks = %v, want %v", got, want)
+	}
+	if got[5] != devFlowOpenWIPPRNode {
+		t.Fatalf("dev-flow node 6 = %q, want %q", got[5], devFlowOpenWIPPRNode)
+	}
+	if slices.Contains(got, "open-pr") {
+		t.Fatalf("dev-flow DAG must not register open-pr: %v", got)
+	}
+
+	// Verify bug-flow retains its post-fix open-pr node and sandbox stage.
+	if bugWF := registerBugFlow(client, devFlowRuntime{}); bugWF == nil {
+		t.Fatal("registerBugFlow returned nil workflow")
+	}
+	bugSB := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			return microvm.Result{ID: fmt.Sprintf("bug-%s-%d", call.stage, call.cycle), State: "completed", Stdout: "HEAD_SHA=bug001\n"}, nil
+		},
+	}
+	bugFG := &fakeForgeProvider{}
+	bugCtx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-401",
+			Title:          "Fix nil crash",
+			GitProvider:    "forgejo",
+			GitRemote:      "https://forgejo.local/sachin/hatchery.git",
+			Repo:           "sachin/hatchery",
+			BaseBranch:     "main",
+			Branch:         "hatchery/bug-sac-401",
+			WorkspaceJobID: "bug-fix-bug-1",
+		},
+	}
+	bugRT := devFlowRuntime{
+		sandbox: bugSB,
+		forge:   func(_, _ string) (forge.Provider, error) { return bugFG, nil },
+	}
+	if _, err := handleBugOpenPR(bugCtx, devFlowInput{}, nil, bugRT); err != nil {
+		t.Fatalf("handleBugOpenPR: %v", err)
+	}
+	if len(bugSB.calls) != 1 || bugSB.calls[0].stage != "open-pr" || bugSB.calls[0].cycle != 1 {
+		t.Fatalf("bug-flow open-pr sandbox calls = %+v, want stage open-pr cycle 1", bugSB.calls)
+	}
+}
+
+func TestFormatOpenWIPPRComment(t *testing.T) {
+	cases := []struct {
+		name  string
+		state devFlowState
+		want  string
+	}{
+		{
+			name: "positive PR number",
+			state: devFlowState{
+				PRNumber: 42,
+				PRURL:    "https://forgejo.local/org/repo/pulls/42",
+			},
+			want: "WIP Draft PR #42 opened (follow implementation commits live): https://forgejo.local/org/repo/pulls/42",
+		},
+		{
+			name: "zero PR number omits #0",
+			state: devFlowState{
+				PRNumber: 0,
+				PRURL:    "https://forgejo.local/org/repo/pulls/pending",
+			},
+			want: "WIP Draft PR opened (follow implementation commits live): https://forgejo.local/org/repo/pulls/pending",
+		},
+		{
+			name: "negative PR number omits #",
+			state: devFlowState{
+				PRNumber: -1,
+				PRURL:    "https://forgejo.local/org/repo/pulls/pending",
+			},
+			want: "WIP Draft PR opened (follow implementation commits live): https://forgejo.local/org/repo/pulls/pending",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatOpenWIPPRComment(tc.state)
+			if got != tc.want {
+				t.Fatalf("formatOpenWIPPRComment = %q, want %q", got, tc.want)
+			}
+			if tc.state.PRNumber <= 0 && strings.Contains(got, "#0") {
+				t.Fatalf("formatOpenWIPPRComment must not contain #0: %q", got)
+			}
+		})
+	}
+}
+
+func TestOpenWIPPRCommentAndErrors(t *testing.T) {
+	baseParentState := func() devFlowState {
+		return devFlowState{
+			IssueID:        "SAC-399",
+			Title:          "Rename dev-flow open-pr to open-wip-pr",
+			GitProvider:    "forgejo",
+			GitRemote:      "https://forgejo.local/sachin/hatchery.git",
+			Repo:           "sachin/hatchery",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-399",
+			ChangeID:       "sac-399",
+			ChangeDir:      "openspec/changes/sac-399",
+			WorkspaceJobID: "job-plan-demo-1",
+		}
+	}
+
+	t.Run("happy path posts Hatchery Draft PR comment once and apply-change does not duplicate", func(t *testing.T) {
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "open-wip-pr":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=wip0042\n"}, nil
+				case "implement":
+					return microvm.Result{
+						ID:     id,
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Implemented tasks"}),
+					}, nil
+				case "push-pr":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=impl0042\n"}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		fg := &fakeForgeProvider{}
+		lin := &fakeLinearClient{}
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  lin,
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		ctx := &fakeDurableContext{parentState: baseParentState()}
+
+		state, err := handleOpenWIPPR(ctx, devFlowInput{}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleOpenWIPPR: %v", err)
+		}
+		if len(sb.calls) != 1 || sb.calls[0].stage != devFlowOpenWIPPRNode || sb.calls[0].cycle != 1 || sb.calls[0].req.ResumeFrom != "job-plan-demo-1" {
+			t.Fatalf("unexpected sandbox calls: %+v", sb.calls)
+		}
+		if state.WorkspaceJobID != "job-open-wip-pr-1" || state.HeadSHA != "wip0042" || state.PRNumber != 42 {
+			t.Fatalf("unexpected open-wip-pr state: %+v", state)
+		}
+		wantURL := "https://forgejo.local/sachin/hatchery/pulls/42"
+		wantBody := "WIP Draft PR #42 opened (follow implementation commits live): " + wantURL
+		if len(lin.moves) != 1 {
+			t.Fatalf("linear moves len = %d, want 1 (%+v)", len(lin.moves), lin.moves)
+		}
+		if lin.moves[0].issueID != "SAC-399" || lin.moves[0].state != "In Progress" ||
+			lin.moves[0].comment.CreateAsUser != "Hatchery" || lin.moves[0].comment.Body != wantBody {
+			t.Fatalf("unexpected Linear move: %+v", lin.moves[0])
+		}
+		if !slices.Equal(state.Trace, []string{"open-wip-pr:" + wantURL, "linear:In Progress"}) {
+			t.Fatalf("trace = %v, want [open-wip-pr:%s linear:In Progress]", state.Trace, wantURL)
+		}
+
+		// Advancing to handleApplyChange must not duplicate the In Progress move or WIP Draft PR comment.
+		ctx.parentState = state
+		if _, err := handleApplyChange(ctx, devFlowInput{IssueID: "SAC-399"}, nil, rt); err != nil {
+			t.Fatalf("handleApplyChange: %v", err)
+		}
+		if len(lin.moves) != 1 {
+			t.Fatalf("handleApplyChange duplicated Linear move: %+v", lin.moves)
+		}
+	})
+
+	t.Run("zero PR number omits #0 in Linear comment", func(t *testing.T) {
+		sb := &fakeSandboxRunner{}
+		fg := &fakeForgeProvider{
+			prResp: forge.PullRequest{
+				Number:  0,
+				HTMLURL: "https://forgejo.local/sachin/hatchery/pulls/pending",
+				Draft:   true,
+			},
+		}
+		lin := &fakeLinearClient{}
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  lin,
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		ctx := &fakeDurableContext{parentState: baseParentState()}
+
+		state, err := handleOpenWIPPR(ctx, devFlowInput{}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleOpenWIPPR: %v", err)
+		}
+		wantBody := "WIP Draft PR opened (follow implementation commits live): https://forgejo.local/sachin/hatchery/pulls/pending"
+		if len(lin.moves) != 1 || lin.moves[0].comment.Body != wantBody || strings.Contains(lin.moves[0].comment.Body, "#0") {
+			t.Fatalf("unexpected Linear move for zero PRNumber: %+v", lin.moves)
+		}
+		if !slices.Contains(state.Trace, "open-wip-pr:https://forgejo.local/sachin/hatchery/pulls/pending") {
+			t.Fatalf("unexpected trace: %v", state.Trace)
+		}
+	})
+
+	t.Run("nil Linear completes cleanly and logs transition locally", func(t *testing.T) {
+		sb := &fakeSandboxRunner{}
+		fg := &fakeForgeProvider{}
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  nil,
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		ctx := &fakeDurableContext{parentState: baseParentState()}
+
+		state, err := handleOpenWIPPR(ctx, devFlowInput{}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleOpenWIPPR with nil linear: %v", err)
+		}
+		wantURL := "https://forgejo.local/sachin/hatchery/pulls/42"
+		if !slices.Equal(state.Trace, []string{"open-wip-pr:" + wantURL, "linear:In Progress"}) {
+			t.Fatalf("trace = %v, want [open-wip-pr:%s linear:In Progress]", state.Trace, wantURL)
+		}
+		if len(ctx.logs) == 0 || !strings.Contains(ctx.logs[len(ctx.logs)-1], "[linear] SAC-399 -> In Progress") {
+			t.Fatalf("expected local Linear transition log, got %v", ctx.logs)
+		}
+	})
+
+	t.Run("fail-closed errors", func(t *testing.T) {
+		sentinel := errors.New("boom")
+
+		t.Run("nil sandbox", func(t *testing.T) {
+			lin := &fakeLinearClient{}
+			rt := devFlowRuntime{
+				linear: lin,
+				forge:  func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+			}
+			_, err := handleOpenWIPPR(&fakeDurableContext{parentState: baseParentState()}, devFlowInput{}, nil, rt)
+			if err == nil || !strings.Contains(err.Error(), "open-wip-pr: sandbox runner is not configured") {
+				t.Fatalf("err = %v, want open-wip-pr sandbox error", err)
+			}
+			if len(lin.moves) != 0 {
+				t.Fatalf("expected 0 linear moves, got %+v", lin.moves)
+			}
+		})
+
+		t.Run("nil forge", func(t *testing.T) {
+			sb := &fakeSandboxRunner{}
+			lin := &fakeLinearClient{}
+			rt := devFlowRuntime{sandbox: sb, linear: lin}
+			_, err := handleOpenWIPPR(&fakeDurableContext{parentState: baseParentState()}, devFlowInput{}, nil, rt)
+			if err == nil || !strings.Contains(err.Error(), "open-wip-pr: forge provider is not configured") {
+				t.Fatalf("err = %v, want open-wip-pr forge error", err)
+			}
+			if len(sb.calls) != 0 || len(lin.moves) != 0 {
+				t.Fatalf("expected 0 sandbox calls and 0 linear moves, got sb=%d lin=%d", len(sb.calls), len(lin.moves))
+			}
+		})
+
+		t.Run("parent output error", func(t *testing.T) {
+			sb := &fakeSandboxRunner{}
+			lin := &fakeLinearClient{}
+			rt := devFlowRuntime{
+				sandbox: sb,
+				linear:  lin,
+				forge:   func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+			}
+			_, err := handleOpenWIPPR(&fakeDurableContext{parentErr: sentinel}, devFlowInput{}, nil, rt)
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("err = %v, want %v", err, sentinel)
+			}
+			if len(sb.calls) != 0 || len(lin.moves) != 0 {
+				t.Fatalf("expected 0 sandbox calls and 0 linear moves, got sb=%d lin=%d", len(sb.calls), len(lin.moves))
+			}
+		})
+
+		t.Run("sandbox push failure", func(t *testing.T) {
+			sb := &fakeSandboxRunner{
+				runFn: func(_ recordedSandboxCall) (microvm.Result, error) {
+					return microvm.Result{State: "failed"}, sentinel
+				},
+			}
+			fg := &fakeForgeProvider{}
+			lin := &fakeLinearClient{}
+			rt := devFlowRuntime{
+				sandbox: sb,
+				linear:  lin,
+				forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			}
+			_, err := handleOpenWIPPR(&fakeDurableContext{parentState: baseParentState()}, devFlowInput{}, nil, rt)
+			if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "open-wip-pr: push branch hatchery/sac-399:") {
+				t.Fatalf("err = %v, want open-wip-pr push error wrapping sentinel", err)
+			}
+			if len(fg.createdPRs) != 0 || len(lin.moves) != 0 {
+				t.Fatalf("expected 0 PRs and 0 linear moves, got prs=%d lin=%d", len(fg.createdPRs), len(lin.moves))
+			}
+		})
+
+		t.Run("forge init failure", func(t *testing.T) {
+			sb := &fakeSandboxRunner{}
+			lin := &fakeLinearClient{}
+			rt := devFlowRuntime{
+				sandbox: sb,
+				linear:  lin,
+				forge:   func(_, _ string) (forge.Provider, error) { return nil, sentinel },
+			}
+			_, err := handleOpenWIPPR(&fakeDurableContext{parentState: baseParentState()}, devFlowInput{}, nil, rt)
+			if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "open-wip-pr: init forge provider:") {
+				t.Fatalf("err = %v, want open-wip-pr forge init error wrapping sentinel", err)
+			}
+			if len(lin.moves) != 0 {
+				t.Fatalf("expected 0 linear moves, got %+v", lin.moves)
+			}
+		})
+
+		t.Run("CreateDraftPR failure", func(t *testing.T) {
+			sb := &fakeSandboxRunner{}
+			fg := &fakeForgeProvider{createErr: sentinel}
+			lin := &fakeLinearClient{}
+			rt := devFlowRuntime{
+				sandbox: sb,
+				linear:  lin,
+				forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			}
+			_, err := handleOpenWIPPR(&fakeDurableContext{parentState: baseParentState()}, devFlowInput{}, nil, rt)
+			if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "open-wip-pr: create draft PR:") {
+				t.Fatalf("err = %v, want open-wip-pr create draft PR error wrapping sentinel", err)
+			}
+			if len(lin.moves) != 0 {
+				t.Fatalf("expected 0 linear moves, got %+v", lin.moves)
+			}
+		})
+
+		t.Run("Linear MoveAndComment failure", func(t *testing.T) {
+			sb := &fakeSandboxRunner{}
+			fg := &fakeForgeProvider{}
+			lin := &fakeLinearClient{moveErr: sentinel}
+			rt := devFlowRuntime{
+				sandbox: sb,
+				linear:  lin,
+				forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			}
+			state, err := handleOpenWIPPR(&fakeDurableContext{parentState: baseParentState()}, devFlowInput{}, nil, rt)
+			if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "open-wip-pr: move issue to In Progress:") {
+				t.Fatalf("err = %v, want open-wip-pr move issue error wrapping sentinel", err)
+			}
+			if len(fg.createdPRs) != 1 || state.PRNumber != 42 {
+				t.Fatalf("expected Draft PR created before Linear failure, prs=%d state=%+v", len(fg.createdPRs), state)
+			}
+			if slices.Contains(state.Trace, "linear:In Progress") {
+				t.Fatalf("trace must not contain linear:In Progress on failure: %v", state.Trace)
+			}
+		})
 	})
 }

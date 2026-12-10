@@ -1,0 +1,23 @@
+# Tasks
+
+## 1. `dev-flow` `open-wip-pr` DAG Node & Handler Rename
+
+- [x] 1.1 Define `const devFlowOpenWIPPRNode = "open-wip-pr"`, extract `buildDevFlow(client *hatchet.Client, rt devFlowRuntime) (hatchet.WorkflowBase, []*hatchet.Task)` wrapped by `registerDevFlow` in `devflow.go` so node 6 registers as `"open-wip-pr"` (`wf.NewTask`) between `"plan-demo"` and `"apply-change"`, and rename `handleOpenPR` to `handleOpenWIPPR` using `devFlowOpenWIPPRNode` for sandbox stage `"open-wip-pr"` (cycle `1`), `"open-wip-pr: "` error prefixes, and `"open-wip-pr:" + state.PRURL` trace entries while keeping `bugflow.go`'s `"open-pr"` untouched; verify `go build ./...` exits 0.
+- [x] 1.2 Update existing `dev-flow` pipeline unit tests in `devflow_test.go` (`TestDevFlowFirstHalfWiredEndToEnd`, `TestDevFlowConcludeWiredAndErrors`, `TestDevFlowHybridMacOSAndLocalCI` including `linux-open-wip-pr-1` `ResumeFrom` into `archive-checkout`, and `TestDevFlow_ProjectRootfsImagePropagationAndRefresh`) and add a DAG construction test asserting `buildDevFlow` registers the exact 12 ordered Hatchet task names with `"open-wip-pr"` at node 6 (`"open-pr"` absent) while `bug-flow` retains `"open-pr"`; verify `go test -race -run 'TestDevFlow|TestBugFlow' .` passes.
+- [x] 1.3 Update the `dev-flow` DAG diagram and stage sequence from `open-pr` to `open-wip-pr` in `docs/dev-flow.md`, `README.md` (`## Workflows` `dev-flow` row), and `AGENTS.md` (hybrid macOS/iOS bullet and `## Run the workflow` `dev-flow` sequence, keeping `bug-flow` `open-pr` references unchanged); verify with `grep -En 'open-wip-pr|open-pr' docs/dev-flow.md README.md AGENTS.md` that `dev-flow` prose/diagrams use `open-wip-pr`, `bug-flow` retains `open-pr`, and `git diff --stat AGENTS.md` adds ~0 net lines.
+
+## 2. Linear `In Progress` WIP Draft PR URL Comment & Fail-Closed Error Coverage
+
+- [x] 2.1 Implement `formatOpenWIPPRComment(state devFlowState) string` in `devflow.go` (formatting `#<PRNumber>` when `state.PRNumber > 0` and omitting `#0` otherwise, without exposing Git or OAuth credentials) and pass it with persona `"Hatchery"` to `rt.moveLinear(ctx, state.IssueID, "In Progress", "Hatchery", formatOpenWIPPRComment(state))` inside `handleOpenWIPPR` strictly after `provider.CreateDraftPR` succeeds; verify `go vet ./...` exits 0.
+- [x] 2.2 Add unit tests in `devflow_test.go` (`TestFormatOpenWIPPRComment` and `TestOpenWIPPRCommentAndErrors`) covering positive and zero `PRNumber` formatting, `"Hatchery"` persona attribution and Draft PR link emission on Linear `In Progress`, non-duplication across downstream `handleApplyChange` and nil-Linear runs, and fail-closed `"open-wip-pr: "` errors across nil sandbox, nil forge, parent output error, sandbox push failure, forge init failure, `CreateDraftPR` failure, and Linear `MoveAndComment` failure; verify `go test -race -v -run 'TestOpenWIPPR|TestFormatOpenWIPPRComment|TestDevFlowFirstHalfWiredEndToEnd' .` passes.
+- [x] 2.3 Document the `open-wip-pr` pre-implementation handoff and `Hatchery` **In Progress** WIP Draft PR link touchpoint in `architecture.md` (`## Workflow entry points` `dev-flow` row and `### Cross-platform bot attribution` Linear touchpoints sentence) and `docs/dev-flow.md`; verify with `grep -En 'open-wip-pr|In Progress' architecture.md docs/dev-flow.md` that both documents match the implemented DAG node and Linear comment contract.
+
+## 3. Full Cross-OS Quality Gate & Clean Workspace Verification
+
+- [x] 3.1 Run `openspec validate sac-399 --strict` and `make check` (`fmt-check`, `golangci-lint` + `gosec` across `linux` and `darwin`, `go vet` across `linux` and `darwin`, cross-OS builds, `-race` unit tests, `go mod tidy -diff`, and `eval-check` when `uv` is available), and verify both commands exit 0 while `git status --porcelain` shows no stray, generated, or `.hatchery/` artifacts.
+
+## Workflow follow-up
+
+- Merge the reviewed `SAC-399` Code PR into `main` so `archive-change` syncs `openspec/changes/sac-399/specs/dev-flow-wip-pr-handoff/spec.md` into `openspec/specs/dev-flow-wip-pr-handoff/spec.md` and archives `openspec/changes/sac-399/`.
+- Deploy merged `origin/main` to Staging on `homedesktop` (`deploy/deploy-staging.sh --ref origin/main`) and verify a live Staging `dev-flow` E2E run on `hatchery-test` executes `open-wip-pr` and posts the `Hatchery` WIP Draft PR URL comment on Linear `In Progress`.
+- Promote the verified Staging build atomically to Production via `deploy/promote-prod.sh --wait` (without `--force`) once Production drains to `0` active Hatchet runs and `0` active Firecracker microVMs without disrupting active workloads such as `polestr` (`deploy/rollback-prod.sh` remains available if `/healthz` fails).
