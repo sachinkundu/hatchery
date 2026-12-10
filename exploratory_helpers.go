@@ -14,6 +14,7 @@ import (
 
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 	"hatchery/internal/prompts"
 )
 
@@ -353,16 +354,8 @@ func ensureCleanExploratoryWorkspace(
 	return codeRT, nil
 }
 
-func resolveExploratoryModel(override string, cfg linear.ProjectConfig, role prompts.Name) string {
-	if trimmed := strings.TrimSpace(override); trimmed != "" {
-		return trimmed
-	}
-	if cfg.Models != nil {
-		if m := strings.TrimSpace(cfg.Models[string(role)]); m != "" {
-			return m
-		}
-	}
-	return defaultDevFlowModel
+func resolveExploratoryModel(rt devFlowRuntime, override, projectName string, cfg linear.ProjectConfig, role prompts.Name) (models.ResolvedModel, error) {
+	return rt.resolveSingleRoleModel(projectName, cfg.Models, string(role), override)
 }
 
 func resolveMaxExploratoryBugs(in exploratoryFlowInput, cfg linear.ProjectConfig) int {
@@ -756,7 +749,6 @@ func buildProjectBugTriggerPayload(cfg linear.ProjectConfig, issue linear.Issue)
 		GitAuthorEmail: cfg.GitAuthor.Email,
 		WaitForHuman:   true,
 		AutoMerge:      new(true),
-		Models:         cfg.Models,
 		CodeRunner:     cfg.CodeRunner,
 		CIMode:         cfg.CIMode,
 		SetupCommand:   cfg.SetupCommand,

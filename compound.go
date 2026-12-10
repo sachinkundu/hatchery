@@ -26,6 +26,7 @@ import (
 	"hatchery/internal/langfuse"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 	"hatchery/internal/prompts"
 )
 
@@ -137,9 +138,7 @@ func (in compoundFlowInput) withDefaults() compoundFlowInput {
 	if in.MaxTokenDeltaPct <= 0 {
 		in.MaxTokenDeltaPct = defaultMaxTokenDeltaPct
 	}
-	if strings.TrimSpace(in.Model) == "" {
-		in.Model = defaultCompoundModel
-	}
+	in.Model = strings.TrimSpace(in.Model)
 	return in
 }
 
@@ -420,11 +419,16 @@ func proposeCompoundForTarget(
 		return err
 	}
 
+	resolvedModel, err := resolveCompoundModel(stepRT, in.Model, target.Project, cfg)
+	if err != nil {
+		return fmt.Errorf("propose-compound %s: %w", target.Repo, err)
+	}
+
 	res, out, err := runCompoundAgyStep(ctx, stepRT, agyStepSpec{
 		Workflow:   compoundFlowWorkflowName,
 		Stage:      "propose-compound",
 		Cycle:      attempt,
-		Model:      resolveCompoundModel(in.Model, cfg),
+		Model:      formatExecutionModel(resolvedModel),
 		Mode:       agyModeAuto,
 		PromptName: prompts.Compounder,
 		Prompt:     promptText,
@@ -730,16 +734,8 @@ func parseBoolMarker(stdout, prefix string) bool {
 	return false
 }
 
-func resolveCompoundModel(override string, cfg linear.ProjectConfig) string {
-	if m := strings.TrimSpace(override); m != "" {
-		return m
-	}
-	if cfg.Models != nil {
-		if m := strings.TrimSpace(cfg.Models[string(prompts.Compounder)]); m != "" {
-			return m
-		}
-	}
-	return defaultCompoundModel
+func resolveCompoundModel(rt devFlowRuntime, override, projectName string, cfg linear.ProjectConfig) (models.ResolvedModel, error) {
+	return rt.resolveSingleRoleModel(projectName, cfg.Models, models.RoleCompounder, override)
 }
 
 func runCompoundAgyStep(ctx hatchet.Context, rt devFlowRuntime, spec agyStepSpec) (microvm.Result, agyJSONOutput, error) {
@@ -822,13 +818,17 @@ func runEvalGateWithRetry(
 	for attempt := 1; attempt <= 2; attempt++ {
 		target.EvalAttempts = attempt
 		tiers := resolveCompoundEvalTiers(in.EvalTiers, target.ChangedFiles, target.NewCompoundTasks)
+		resolvedModel, err := resolveCompoundModel(rt, in.Model, target.Project, rt.projects[target.Project])
+		if err != nil {
+			return fmt.Errorf("eval-gate %s (attempt %d): %w", target.Repo, attempt, err)
+		}
 		evalResp, err := rt.evalGate(ctx, harborEvalGateRequest{
 			RunDate:          runDate,
 			Attempt:          attempt,
 			Repo:             target.Repo,
 			BaseBranch:       target.BaseBranch,
 			CompoundBranch:   target.CompoundBranch,
-			Model:            in.Model,
+			Model:            formatExecutionModel(resolvedModel),
 			Tiers:            tiers,
 			Tasks:            in.EvalTasks,
 			MaxTokenDeltaPct: in.MaxTokenDeltaPct,

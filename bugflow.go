@@ -65,7 +65,10 @@ func registerBugFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 }
 
 func handleBugIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (devFlowState, error) {
-	in := raw.withBugDefaults()
+	in, err := rt.resolveBugFlowInput(raw, "")
+	if err != nil {
+		return devFlowState{}, fmt.Errorf("intake: %w", err)
+	}
 	state := newBugFlowState(in)
 	state.Dockerfile = rt.resolveProjectDockerfile(state.Repo, state.Dockerfile)
 	state.StagingCD = state.StagingCD || rt.resolveProjectStagingCD(state.Repo)
@@ -135,10 +138,13 @@ func runDeferredBugSetup(ctx hatchet.Context, codeRT devFlowRuntime, state *devF
 }
 
 func handleBugReproduce(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
-	in := raw.withBugDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
+	}
+	in, err := rt.resolveBugFlowInput(raw, state.Repo)
+	if err != nil {
+		return state, fmt.Errorf("reproduce: %w", err)
 	}
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
@@ -251,7 +257,10 @@ func handleFixBug(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.
 	if state.ShortCircuited {
 		return state, nil
 	}
-	in := raw.withBugDefaults()
+	in, err := rt.resolveBugFlowInput(raw, state.Repo)
+	if err != nil {
+		return state, fmt.Errorf("fix-bug: %w", err)
+	}
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
@@ -363,7 +372,10 @@ func handleBugCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 	if state.ShortCircuited {
 		return state, nil
 	}
-	in := raw.withBugDefaults()
+	in, err := rt.resolveBugFlowInput(raw, state.Repo)
+	if err != nil {
+		return state, fmt.Errorf("code-review: %w", err)
+	}
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
@@ -489,7 +501,11 @@ func handleBugCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hat
 	if state.ShortCircuited {
 		return state, nil
 	}
-	return runCIAndFix(ctx, raw.withBugDefaults(), state, rt)
+	in, err := rt.resolveBugFlowInput(raw, state.Repo)
+	if err != nil {
+		return state, fmt.Errorf("ci-and-fix: %w", err)
+	}
+	return runCIAndFix(ctx, in, state, rt)
 }
 
 func handleBugMergePR(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
@@ -500,7 +516,10 @@ func handleBugMergePR(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 	if state.ShortCircuited {
 		return state, nil
 	}
-	in := raw.withBugDefaults()
+	in, err := rt.resolveBugFlowInput(raw, state.Repo)
+	if err != nil {
+		return state, fmt.Errorf("merge-pr: %w", err)
+	}
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {

@@ -221,11 +221,15 @@ func runSandboxedBugVerification(
 	if err != nil {
 		return bugVerifyBatch{}, err
 	}
+	resolvedModel, err := resolveExploratoryModel(codeRT, in.Model, sel.Name, sel.Config, prompts.BugVerifier)
+	if err != nil {
+		return bugVerifyBatch{}, fmt.Errorf("verify-testing %s: %w", sel.Name, err)
+	}
 	res, out, err := runExploratoryAgyStep(ctx, codeRT, agyStepSpec{
 		Workflow:   exploratoryFlowWorkflowName,
 		Stage:      "verify-testing",
 		Cycle:      1,
-		Model:      resolveExploratoryModel(in.Model, sel.Config, prompts.BugVerifier),
+		Model:      formatExecutionModel(resolvedModel),
 		Mode:       agyModeAuto,
 		PromptName: prompts.BugVerifier,
 		Prompt:     promptText,
@@ -439,11 +443,15 @@ func runSandboxedExploration(
 	if err != nil {
 		return exploratoryReport{}, err
 	}
+	resolvedModel, err := resolveExploratoryModel(codeRT, in.Model, sel.Name, sel.Config, prompts.ExploratoryTester)
+	if err != nil {
+		return exploratoryReport{}, fmt.Errorf("explore-and-file %s: %w", sel.Name, err)
+	}
 	res, out, err := runExploratoryAgyStep(ctx, codeRT, agyStepSpec{
 		Workflow:   exploratoryFlowWorkflowName,
 		Stage:      "explore",
 		Cycle:      1,
-		Model:      resolveExploratoryModel(in.Model, sel.Config, prompts.ExploratoryTester),
+		Model:      formatExecutionModel(resolvedModel),
 		Mode:       agyModeAuto,
 		PromptName: prompts.ExploratoryTester,
 		Prompt:     promptText,

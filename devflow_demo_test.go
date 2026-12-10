@@ -18,6 +18,7 @@ import (
 
 	"hatchery/internal/forge"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 )
 
 func buildTestDemoBundleB64(t *testing.T, files map[string][]byte) string {
@@ -495,5 +496,62 @@ func TestDevFlowDemoMacOSHygieneAndChunkedLogRead(t *testing.T) {
 	}
 	if got != "part-1-part-2-part-3" || !slices.Equal(seenOffsets, []int64{0, 7, 14}) {
 		t.Fatalf("readChunkedMacLog = (%q, offsets=%v)", got, seenOffsets)
+	}
+}
+
+func TestDevFlowPlanDemoHotReloadsModels(t *testing.T) {
+	modelsPath := filepath.Join(t.TempDir(), "models.json")
+	cfg := models.DefaultConfig()
+	cfg.Envs[models.EnvProd] = models.EnvRouting{ActiveProfile: models.ProfileMeliousReviews}
+	saved := saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+	var seenModels []string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "plan-demo":
+				seenModels = append(seenModels, call.req.Model)
+				return microvm.Result{ID: "job-pd", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"})}, nil
+			case "demo-plan-validate":
+				return microvm.Result{ID: "job-val", State: "completed"}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+	rt := devFlowRuntime{
+		sandbox:    sb,
+		prompts:    mustTestPrompts(t),
+		modelsFile: modelsPath,
+		workerEnv:  models.EnvProd,
+	}
+
+	invoke := func() {
+		t.Helper()
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-612",
+				Title:          "Hot reload plan-demo",
+				Repo:           "sachin/hatchery-test",
+				BaseBranch:     "main",
+				WorkspaceJobID: "job-specs",
+			},
+		}
+		if _, err := handlePlanDemo(ctx, devFlowInput{IssueID: "SAC-612", MaxPlanCycles: 1}, nil, rt); err != nil {
+			t.Fatalf("handlePlanDemo: %v", err)
+		}
+	}
+
+	invoke()
+	cfg.Envs[models.EnvProd] = models.EnvRouting{
+		ActiveProfile: models.ProfileAllUltra,
+		RoleOverrides: map[string]string{models.RoleDemoPlanner: "ultra/gemini-4-carbon-high"},
+	}
+	saveTestModelsConfig(t, modelsPath, cfg, saved.Version)
+	invoke()
+
+	if !slices.Equal(seenModels, []string{"melious/glm-5.3", "gemini-4-carbon-high"}) {
+		t.Fatalf("plan-demo seenModels = %v, want [melious/glm-5.3 gemini-4-carbon-high]", seenModels)
 	}
 }
