@@ -2,15 +2,15 @@
 
 > **Tracking Ticket:** [SAC-384](https://linear.app/sachinkundu/issue/SAC-384/stagingprod-tenant-isolation-per-project-firecracker-rootfs-and) (`hatchery` · `P-SAC-14`)
 
-This document specifies how Hatchery evolves safely while production projects (such as `polestr`) are actively running on the factory, how each project supplies its own Linux Firecracker runtime dependencies without bloating Hatchery's base guest image, and how Hatchery can safely develop and review pull requests on itself.
+This document specifies how Hatchery evolves safely while production projects (such as `polestr`) are actively running on the factory, how each project supplies its own Linux Firecracker runtime dependencies without bloating Hatchery's base guest image, and how `hatchery` itself is developed, continuously deployed to Staging, verified, and promoted to Production.
 
 ---
 
 ## Problem Statement
 
 1. **In-flight production runs break on DAG changes:** Hatchet persists durable checkpoints and reads upstream outputs by **DAG task name** (`ctx.ParentOutput(parent, &state)` in [`devflow.go`](../devflow.go)). Renaming a node (for example, `open-pr` → `open-wip-pr`), changing `devFlowState` contracts incompatibly, or restarting `hatchery.service` with a changed DAG shape while a `polestr` ticket is parked in `Plan Review`, `In Progress`, or `PR Review` can break active runs.
-2. **A single monolithic Firecracker rootfs does not scale across projects:** Today [`deploy/build-guest.sh`](../deploy/build-guest.sh) builds one shared `rootfs.ext4` (`1.5 GiB`) containing BusyBox, `bash`, `git`, `agy`, `openspec`, `termshot`, and `/go`. Hatchery cannot — and should not — know or pre-bake every onboarded project's compilers, linters, C toolchains, or package managers (including `hatchery`'s own `make check` dependencies: `make`, `golangci-lint`, `gcc`/libc-dev for `go test -race`, and `uv`).
-3. **Self-hosting requires a hard deploy boundary:** Letting Hatchery build PRs for `sachin/hatchery` is valuable, but an experimental or broken commit must never auto-deploy onto the live Production worker — otherwise Hatchery could brick the very factory needed to run `bug-flow` and fix itself.
+2. **A single monolithic Firecracker rootfs does not scale across projects:** Today [`deploy/build-guest.sh`](../deploy/build-guest.sh) builds one shared `rootfs.ext4` (`1.5 GiB`) containing BusyBox, `bash`, `git`, `agy`, `opencode`, `openspec`, `termshot`, and `/go`. Hatchery cannot — and should not — know or pre-bake every onboarded project's compilers, linters, C toolchains, or package managers (including `hatchery`'s own `make check` dependencies: `make`, `golangci-lint`, `gcc`/libc-dev for `go test -race`, and `uv`).
+3. **Factory evolution requires a hard deploy boundary:** An experimental or broken `hatchery` commit must never auto-deploy onto the live Production worker — otherwise a regression could brick the live factory serving `polestr`.
 
 ---
 
@@ -25,7 +25,7 @@ flowchart LR
         ST["Staging Tenant (hatchet-staging-token)"]
     end
 
-    BRIDGE -->|"env: prod (polestr, hatchery)"| PT
+    BRIDGE -->|"env: prod (polestr)"| PT
     BRIDGE -->|"env: staging (hatchery-test, hatchery-ios-test)"| ST
 
     PT --> PW["hatchery.service (/opt/hatchery)"]
@@ -34,11 +34,11 @@ flowchart LR
     PW --> RUNNER["Shared hatchery-runner.socket"]
     SW --> RUNNER
 
-    RUNNER --> IMG["Cached Per-Project Rootfs (<repo>-<sha256>.ext4 + 4-Binary Overlay)"]
+    RUNNER --> IMG["Cached Per-Project Rootfs (<repo>-<sha256>.ext4 + 5-Binary Overlay)"]
 
-    PW -->|"1. Build & Verify hatchery PR"| PR["Forgejo PR Merged to main"]
+    DEV["1. Local Dev / /launch-epic PR"] --> PR["Forgejo PR Merged to main"]
     PR -->|"2. hatchery-cd (CI-gated deploy-staging.sh)"| SW
-    SW -->|"3. verify-staging-e2e.sh on hatchery-test"| PROMOTE["4. promote-prod.sh (Drain Check: 0 Active Prod Runs)"]
+    SW -->|"3. verify-staging-e2e.sh on hatchery-test + ios-worker-staging"| PROMOTE["4. promote-prod.sh (Drain Check: 0 Active Prod Runs)"]
     PROMOTE -->|"Atomic Binary + Prompt Swap"| PW
 ```
 
@@ -62,8 +62,9 @@ Hatchet is natively multi-tenant inside the single Coolify deployment on `homede
 | **Binary & prompts dir** | `/opt/hatchery/{hatchery,prompts}` | `/opt/hatchery-staging/{hatchery,prompts}` |
 | **Hatchet token (`0600`)** | `/etc/hatchery/hatchet-token` | `/etc/hatchery/hatchet-staging-token` |
 | **Project registry (`0600`)** | `/etc/hatchery/projects.json` | `/etc/hatchery/projects-staging.json` |
-| **Firecracker runner** | Shared `/run/hatchery-runner.sock` | Shared `/run/hatchery-runner.sock` |
-| **macOS worker (optional)** | `com.hatchery.ios-worker` (Prod Keychain profile) | `com.hatchery.ios-worker-staging` (Staging Keychain profile) |
+| **Model routing config (`0644`, RO mount)** | `BindReadOnlyPaths=-/var/lib/hatchery-config` (`HATCHERY_MODELS_FILE=/var/lib/hatchery-config/models.json`) | `BindReadOnlyPaths=-/var/lib/hatchery-config` (`HATCHERY_MODELS_FILE=/var/lib/hatchery-config/models.json`) |
+| **Firecracker runner** | Shared `/run/hatchery-runner.sock` (`LoadCredential=melious-api-key`) | Shared `/run/hatchery-runner.sock` (`LoadCredential=melious-api-key`) |
+| **macOS worker** | `com.hatchery.ios-worker` (`deploy/com.hatchery.ios-worker.plist`, `HATCHET_PROFILE=default`) | `com.hatchery.ios-worker-staging` (`deploy/com.hatchery.ios-worker-staging.plist`, `HATCHET_PROFILE=staging`) |
 
 - **Shared `hatchery-runner.socket` works without modification:** Firecracker job directories are keyed by Hatchet's unique `<workflow-run-id>-<stage>-<cycle>` UUID ([`sandbox.go`](../sandbox.go)). If one tenant is using the VM slot, [`cmd/hatchery-runner/jobs.go`](../cmd/hatchery-runner/jobs.go) returns `409 runner is busy` and `sandboxPoller` queues cleanly (`"Waiting for a sandbox slot on homedesktop"`) until the active microVM finishes.
 - **macOS Simulator serialization:** If an optional `com.hatchery.ios-worker-staging` LaunchAgent is enabled for testing `cmd/hatchery-macos` changes on `hatchery-ios-test`, it shares the existing `/usr/bin/lockf -k` FIFO lock (`/tmp/hatchery-ios-sim.lock`) with Production and Forgejo CI (see [`docs/project-onboarding.md`](project-onboarding.md)).
@@ -118,8 +119,8 @@ Runs while Production is busy with zero impact on active `polestr` runs:
 
 1. Fetches the target Git ref (commit SHA or `origin/main`) in `/opt/hatchery/src`.
 2. Snapshots the existing `/opt/hatchery-staging/` into `/opt/hatchery-staging-prev/`, compiles `hatchery` and `hatchery-linear` into `/opt/hatchery-staging/*.next`, writes `<sha> <utc-timestamp>` to `/opt/hatchery-staging/VERSION`, syncs `prompts/` → `/opt/hatchery-staging/prompts/`, and atomically swaps binaries (`mv -T`).
-3. Restarts `hatchery-staging.service` and verifies `systemctl is-active hatchery-staging.service`.
-4. Operator (or automation) runs `deploy/verify-staging-e2e.sh` against `hatchery-test` (and `hatchery-ios-test` if macOS paths changed) inside the Staging tenant before promoting to Production.
+3. Restarts `hatchery-staging.service` and verifies `systemctl is-active hatchery-staging.service`. Never modifies, deletes, or overwrites `/var/lib/hatchery-config/models.json`.
+4. Operator (or automation) runs `deploy/verify-staging-e2e.sh` against `hatchery-test` (and `hatchery-ios-test` via `com.hatchery.ios-worker-staging` when macOS/iOS paths changed) inside the Staging tenant before promoting to Production.
 
 ### `deploy/rollback-staging.sh` & `.rolled-back-sha` Pin Protection
 
@@ -144,7 +145,7 @@ Promotes the **exact tested bytes** from `/opt/hatchery-staging/` to `/opt/hatch
    - `install -m 0755 /opt/hatchery-staging/hatchery /opt/hatchery/hatchery.next && mv -T /opt/hatchery/hatchery.next /opt/hatchery/hatchery`
    - Same atomic swap for `hatchery-linear` and `VERSION`.
 4. **Restart & health verification:**
-   Restarts `hatchery.service` and `hatchery-linear.service`, asserts `systemctl is-active` on both units, and confirms `GET http://127.0.0.1:8100/healthz` returns HTTP `200 OK`.
+   Restarts `hatchery.service` and `hatchery-linear.service`, asserts `systemctl is-active` on both units, and confirms `GET http://127.0.0.1:8100/healthz` returns HTTP `200 OK`. Neither `promote-prod.sh` nor `rollback-prod.sh` ever modifies or overwrites `/var/lib/hatchery-config/models.json`.
 
 ### `deploy/rollback-prod.sh`
 
@@ -161,7 +162,7 @@ Hatchery should remain 100% language- and toolchain-agnostic. Each project owns 
 | Layer | Owner | Contents |
 | :--- | :--- | :--- |
 | **Base OS & Toolchain** | Target repository | Declared via `.hatchery/Dockerfile` by convention, or `"dockerfile": "<relative-path>"` in `projects.json` (e.g., `"dockerfile": "deploy/ci.Dockerfile"` for `hatchery`). Omitting both falls back to Hatchery's existing minimal `rootfs.ext4`. |
-| **Guest Harness Overlay** | Hatchery | 4 static/self-contained binaries + minimal runtime config: `/init` (`cmd/hatchery-guest`), `/usr/bin/agy`, `/usr/bin/openspec` (+ `/usr/share/hatchery/openspec-skills`), `/usr/bin/termshot` (`cmd/hatchery-termshot`), UID/GID `1000` `hatchery` user entry if absent, host CA bundle (`/etc/ssl/certs/ca-certificates.crt`), and `/etc/resolv.conf` (`nameserver 10.200.0.1`). |
+| **Guest Harness Overlay** | Hatchery | 5 static/self-contained binaries (`hatchery-rootfs-v2`) + minimal runtime config: `/init` (`cmd/hatchery-guest`), `/usr/bin/agy`, `/usr/bin/opencode`, `/usr/bin/openspec` (+ `/usr/share/hatchery/openspec-skills`), `/usr/bin/termshot` (`cmd/hatchery-termshot`), UID/GID `1000` `hatchery` user entry if absent, host CA bundle (`/etc/ssl/certs/ca-certificates.crt`), and `/etc/resolv.conf` (`nameserver 10.200.0.1`). |
 
 ### Content-Addressed Build & Cache Lifecycle
 
@@ -169,7 +170,7 @@ Hatchery should remain 100% language- and toolchain-agnostic. Each project owns 
 2. **Cache path:** Immutable read-only (`0444`) images stored at `/var/lib/hatchery-firecracker/images/<repo-slug>-<hash16>.ext4`.
 3. **On cache miss:**
    - Run `docker build` against the project's Dockerfile (with Docker layer caching for fast incremental rebuilds).
-   - Export the resulting container filesystem (`docker create` + `docker export`), unpack into a staging directory, overlay Hatchery's 4-binary harness + DNS/CA/passwd entries, and pack with `mkfs.ext4 -q -F -d` into `<image>.next`, then atomically rename (`mv -T`) into `/var/lib/hatchery-firecracker/images/`.
+   - Export the resulting container filesystem (`docker create` + `docker export`), unpack into a staging directory, overlay Hatchery's 5-binary harness (`hatchery-rootfs-v2`) + DNS/CA/passwd entries, and pack with `mkfs.ext4 -q -F -d` into `<image>.next`, then atomically rename (`mv -T`) into `/var/lib/hatchery-firecracker/images/`.
    - Prune oldest unused images (LRU by atime/manifest) whenever disk headroom approaches `minimumFreeBytes` (`12 GiB` in [`cmd/hatchery-runner/jobs.go`](../cmd/hatchery-runner/jobs.go)).
 4. **On cache hit (steady state):** Zero Docker invocation at task time — Firecracker boots directly from the cached read-only `ext4` image in ~125 ms with full KVM hardware isolation.
 
@@ -187,25 +188,28 @@ Hatchery should remain 100% language- and toolchain-agnostic. Each project owns 
 
 ---
 
-## 4. Self-Hosting `hatchery` ("Compiler Bootstrap" Pattern)
+## 4. Developing, Deploying & Promoting `hatchery`
 
-### Why Self-Hosting Is Safe
+### Why `hatchery` Is Not Registered in `/etc/hatchery/projects.json`
 
-- **Hardware & filesystem isolation during runs:** When `dev-flow` works on `sachin/hatchery`, every step runs in an ephemeral Firecracker microVM on a fresh Git clone. [`deploy/hatchery-runner.service`](../deploy/hatchery-runner.service) enforces `InaccessiblePaths=-/etc/hatchery -/opt/hatchery`, and `hatchery-net.service` blocks host/LAN/Docker/Tailscale ranges. The agent can never modify live binaries, systemd units, or host secrets.
-- **No self-deployment on merge:** Merging a `hatchery` PR updates `main` in Forgejo only — never `/opt/hatchery/`.
+While Hatchery previously proved self-hosted `dev-flow` execution (`SAC-399`), **infrastructure and compiler-layer changes in `hatchery` itself do not suit OpenSpec `dev-flow`** (which is optimized for product features with visual end-user demos). Accordingly, `hatchery` is **not** registered as a Hatchery-managed project in `/etc/hatchery/projects.json` (nor in [`deploy/projects.example.json`](../deploy/projects.example.json)).
 
-### Bootstrap Routing Topology
+Instead, `hatchery` follows a clean local-development + Staging-CD + drain-gated-Promotion workflow:
 
-Treat **Production Hatchery** as the known-good compiler and **Staging Hatchery** as the test harness for the newly built compiler:
+1. **Develop locally:** Implement epics and slices locally (e.g., via `/launch-epic` parallel subagents or targeted feature branches), run `make check`, review, and merge to Forgejo `main`.
+2. **Continuous Deployment to Staging (`hatchery-cd`):** Once Forgejo CI is green on `main`, `hatchery-cd-sync.timer` (`POST /sync-main` on `/run/hatchery-cd.sock`) runs `deploy/deploy-staging.sh` to update `/opt/hatchery-staging/` and restart `hatchery-staging.service` without touching Production or `/var/lib/hatchery-config/models.json`.
+3. **Verify on Staging test projects:** Run `deploy/verify-staging-e2e.sh` against `hatchery-test` (Linux Firecracker) and validate `hatchery-ios-test` via `com.hatchery.ios-worker-staging` (`deploy/com.hatchery.ios-worker-staging.plist`) on the Staging Hatchet tenant.
+4. **Promote to Production:** Run drain-gated `deploy/promote-prod.sh` once Production has 0 active Hatchet runs and 0 active Firecracker VMs to atomically swap the exact tested Staging bytes into `/opt/hatchery/`.
 
-| Linear Project | Repo | `env` | `staging_cd` | `code_runner` | `dockerfile` | Purpose |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `polestr` | `sachin/polestr` | `prod` | `false` | `macos` | *(n/a)* | Live product factory |
-| `hatchery` (`P-SAC-14`) | `sachin/hatchery` | `prod` | `true` | `firecracker` | `deploy/ci.Dockerfile` | Known-good Prod builds & reviews `hatchery` PRs |
-| `hatchery-test` (`P-SAC-15`) | `sachin/hatchery-test` | `staging` | `false` | `firecracker` | *(default)* | E2E verification of candidate Staging builds |
-| `hatchery-ios-test` (`P-SAC-16`) | `sachin/hatchery-ios-test` | `staging` | `false` | `macos` | *(n/a)* | Hybrid macOS E2E verification of Staging builds |
+### Routing Topology
 
-Even if an experimental DAG change breaks `hatchery-staging.service`, **Production Hatchery** remains untouched and can immediately run `bug-flow` or `dev-flow` on `sachin/hatchery` to fix the issue.
+| Linear Project | Repo | `env` | `code_runner` | `dockerfile` | Purpose |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `polestr` | `sachin/polestr` | `prod` | `macos` | *(n/a)* | Live product factory |
+| `hatchery-test` (`P-SAC-15`) | `sachin/hatchery-test` | `staging` | `firecracker` | *(default)* | E2E verification of candidate Staging builds |
+| `hatchery-ios-test` (`P-SAC-16`) | `sachin/hatchery-ios-test` | `staging` | `macos` | *(n/a)* | Hybrid macOS E2E verification of Staging builds (`com.hatchery.ios-worker-staging`) |
+
+*(Note: `hatchery` is developed outside `/etc/hatchery/projects.json` and deployed through `hatchery-cd` → Staging → `deploy/promote-prod.sh`. `ProjectConfig.StagingCD` remains supported in code for any future repo that opts into CD-gated `conclude`.)*
 
 ### Completed Dogfood Validation (`SAC-399`, `open-wip-pr`)
 
