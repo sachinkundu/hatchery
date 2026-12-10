@@ -232,7 +232,23 @@ func newBugFlowTrigger(client *hatchet.Client) bugFlowTriggerFunc {
 	}
 }
 
+func resolveWorkerEnv() (string, error) {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("HATCHERY_ENV")))
+	switch raw {
+	case "", linear.EnvProd:
+		return linear.EnvProd, nil
+	case linear.EnvStaging:
+		return linear.EnvStaging, nil
+	default:
+		return "", fmt.Errorf("unsupported HATCHERY_ENV %q (want %q or %q)", raw, linear.EnvProd, linear.EnvStaging)
+	}
+}
+
 func loadRuntimeProjects() (map[string]linear.ProjectConfig, error) {
+	workerEnv, err := resolveWorkerEnv()
+	if err != nil {
+		return nil, err
+	}
 	projectsFile := strings.TrimSpace(os.Getenv("HATCHERY_PROJECTS_FILE"))
 	if projectsFile == "" {
 		return map[string]linear.ProjectConfig{}, nil
@@ -241,8 +257,14 @@ func loadRuntimeProjects() (map[string]linear.ProjectConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load project registry: %w", err)
 	}
-	log.Printf("loaded %d project(s) from HATCHERY_PROJECTS_FILE", len(projects)) //nolint:gosec // logs integer project count only
-	return projects, nil
+	filtered := make(map[string]linear.ProjectConfig, len(projects))
+	for name, cfg := range projects {
+		if cfg.EffectiveEnv() == workerEnv {
+			filtered[name] = cfg
+		}
+	}
+	log.Printf("loaded %d/%d project(s) for env=%s from HATCHERY_PROJECTS_FILE", len(filtered), len(projects), workerEnv) //nolint:gosec // logs integer counts and validated constant env
+	return filtered, nil
 }
 
 func newForgeFactory() (forgeFactory, error) {

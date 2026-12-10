@@ -393,6 +393,8 @@ func TestBridge_AdditionalBranches(t *testing.T) {
 	t.Setenv("LINEAR_WEBHOOK_SECRET", "")
 	t.Setenv("LINEAR_CLIENT_ID", "")
 	t.Setenv("LINEAR_CLIENT_SECRET", "")
+	t.Setenv("HATCHET_CLIENT_TOKEN", "")
+	t.Setenv("HATCHET_STAGING_CLIENT_TOKEN", "")
 	if _, err := loadBridgeConfig(); err == nil {
 		t.Fatal("expected error when webhook secret missing")
 	}
@@ -405,6 +407,10 @@ func TestBridge_AdditionalBranches(t *testing.T) {
 		t.Fatal("expected error when client secret missing")
 	}
 	t.Setenv("LINEAR_CLIENT_SECRET", "csec")
+	if _, err := loadBridgeConfig(); err == nil {
+		t.Fatal("expected error when HATCHET_CLIENT_TOKEN missing")
+	}
+	t.Setenv("HATCHET_CLIENT_TOKEN", "test-prod-token")
 	t.Setenv("HATCHERY_PROJECTS_FILE", "")
 	t.Setenv("HATCHERY_LINEAR_PROJECTS", "")
 	if _, err := loadBridgeConfig(); err == nil {
@@ -422,8 +428,36 @@ func TestBridge_AdditionalBranches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadBridgeConfig: %v", err)
 	}
-	if cfg.listenAddr != defaultListenAddr || len(cfg.triggerStates) != 2 || len(cfg.projects) != 1 {
+	if cfg.listenAddr != defaultListenAddr || len(cfg.triggerStates) != 2 || len(cfg.projects) != 1 || cfg.prodHatchetToken != "test-prod-token" {
 		t.Fatalf("unexpected default cfg: %+v", cfg)
+	}
+
+	// Staging project in registry without staging token fails closed during loadBridgeConfig.
+	stagingProjFile := filepath.Join(t.TempDir(), "projects-staging.json")
+	if err := os.WriteFile(stagingProjFile, []byte(`{"projects":{"hatchery-test":{"git_provider":"forgejo","git_remote":"https://forgejo.local/sachin/hatchery-test.git","repo":"sachin/hatchery-test","env":"staging"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HATCHERY_PROJECTS_FILE", stagingProjFile)
+	if _, err := loadBridgeConfig(); err == nil {
+		t.Fatal("expected fail-closed error when staging project is configured without staging token")
+	}
+	t.Setenv("HATCHET_STAGING_CLIENT_TOKEN", "test-stg-token")
+	cfg, err = loadBridgeConfig()
+	if err != nil {
+		t.Fatalf("loadBridgeConfig with staging token: %v", err)
+	}
+	if cfg.stagingHatchetToken != "test-stg-token" || !cfg.hasStaging {
+		t.Fatalf("staging config = (token=%q, hasStaging=%v), want (test-stg-token, true)", cfg.stagingHatchetToken, cfg.hasStaging)
+	}
+
+	// Conflicting envs for the same repository fail closed during loadBridgeConfig.
+	conflictProjFile := filepath.Join(t.TempDir(), "projects-conflict.json")
+	if err := os.WriteFile(conflictProjFile, []byte(`{"projects":{"p-prod":{"git_provider":"forgejo","git_remote":"https://forgejo.local/sachin/shared.git","repo":"sachin/shared","env":"prod"},"p-stg":{"git_provider":"forgejo","git_remote":"https://forgejo.local/sachin/shared.git","repo":"SACHIN/SHARED","env":"staging"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HATCHERY_PROJECTS_FILE", conflictProjFile)
+	if _, err := loadBridgeConfig(); err == nil {
+		t.Fatal("expected fail-closed error when one repository maps to conflicting envs")
 	}
 }
 
@@ -673,5 +707,484 @@ func TestBridge_TriggersBugFlowWithLabelHydrationAndReproGate(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 on TriggerBugFlow error, got %d", rec.Code)
+	}
+}
+
+func (f *fakeDispatcher) totalCalls() int {
+	return len(f.triggered) + len(f.triggeredBugs) + len(f.pushed) + len(f.forgePREvts) + len(f.forgeCIEvts)
+}
+
+func TestValidateStagingConfigAndLoadOptionalSecret(t *testing.T) {
+	prodOnly := map[string]linear.ProjectConfig{
+		"polestr": {Repo: "sachin/polestr", Env: linear.EnvProd},
+	}
+	mixed := map[string]linear.ProjectConfig{
+		"polestr":       {Repo: "sachin/polestr", Env: linear.EnvProd},
+		"hatchery-test": {Repo: "sachin/hatchery-test", Env: linear.EnvStaging},
+	}
+
+	// Staging project without token -> fail-closed error.
+	if has, err := validateStagingConfig(mixed, ""); err == nil || has {
+		t.Fatalf("validateStagingConfig(mixed, empty) = (%v, %v), want (false, err)", has, err)
+	}
+	// Staging project with token -> enabled.
+	if has, err := validateStagingConfig(mixed, "test-stg-token"); err != nil || !has {
+		t.Fatalf("validateStagingConfig(mixed, token) = (%v, %v), want (true, nil)", has, err)
+	}
+	// Prod-only projects without token -> disabled without error.
+	if has, err := validateStagingConfig(prodOnly, ""); err != nil || has {
+		t.Fatalf("validateStagingConfig(prodOnly, empty) = (%v, %v), want (false, nil)", has, err)
+	}
+	// Prod-only projects with token -> enabled without error.
+	if has, err := validateStagingConfig(prodOnly, "test-stg-token"); err != nil || !has {
+		t.Fatalf("validateStagingConfig(prodOnly, token) = (%v, %v), want (true, nil)", has, err)
+	}
+
+	// loadOptionalSecret returns empty without error when credential file does not exist.
+	dir := t.TempDir()
+	t.Setenv("CREDENTIALS_DIRECTORY", dir)
+	t.Setenv("HATCHET_STAGING_CLIENT_TOKEN", "")
+	got, err := loadOptionalSecret("HATCHET_STAGING_CLIENT_TOKEN", "hatchet-staging-token")
+	if err != nil || got != "" {
+		t.Fatalf("loadOptionalSecret(missing) = (%q, %v), want (\"\", nil)", got, err)
+	}
+	// Present credential file is loaded.
+	if err := os.WriteFile(filepath.Join(dir, "hatchet-staging-token"), []byte("test-stg-cred\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = loadOptionalSecret("HATCHET_STAGING_CLIENT_TOKEN", "hatchet-staging-token")
+	if err != nil || got != "test-stg-cred" {
+		t.Fatalf("loadOptionalSecret(file) = (%q, %v), want (test-stg-cred, nil)", got, err)
+	}
+	// Environment variable takes precedence over credential file.
+	t.Setenv("HATCHET_STAGING_CLIENT_TOKEN", "test-stg-env")
+	got, err = loadOptionalSecret("HATCHET_STAGING_CLIENT_TOKEN", "hatchet-staging-token")
+	if err != nil || got != "test-stg-env" {
+		t.Fatalf("loadOptionalSecret(env) = (%q, %v), want (test-stg-env, nil)", got, err)
+	}
+}
+
+func TestBridge_DualTenantIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 10, 6, 30, 0, 0, time.UTC)
+	linearSecret := []byte("linear-secret")
+	forgeSecret := []byte("forge-secret")
+	ghSecret := []byte("gh-secret")
+
+	prodDisp := &fakeDispatcher{runID: "prod-run"}
+	stagingDisp := &fakeDispatcher{runID: "stg-run"}
+
+	fetcher := &fakeRichIssueFetcher{
+		states: []linear.WorkflowState{
+			{ID: "st-plan-review", Name: "Plan Review", Type: "started"},
+			{ID: "st-in-progress", Name: "In Progress", Type: "started"},
+		},
+	}
+
+	b := &bridge{
+		webhookSecret:       linearSecret,
+		forgeWebhookSecret:  forgeSecret,
+		githubWebhookSecret: ghSecret,
+		router: linear.RouterConfig{
+			AppActorID:    "app-1",
+			TriggerStates: []string{"Ready", "Todo"},
+			Projects: map[string]linear.ProjectConfig{
+				"polestr": {
+					Repo:        "sachin/polestr",
+					BotUsername: "hatchery[bot]",
+					Env:         linear.EnvProd,
+				},
+				"hatchery": {
+					Repo:        "sachin/hatchery",
+					BotUsername: "hatchery-bot",
+					Env:         linear.EnvProd,
+				},
+				"hatchery-test": {
+					Repo:        "sachin/hatchery-test",
+					BotUsername: "hatchery-bot",
+					Env:         linear.EnvStaging,
+				},
+				"hatchery-ios-test": {
+					Repo:        "sachin/hatchery-ios-test",
+					BotUsername: "hatchery[bot]",
+					Env:         linear.EnvStaging,
+				},
+			},
+		},
+		issues:            fetcher,
+		dispatcher:        prodDisp,
+		stagingDispatcher: stagingDisp,
+		now:               func() time.Time { return now },
+	}
+	h := b.handler()
+
+	postLinear := func(payload map[string]any) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(body))
+		req.Header.Set(linear.SignatureHeader, sign(body, linearSecret))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Linear dev-flow trigger: prod vs staging.
+	for _, tc := range []struct {
+		project string
+		issueID string
+	}{
+		{project: "hatchery", issueID: "SAC-801"},
+		{project: "hatchery-test", issueID: "SAC-802"},
+	} {
+		rec := postLinear(map[string]any{
+			"action":           "update",
+			"type":             "Issue",
+			"webhookTimestamp": now.UnixMilli(),
+			"actor":            map[string]any{"id": "human-1", "type": "user"},
+			"updatedFrom":      map[string]any{"stateId": "st-backlog"},
+			"data": map[string]any{
+				"id":         "uuid-" + tc.issueID,
+				"identifier": tc.issueID,
+				"title":      "Dev feature",
+				"state":      map[string]any{"id": "st-todo", "name": "Todo"},
+				"team":       map[string]any{"id": "t1", "key": "SAC"},
+				"project":    map[string]any{"id": "p-" + tc.project, "name": tc.project},
+				"labels":     []map[string]any{},
+			},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("dev-flow %s status=%d body=%s", tc.project, rec.Code, rec.Body.String())
+		}
+	}
+	if len(prodDisp.triggered) != 1 || prodDisp.triggered[0].IssueID != "SAC-801" {
+		t.Fatalf("prod triggered = %+v, want [SAC-801]", prodDisp.triggered)
+	}
+	if len(stagingDisp.triggered) != 1 || stagingDisp.triggered[0].IssueID != "SAC-802" {
+		t.Fatalf("staging triggered = %+v, want [SAC-802]", stagingDisp.triggered)
+	}
+
+	// 2. Linear bug-flow trigger: prod vs staging.
+	for _, tc := range []struct {
+		project string
+		issueID string
+	}{
+		{project: "hatchery", issueID: "SAC-803"},
+		{project: "hatchery-test", issueID: "SAC-804"},
+	} {
+		rec := postLinear(map[string]any{
+			"action":           "update",
+			"type":             "Issue",
+			"webhookTimestamp": now.UnixMilli(),
+			"actor":            map[string]any{"id": "human-1", "type": "user"},
+			"updatedFrom":      map[string]any{"stateId": "st-backlog"},
+			"data": map[string]any{
+				"id":         "uuid-" + tc.issueID,
+				"identifier": tc.issueID,
+				"title":      "Bug fix",
+				"state":      map[string]any{"id": "st-todo", "name": "Todo"},
+				"team":       map[string]any{"id": "t1", "key": "SAC"},
+				"project":    map[string]any{"id": "p-" + tc.project, "name": tc.project},
+				"labels":     []map[string]any{{"id": "l-bug", "name": "Bug"}},
+			},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("bug-flow %s status=%d body=%s", tc.project, rec.Code, rec.Body.String())
+		}
+	}
+	if len(prodDisp.triggeredBugs) != 1 || prodDisp.triggeredBugs[0].IssueID != "SAC-803" {
+		t.Fatalf("prod triggeredBugs = %+v, want [SAC-803]", prodDisp.triggeredBugs)
+	}
+	if len(stagingDisp.triggeredBugs) != 1 || stagingDisp.triggeredBugs[0].IssueID != "SAC-804" {
+		t.Fatalf("staging triggeredBugs = %+v, want [SAC-804]", stagingDisp.triggeredBugs)
+	}
+
+	// 3. Linear comment command (/resume auth): prod vs staging.
+	for _, tc := range []struct {
+		project string
+		issueID string
+	}{
+		{project: "hatchery", issueID: "SAC-805"},
+		{project: "hatchery-test", issueID: "SAC-806"},
+	} {
+		fetcher.issue = linear.Issue{
+			ID:         "uuid-" + tc.issueID,
+			Identifier: tc.issueID,
+			State:      linear.WorkflowState{ID: "st-nh", Name: "Needs Human"},
+			Team:       linear.Team{ID: "t1", Key: "SAC"},
+			Project:    &linear.Project{ID: "p-" + tc.project, Name: tc.project},
+		}
+		rec := postLinear(map[string]any{
+			"action":           "create",
+			"type":             "Comment",
+			"webhookTimestamp": now.UnixMilli(),
+			"actor":            map[string]any{"id": "human-1", "type": "user"},
+			"data": map[string]any{
+				"id":      "c-" + tc.issueID,
+				"issueId": "uuid-" + tc.issueID,
+				"userId":  "human-1",
+				"body":    "/resume auth",
+			},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("comment %s status=%d body=%s", tc.project, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Linear Plan Review board drag -> In Progress (approve): prod vs staging.
+	for _, tc := range []struct {
+		project string
+		issueID string
+	}{
+		{project: "hatchery", issueID: "SAC-807"},
+		{project: "hatchery-test", issueID: "SAC-808"},
+	} {
+		rec := postLinear(map[string]any{
+			"action":           "update",
+			"type":             "Issue",
+			"webhookTimestamp": now.UnixMilli(),
+			"actor":            map[string]any{"id": "human-1", "type": "user"},
+			"updatedFrom":      map[string]any{"stateId": "st-plan-review"},
+			"data": map[string]any{
+				"id":         "uuid-" + tc.issueID,
+				"identifier": tc.issueID,
+				"title":      "Plan approval",
+				"state":      map[string]any{"id": "st-in-progress", "name": "In Progress"},
+				"team":       map[string]any{"id": "t1", "key": "SAC"},
+				"project":    map[string]any{"id": "p-" + tc.project, "name": tc.project},
+				"labels":     []map[string]any{},
+			},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("plan drag %s status=%d body=%s", tc.project, rec.Code, rec.Body.String())
+		}
+	}
+	if len(prodDisp.pushed) != 2 || prodDisp.pushed[0].IssueID != "SAC-805" || prodDisp.pushed[1].IssueID != "SAC-807" {
+		t.Fatalf("prod pushed = %+v, want [SAC-805, SAC-807]", prodDisp.pushed)
+	}
+	if len(stagingDisp.pushed) != 2 || stagingDisp.pushed[0].IssueID != "SAC-806" || stagingDisp.pushed[1].IssueID != "SAC-808" {
+		t.Fatalf("staging pushed = %+v, want [SAC-806, SAC-808]", stagingDisp.pushed)
+	}
+
+	// 5. Forgejo PR & CI webhooks: prod vs staging.
+	postForgejo := func(event, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/forgejo", bytes.NewBufferString(body))
+		req.Header.Set(forge.ForgejoSignatureHeader, sign([]byte(body), forgeSecret))
+		req.Header.Set(forge.ForgejoEventHeader, event)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, repo := range []string{"sachin/hatchery", "sachin/hatchery-test"} {
+		rec := postForgejo("pull_request_approved", `{"repository":{"full_name":"`+repo+`"},"sender":{"login":"sachin"},"pull_request":{"number":11}}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("forgejo pr %s status=%d body=%s", repo, rec.Code, rec.Body.String())
+		}
+		rec = postForgejo("status", `{"repository":{"full_name":"`+repo+`"},"sha":"abc123","state":"success"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("forgejo ci %s status=%d body=%s", repo, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 6. GitHub PR & CI webhooks: prod vs staging.
+	postGitHub := func(event, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewBufferString(body))
+		req.Header.Set(forge.HubSignature256Header, "sha256="+sign([]byte(body), ghSecret))
+		req.Header.Set(forge.GitHubEventHeader, event)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, repo := range []string{"sachin/polestr", "sachin/hatchery-ios-test"} {
+		rec := postGitHub("pull_request_review", `{"action":"submitted","repository":{"full_name":"`+repo+`"},"sender":{"login":"sachin"},"pull_request":{"number":12},"review":{"state":"approved"}}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("github pr %s status=%d body=%s", repo, rec.Code, rec.Body.String())
+		}
+		rec = postGitHub("check_run", `{"action":"completed","repository":{"full_name":"`+repo+`"},"check_run":{"head_sha":"def456","status":"completed","conclusion":"success"}}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("github ci %s status=%d body=%s", repo, rec.Code, rec.Body.String())
+		}
+	}
+
+	if len(prodDisp.forgePREvts) != 2 || prodDisp.forgePREvts[0].Repo != "sachin/hatchery" || prodDisp.forgePREvts[1].Repo != "sachin/polestr" {
+		t.Fatalf("prod forgePREvts = %+v", prodDisp.forgePREvts)
+	}
+	if len(stagingDisp.forgePREvts) != 2 || stagingDisp.forgePREvts[0].Repo != "sachin/hatchery-test" || stagingDisp.forgePREvts[1].Repo != "sachin/hatchery-ios-test" {
+		t.Fatalf("staging forgePREvts = %+v", stagingDisp.forgePREvts)
+	}
+	if len(prodDisp.forgeCIEvts) != 2 || prodDisp.forgeCIEvts[0].Repo != "sachin/hatchery" || prodDisp.forgeCIEvts[1].Repo != "sachin/polestr" {
+		t.Fatalf("prod forgeCIEvts = %+v", prodDisp.forgeCIEvts)
+	}
+	if len(stagingDisp.forgeCIEvts) != 2 || stagingDisp.forgeCIEvts[0].Repo != "sachin/hatchery-test" || stagingDisp.forgeCIEvts[1].Repo != "sachin/hatchery-ios-test" {
+		t.Fatalf("staging forgeCIEvts = %+v", stagingDisp.forgeCIEvts)
+	}
+}
+
+func TestBridge_StagingFailsClosedWithoutStagingDispatcher(t *testing.T) {
+	now := time.Date(2026, 12, 10, 6, 30, 0, 0, time.UTC)
+	linearSecret := []byte("linear-secret")
+	forgeSecret := []byte("forge-secret")
+	ghSecret := []byte("gh-secret")
+
+	prodDisp := &fakeDispatcher{runID: "prod-run"}
+	fetcher := &fakeRichIssueFetcher{
+		fakeIssueFetcher: fakeIssueFetcher{
+			issue: linear.Issue{
+				ID:         "uuid-stg",
+				Identifier: "SAC-900",
+				State:      linear.WorkflowState{ID: "st-nh", Name: "Needs Human"},
+				Team:       linear.Team{ID: "t1", Key: "SAC"},
+				Project:    &linear.Project{ID: "p-stg", Name: "hatchery-test"},
+			},
+		},
+		states: []linear.WorkflowState{
+			{ID: "st-plan-review", Name: "Plan Review", Type: "started"},
+			{ID: "st-in-progress", Name: "In Progress", Type: "started"},
+		},
+	}
+
+	b := &bridge{
+		webhookSecret:       linearSecret,
+		forgeWebhookSecret:  forgeSecret,
+		githubWebhookSecret: ghSecret,
+		router: linear.RouterConfig{
+			AppActorID:    "app-1",
+			TriggerStates: []string{"Todo"},
+			Projects: map[string]linear.ProjectConfig{
+				"hatchery-test": {
+					Repo:        "sachin/hatchery-test",
+					BotUsername: "hatchery-bot",
+					Env:         linear.EnvStaging,
+				},
+				"hatchery-ios-test": {
+					Repo:        "sachin/hatchery-ios-test",
+					BotUsername: "hatchery[bot]",
+					Env:         linear.EnvStaging,
+				},
+			},
+		},
+		issues:            fetcher,
+		dispatcher:        prodDisp,
+		stagingDispatcher: nil, // intentionally omitted
+		now:               func() time.Time { return now },
+	}
+	h := b.handler()
+
+	postLinear := func(name string, payload map[string]any) {
+		t.Helper()
+		body, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewReader(body))
+		req.Header.Set(linear.SignatureHeader, sign(body, linearSecret))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("%s: status=%d, want 502; body=%s", name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Staging Linear dev-flow trigger -> 502.
+	postLinear("staging dev-flow", map[string]any{
+		"action":           "update",
+		"type":             "Issue",
+		"webhookTimestamp": now.UnixMilli(),
+		"actor":            map[string]any{"id": "human-1", "type": "user"},
+		"updatedFrom":      map[string]any{"stateId": "st-backlog"},
+		"data": map[string]any{
+			"id":         "uuid-stg-1",
+			"identifier": "SAC-901",
+			"title":      "Staging dev",
+			"state":      map[string]any{"id": "st-todo", "name": "Todo"},
+			"team":       map[string]any{"id": "t1", "key": "SAC"},
+			"project":    map[string]any{"id": "p-stg", "name": "hatchery-test"},
+			"labels":     []map[string]any{},
+		},
+	})
+
+	// Staging Linear bug-flow trigger -> 502.
+	postLinear("staging bug-flow", map[string]any{
+		"action":           "update",
+		"type":             "Issue",
+		"webhookTimestamp": now.UnixMilli(),
+		"actor":            map[string]any{"id": "human-1", "type": "user"},
+		"updatedFrom":      map[string]any{"stateId": "st-backlog"},
+		"data": map[string]any{
+			"id":         "uuid-stg-2",
+			"identifier": "SAC-902",
+			"title":      "Staging bug",
+			"state":      map[string]any{"id": "st-todo", "name": "Todo"},
+			"team":       map[string]any{"id": "t1", "key": "SAC"},
+			"project":    map[string]any{"id": "p-stg", "name": "hatchery-test"},
+			"labels":     []map[string]any{{"id": "l-bug", "name": "Bug"}},
+		},
+	})
+
+	// Staging Linear comment command -> 502.
+	postLinear("staging comment", map[string]any{
+		"action":           "create",
+		"type":             "Comment",
+		"webhookTimestamp": now.UnixMilli(),
+		"actor":            map[string]any{"id": "human-1", "type": "user"},
+		"data": map[string]any{
+			"id":      "c-stg",
+			"issueId": "uuid-stg",
+			"userId":  "human-1",
+			"body":    "/resume auth",
+		},
+	})
+
+	// Staging Linear Plan Review drag -> 502.
+	postLinear("staging plan drag", map[string]any{
+		"action":           "update",
+		"type":             "Issue",
+		"webhookTimestamp": now.UnixMilli(),
+		"actor":            map[string]any{"id": "human-1", "type": "user"},
+		"updatedFrom":      map[string]any{"stateId": "st-plan-review"},
+		"data": map[string]any{
+			"id":         "uuid-stg-3",
+			"identifier": "SAC-903",
+			"title":      "Staging drag",
+			"state":      map[string]any{"id": "st-in-progress", "name": "In Progress"},
+			"team":       map[string]any{"id": "t1", "key": "SAC"},
+			"project":    map[string]any{"id": "p-stg", "name": "hatchery-test"},
+			"labels":     []map[string]any{},
+		},
+	})
+
+	// Staging Forgejo PR & CI webhooks -> 502.
+	for _, tc := range []struct {
+		event string
+		body  string
+	}{
+		{event: "pull_request_approved", body: `{"repository":{"full_name":"sachin/hatchery-test"},"sender":{"login":"sachin"},"pull_request":{"number":5}}`},
+		{event: "status", body: `{"repository":{"full_name":"sachin/hatchery-test"},"sha":"abc123","state":"success"}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/forgejo", bytes.NewBufferString(tc.body))
+		req.Header.Set(forge.ForgejoSignatureHeader, sign([]byte(tc.body), forgeSecret))
+		req.Header.Set(forge.ForgejoEventHeader, tc.event)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("staging forgejo %s: status=%d, want 502", tc.event, rec.Code)
+		}
+	}
+
+	// Staging GitHub PR & CI webhooks -> 502.
+	for _, tc := range []struct {
+		event string
+		body  string
+	}{
+		{event: "pull_request_review", body: `{"action":"submitted","repository":{"full_name":"sachin/hatchery-ios-test"},"sender":{"login":"sachin"},"pull_request":{"number":6},"review":{"state":"approved"}}`},
+		{event: "check_run", body: `{"action":"completed","repository":{"full_name":"sachin/hatchery-ios-test"},"check_run":{"head_sha":"def456","status":"completed","conclusion":"success"}}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewBufferString(tc.body))
+		req.Header.Set(forge.HubSignature256Header, "sha256="+sign([]byte(tc.body), ghSecret))
+		req.Header.Set(forge.GitHubEventHeader, tc.event)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("staging github %s: status=%d, want 502", tc.event, rec.Code)
+		}
+	}
+
+	// Critical invariant: ZERO calls ever leaked to production dispatcher!
+	if prodDisp.totalCalls() != 0 {
+		t.Fatalf("prod dispatcher received %d calls on staging fail-closed events, want 0", prodDisp.totalCalls())
 	}
 }

@@ -1,0 +1,40 @@
+[Unit]
+Description=Hatchery software factory staging worker
+Wants=docker.service
+Requires=hatchery-runner.socket
+After=docker.service hatchery-runner.socket
+
+[Service]
+DynamicUser=yes
+StateDirectory=hatchery-staging-trajectories hatchery-staging-evals
+SupplementaryGroups=hatchery-vm docker
+WorkingDirectory=/opt/hatchery-staging
+LoadCredential=hatchet-token:/etc/hatchery/hatchet-staging-token
+LoadCredential=agy-oauth-token:/etc/hatchery/agy-oauth-token
+LoadCredential=linear-client-id:/etc/hatchery/linear-client-id
+LoadCredential=linear-client-secret:/etc/hatchery/linear-client-secret
+LoadCredential=forgejo-token:/etc/hatchery/forgejo-token
+LoadCredential=github-app-id:/etc/hatchery/github-app-id
+LoadCredential=github-installation-id:/etc/hatchery/github-installation-id
+LoadCredential=github-app-private-key:/etc/hatchery/github-app-private-key
+LoadCredential=langfuse-public-key:/etc/hatchery/langfuse-public-key
+LoadCredential=langfuse-secret-key:/etc/hatchery/langfuse-secret-key
+# Every entry in /etc/hatchery/projects-staging.json must set "env": "staging" so HATCHERY_ENV=staging retains it.
+LoadCredential=projects.json:/etc/hatchery/projects-staging.json
+Environment=HATCHET_CLIENT_SERVER_URL=http://127.0.0.1:8091
+Environment=HATCHET_CLIENT_HOST_PORT=127.0.0.1:8092
+Environment=HATCHET_CLIENT_TLS_STRATEGY=none
+Environment=HATCHERY_ENV=staging
+Environment=HATCHERY_LANGFUSE_BASE_URL=http://127.0.0.1:8094
+Environment=HATCHERY_TRAJECTORY_DIR=/var/lib/hatchery-staging-trajectories
+Environment=HATCHERY_PROMPTS_DIR=/opt/hatchery-staging/prompts
+Environment=HATCHERY_EVALS_DIR=/opt/hatchery-staging/evals
+Environment=HATCHERY_EVALS_JOBS_DIR=/var/lib/hatchery-staging-evals/jobs
+Environment=HOME=/var/lib/hatchery-staging-evals/home
+Environment=XDG_CACHE_HOME=/var/lib/hatchery-staging-evals/cache
+ExecStart=/bin/sh -ec 'HATCHET_CLIENT_TOKEN=$$(cat "$${CREDENTIALS_DIRECTORY}/hatchet-token"); HATCHERY_PROJECTS_FILE="$${CREDENTIALS_DIRECTORY}/projects.json"; export HATCHET_CLIENT_TOKEN HATCHERY_PROJECTS_FILE; exec /opt/hatchery-staging/hatchery'
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

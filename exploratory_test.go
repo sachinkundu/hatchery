@@ -942,6 +942,42 @@ func TestExploratoryRuntimeWiringAndEdgeCases(t *testing.T) {
 		t.Fatal("expected error when HATCHERY_PROJECTS_FILE points to missing file")
 	}
 
+	// 5b. loadRuntimeProjects filters projects by HATCHERY_ENV (default prod) so prod crons ignore staging projects.
+	mixedProjFile := filepath.Join(t.TempDir(), "projects-mixed.json")
+	mixedRaw := `{
+		"hosts": {"forgejo": {"provider": "forgejo", "url": "https://forgejo.local"}},
+		"projects": {
+			"prod-app": {"host": "forgejo", "repo": "sachin/prod-app", "env": "prod", "exploratory": {"enabled": true}},
+			"default-prod": {"host": "forgejo", "repo": "sachin/default-prod", "exploratory": {"enabled": true}},
+			"staging-app": {"host": "forgejo", "repo": "sachin/staging-app", "env": "staging", "exploratory": {"enabled": true}}
+		}
+	}`
+	if err := os.WriteFile(mixedProjFile, []byte(mixedRaw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HATCHERY_PROJECTS_FILE", mixedProjFile)
+	t.Setenv("HATCHERY_ENV", "")
+	prodOnly, err := loadRuntimeProjects()
+	if err != nil {
+		t.Fatalf("loadRuntimeProjects(default prod): %v", err)
+	}
+	if len(prodOnly) != 2 || prodOnly["staging-app"].Repo != "" {
+		t.Fatalf("prod worker should skip staging projects, got %+v", prodOnly)
+	}
+	t.Setenv("HATCHERY_ENV", "staging")
+	stagingOnly, err := loadRuntimeProjects()
+	if err != nil {
+		t.Fatalf("loadRuntimeProjects(staging): %v", err)
+	}
+	if len(stagingOnly) != 1 || stagingOnly["staging-app"].Repo != "sachin/staging-app" {
+		t.Fatalf("staging worker should keep only staging projects, got %+v", stagingOnly)
+	}
+	t.Setenv("HATCHERY_ENV", "qa")
+	if _, err := loadRuntimeProjects(); err == nil {
+		t.Fatal("expected error for invalid HATCHERY_ENV")
+	}
+	t.Setenv("HATCHERY_ENV", "")
+
 	// 6. Verify resolveProjectCloneURL error branches.
 	if _, err := resolveProjectCloneURL("p", linear.ProjectConfig{CodeRunner: "macos"}); err == nil {
 		t.Fatal("expected error for macos project without git_remote")

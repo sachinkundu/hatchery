@@ -317,3 +317,123 @@ func TestClassifyIssueEvent_BugLabelRoutingAndReproGate(t *testing.T) {
 		t.Fatalf("expected inferred repro gate, got %+v (ok=%v)", cmd, ok)
 	}
 }
+
+func TestClassifyEvents_EnvPropagation(t *testing.T) {
+	cfg := RouterConfig{
+		AppActorID:    "app-1",
+		TriggerStates: []string{"Ready", "Todo"},
+		Projects: map[string]ProjectConfig{
+			"polestr": {
+				Repo: "sachin/polestr",
+				Env:  EnvProd,
+			},
+			"hatchery-default": {
+				Repo: "sachin/hatchery",
+			},
+			"hatchery-test": {
+				Repo: "sachin/hatchery-test",
+				Env:  EnvStaging,
+			},
+		},
+	}
+
+	updateEv := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       &WebhookActor{ID: "human-1", Type: "user"},
+		UpdatedFrom: map[string]any{"stateId": "st-backlog"},
+	}
+	commentEv := WebhookEvent{
+		Action: "create",
+		Type:   "Comment",
+		Actor:  &WebhookActor{ID: "human-1", Type: "user"},
+	}
+
+	cases := []struct {
+		project string
+		wantEnv string
+	}{
+		{project: "polestr", wantEnv: EnvProd},
+		{project: "hatchery-default", wantEnv: EnvProd},
+		{project: "hatchery-test", wantEnv: EnvStaging},
+	}
+
+	for _, tc := range cases {
+		// 1. ActionTriggerFlow (dev-flow)
+		devIssue := WebhookIssueData{
+			ID:         "uuid-dev",
+			Identifier: "SAC-701",
+			Title:      "Feature work",
+			State:      &WorkflowState{ID: "st-todo", Name: "Todo"},
+			Project:    &Project{ID: "p-1", Name: tc.project},
+		}
+		devRes := ClassifyIssueEvent(updateEv, devIssue, cfg)
+		if devRes.Kind != ActionTriggerFlow || devRes.Env != tc.wantEnv {
+			t.Fatalf("project=%s dev-flow = (%s, env=%q), want (%s, %q)", tc.project, devRes.Kind, devRes.Env, ActionTriggerFlow, tc.wantEnv)
+		}
+
+		// 2. ActionTriggerBugFlow (bug-flow)
+		bugIssue := devIssue
+		bugIssue.Identifier = "SAC-702"
+		bugIssue.Labels = []IssueLabel{{ID: "l-bug", Name: "Bug"}}
+		bugRes := ClassifyIssueEvent(updateEv, bugIssue, cfg)
+		if bugRes.Kind != ActionTriggerBugFlow || bugRes.Env != tc.wantEnv {
+			t.Fatalf("project=%s bug-flow = (%s, env=%q), want (%s, %q)", tc.project, bugRes.Kind, bugRes.Env, ActionTriggerBugFlow, tc.wantEnv)
+		}
+
+		// 3. ActionHumanResponse via Plan Review board drag
+		planIssue := devIssue
+		planIssue.Identifier = "SAC-703"
+		planIssue.State = &WorkflowState{ID: "st-in-progress", Name: "In Progress"}
+		dragRes := ClassifyIssueEventWithContext(updateEv, planIssue, cfg, "Plan Review", "")
+		if dragRes.Kind != ActionHumanResponse || dragRes.Env != tc.wantEnv {
+			t.Fatalf("project=%s plan drag = (%s, env=%q), want (%s, %q)", tc.project, dragRes.Kind, dragRes.Env, ActionHumanResponse, tc.wantEnv)
+		}
+
+		// 4. ActionHumanResponse via comment command
+		fullIssue := Issue{
+			ID:         "uuid-comment",
+			Identifier: "SAC-704",
+			State:      WorkflowState{ID: "st-nh", Name: "Needs Human"},
+			Project:    &Project{ID: "p-1", Name: tc.project},
+		}
+		comment := WebhookCommentData{ID: "c-1", Body: "/resume auth", IssueID: fullIssue.ID, UserID: "human-1"}
+		commentRes := ClassifyCommentEvent(commentEv, comment, fullIssue, cfg)
+		if commentRes.Kind != ActionHumanResponse || commentRes.Env != tc.wantEnv {
+			t.Fatalf("project=%s comment = (%s, env=%q), want (%s, %q)", tc.project, commentRes.Kind, commentRes.Env, ActionHumanResponse, tc.wantEnv)
+		}
+	}
+
+	// Legacy ProjectNames-only config defaults Env to EnvProd.
+	legacyCfg := RouterConfig{
+		AppActorID:    "app-1",
+		TriggerStates: []string{"Todo"},
+		ProjectNames:  []string{"legacy-proj"},
+		DefaultRepo:   "sachin/legacy",
+	}
+	legacyIssue := WebhookIssueData{
+		ID:         "uuid-legacy",
+		Identifier: "SAC-705",
+		Title:      "Legacy trigger",
+		State:      &WorkflowState{ID: "st-todo", Name: "Todo"},
+		Project:    &Project{ID: "p-legacy", Name: "legacy-proj"},
+	}
+	legacyRes := ClassifyIssueEvent(updateEv, legacyIssue, legacyCfg)
+	if legacyRes.Kind != ActionTriggerFlow || legacyRes.Env != EnvProd {
+		t.Fatalf("legacy trigger = (%s, env=%q), want (%s, %q)", legacyRes.Kind, legacyRes.Env, ActionTriggerFlow, EnvProd)
+	}
+	legacyCommentRes := ClassifyCommentEvent(commentEv, WebhookCommentData{
+		ID:      "c-legacy",
+		Body:    "/approve plan",
+		IssueID: "uuid-legacy",
+		UserID:  "human-1",
+	}, Issue{
+		ID:         "uuid-legacy",
+		Identifier: "SAC-705",
+		State:      WorkflowState{ID: "st-plan", Name: "Plan Review"},
+		Project:    &Project{ID: "p-legacy", Name: "legacy-proj"},
+	}, legacyCfg)
+	if legacyCommentRes.Kind != ActionHumanResponse || legacyCommentRes.Env != EnvProd {
+		t.Fatalf("legacy comment = (%s, env=%q), want (%s, %q)", legacyCommentRes.Kind, legacyCommentRes.Env, ActionHumanResponse, EnvProd)
+	}
+}
