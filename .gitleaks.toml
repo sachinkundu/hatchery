@@ -16,3 +16,8 @@ regexes = ['dXNlcjpwYXNzd29yZA==']
 [[allowlists]]
 description = "Langfuse score metric example (compound_eval_gate=1) in docs/dev-flow.md"
 regexes = ['^compound_eval_gate=1$']
+
+[[allowlists]]
+description = "Prose phrase 'missing/garbled' near 'off-token' in docs/ui-ux-mobbin-flow.md (not a secret)"
+paths = ['^docs/ui-ux-mobbin-flow\.md$']
+regexes = ['^missing/garbled$']

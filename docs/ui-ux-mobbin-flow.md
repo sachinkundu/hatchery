@@ -141,7 +141,7 @@ Because `design-and-review` runs on Linux (`homedesktop`) while `apply-change` a
   1. Consult curated `MobbinCollections` first (`list_collections` + `get_collection_contents`), then targeted `search_flows` / `search_screens` / `search_sections`, visually inspecting candidate screens.
   2. Author **2–3 distinct UX Concept Variations** (Mobbin `--explore` discipline: each built whole from one coherent pattern direction, rendered strictly in the repo's design tokens via `hatchery-mockup` into `.hatchery/design/proposal/assets/`).
   3. Author `.hatchery/design/proposal/walkthrough.md` comparing directions with concrete named apps + `mobbin_url` links (no vague "best-in-class" puffery) and recommending one direction.
-- `proposal_reviewer.tmpl` multimodally inspects `.hatchery/design/proposal/assets/*` via `read_file`, rejecting off-token palettes, missing/garbled mockups, ungrounded references, or trivial color-swap variations.
+- `proposal_reviewer.tmpl` multimodally inspects `.hatchery/design/proposal/assets/*` via `read_file`, rejecting off-system palettes, missing or garbled mockups, ungrounded references, or trivial color-swap variations.
 - `devflow_plan.go` captures human approval comments (`ProposalHumanNotes` in `devFlowState`) so `design-and-review` honors the selected direction immediately.
 
 ### Stage 2 — `design-and-review` (`designer.tmpl` + `design_reviewer.tmpl`)
