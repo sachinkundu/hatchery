@@ -5,6 +5,9 @@ golangci-lint-*.xml
 .scannerwork/
 .agents/mcp_config.json
 
+# Demo-run clean-replay artifacts (used by dev-flow demo-run / demo-verify)
+.hatchery/
+
 # Harbor eval runtime artifacts & Python caches
 evals/.venv/
 evals/.pytest_cache/
