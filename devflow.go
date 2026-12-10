@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 	"hatchery/internal/prompts"
 )
 
@@ -56,9 +58,264 @@ type devFlowRuntime struct {
 	evalGate       harborEvalGateRunner
 	trajectoryDir  string
 	projects       map[string]linear.ProjectConfig
+	modelsFile     string
+	workerEnv      string
 	triggerBugFlow bugFlowTriggerFunc
 	stagingCD      stagingCDDeployer
 	nowFn          func() time.Time
+}
+
+func (rt devFlowRuntime) effectiveModelsFile() string {
+	if p := strings.TrimSpace(rt.modelsFile); p != "" {
+		return p
+	}
+	return strings.TrimSpace(os.Getenv(models.EnvModelsFile))
+}
+
+func (rt devFlowRuntime) effectiveWorkerEnv() string {
+	if env := strings.ToLower(strings.TrimSpace(rt.workerEnv)); env != "" {
+		return env
+	}
+	return models.EnvProd
+}
+
+func (rt devFlowRuntime) loadModelsConfig() (models.Config, error) {
+	cfg, _, err := models.Load(rt.effectiveModelsFile())
+	if err != nil {
+		return models.Config{}, err
+	}
+	return cfg, nil
+}
+
+func (rt devFlowRuntime) lookupProjectForRepo(repo string) (string, linear.ProjectConfig, bool) {
+	targetRepo := strings.Trim(strings.TrimSpace(repo), "/")
+	if targetRepo == "" || len(rt.projects) == 0 {
+		return "", linear.ProjectConfig{}, false
+	}
+	sortedKeys := slices.Sorted(maps.Keys(rt.projects))
+	for _, key := range sortedKeys {
+		cfg := rt.projects[key]
+		if strings.EqualFold(strings.Trim(strings.TrimSpace(cfg.Repo), "/"), targetRepo) {
+			return key, cfg, true
+		}
+	}
+	for _, key := range sortedKeys {
+		if strings.EqualFold(strings.TrimSpace(key), targetRepo) {
+			return key, rt.projects[key], true
+		}
+	}
+	return "", linear.ProjectConfig{}, false
+}
+
+var devFlowModelRoles = []string{
+	models.RolePlanner,
+	models.RolePlanReviewer,
+	models.RoleProposer,
+	models.RoleProposalReviewer,
+	models.RoleDesigner,
+	models.RoleDesignReviewer,
+	models.RoleSpecTasks,
+	models.RoleSpecTasksReviewer,
+	models.RoleDemoPlanner,
+	models.RoleImplementer,
+	models.RoleCodeReviewer,
+	models.RoleDemoVerifier,
+	models.RoleArchiver,
+	models.RoleCIFixer,
+	models.RoleBugReproducer,
+	models.RoleBugFixer,
+	models.RoleBugReviewer,
+}
+
+func sameCanonicalModel(a, b string) bool {
+	_, _, ca := models.NormalizeModelID(a)
+	_, _, cb := models.NormalizeModelID(b)
+	return ca != "" && ca == cb
+}
+
+// formatExecutionModel strips the default "ultra/" prefix for agy-backed models
+// to preserve agy CLI and unit-test compatibility while keeping non-ultra
+// providers qualified (e.g. "melious/glm-5.3") for dual-runner dispatch.
+func formatExecutionModel(rm models.ResolvedModel) string {
+	if rm.Provider == models.ProviderUltra {
+		return rm.Slug
+	}
+	return rm.ID
+}
+
+func (rt devFlowRuntime) resolveSingleRoleModel(
+	projectName string,
+	projectModels map[string]string,
+	role, payloadOverride string,
+) (models.ResolvedModel, error) {
+	cfg, err := rt.loadModelsConfig()
+	if err != nil {
+		return models.ResolvedModel{}, fmt.Errorf("load models config: %w", err)
+	}
+	var payload map[string]string
+	if trimmed := strings.TrimSpace(payloadOverride); trimmed != "" {
+		payload = map[string]string{role: trimmed}
+	}
+	return models.ResolveRole(cfg, models.ResolveInput{
+		Env:              rt.effectiveWorkerEnv(),
+		Project:          strings.TrimSpace(projectName),
+		Role:             role,
+		PayloadOverrides: payload,
+		ProjectModels:    projectModels,
+	})
+}
+
+// resolveExecutionModel resolves a raw execution model string (unqualified Ultra slug
+// or canonical "<provider>/<slug>") against the live models.json catalog and providers.
+func (rt devFlowRuntime) resolveExecutionModel(role, rawModel string) (models.ResolvedModel, error) {
+	cfg, err := rt.loadModelsConfig()
+	if err != nil {
+		return models.ResolvedModel{}, fmt.Errorf("load models config: %w", err)
+	}
+	effectiveRole := strings.TrimSpace(role)
+	if !models.ValidRole(effectiveRole) {
+		effectiveRole = models.RoleImplementer
+	}
+	var payload map[string]string
+	if trimmed := strings.TrimSpace(rawModel); trimmed != "" {
+		payload = map[string]string{effectiveRole: trimmed}
+	}
+	return models.ResolveRole(cfg, models.ResolveInput{
+		Env:              rt.effectiveWorkerEnv(),
+		Role:             effectiveRole,
+		PayloadOverrides: payload,
+	})
+}
+
+func (rt devFlowRuntime) resolveDevFlowModels(
+	in devFlowInput,
+	repoOverride string,
+) (devFlowModels, map[string]models.ResolvedModel, error) {
+	cfg, err := rt.loadModelsConfig()
+	if err != nil {
+		return devFlowModels{}, nil, fmt.Errorf("load models config: %w", err)
+	}
+	targetRepo := strings.TrimSpace(repoOverride)
+	if targetRepo == "" {
+		targetRepo = strings.TrimSpace(in.Repo)
+	}
+	projectName, projCfg, found := rt.lookupProjectForRepo(targetRepo)
+	if !found {
+		projectName = strings.Trim(targetRepo, "/")
+	}
+
+	env := rt.effectiveWorkerEnv()
+	payloadOverrides := in.Models.toOverridesMap()
+	resolved := make(map[string]models.ResolvedModel, len(devFlowModelRoles))
+	for _, role := range devFlowModelRoles {
+		rm, resolveErr := models.ResolveRole(cfg, models.ResolveInput{
+			Env:              env,
+			Project:          projectName,
+			Role:             role,
+			PayloadOverrides: payloadOverrides,
+			ProjectModels:    projCfg.Models,
+		})
+		if resolveErr != nil {
+			return devFlowModels{}, nil, resolveErr
+		}
+		resolved[role] = rm
+	}
+
+	enforceDistinctDemoModels(cfg, env, in.Models, resolved)
+	return buildResolvedDevFlowModels(resolved, in.Models.Concluder), resolved, nil
+}
+
+func enforceDistinctDemoModels(
+	cfg models.Config,
+	workerEnv string,
+	rawModels devFlowModels,
+	resolved map[string]models.ResolvedModel,
+) {
+	implID := resolved[models.RoleImplementer].ID
+	candidates := []string{
+		resolved[models.RolePlanReviewer].ID,
+		resolved[models.RoleCodeReviewer].ID,
+		resolved[models.RolePlanner].ID,
+		models.ProviderUltra + "/" + defaultPlanReviewModel,
+		models.ProviderUltra + "/" + defaultPlanModel,
+	}
+	if strings.TrimSpace(rawModels.DemoPlanner) == "" && sameCanonicalModel(resolved[models.RoleDemoPlanner].ID, implID) {
+		if alt, ok := selectDistinctResolvedDemoModel(cfg, workerEnv, models.RoleDemoPlanner, implID, candidates); ok {
+			resolved[models.RoleDemoPlanner] = alt
+		}
+	}
+	if strings.TrimSpace(rawModels.DemoVerifier) == "" && sameCanonicalModel(resolved[models.RoleDemoVerifier].ID, implID) {
+		if alt, ok := selectDistinctResolvedDemoModel(cfg, workerEnv, models.RoleDemoVerifier, implID, candidates); ok {
+			resolved[models.RoleDemoVerifier] = alt
+		}
+	}
+}
+
+func selectDistinctResolvedDemoModel(
+	cfg models.Config,
+	workerEnv, role, implementerID string,
+	candidates []string,
+) (models.ResolvedModel, bool) {
+	for _, cand := range candidates {
+		if strings.TrimSpace(cand) == "" || sameCanonicalModel(cand, implementerID) {
+			continue
+		}
+		rm, err := models.ResolveRole(cfg, models.ResolveInput{
+			Env:              workerEnv,
+			Role:             role,
+			PayloadOverrides: map[string]string{role: cand},
+		})
+		if err == nil && !sameCanonicalModel(rm.ID, implementerID) {
+			return rm, true
+		}
+	}
+	return models.ResolvedModel{}, false
+}
+
+func buildResolvedDevFlowModels(resolved map[string]models.ResolvedModel, concluder string) devFlowModels {
+	return devFlowModels{
+		Planner:           formatExecutionModel(resolved[models.RolePlanner]),
+		PlanReviewer:      formatExecutionModel(resolved[models.RolePlanReviewer]),
+		Proposer:          formatExecutionModel(resolved[models.RoleProposer]),
+		ProposalReviewer:  formatExecutionModel(resolved[models.RoleProposalReviewer]),
+		Designer:          formatExecutionModel(resolved[models.RoleDesigner]),
+		DesignReviewer:    formatExecutionModel(resolved[models.RoleDesignReviewer]),
+		SpecTasks:         formatExecutionModel(resolved[models.RoleSpecTasks]),
+		SpecTasksReviewer: formatExecutionModel(resolved[models.RoleSpecTasksReviewer]),
+		DemoPlanner:       formatExecutionModel(resolved[models.RoleDemoPlanner]),
+		Implementer:       formatExecutionModel(resolved[models.RoleImplementer]),
+		CodeReviewer:      formatExecutionModel(resolved[models.RoleCodeReviewer]),
+		DemoVerifier:      formatExecutionModel(resolved[models.RoleDemoVerifier]),
+		Archiver:          formatExecutionModel(resolved[models.RoleArchiver]),
+		CIFixer:           formatExecutionModel(resolved[models.RoleCIFixer]),
+		BugReproducer:     formatExecutionModel(resolved[models.RoleBugReproducer]),
+		BugFixer:          formatExecutionModel(resolved[models.RoleBugFixer]),
+		BugReviewer:       formatExecutionModel(resolved[models.RoleBugReviewer]),
+		Concluder:         defaultModel(concluder),
+	}
+}
+
+func (rt devFlowRuntime) resolveDevFlowInput(raw devFlowInput, repoOverride string) (devFlowInput, error) {
+	in := raw.withBaseDefaults()
+	resolvedModels, _, err := rt.resolveDevFlowModels(in, repoOverride)
+	if err != nil {
+		return devFlowInput{}, err
+	}
+	in.Models = resolvedModels
+	return in, nil
+}
+
+func (rt devFlowRuntime) resolveBugFlowInput(raw devFlowInput, repoOverride string) (devFlowInput, error) {
+	in, err := rt.resolveDevFlowInput(raw, repoOverride)
+	if err != nil {
+		return devFlowInput{}, err
+	}
+	if strings.TrimSpace(in.Branch) == "" {
+		in.Branch = "hatchery/fix-" + openSpecChangeID(in.IssueID)
+	} else {
+		in.Branch = strings.TrimSpace(in.Branch)
+	}
+	return in, nil
 }
 
 func (rt devFlowRuntime) now() time.Time {
@@ -441,7 +698,7 @@ type humanGateResponse struct {
 	Feedback string `json:"feedback,omitempty"`
 }
 
-func (in devFlowInput) withDefaults() devFlowInput {
+func (in devFlowInput) withBaseDefaults() devFlowInput {
 	if strings.TrimSpace(in.IssueID) == "" {
 		in.IssueID = "HATCH-1"
 	}
@@ -463,6 +720,11 @@ func (in devFlowInput) withDefaults() devFlowInput {
 	if in.MaxCICycles <= 0 {
 		in.MaxCICycles = defaultDevFlowCycles
 	}
+	return in
+}
+
+func (in devFlowInput) withDefaults() devFlowInput {
+	in = in.withBaseDefaults()
 	in.Models = in.Models.withDefaults()
 	return in
 }
@@ -489,6 +751,33 @@ func (in devFlowInput) cloneURL() string {
 		return strings.TrimSpace(in.VMGitRemote)
 	}
 	return strings.TrimSpace(in.GitRemote)
+}
+
+func (m devFlowModels) toOverridesMap() map[string]string {
+	out := make(map[string]string)
+	set := func(role, val string) {
+		if trimmed := strings.TrimSpace(val); trimmed != "" {
+			out[role] = trimmed
+		}
+	}
+	set(models.RolePlanner, m.Planner)
+	set(models.RolePlanReviewer, m.PlanReviewer)
+	set(models.RoleProposer, m.Proposer)
+	set(models.RoleProposalReviewer, m.ProposalReviewer)
+	set(models.RoleDesigner, m.Designer)
+	set(models.RoleDesignReviewer, m.DesignReviewer)
+	set(models.RoleSpecTasks, m.SpecTasks)
+	set(models.RoleSpecTasksReviewer, m.SpecTasksReviewer)
+	set(models.RoleDemoPlanner, m.DemoPlanner)
+	set(models.RoleImplementer, m.Implementer)
+	set(models.RoleCodeReviewer, m.CodeReviewer)
+	set(models.RoleDemoVerifier, m.DemoVerifier)
+	set(models.RoleArchiver, m.Archiver)
+	set(models.RoleCIFixer, m.CIFixer)
+	set(models.RoleBugReproducer, m.BugReproducer)
+	set(models.RoleBugFixer, m.BugFixer)
+	set(models.RoleBugReviewer, m.BugReviewer)
+	return out
 }
 
 func (m devFlowModels) withDefaults() devFlowModels {
@@ -524,9 +813,8 @@ func distinctDemoModel(explicit, preferredFallback, alt1, alt2, implementer stri
 	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
 		return trimmed
 	}
-	impl := strings.TrimSpace(implementer)
 	for _, candidate := range []string{preferredFallback, alt1, alt2} {
-		if trimmed := strings.TrimSpace(candidate); trimmed != "" && trimmed != impl {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" && !sameCanonicalModel(trimmed, implementer) {
 			return trimmed
 		}
 	}
@@ -565,6 +853,20 @@ func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 	return wf
 }
 
+func wrapResolvedDurableTask(
+	rt devFlowRuntime,
+	parent *hatchet.Task,
+	fn func(hatchet.DurableContext, devFlowInput, *hatchet.Task, devFlowRuntime) (devFlowState, error),
+) func(hatchet.DurableContext, devFlowInput) (devFlowState, error) {
+	return func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		in, err := rt.resolveDevFlowInput(raw, "")
+		if err != nil {
+			return devFlowState{}, err
+		}
+		return fn(ctx, in, parent, rt.withLinearFor(in.SkipLinear))
+	}
+}
+
 func buildDevFlow(client *hatchet.Client, rt devFlowRuntime) (hatchet.WorkflowBase, []*hatchet.Task) {
 	wf := client.NewWorkflow("dev-flow")
 
@@ -572,17 +874,11 @@ func buildDevFlow(client *hatchet.Client, rt devFlowRuntime) (hatchet.WorkflowBa
 		return handleIntake(ctx, raw, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts()...)
 
-	proposeAndReview := wf.NewDurableTask("propose-and-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleProposeAndReview(ctx, raw, intake, rt.withLinearFor(raw.SkipLinear))
-	}, sandboxTaskOpts(intake)...)
+	proposeAndReview := wf.NewDurableTask("propose-and-review", wrapResolvedDurableTask(rt, intake, handleProposeAndReview), sandboxTaskOpts(intake)...)
 
-	designAndReview := wf.NewDurableTask("design-and-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleDesignAndReview(ctx, raw, proposeAndReview, rt.withLinearFor(raw.SkipLinear))
-	}, sandboxTaskOpts(proposeAndReview)...)
+	designAndReview := wf.NewDurableTask("design-and-review", wrapResolvedDurableTask(rt, proposeAndReview, handleDesignAndReview), sandboxTaskOpts(proposeAndReview)...)
 
-	specsAndTasks := wf.NewDurableTask("specs-and-tasks", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleSpecsAndTasks(ctx, raw, designAndReview, rt.withLinearFor(raw.SkipLinear))
-	}, sandboxTaskOpts(designAndReview)...)
+	specsAndTasks := wf.NewDurableTask("specs-and-tasks", wrapResolvedDurableTask(rt, designAndReview, handleSpecsAndTasks), sandboxTaskOpts(designAndReview)...)
 
 	planDemo := wf.NewDurableTask("plan-demo", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handlePlanDemo(ctx, raw, specsAndTasks, rt.withLinearFor(raw.SkipLinear))
@@ -592,13 +888,9 @@ func buildDevFlow(client *hatchet.Client, rt devFlowRuntime) (hatchet.WorkflowBa
 		return handleOpenWIPPR(ctx, raw, planDemo, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(planDemo)...)
 
-	applyChange := wf.NewDurableTask("apply-change", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleApplyChange(ctx, raw, openWIPPR, rt.withLinearFor(raw.SkipLinear))
-	}, sandboxTaskOpts(openWIPPR)...)
+	applyChange := wf.NewDurableTask("apply-change", wrapResolvedDurableTask(rt, openWIPPR, handleApplyChange), sandboxTaskOpts(openWIPPR)...)
 
-	codeReview := wf.NewDurableTask("code-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleCodeReview(ctx, raw, applyChange, rt.withLinearFor(raw.SkipLinear))
-	}, sandboxTaskOpts(applyChange)...)
+	codeReview := wf.NewDurableTask("code-review", wrapResolvedDurableTask(rt, applyChange, handleCodeReview), sandboxTaskOpts(applyChange)...)
 
 	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handleCIAndFix(ctx, raw, codeReview, rt.withLinearFor(raw.SkipLinear))
@@ -648,7 +940,10 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 	if rt.sandbox == nil {
 		return devFlowState{}, errors.New("intake: sandbox runner is not configured")
 	}
-	in := raw.withDefaults()
+	in, err := rt.resolveDevFlowInput(raw, "")
+	if err != nil {
+		return devFlowState{}, fmt.Errorf("intake: %w", err)
+	}
 	cloneURL := in.cloneURL()
 	if cloneURL == "" {
 		return devFlowState{}, errors.New("intake: git_remote or vm_git_remote is required")
@@ -851,8 +1146,12 @@ func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return devFlowState{}, err
 	}
+	in, err := rt.resolveDevFlowInput(raw, state.Repo)
+	if err != nil {
+		return state, fmt.Errorf("ci-and-fix: %w", err)
+	}
 	preCISHA := state.HeadSHA
-	out, err := runCIAndFix(ctx, raw.withDefaults(), state, rt)
+	out, err := runCIAndFix(ctx, in, state, rt)
 	if err == nil && strings.TrimSpace(out.ChangeID) != "" && out.HeadSHA != "" && out.HeadSHA != preCISHA {
 		refreshDemoAfterCIFix(ctx, rt, &out)
 	}
@@ -1119,10 +1418,13 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if rt.forge == nil {
 		return devFlowState{}, errors.New("pr-review: forge provider is not configured")
 	}
-	in := raw.withDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
+	}
+	in, err := rt.resolveDevFlowInput(raw, state.Repo)
+	if err != nil {
+		return state, fmt.Errorf("pr-review: %w", err)
 	}
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
@@ -1257,10 +1559,13 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 	if rt.sandbox == nil {
 		return devFlowState{}, errors.New("archive-change: sandbox runner is not configured")
 	}
-	in := raw.withDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
+	}
+	in, err := rt.resolveDevFlowInput(raw, state.Repo)
+	if err != nil {
+		return state, fmt.Errorf("archive-change: %w", err)
 	}
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear

@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,6 +18,7 @@ import (
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 )
 
 var promptB64Pattern = regexp.MustCompile(`printf '%s' '([^']+)' \| base64 -d > "\$prompt_file"`)
@@ -1417,4 +1421,141 @@ func TestBugFlowConclude_StagingCDGate(t *testing.T) {
 			t.Fatalf("state.HeadSHA = %q, want merge_commit_sha %q", state.HeadSHA, mergeCommitSHA)
 		}
 	})
+}
+
+func TestBugFlowDynamicModelHotReloadAndFallback(t *testing.T) {
+	t.Run("hot-reloads models.json across consecutive bug-flow runs and respects manual trigger project lookup", func(t *testing.T) {
+		modelsPath := filepath.Join(t.TempDir(), "models.json")
+		cfg := models.DefaultConfig()
+		cfg.Envs[models.EnvProd] = models.EnvRouting{
+			ActiveProfile: models.ProfileMeliousReviews,
+		}
+		saved := saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+		var seenRepro, seenFix, seenReview []string
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				switch call.stage {
+				case "intake":
+					return microvm.Result{ID: "ws-intake", State: "completed", Stdout: "HEAD_SHA=aaaa1111\n"}, nil
+				case "reproduce":
+					seenRepro = append(seenRepro, call.req.Model)
+					return microvm.Result{
+						ID:     "ws-repro",
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"status":"reproduced","summary":"reproduced","root_cause":"off by one","repro_test_path":"a_test.go","repro_command":"go test ./..."}`}),
+					}, nil
+				case "fix-bug":
+					seenFix = append(seenFix, call.req.Model)
+					return microvm.Result{
+						ID:     "ws-fix",
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "fixed"}),
+					}, nil
+				case "open-pr":
+					return microvm.Result{ID: "ws-pr", State: "completed", Stdout: "HEAD_SHA=bbbb2222\n"}, nil
+				case "code-review":
+					seenReview = append(seenReview, call.req.Model)
+					return microvm.Result{
+						ID:     "ws-rev",
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"clean fix"}`}),
+					}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		fg := &fakeForgeProvider{}
+		rt := devFlowRuntime{
+			sandbox:    sb,
+			forge:      func(_, _ string) (forge.Provider, error) { return fg, nil },
+			prompts:    mustTestPrompts(t),
+			modelsFile: modelsPath,
+			workerEnv:  models.EnvProd,
+			projects: map[string]linear.ProjectConfig{
+				"hatchery-test": {
+					Repo: "sachin/hatchery-test",
+					Models: map[string]string{
+						models.RoleBugFixer: "ultra/gemini-4-carbon-high",
+					},
+				},
+			},
+		}
+
+		// Manual trigger payload omits Models; repo maps to project "hatchery-test".
+		manualIn := devFlowInput{
+			IssueID:    "SAC-620",
+			Repo:       "sachin/hatchery-test",
+			GitRemote:  "https://forgejo.local/sachin/hatchery-test.git",
+			SkipLinear: true,
+		}
+		if _, err := runTestBugFlowDAG(&fakeDurableContext{}, manualIn, rt); err != nil {
+			t.Fatalf("run 1 runTestBugFlowDAG: %v", err)
+		}
+
+		// Mutate models.json on disk with zero restart: project_overrides beats projects.json for bug_fixer,
+		// and role_overrides switches bug_reviewer to melious/kimi-k2.7-code.
+		cfg.Envs[models.EnvProd] = models.EnvRouting{
+			ActiveProfile: models.ProfileAllUltra,
+			RoleOverrides: map[string]string{
+				models.RoleBugReproducer: "ultra/gemini-4-hydrogen-high",
+				models.RoleBugReviewer:   "melious/kimi-k2.7-code",
+			},
+			ProjectOverrides: map[string]map[string]string{
+				"hatchery-test": {
+					models.RoleBugFixer: "melious/glm-5.3",
+				},
+			},
+		}
+		saveTestModelsConfig(t, modelsPath, cfg, saved.Version)
+
+		if _, err := runTestBugFlowDAG(&fakeDurableContext{}, manualIn, rt); err != nil {
+			t.Fatalf("run 2 runTestBugFlowDAG: %v", err)
+		}
+
+		if !slices.Equal(seenRepro, []string{"gemini-4-neon-high", "gemini-4-hydrogen-high"}) {
+			t.Fatalf("seenRepro = %v, want [gemini-4-neon-high gemini-4-hydrogen-high]", seenRepro)
+		}
+		if !slices.Equal(seenFix, []string{"gemini-4-carbon-high", "melious/glm-5.3"}) {
+			t.Fatalf("seenFix = %v, want [gemini-4-carbon-high melious/glm-5.3]", seenFix)
+		}
+		if !slices.Equal(seenReview, []string{"melious/glm-5.3", "melious/kimi-k2.7-code"}) {
+			t.Fatalf("seenReview = %v, want [melious/glm-5.3 melious/kimi-k2.7-code]", seenReview)
+		}
+	})
+
+	t.Run("missing models.json falls back cleanly to all-ultra in bug-flow", func(t *testing.T) {
+		missingPath := filepath.Join(t.TempDir(), "missing-models.json")
+		rt := devFlowRuntime{
+			modelsFile: missingPath,
+			workerEnv:  models.EnvProd,
+		}
+		in, err := rt.resolveBugFlowInput(devFlowInput{IssueID: "SAC-621"}, "")
+		if err != nil {
+			t.Fatalf("resolveBugFlowInput: %v", err)
+		}
+		if in.Models.BugReproducer != defaultImplModel ||
+			in.Models.BugFixer != defaultImplModel ||
+			in.Models.BugReviewer != defaultCodeReviewModel ||
+			in.Models.CIFixer != defaultImplModel {
+			t.Fatalf("unexpected fallback bug models: %+v", in.Models)
+		}
+	})
+}
+
+func TestDeployBugFlowInputHasNoHardcodedModels(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("deploy", "bug-flow-input.json"))
+	if err != nil {
+		t.Fatalf("read deploy/bug-flow-input.json: %v", err)
+	}
+	var in devFlowInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		t.Fatalf("unmarshal deploy/bug-flow-input.json: %v", err)
+	}
+	if in.Models != (devFlowModels{}) {
+		t.Fatalf("deploy/bug-flow-input.json must not hardcode models so manual triggers honor models.json; got %+v", in.Models)
+	}
 }

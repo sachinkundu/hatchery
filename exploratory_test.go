@@ -17,6 +17,7 @@ import (
 
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 )
 
 func runTestExploratoryDAG(
@@ -1277,5 +1278,125 @@ func TestExploratoryFlow_ProjectRootfsImagePropagation(t *testing.T) {
 	}
 	if ps.RootfsImage != "" || len(macSB.ensureCalls) != 0 {
 		t.Fatalf("unexpected macOS exploratory state: img=%q ensureCalls=%d", ps.RootfsImage, len(macSB.ensureCalls))
+	}
+}
+
+func TestExploratoryFlowDynamicModelHotReloadPrecedenceAndFallback(t *testing.T) {
+	modelsPath := filepath.Join(t.TempDir(), "models.json")
+	cfg := models.DefaultConfig()
+	cfg.Envs[models.EnvProd] = models.EnvRouting{
+		ActiveProfile: models.ProfileMeliousReviews,
+		RoleOverrides: map[string]string{
+			models.RoleBugVerifier:       "melious/glm-5.3",
+			models.RoleExploratoryTester: "ultra/gemini-4-carbon-high",
+		},
+	}
+	cfg.Envs[models.EnvStaging] = models.EnvRouting{
+		ActiveProfile: models.ProfileAllUltra,
+		ProjectOverrides: map[string]map[string]string{
+			"hatchery-test": {
+				models.RoleBugVerifier:       "melious/kimi-k2.7-code",
+				models.RoleExploratoryTester: "melious/glm-5.3",
+			},
+		},
+	}
+	saved := saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+	runPair := func(rt devFlowRuntime, in exploratoryFlowInput) (string, string) {
+		t.Helper()
+		var verifyModel, exploreModel string
+		lin := &fakeLinearClient{
+			projectIssuesFn: func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+				if slices.Equal(filter.StateNames, []string{"Testing"}) {
+					return []linear.Issue{{ID: "u-1", Identifier: "SAC-630", Title: "Bug"}}, nil
+				}
+				return nil, nil
+			},
+		}
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				switch call.stage {
+				case "exploratory-checkout", "exploratory-clean":
+					return microvm.Result{ID: "ws-" + call.stage, State: "completed", Stdout: "HEAD_SHA=abc123\n"}, nil
+				case "verify-testing":
+					verifyModel = call.req.Model
+					return microvm.Result{
+						ID:     "ws-verify",
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"results":[{"issue_id":"SAC-630","status":"verified","summary":"ok","evidence":"pass"}]}`}),
+					}, nil
+				case "explore":
+					exploreModel = call.req.Model
+					return microvm.Result{
+						ID:     "ws-explore",
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"summary":"clean","areas_tested":["cli"],"bugs":[]}`}),
+					}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		rt.sandbox = sb
+		rt.linear = lin
+		rt.prompts = mustTestPrompts(t)
+		if _, err := runTestExploratoryDAG(&fakeDurableContext{}, in, rt); err != nil {
+			t.Fatalf("runTestExploratoryDAG: %v", err)
+		}
+		return verifyModel, exploreModel
+	}
+
+	projCfg := testExploratoryProjectConfig()
+	projCfg.Models = map[string]string{
+		models.RoleBugVerifier: "ultra/gemini-4-hydrogen-high",
+	}
+	projects := map[string]linear.ProjectConfig{"hatchery-test": projCfg}
+
+	// Prod run 1: Layer 3 projects.json wins for bug_verifier, Layer 4 role_overrides wins for exploratory_tester.
+	prodRT := devFlowRuntime{modelsFile: modelsPath, workerEnv: models.EnvProd, projects: projects}
+	v1, e1 := runPair(prodRT, exploratoryFlowInput{DryRun: true})
+	if v1 != "gemini-4-hydrogen-high" || e1 != "gemini-4-carbon-high" {
+		t.Fatalf("prod run 1 models = (%q, %q), want (gemini-4-hydrogen-high, gemini-4-carbon-high)", v1, e1)
+	}
+
+	// Staging run on same models.json: Layer 2 project_overrides beats Layer 3 projects.json.
+	stagingRT := devFlowRuntime{modelsFile: modelsPath, workerEnv: models.EnvStaging, projects: projects}
+	vs, es := runPair(stagingRT, exploratoryFlowInput{DryRun: true})
+	if vs != "melious/kimi-k2.7-code" || es != "melious/glm-5.3" {
+		t.Fatalf("staging models = (%q, %q), want (melious/kimi-k2.7-code, melious/glm-5.3)", vs, es)
+	}
+
+	// Hot-reload on same prodRT: add Layer 2 project_overrides on disk with zero restart.
+	prodEnv := cfg.Envs[models.EnvProd]
+	prodEnv.ProjectOverrides = map[string]map[string]string{
+		"hatchery-test": {
+			models.RoleBugVerifier:       "melious/glm-5.3",
+			models.RoleExploratoryTester: "melious/kimi-k2.6",
+		},
+	}
+	cfg.Envs[models.EnvProd] = prodEnv
+	saveTestModelsConfig(t, modelsPath, cfg, saved.Version)
+
+	v2, e2 := runPair(prodRT, exploratoryFlowInput{DryRun: true})
+	if v2 != "melious/glm-5.3" || e2 != "melious/kimi-k2.6" {
+		t.Fatalf("prod run 2 (hot-reload) models = (%q, %q), want (melious/glm-5.3, melious/kimi-k2.6)", v2, e2)
+	}
+
+	// Layer 1 payload override beats Layer 2 project_overrides.
+	v3, e3 := runPair(prodRT, exploratoryFlowInput{DryRun: true, Model: "melious/glm-5.3-flash"})
+	if v3 != "melious/glm-5.3-flash" || e3 != "melious/glm-5.3-flash" {
+		t.Fatalf("payload override models = (%q, %q), want melious/glm-5.3-flash", v3, e3)
+	}
+
+	// Missing models.json falls back cleanly to all-ultra defaults.
+	missingRT := devFlowRuntime{
+		modelsFile: filepath.Join(t.TempDir(), "absent.json"),
+		workerEnv:  models.EnvProd,
+		projects:   map[string]linear.ProjectConfig{"hatchery-test": testExploratoryProjectConfig()},
+	}
+	vf, ef := runPair(missingRT, exploratoryFlowInput{DryRun: true})
+	if vf != defaultDevFlowModel || ef != defaultDevFlowModel {
+		t.Fatalf("missing models.json fallback = (%q, %q), want (%q, %q)", vf, ef, defaultDevFlowModel, defaultDevFlowModel)
 	}
 }

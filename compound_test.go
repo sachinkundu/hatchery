@@ -21,6 +21,7 @@ import (
 	"hatchery/internal/langfuse"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 )
 
 type fakeLangfuseMiner struct {
@@ -883,5 +884,127 @@ func TestCompoundFlow_ProjectRootfsImagePropagation(t *testing.T) {
 				t.Errorf("stage %s cycle %d Image=%q, want %s", call.stage, call.cycle, call.req.Image, wantImage)
 			}
 		}
+	}
+}
+
+func TestCompoundFlowDynamicModelHotReloadPrecedenceAndFallback(t *testing.T) {
+	now := time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC)
+	baseTar := makeTestTarGzB64(t, map[string]string{"AGENTS.md": "# base\n"})
+	candTar := makeTestTarGzB64(t, map[string]string{"AGENTS.md": "# base\n- Rule\n"})
+
+	modelsPath := filepath.Join(t.TempDir(), "models.json")
+	cfg := models.DefaultConfig()
+	cfg.Envs[models.EnvProd] = models.EnvRouting{
+		ActiveProfile: models.ProfileMeliousReviews,
+		RoleOverrides: map[string]string{
+			models.RoleCompounder: "ultra/gemini-4-carbon-high",
+		},
+	}
+	cfg.Envs[models.EnvStaging] = models.EnvRouting{
+		ActiveProfile: models.ProfileAllUltra,
+		ProjectOverrides: map[string]map[string]string{
+			"hatchery-test": {models.RoleCompounder: "melious/glm-5.3"},
+		},
+	}
+	saved := saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+	runOnce := func(rt devFlowRuntime, in compoundFlowInput) (string, string) {
+		t.Helper()
+		var proposeModel, evalModel string
+		rt.sandbox = &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				switch call.stage {
+				case "compound-checkout":
+					return microvm.Result{ID: "ws-c1", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=true\nHEAD_SHA=aaa111\n"}, nil
+				case "propose-compound":
+					proposeModel = call.req.Model
+					prop := compoundProposal{Summary: "Rule", TargetLayer: "repo_instructions", ChangedFiles: []string{"AGENTS.md"}}
+					return microvm.Result{ID: "ws-c2", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(mustJSON(t, prop))})}, nil
+				case "compound-inspect":
+					stdout := strings.Join([]string{
+						"CHANGED_FILES_START", "AGENTS.md", "CHANGED_FILES_END",
+						"AGENTS_MD_NET_DELTA=1",
+						"BASELINE_TAR_B64=" + baseTar,
+						"CANDIDATE_TAR_B64=" + candTar,
+						"HEAD_SHA=bbb222",
+					}, "\n")
+					return microvm.Result{ID: "ws-c3", State: "completed", Stdout: stdout}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		rt.prompts = mustTestPrompts(t)
+		rt.langfuseMiner = &fakeLangfuseMiner{digests: []langfuse.FrictionDigest{testActionableDigest("sachin/hatchery-test", now)}}
+		rt.nowFn = func() time.Time { return now }
+		rt.evalGate = func(_ context.Context, req harborEvalGateRequest) (harborEvalGateResponse, error) {
+			evalModel = req.Model
+			bPass := true
+			bRew := 1.0
+			cRew := 1.0
+			return harborEvalGateResponse{
+				Passed: true,
+				Scorecard: harborScorecard{
+					Passed: true,
+					Tasks:  []harborScorecardTaskRow{{TaskID: "tier-a-1", Tier: "A", BaselinePassed: &bPass, BaselineReward: &bRew, CandidatePassed: true, CandidateReward: &cRew}},
+				},
+			}, nil
+		}
+		if _, err := runTestCompoundDAG(&fakeDurableContext{}, in, rt); err != nil {
+			t.Fatalf("runTestCompoundDAG: %v", err)
+		}
+		return proposeModel, evalModel
+	}
+
+	projects := testCompoundProjectRegistry()
+	projCfg := projects["hatchery-test"]
+	projCfg.Models = map[string]string{models.RoleCompounder: "ultra/gemini-4-hydrogen-high"}
+	projects["hatchery-test"] = projCfg
+
+	// Prod run 1: Layer 3 projects.json beats Layer 4 role_overrides.
+	prodRT := devFlowRuntime{modelsFile: modelsPath, workerEnv: models.EnvProd, projects: projects}
+	p1, e1 := runOnce(prodRT, compoundFlowInput{DryRun: true})
+	if p1 != "gemini-4-hydrogen-high" || e1 != "gemini-4-hydrogen-high" {
+		t.Fatalf("prod run 1 models = (%q, %q), want gemini-4-hydrogen-high", p1, e1)
+	}
+
+	// Staging run: Layer 2 project_overrides beats Layer 3 projects.json.
+	stagingRT := devFlowRuntime{modelsFile: modelsPath, workerEnv: models.EnvStaging, projects: projects}
+	ps, es := runOnce(stagingRT, compoundFlowInput{DryRun: true})
+	if ps != "melious/glm-5.3" || es != "melious/glm-5.3" {
+		t.Fatalf("staging models = (%q, %q), want melious/glm-5.3", ps, es)
+	}
+
+	// Hot-reload on same prodRT: add Layer 2 project_overrides on disk with zero restart.
+	prodEnv := cfg.Envs[models.EnvProd]
+	prodEnv.ProjectOverrides = map[string]map[string]string{
+		"hatchery-test": {
+			models.RoleCompounder: "melious/kimi-k2.7-code",
+		},
+	}
+	cfg.Envs[models.EnvProd] = prodEnv
+	saveTestModelsConfig(t, modelsPath, cfg, saved.Version)
+
+	p2, e2 := runOnce(prodRT, compoundFlowInput{DryRun: true})
+	if p2 != "melious/kimi-k2.7-code" || e2 != "melious/kimi-k2.7-code" {
+		t.Fatalf("prod run 2 (hot-reload) models = (%q, %q), want melious/kimi-k2.7-code", p2, e2)
+	}
+
+	// Layer 1 payload override beats Layer 2 project_overrides.
+	p3, e3 := runOnce(prodRT, compoundFlowInput{DryRun: true, Model: "ultra/claude-sonnet-5-5-high"})
+	if p3 != "claude-sonnet-5-5-high" || e3 != "claude-sonnet-5-5-high" {
+		t.Fatalf("payload override models = (%q, %q), want claude-sonnet-5-5-high", p3, e3)
+	}
+
+	// Missing models.json falls back cleanly to all-ultra defaultCompoundModel.
+	missingRT := devFlowRuntime{
+		modelsFile: filepath.Join(t.TempDir(), "missing.json"),
+		workerEnv:  models.EnvProd,
+		projects:   testCompoundProjectRegistry(),
+	}
+	pf, ef := runOnce(missingRT, compoundFlowInput{DryRun: true})
+	if pf != defaultCompoundModel || ef != defaultCompoundModel {
+		t.Fatalf("missing models.json fallback = (%q, %q), want %q", pf, ef, defaultCompoundModel)
 	}
 }

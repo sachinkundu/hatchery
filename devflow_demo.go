@@ -39,10 +39,13 @@ func handlePlanDemo(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if rt.sandbox == nil {
 		return devFlowState{}, errors.New("plan-demo: sandbox runner is not configured")
 	}
-	in := raw.withDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
+	}
+	in, err := rt.resolveDevFlowInput(raw, state.Repo)
+	if err != nil {
+		return state, fmt.Errorf("plan-demo: %w", err)
 	}
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear

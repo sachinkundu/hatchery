@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +19,7 @@ import (
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 	"hatchery/internal/prompts"
 )
 
@@ -3164,4 +3167,390 @@ func TestDevFlowSkipLinearMakesZeroLinearCalls(t *testing.T) {
 			t.Fatalf("expected ZERO Linear API calls across bug-flow, got getCalls=%d moves=%+v", lin.getCalls, lin.moves)
 		}
 	})
+}
+
+func saveTestModelsConfig(t *testing.T, path string, cfg models.Config, expectedVersion int) models.Config {
+	t.Helper()
+	saved, err := models.SaveAtomic(path, cfg, expectedVersion)
+	if err != nil {
+		t.Fatalf("models.SaveAtomic(%s, v=%d): %v", path, expectedVersion, err)
+	}
+	return saved
+}
+
+func TestDevFlowDynamicModelResolutionPrecedenceAndIsolation(t *testing.T) {
+	t.Run("enforces full 6-layer precedence including manual trigger project lookup", func(t *testing.T) {
+		modelsPath := filepath.Join(t.TempDir(), "models.json")
+		cfg := models.DefaultConfig()
+		// Prod uses melious-reviews profile with role_overrides and project_overrides.
+		prodEnv := cfg.Envs[models.EnvProd]
+		prodEnv.ActiveProfile = models.ProfileMeliousReviews
+		prodEnv.RoleOverrides = map[string]string{
+			models.RolePlanner:      "ultra/gemini-4-hydrogen-high",
+			models.RolePlanReviewer: "ultra/claude-sonnet-5-5-high",
+			models.RoleCodeReviewer: "ultra/gemini-4-carbon-high",
+			models.RoleImplementer:  "ultra/gemini-4-hydrogen-high",
+		}
+		prodEnv.ProjectOverrides = map[string]map[string]string{
+			"hatchery-test": {
+				models.RoleCodeReviewer: "melious/kimi-k2.7-code",
+			},
+		}
+		cfg.Envs[models.EnvProd] = prodEnv
+		saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+		rt := devFlowRuntime{
+			modelsFile: modelsPath,
+			workerEnv:  models.EnvProd,
+			projects: map[string]linear.ProjectConfig{
+				"hatchery-test": {
+					Repo: "sachin/hatchery-test",
+					Models: map[string]string{
+						models.RolePlanReviewer: "melious/glm-5.3",
+						models.RoleCodeReviewer: "ultra/claude-opus-5-5-high", // overridden by Layer 2 project_overrides
+						models.RoleImplementer:  "ultra/gemini-4-carbon-high",
+					},
+				},
+			},
+		}
+
+		// Manual trigger omits Models completely and provides only Repo.
+		manualResolved, err := rt.resolveDevFlowInput(devFlowInput{
+			IssueID: "SAC-601",
+			Repo:    "sachin/hatchery-test",
+		}, "")
+		if err != nil {
+			t.Fatalf("resolveDevFlowInput (manual): %v", err)
+		}
+		// Layer 2: models.json envs.prod.project_overrides["hatchery-test"].code_reviewer
+		if manualResolved.Models.CodeReviewer != "melious/kimi-k2.7-code" {
+			t.Fatalf("CodeReviewer = %q, want melious/kimi-k2.7-code (Layer 2)", manualResolved.Models.CodeReviewer)
+		}
+		// Layer 3: projects.json projects["hatchery-test"].models (plan_reviewer + leaf proposal_reviewer, implementer)
+		if manualResolved.Models.PlanReviewer != "melious/glm-5.3" || manualResolved.Models.ProposalReviewer != "melious/glm-5.3" {
+			t.Fatalf("PlanReviewer/ProposalReviewer = (%q, %q), want melious/glm-5.3 (Layer 3)", manualResolved.Models.PlanReviewer, manualResolved.Models.ProposalReviewer)
+		}
+		if manualResolved.Models.Implementer != "gemini-4-carbon-high" {
+			t.Fatalf("Implementer = %q, want gemini-4-carbon-high (Layer 3, ultra stripped)", manualResolved.Models.Implementer)
+		}
+		// Layer 4: models.json envs.prod.role_overrides.planner (inherited by proposer/designer/spec_tasks)
+		if manualResolved.Models.Planner != "gemini-4-hydrogen-high" || manualResolved.Models.Proposer != "gemini-4-hydrogen-high" {
+			t.Fatalf("Planner/Proposer = (%q, %q), want gemini-4-hydrogen-high (Layer 4)", manualResolved.Models.Planner, manualResolved.Models.Proposer)
+		}
+		// Layer 5: models.json active_profile melious-reviews (demo_planner, demo_verifier, bug_reviewer)
+		if manualResolved.Models.DemoPlanner != "melious/glm-5.3" || manualResolved.Models.DemoVerifier != "melious/glm-5.3-flash" || manualResolved.Models.BugReviewer != "melious/glm-5.3" {
+			t.Fatalf("Layer 5 profile mismatch: demo_planner=%q demo_verifier=%q bug_reviewer=%q",
+				manualResolved.Models.DemoPlanner, manualResolved.Models.DemoVerifier, manualResolved.Models.BugReviewer)
+		}
+
+		// Layer 1: explicit payload override beats Layer 2 project_overrides.
+		payloadResolved, err := rt.resolveDevFlowInput(devFlowInput{
+			IssueID: "SAC-602",
+			Repo:    "sachin/hatchery-test",
+			Models: devFlowModels{
+				CodeReviewer: "ultra/claude-sonnet-5-5-high",
+			},
+		}, "")
+		if err != nil {
+			t.Fatalf("resolveDevFlowInput (payload): %v", err)
+		}
+		if payloadResolved.Models.CodeReviewer != "claude-sonnet-5-5-high" {
+			t.Fatalf("CodeReviewer = %q, want claude-sonnet-5-5-high (Layer 1)", payloadResolved.Models.CodeReviewer)
+		}
+	})
+
+	t.Run("isolates prod and staging envs independently from the same models.json", func(t *testing.T) {
+		modelsPath := filepath.Join(t.TempDir(), "models.json")
+		cfg := models.DefaultConfig()
+		cfg.Envs[models.EnvProd] = models.EnvRouting{
+			ActiveProfile: models.ProfileAllUltra,
+			RoleOverrides: map[string]string{
+				models.RoleArchiver: "ultra/gemini-4-carbon-high",
+			},
+			ProjectOverrides: map[string]map[string]string{
+				"hatchery-test": {models.RoleCIFixer: "ultra/gemini-4-hydrogen-high"},
+			},
+		}
+		cfg.Envs[models.EnvStaging] = models.EnvRouting{
+			ActiveProfile: models.ProfileMeliousReviews,
+			RoleOverrides: map[string]string{
+				models.RoleArchiver: "melious/glm-5.3",
+			},
+			ProjectOverrides: map[string]map[string]string{
+				"hatchery-test": {models.RoleCIFixer: "melious/kimi-k2.7-code"},
+			},
+		}
+		saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+		projects := map[string]linear.ProjectConfig{
+			"hatchery-test": {Repo: "sachin/hatchery-test"},
+		}
+		prodRT := devFlowRuntime{modelsFile: modelsPath, workerEnv: models.EnvProd, projects: projects}
+		stagingRT := devFlowRuntime{modelsFile: modelsPath, workerEnv: models.EnvStaging, projects: projects}
+
+		prodIn, err := prodRT.resolveDevFlowInput(devFlowInput{Repo: "sachin/hatchery-test"}, "")
+		if err != nil {
+			t.Fatalf("prod resolveDevFlowInput: %v", err)
+		}
+		stagingIn, err := stagingRT.resolveDevFlowInput(devFlowInput{Repo: "sachin/hatchery-test"}, "")
+		if err != nil {
+			t.Fatalf("staging resolveDevFlowInput: %v", err)
+		}
+
+		if prodIn.Models.PlanReviewer != "claude-opus-5-5-high" || prodIn.Models.DemoVerifier != "claude-opus-5-5-high" ||
+			prodIn.Models.Archiver != "gemini-4-carbon-high" || prodIn.Models.CIFixer != "gemini-4-hydrogen-high" {
+			t.Fatalf("unexpected prod models: %+v", prodIn.Models)
+		}
+		if stagingIn.Models.PlanReviewer != "melious/glm-5.3" || stagingIn.Models.DemoVerifier != "melious/glm-5.3-flash" ||
+			stagingIn.Models.Archiver != "melious/glm-5.3" || stagingIn.Models.CIFixer != "melious/kimi-k2.7-code" {
+			t.Fatalf("unexpected staging models: %+v", stagingIn.Models)
+		}
+	})
+
+	t.Run("fails closed when demo_verifier is assigned a text-only model", func(t *testing.T) {
+		modelsPath := filepath.Join(t.TempDir(), "models.json")
+		saveTestModelsConfig(t, modelsPath, models.DefaultConfig(), 0)
+		rt := devFlowRuntime{
+			sandbox:    &fakeSandboxRunner{},
+			modelsFile: modelsPath,
+			workerEnv:  models.EnvProd,
+		}
+
+		_, err := handleIntake(&fakeDurableContext{}, devFlowInput{
+			IssueID:   "SAC-603",
+			GitRemote: "https://forgejo.local/sachin/hatchery-test.git",
+			Models: devFlowModels{
+				DemoVerifier: "melious/glm-5.3",
+			},
+		}, rt)
+		if err == nil || !strings.Contains(err.Error(), `requires "image" modality`) {
+			t.Fatalf("expected demo_verifier vision guardrail error, got: %v", err)
+		}
+
+		// Vision-capable melious/glm-5.3-flash is accepted.
+		in, err := rt.resolveDevFlowInput(devFlowInput{
+			IssueID: "SAC-603",
+			Models: devFlowModels{
+				DemoVerifier: "melious/glm-5.3-flash",
+			},
+		}, "")
+		if err != nil {
+			t.Fatalf("expected vision-capable demo_verifier to succeed, got: %v", err)
+		}
+		if in.Models.DemoVerifier != "melious/glm-5.3-flash" {
+			t.Fatalf("DemoVerifier = %q, want melious/glm-5.3-flash", in.Models.DemoVerifier)
+		}
+	})
+
+	t.Run("enforces distinctDemoModel across qualified/unqualified IDs and preserves vision modality", func(t *testing.T) {
+		// Unqualified vs qualified Ultra comparison treats identical models as equal.
+		if got := distinctDemoModel("", "ultra/gemini-4-neon-high", "claude-sonnet-5-5-high", "gemini-4-carbon-high", "gemini-4-neon-high"); got != "claude-sonnet-5-5-high" {
+			t.Fatalf("distinctDemoModel(qualified vs unqualified) = %q, want claude-sonnet-5-5-high", got)
+		}
+
+		// Under melious-reviews, overriding implementer to melious/glm-5.3-flash collides with demo_verifier;
+		// demo_verifier must skip text-only melious/glm-5.3 and pick a distinct vision-capable model.
+		modelsPath := filepath.Join(t.TempDir(), "models.json")
+		saveTestModelsConfig(t, modelsPath, models.DefaultConfig(), 0)
+		rt := devFlowRuntime{modelsFile: modelsPath, workerEnv: models.EnvProd}
+
+		resolvedModels, resolvedMap, err := rt.resolveDevFlowModels(devFlowInput{
+			Models: devFlowModels{
+				Implementer: "melious/glm-5.3-flash",
+			},
+		}, "")
+		if err != nil {
+			t.Fatalf("resolveDevFlowModels: %v", err)
+		}
+		if sameCanonicalModel(resolvedModels.DemoVerifier, resolvedModels.Implementer) {
+			t.Fatalf("expected distinct DemoVerifier from Implementer=%q, got %q", resolvedModels.Implementer, resolvedModels.DemoVerifier)
+		}
+		if !slices.Contains(resolvedMap[models.RoleDemoVerifier].InputModalities, models.ModalityImage) {
+			t.Fatalf("expected vision-capable DemoVerifier, got %+v", resolvedMap[models.RoleDemoVerifier])
+		}
+		if resolvedModels.DemoVerifier == "melious/glm-5.3" {
+			t.Fatal("DemoVerifier must never fall back to text-only melious/glm-5.3")
+		}
+	})
+
+	t.Run("gracefully falls back to compiled all-ultra when models.json is missing", func(t *testing.T) {
+		missingPath := filepath.Join(t.TempDir(), "does-not-exist", "models.json")
+		rt := devFlowRuntime{modelsFile: missingPath, workerEnv: models.EnvProd}
+
+		in, err := rt.resolveDevFlowInput(devFlowInput{IssueID: "SAC-604"}, "")
+		if err != nil {
+			t.Fatalf("resolveDevFlowInput (missing file): %v", err)
+		}
+		if in.Models.Planner != defaultPlanModel ||
+			in.Models.PlanReviewer != defaultPlanReviewModel ||
+			in.Models.Implementer != defaultImplModel ||
+			in.Models.CodeReviewer != defaultCodeReviewModel ||
+			in.Models.DemoVerifier != defaultPlanReviewModel {
+			t.Fatalf("unexpected all-ultra fallback models: %+v", in.Models)
+		}
+	})
+
+	t.Run("resolveExecutionModel bridges Wave 3 runner lookup cleanly", func(t *testing.T) {
+		modelsPath := filepath.Join(t.TempDir(), "models.json")
+		saveTestModelsConfig(t, modelsPath, models.DefaultConfig(), 0)
+		rt := devFlowRuntime{modelsFile: modelsPath, workerEnv: models.EnvProd}
+
+		ultraRM, err := rt.resolveExecutionModel(models.RoleImplementer, "gemini-4-neon-high")
+		if err != nil {
+			t.Fatalf("resolveExecutionModel(ultra): %v", err)
+		}
+		if ultraRM.Runner != models.RunnerAgy || ultraRM.Credential != models.CredentialAgy || ultraRM.ID != "ultra/gemini-4-neon-high" {
+			t.Fatalf("unexpected ultra ResolvedModel: %+v", ultraRM)
+		}
+
+		meliousRM, err := rt.resolveExecutionModel(models.RoleCodeReviewer, "melious/glm-5.3")
+		if err != nil {
+			t.Fatalf("resolveExecutionModel(melious): %v", err)
+		}
+		if meliousRM.Runner != models.RunnerOpenCode || meliousRM.Credential != models.CredentialMelious || meliousRM.ID != "melious/glm-5.3" {
+			t.Fatalf("unexpected melious ResolvedModel: %+v", meliousRM)
+		}
+	})
+}
+
+func TestDevFlowHotReloadModelsAcrossConsecutiveRuns(t *testing.T) {
+	modelsPath := filepath.Join(t.TempDir(), "models.json")
+	cfg := models.DefaultConfig()
+	cfg.Envs[models.EnvProd] = models.EnvRouting{ActiveProfile: models.ProfileAllUltra}
+	saved := saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+	var seenArchiverModels []string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "archive-checkout":
+				return microvm.Result{ID: "ws-arch-checkout", State: "completed"}, nil
+			case "openspec-archive":
+				seenArchiverModels = append(seenArchiverModels, call.req.Model)
+				return microvm.Result{
+					ID:     "ws-arch-agy",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Archived"}),
+				}, nil
+			case "archive-push":
+				return microvm.Result{ID: "ws-arch-push", State: "completed", Stdout: "HEAD_SHA=abc123\n"}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+	rt := devFlowRuntime{
+		sandbox:    sb,
+		prompts:    mustTestPrompts(t),
+		modelsFile: modelsPath,
+		workerEnv:  models.EnvProd,
+		projects: map[string]linear.ProjectConfig{
+			"hatchery-test": {Repo: "sachin/hatchery-test"},
+		},
+	}
+
+	runArchive := func() {
+		t.Helper()
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-610",
+				Title:          "Hot reload check",
+				Repo:           "sachin/hatchery-test",
+				BaseBranch:     "main",
+				WorkspaceJobID: "ws-base",
+			},
+		}
+		if _, err := handleArchiveChange(ctx, devFlowInput{IssueID: "SAC-610", Repo: "sachin/hatchery-test"}, nil, rt); err != nil {
+			t.Fatalf("handleArchiveChange: %v", err)
+		}
+	}
+
+	// Run 1: all-ultra -> gemini-4-neon-high
+	runArchive()
+
+	// Mutate models.json on disk with zero service restart: override archiver to melious/glm-5.3.
+	cfg.Envs[models.EnvProd] = models.EnvRouting{
+		ActiveProfile: models.ProfileMeliousReviews,
+		RoleOverrides: map[string]string{models.RoleArchiver: "melious/glm-5.3"},
+	}
+	saveTestModelsConfig(t, modelsPath, cfg, saved.Version)
+
+	// Run 2 on the SAME devFlowRuntime immediately resolves the new model.
+	runArchive()
+
+	if !slices.Equal(seenArchiverModels, []string{"gemini-4-neon-high", "melious/glm-5.3"}) {
+		t.Fatalf("seenArchiverModels = %v, want [gemini-4-neon-high melious/glm-5.3]", seenArchiverModels)
+	}
+}
+
+func TestDevFlowWrappedDurableTaskHotReloadsModels(t *testing.T) {
+	modelsPath := filepath.Join(t.TempDir(), "models.json")
+	cfg := models.DefaultConfig()
+	cfg.Envs[models.EnvProd] = models.EnvRouting{ActiveProfile: models.ProfileAllUltra}
+	saved := saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+	var capturedCodeReviewModels []string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "code-review":
+				capturedCodeReviewModels = append(capturedCodeReviewModels, call.req.Model)
+				return microvm.Result{ID: "ws-cr", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
+			case "demo-run":
+				return microvm.Result{ID: "ws-dr", State: "completed"}, nil
+			case "demo-verify":
+				return microvm.Result{ID: "ws-dv", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"ok"}`})}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+	rt := devFlowRuntime{
+		sandbox:    sb,
+		forge:      func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+		prompts:    mustTestPrompts(t),
+		modelsFile: modelsPath,
+		workerEnv:  models.EnvProd,
+	}
+	wrapped := wrapResolvedDurableTask(rt, nil, handleCodeReview)
+
+	invoke := func() {
+		t.Helper()
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-611",
+				Repo:           "sachin/hatchery-test",
+				BaseBranch:     "main",
+				WorkspaceJobID: "ws-impl",
+			},
+		}
+		if _, err := wrapped(ctx, devFlowInput{IssueID: "SAC-611", Repo: "sachin/hatchery-test"}); err != nil {
+			t.Fatalf("wrapped handleCodeReview: %v", err)
+		}
+	}
+
+	invoke()
+	cfg.Envs[models.EnvProd] = models.EnvRouting{ActiveProfile: models.ProfileMeliousReviews}
+	saveTestModelsConfig(t, modelsPath, cfg, saved.Version)
+	invoke()
+
+	if !slices.Equal(capturedCodeReviewModels, []string{"claude-sonnet-5-5-high", "melious/glm-5.3"}) {
+		t.Fatalf("capturedCodeReviewModels = %v, want [claude-sonnet-5-5-high melious/glm-5.3]", capturedCodeReviewModels)
+	}
+}
+
+func TestDeployDevFlowInputHasNoHardcodedModels(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("deploy", "dev-flow-input.json"))
+	if err != nil {
+		t.Fatalf("read deploy/dev-flow-input.json: %v", err)
+	}
+	var in devFlowInput
+	if err := json.Unmarshal(raw, &in); err != nil {
+		t.Fatalf("unmarshal deploy/dev-flow-input.json: %v", err)
+	}
+	if in.Models != (devFlowModels{}) {
+		t.Fatalf("deploy/dev-flow-input.json must not hardcode models so manual triggers honor models.json; got %+v", in.Models)
+	}
 }

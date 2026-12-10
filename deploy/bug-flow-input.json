@@ -6,11 +6,5 @@
   "max_impl_cycles": 3,
   "max_ci_cycles": 3,
   "wait_for_human": true,
-  "auto_merge": true,
-  "models": {
-    "bug_reproducer": "gemini-4-neon-high",
-    "bug_fixer": "gemini-4-neon-high",
-    "bug_reviewer": "claude-sonnet-5-5-high",
-    "ci_fixer": "gemini-4-neon-high"
-  }
+  "auto_merge": true
 }

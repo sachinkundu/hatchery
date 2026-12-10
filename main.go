@@ -17,6 +17,7 @@ import (
 	"hatchery/internal/langfuse"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 	"hatchery/internal/otel"
 	"hatchery/internal/prompts"
 
@@ -186,6 +187,8 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 	if err != nil {
 		return devFlowRuntime{}, err
 	}
+	rt.workerEnv = workerEnv
+	rt.modelsFile = resolveModelsFilePath()
 	projects, err := loadRuntimeProjectsForEnv(workerEnv)
 	if err != nil {
 		return devFlowRuntime{}, err
@@ -237,6 +240,13 @@ func newBugFlowTrigger(client *hatchet.Client) bugFlowTriggerFunc {
 		}
 		return ref.RunId, nil
 	}
+}
+
+func resolveModelsFilePath() string {
+	if p := strings.TrimSpace(os.Getenv(models.EnvModelsFile)); p != "" {
+		return p
+	}
+	return models.DefaultModelsFile
 }
 
 func resolveWorkerEnv() (string, error) {
