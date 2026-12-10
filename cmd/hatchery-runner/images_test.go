@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -261,7 +262,8 @@ func TestRunBuildImageCLI(t *testing.T) {
 	if !hasBuildImageFlag(args) {
 		t.Fatal("hasBuildImageFlag returned false")
 	}
-	if err := runBuildImageCLI(context.Background(), args, &stdout, runner); err != nil {
+	enoughSpace := func(string) (uint64, error) { return 64 << 30, nil }
+	if err := runBuildImageCLI(context.Background(), args, &stdout, runner, enoughSpace); err != nil {
 		t.Fatalf("runBuildImageCLI: %v", err)
 	}
 	var res rootfs.BuildResult
@@ -270,5 +272,14 @@ func TestRunBuildImageCLI(t *testing.T) {
 	}
 	if !microvm.ValidImageName(res.Image) || res.CacheHit {
 		t.Fatalf("unexpected CLI result: %+v", res)
+	}
+
+	// Verify low disk space fails closed before invoking a new build.
+	lowSpace := func(string) (uint64, error) { return 4 << 30, nil }
+	if err := os.WriteFile(filepath.Join(ctxDir, "Dockerfile"), []byte("FROM scratch\nLABEL v=2\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runBuildImageCLI(context.Background(), args, &bytes.Buffer{}, runner, lowSpace); !errors.Is(err, rootfs.ErrInsufficientSpace) {
+		t.Fatalf("low-space runBuildImageCLI err = %v, want rootfs.ErrInsufficientSpace", err)
 	}
 }

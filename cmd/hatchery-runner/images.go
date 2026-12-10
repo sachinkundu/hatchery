@@ -263,7 +263,7 @@ func (b *buildArgList) Set(val string) error {
 	return nil
 }
 
-func runBuildImageCLI(ctx context.Context, args []string, stdout io.Writer, runner rootfs.CommandRunner) error {
+func runBuildImageCLI(ctx context.Context, args []string, stdout io.Writer, runner rootfs.CommandRunner, freeSpaceFn func(string) (uint64, error)) error {
 	fs := flag.NewFlagSet("hatchery-runner --build-image", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
@@ -297,6 +297,9 @@ func runBuildImageCLI(ctx context.Context, args []string, stdout io.Writer, runn
 		return errors.New("expected --build-image flag")
 	}
 
+	if freeSpaceFn == nil {
+		freeSpaceFn = rootfs.FreeSpace
+	}
 	builder := &rootfs.Builder{
 		ImagesDir:       images,
 		HarnessDir:      harness,
@@ -304,7 +307,7 @@ func runBuildImageCLI(ctx context.Context, args []string, stdout io.Writer, runn
 		DNSServer:       dnsServer,
 		DockerBuilder:   dockerBuilder,
 		TargetFreeBytes: minimumFreeBytes + (4 << 30),
-		FreeSpaceFn:     rootfs.FreeSpace,
+		FreeSpaceFn:     freeSpaceFn,
 		Runner:          runner,
 	}
 	res, err := builder.Ensure(ctx, rootfs.BuildRequest{

@@ -48,7 +48,7 @@ func harnessPath() string {
 
 func main() {
 	if hasBuildImageFlag(os.Args[1:]) {
-		if err := runBuildImageCLI(context.Background(), os.Args[1:], os.Stdout, nil); err != nil {
+		if err := runBuildImageCLI(context.Background(), os.Args[1:], os.Stdout, nil, nil); err != nil {
 			log.Fatal(err)
 		}
 		return
