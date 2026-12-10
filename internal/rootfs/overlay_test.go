@@ -1,0 +1,455 @@
+package rootfs
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func setupTestHarness(t *testing.T, withBusybox, withSkills bool) (string, string) {
+	t.Helper()
+	harness := filepath.Join(t.TempDir(), "harness")
+	if err := os.MkdirAll(harness, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, bin := range []string{"init", "agy", "openspec", "termshot"} {
+		if err := os.WriteFile(filepath.Join(harness, bin), []byte("bin-"+bin), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if withBusybox {
+		if err := os.WriteFile(filepath.Join(harness, "busybox"), []byte("bin-busybox"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if withSkills {
+		skillDir := filepath.Join(harness, "openspec-skills", "openspec-propose")
+		if err := os.MkdirAll(skillDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# propose skill\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	caFile := filepath.Join(t.TempDir(), "ca-certificates.crt")
+	if err := os.WriteFile(caFile, []byte("-----BEGIN CERTIFICATE-----\ntest-ca\n-----END CERTIFICATE-----\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return harness, caFile
+}
+
+func TestApplyOverlay_FullIntegrity(t *testing.T) {
+	harness, caFile := setupTestHarness(t, true, true)
+	stageRoot := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(filepath.Join(stageRoot, "usr", "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stageRoot, "etc", "ssl", "certs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate Debian usrmerge (/bin -> usr/bin) and dangling symlinks.
+	if err := os.Symlink("usr/bin", filepath.Join(stageRoot, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../run/systemd/resolve/stub-resolv.conf", filepath.Join(stageRoot, "etc", "resolv.conf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/nonexistent/ca.crt", filepath.Join(stageRoot, "etc", "ssl", "certs", "ca-certificates.crt")); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate /etc/passwd and /etc/group without UID/GID 1000.
+	origPasswd := "root:x:0:0:root:/root:/bin/bash\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n"
+	origGroup := "root:x:0:\nnogroup:x:65534:\n"
+	if err := os.WriteFile(filepath.Join(stageRoot, "etc", "passwd"), []byte(origPasswd), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageRoot, "etc", "group"), []byte(origGroup), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageRoot, "etc", "hosts"), []byte("::1 ip6-localhost\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := ApplyOverlay(stageRoot, OverlayConfig{
+		HarnessDir:   harness,
+		CABundlePath: caFile,
+		ImageEnv: []string{
+			"PATH=/opt/sonar-scanner/bin:/usr/local/go/bin:/usr/bin",
+			"GOTOOLCHAIN=local",
+			"QUOTED= leading-space",
+			"BAD\nKEY=skip",
+			"MULTILINE=foo\nbar",
+			"NO_EQUALS",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyOverlay: %v", err)
+	}
+
+	// Verify all 4 required binaries + busybox (resolved through /bin -> usr/bin).
+	for _, tc := range []struct {
+		rel  string
+		want string
+	}{
+		{"init", "bin-init"},
+		{"usr/bin/agy", "bin-agy"},
+		{"usr/bin/openspec", "bin-openspec"},
+		{"usr/bin/termshot", "bin-termshot"},
+		{"usr/bin/busybox", "bin-busybox"},
+	} {
+		full := filepath.Join(stageRoot, filepath.FromSlash(tc.rel))
+		info, err := os.Stat(full)
+		if err != nil {
+			t.Fatalf("stat %s: %v", tc.rel, err)
+		}
+		if info.Mode().Perm() != 0755 {
+			t.Errorf("%s perm = %04o, want 0755", tc.rel, info.Mode().Perm())
+		}
+		got, _ := os.ReadFile(full)
+		if string(got) != tc.want {
+			t.Errorf("%s content = %q, want %q", tc.rel, got, tc.want)
+		}
+	}
+
+	// Verify openspec-skills tree.
+	skillPath := filepath.Join(stageRoot, "usr/share/hatchery/openspec-skills/openspec-propose/SKILL.md")
+	skillInfo, err := os.Stat(skillPath)
+	if err != nil {
+		t.Fatalf("stat skill: %v", err)
+	}
+	if skillInfo.Mode().Perm() != 0644 {
+		t.Errorf("skill perm = %04o, want 0644", skillInfo.Mode().Perm())
+	}
+
+	// Verify /tmp sticky mode.
+	tmpInfo, err := os.Stat(filepath.Join(stageRoot, "tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tmpInfo.Mode()&os.ModeSticky == 0 || tmpInfo.Mode().Perm() != 0777 {
+		t.Errorf("/tmp mode = %v, want sticky 0777", tmpInfo.Mode())
+	}
+
+	// Verify /etc/hatchery/image.env.
+	envBytes, err := os.ReadFile(filepath.Join(stageRoot, "etc/hatchery/image.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	envText := string(envBytes)
+	for _, wantLine := range []string{
+		"PATH=/opt/sonar-scanner/bin:/usr/local/go/bin:/usr/bin\n",
+		"GOTOOLCHAIN=local\n",
+		"QUOTED=\" leading-space\"\n",
+	} {
+		if !strings.Contains(envText, wantLine) {
+			t.Errorf("image.env missing %q; got:\n%s", wantLine, envText)
+		}
+	}
+	if strings.Contains(envText, "MULTILINE") || strings.Contains(envText, "NO_EQUALS") {
+		t.Errorf("image.env included invalid entry:\n%s", envText)
+	}
+
+	// Verify /etc/passwd and /etc/group preserved existing entries and appended UID/GID 1000.
+	passwdData, _ := os.ReadFile(filepath.Join(stageRoot, "etc/passwd"))
+	if !strings.Contains(string(passwdData), "nobody:x:65534:65534:") || !strings.Contains(string(passwdData), hatcheryAccountLine) {
+		t.Errorf("unexpected /etc/passwd:\n%s", passwdData)
+	}
+	groupData, _ := os.ReadFile(filepath.Join(stageRoot, "etc/group"))
+	if !strings.Contains(string(groupData), "nogroup:x:65534:") || !strings.Contains(string(groupData), hatcheryGroupLine) {
+		t.Errorf("unexpected /etc/group:\n%s", groupData)
+	}
+
+	// Verify /etc/resolv.conf replaced dangling symlink with regular file.
+	resolvInfo, err := os.Lstat(filepath.Join(stageRoot, "etc/resolv.conf"))
+	if err != nil || !resolvInfo.Mode().IsRegular() {
+		t.Fatalf("resolv.conf not regular file: info=%v err=%v", resolvInfo, err)
+	}
+	resolvData, _ := os.ReadFile(filepath.Join(stageRoot, "etc/resolv.conf"))
+	if string(resolvData) != "nameserver 10.200.0.1\n" {
+		t.Errorf("resolv.conf = %q", resolvData)
+	}
+
+	// Verify CA bundle replaced symlink.
+	caInfo, err := os.Lstat(filepath.Join(stageRoot, "etc/ssl/certs/ca-certificates.crt"))
+	if err != nil || !caInfo.Mode().IsRegular() || caInfo.Mode().Perm() != 0644 {
+		t.Fatalf("ca bundle invalid: info=%v err=%v", caInfo, err)
+	}
+
+	// Verify /etc/hosts preserved ::1 and appended 127.0.0.1 localhost.
+	hostsData, _ := os.ReadFile(filepath.Join(stageRoot, "etc/hosts"))
+	if !strings.Contains(string(hostsData), "::1 ip6-localhost") || !strings.Contains(string(hostsData), "127.0.0.1 localhost") {
+		t.Errorf("unexpected /etc/hosts:\n%s", hostsData)
+	}
+}
+
+func TestApplyOverlay_PreservesExistingUID1000AndBusybox(t *testing.T) {
+	harness, caFile := setupTestHarness(t, true, false)
+	stageRoot := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(filepath.Join(stageRoot, "etc"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stageRoot, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageRoot, "bin/busybox"), []byte("existing-busybox"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	existingPasswd := "root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1000:node:/home/node:/bin/bash\n"
+	existingGroup := "root:x:0:\nnode:x:1000:\n"
+	if err := os.WriteFile(filepath.Join(stageRoot, "etc/passwd"), []byte(existingPasswd), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageRoot, "etc/group"), []byte(existingGroup), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageRoot, "etc/hosts"), []byte("127.0.0.1\tlocalhost\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+		t.Fatalf("ApplyOverlay: %v", err)
+	}
+
+	bb, _ := os.ReadFile(filepath.Join(stageRoot, "bin/busybox"))
+	if string(bb) != "existing-busybox" {
+		t.Errorf("busybox overwritten: got %q", bb)
+	}
+	passwd, _ := os.ReadFile(filepath.Join(stageRoot, "etc/passwd"))
+	if string(passwd) != existingPasswd {
+		t.Errorf("passwd modified when UID 1000 existed:\n%s", passwd)
+	}
+	group, _ := os.ReadFile(filepath.Join(stageRoot, "etc/group"))
+	if string(group) != existingGroup {
+		t.Errorf("group modified when GID 1000 existed:\n%s", group)
+	}
+	hosts, _ := os.ReadFile(filepath.Join(stageRoot, "etc/hosts"))
+	if string(hosts) != "127.0.0.1\tlocalhost\n" {
+		t.Errorf("hosts duplicated localhost:\n%s", hosts)
+	}
+}
+
+func TestExtractTarStream_SafeAndRejectsTraversal(t *testing.T) {
+	// Build a valid tar with dirs, read-only dir, regular file, symlinks (usrmerge), and hardlink.
+	var validTar bytes.Buffer
+	tw := tar.NewWriter(&validTar)
+	entries := []struct {
+		hdr  tar.Header
+		body string
+	}{
+		{hdr: tar.Header{Name: "usr/", Typeflag: tar.TypeDir, Mode: 0755}},
+		{hdr: tar.Header{Name: "usr/bin/", Typeflag: tar.TypeDir, Mode: 0755}},
+		{hdr: tar.Header{Name: "bin", Typeflag: tar.TypeSymlink, Linkname: "usr/bin"}},
+		{hdr: tar.Header{Name: "usr/bin/tool", Typeflag: tar.TypeReg, Mode: 0755, Size: 5}, body: "hello"},
+		{hdr: tar.Header{Name: "usr/bin/tool-hard", Typeflag: tar.TypeLink, Linkname: "usr/bin/tool"}},
+		{hdr: tar.Header{Name: "readonly/", Typeflag: tar.TypeDir, Mode: 0555}},
+		{hdr: tar.Header{Name: "readonly/data.txt", Typeflag: tar.TypeReg, Mode: 0444, Size: 4}, body: "data"},
+		{hdr: tar.Header{Name: "etc/abs-link", Typeflag: tar.TypeSymlink, Linkname: "/usr/bin/tool"}},
+	}
+	for _, e := range entries {
+		if err := tw.WriteHeader(&e.hdr); err != nil {
+			t.Fatal(err)
+		}
+		if e.body != "" {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := filepath.Join(t.TempDir(), "root")
+	t.Cleanup(func() { removeTree(dst) })
+	if err := ExtractTarStream(&validTar, dst); err != nil {
+		t.Fatalf("ExtractTarStream valid: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "usr/bin/tool-hard"))
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("hardlink read: got=%q err=%v", got, err)
+	}
+	gotRO, err := os.ReadFile(filepath.Join(dst, "readonly/data.txt"))
+	if err != nil || string(gotRO) != "data" {
+		t.Fatalf("readonly file read: got=%q err=%v", gotRO, err)
+	}
+
+	// Reject tar-slip path traversal, symlink escape, and hardlink escape.
+	badCases := []struct {
+		name string
+		hdr  tar.Header
+	}{
+		{name: "dotdot-reg", hdr: tar.Header{Name: "../escape.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: 1}},
+		{name: "backslash", hdr: tar.Header{Name: `a\b.txt`, Typeflag: tar.TypeReg, Mode: 0644, Size: 1}},
+		{name: "symlink-escape", hdr: tar.Header{Name: "a/link", Typeflag: tar.TypeSymlink, Linkname: "../../../etc/passwd"}},
+		{name: "hardlink-escape", hdr: tar.Header{Name: "a/hard", Typeflag: tar.TypeLink, Linkname: "../../etc/passwd"}},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			w := tar.NewWriter(&buf)
+			if err := w.WriteHeader(&tc.hdr); err != nil {
+				t.Fatal(err)
+			}
+			if tc.hdr.Size > 0 {
+				_, _ = w.Write([]byte("x"))
+			}
+			_ = w.Close()
+			if err := ExtractTarStream(&buf, filepath.Join(t.TempDir(), "out")); err == nil {
+				t.Fatalf("expected error for malicious tar entry %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestApplyOverlay_SeedsFreshIdentityAndValidatesErrors(t *testing.T) {
+	harness, caFile := setupTestHarness(t, false, false)
+	stageRoot := filepath.Join(t.TempDir(), "fresh-stage")
+	if err := os.MkdirAll(stageRoot, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ApplyOverlay(stageRoot, OverlayConfig{
+		HarnessDir:   harness,
+		CABundlePath: caFile,
+		DNSServer:    "10.200.0.53",
+		ImageEnv: []string{
+			`DOUBLE="already-quoted"`,
+			`MIXED='has "double"'`,
+			`1INVALID=bad`,
+			`=emptykey`,
+		},
+	}); err != nil {
+		t.Fatalf("ApplyOverlay fresh: %v", err)
+	}
+
+	passwd, _ := os.ReadFile(filepath.Join(stageRoot, "etc/passwd"))
+	if !strings.Contains(string(passwd), rootAccountLine) || !strings.Contains(string(passwd), hatcheryAccountLine) {
+		t.Errorf("fresh passwd missing seed lines:\n%s", passwd)
+	}
+	group, _ := os.ReadFile(filepath.Join(stageRoot, "etc/group"))
+	if !strings.Contains(string(group), rootGroupLine) || !strings.Contains(string(group), hatcheryGroupLine) {
+		t.Errorf("fresh group missing seed lines:\n%s", group)
+	}
+	hosts, _ := os.ReadFile(filepath.Join(stageRoot, "etc/hosts"))
+	if string(hosts) != "127.0.0.1 localhost\n" {
+		t.Errorf("fresh hosts = %q", hosts)
+	}
+	resolv, _ := os.ReadFile(filepath.Join(stageRoot, "etc/resolv.conf"))
+	if string(resolv) != "nameserver 10.200.0.53\n" {
+		t.Errorf("resolv.conf = %q", resolv)
+	}
+	imgEnv, _ := os.ReadFile(filepath.Join(stageRoot, "etc/hatchery/image.env"))
+	if !strings.Contains(string(imgEnv), `DOUBLE='"already-quoted"'`) || strings.Contains(string(imgEnv), "1INVALID") {
+		t.Errorf("unexpected image.env:\n%s", imgEnv)
+	}
+
+	// Error cases: empty harnessDir, missing required binary, missing CA bundle.
+	if err := ApplyOverlay(stageRoot, OverlayConfig{}); err == nil {
+		t.Error("expected error for empty harnessDir")
+	}
+	badHarness := t.TempDir()
+	if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: badHarness, CABundlePath: caFile}); err == nil {
+		t.Error("expected error for missing harness binaries")
+	}
+	if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: filepath.Join(t.TempDir(), "missing.crt")}); err == nil {
+		t.Error("expected error for missing CA bundle")
+	}
+}
+
+func TestExtractTarGzFileAndSymlinkLoop(t *testing.T) {
+	dir := t.TempDir()
+
+	// Container tar stream permits container-absolute symlinks (/var/run -> /run).
+	var containerTar bytes.Buffer
+	ctw := tar.NewWriter(&containerTar)
+	_ = ctw.WriteHeader(&tar.Header{Name: "var/", Typeflag: tar.TypeDir, Mode: 0755, Uid: 1000, Gid: 1000})
+	_ = ctw.WriteHeader(&tar.Header{Name: "run/", Typeflag: tar.TypeDir, Mode: 0755})
+	_ = ctw.WriteHeader(&tar.Header{Name: "var/run", Typeflag: tar.TypeSymlink, Linkname: "/run"})
+	_ = ctw.WriteHeader(&tar.Header{Name: "var/run/app.pid", Typeflag: tar.TypeReg, Mode: 0644, Size: 3, Uid: 1000, Gid: 1000})
+	_, _ = ctw.Write([]byte("123"))
+	_ = ctw.WriteHeader(&tar.Header{Name: "tmp/", Typeflag: tar.TypeDir, Mode: 01777})
+	_ = ctw.Close()
+
+	ctrOut := filepath.Join(dir, "ctr-out")
+	if err := ExtractTarStream(&containerTar, ctrOut); err != nil {
+		t.Fatalf("ExtractTarStream container: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(ctrOut, "run/app.pid"))
+	if err != nil || string(got) != "123" {
+		t.Fatalf("resolved /var/run/app.pid: got=%q err=%v", got, err)
+	}
+
+	// Workspace .tar.gz extracts relative files/symlinks cleanly.
+	archive := filepath.Join(dir, "workspace.tar.gz")
+	f, err := os.Create(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+	_ = tw.WriteHeader(&tar.Header{Name: "sub/", Typeflag: tar.TypeDir, Mode: 0755})
+	_ = tw.WriteHeader(&tar.Header{Name: "sub/data.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: 2})
+	_, _ = tw.Write([]byte("ok"))
+	_ = tw.WriteHeader(&tar.Header{Name: "sub/rel-link", Typeflag: tar.TypeSymlink, Linkname: "data.txt"})
+	_ = tw.Close()
+	_ = gw.Close()
+	_ = f.Close()
+
+	out := filepath.Join(dir, "out")
+	if err := ExtractTarGzFile(archive, out, 1<<20); err != nil {
+		t.Fatalf("ExtractTarGzFile: %v", err)
+	}
+	wsData, err := os.ReadFile(filepath.Join(out, "sub/data.txt"))
+	if err != nil || string(wsData) != "ok" {
+		t.Fatalf("workspace extract: got=%q err=%v", wsData, err)
+	}
+
+	// Workspace .tar.gz skips absolute symlinks cleanly without failing the repo extraction.
+	absArchive := filepath.Join(dir, "abs-link.tar.gz")
+	af, _ := os.Create(absArchive)
+	agw := gzip.NewWriter(af)
+	atw := tar.NewWriter(agw)
+	_ = atw.WriteHeader(&tar.Header{Name: "escape", Typeflag: tar.TypeSymlink, Linkname: "/etc"})
+	_ = atw.WriteHeader(&tar.Header{Name: "ok.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: 2})
+	_, _ = atw.Write([]byte("hi"))
+	_ = atw.Close()
+	_ = agw.Close()
+	_ = af.Close()
+	absOut := filepath.Join(dir, "abs-out")
+	if err := ExtractTarGzFile(absArchive, absOut, 1<<20); err != nil {
+		t.Fatalf("ExtractTarGzFile with skipped abs symlink: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(absOut, "escape")); !os.IsNotExist(err) {
+		t.Errorf("expected absolute symlink to be skipped, got err=%v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(absOut, "ok.txt")); err != nil || string(data) != "hi" {
+		t.Errorf("expected sibling file extracted: data=%q err=%v", data, err)
+	}
+
+	// Missing file and invalid gzip return errors.
+	if err := ExtractTarGzFile(filepath.Join(dir, "nope.tar.gz"), out, 1<<20); err == nil {
+		t.Error("expected error for missing archive")
+	}
+	badGz := filepath.Join(dir, "bad.tar.gz")
+	_ = os.WriteFile(badGz, []byte("not-gzip"), 0600)
+	if err := ExtractTarGzFile(badGz, out, 1<<20); err == nil {
+		t.Error("expected error for invalid gzip")
+	}
+
+	// Symlink loop is rejected.
+	var loopTar bytes.Buffer
+	ltw := tar.NewWriter(&loopTar)
+	_ = ltw.WriteHeader(&tar.Header{Name: "a", Typeflag: tar.TypeSymlink, Linkname: "b"})
+	_ = ltw.WriteHeader(&tar.Header{Name: "b", Typeflag: tar.TypeSymlink, Linkname: "a"})
+	_ = ltw.WriteHeader(&tar.Header{Name: "a/file.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: 1})
+	_, _ = ltw.Write([]byte("x"))
+	_ = ltw.Close()
+	if err := ExtractTarStream(&loopTar, filepath.Join(dir, "loop")); err == nil {
+		t.Error("expected error for symlink loop")
+	}
+}
