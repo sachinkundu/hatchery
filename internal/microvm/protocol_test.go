@@ -177,6 +177,14 @@ func TestRequestValidate(t *testing.T) {
 			},
 		},
 		{
+			name: "command with mobbin credential",
+			req: Request{
+				Command:     "agy -p design",
+				Model:       "gemini-4-neon-medium",
+				Credentials: []string{CredentialAgy, CredentialMobbin, CredentialForgejo},
+			},
+		},
+		{
 			name: "command with custom rootfs image",
 			req:  Request{Command: "go test ./...", Image: "proj-go-1.26.ext4"},
 		},
@@ -417,6 +425,11 @@ func TestRedaction(t *testing.T) {
 	if redacted != "a=[REDACTED] r=[REDACTED]" {
 		t.Fatalf("nested JSON redaction = %q, want %q", redacted, "a=[REDACTED] r=[REDACTED]")
 	}
+	mobbinJSON := `{"client_id":"cid","token":{"access_token":"mob-inner-access","refresh_token":"mob-inner-refresh"}}`
+	mobbinVals := RedactValues(map[string]string{"MOBBIN_OAUTH_TOKEN": mobbinJSON})
+	if got := RedactString("acc=mob-inner-access ref=mob-inner-refresh", mobbinVals); got != "acc=[REDACTED] ref=[REDACTED]" {
+		t.Fatalf("mobbin JSON redaction = %q", got)
+	}
 	// Malformed JSON is ignored safely while still redacting the raw string.
 	badJSONVals := RedactValues(map[string]string{"AGY_OAUTH_TOKEN": "{not-json"})
 	if len(badJSONVals) != 1 || badJSONVals[0] != "{not-json" {
@@ -425,7 +438,7 @@ func TestRedaction(t *testing.T) {
 }
 
 func TestValidCredentialAndOpenCodeMeliousConfig(t *testing.T) {
-	for _, cred := range []string{CredentialAgy, CredentialForgejo, CredentialGitHub, CredentialMelious} {
+	for _, cred := range []string{CredentialAgy, CredentialForgejo, CredentialGitHub, CredentialMelious, CredentialMobbin} {
 		if !ValidCredential(cred) {
 			t.Errorf("ValidCredential(%q) = false, want true", cred)
 		}

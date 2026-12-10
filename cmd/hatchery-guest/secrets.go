@@ -3,10 +3,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"hatchery/internal/executil"
@@ -14,15 +16,19 @@ import (
 )
 
 const (
-	runtimeMount       = "/run"
-	runtimeDir         = "/run/hatchery"
-	defaultSkillsStore = "/usr/share/hatchery/openspec-skills"
+	runtimeMount             = "/run"
+	runtimeDir               = "/run/hatchery"
+	defaultSkillsStore       = "/usr/share/hatchery/openspec-skills"
+	defaultMobbinPluginStore = "/usr/share/hatchery/mobbin-plugin"
+	mobbinMCPServerURL       = "https://api.mobbin.com/mcp"
+	mobbinOAuthBaseKey       = "mcp-oauth:mobbin:" + mobbinMCPServerURL
 )
 
 var allowedSecretKeys = []string{
 	"AGY_OAUTH_TOKEN",
 	"GEMINI_API_KEY",
 	"MELIOUS_API_KEY",
+	"MOBBIN_OAUTH_TOKEN",
 	"FORGEJO_TOKEN",
 	"FORGEJO_USER",
 	"GIT_TOKEN",
@@ -31,6 +37,21 @@ var allowedSecretKeys = []string{
 	"GIT_AUTHOR_EMAIL",
 	"GIT_COMMITTER_NAME",
 	"GIT_COMMITTER_EMAIL",
+}
+
+type mobbinMCPConfig struct {
+	MCPServers map[string]mobbinMCPServer `json:"mcpServers"`
+}
+
+type mobbinMCPServer struct {
+	ServerURL string            `json:"serverUrl"`
+	Headers   map[string]string `json:"headers,omitempty"`
+}
+
+type guestMobbinToken struct {
+	isOAuthBundle bool
+	accessToken   string
+	accountKey    string
 }
 
 func mountRuntimeTmpfs() error {
@@ -112,7 +133,8 @@ func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, erro
 func prepareAgentHomeEnv(baseDir string, secrets map[string]string) ([]string, error) {
 	agyToken := secrets["AGY_OAUTH_TOKEN"]
 	meliousKey := secrets["MELIOUS_API_KEY"]
-	if agyToken == "" && meliousKey == "" {
+	mobbinToken := secrets["MOBBIN_OAUTH_TOKEN"]
+	if agyToken == "" && meliousKey == "" && mobbinToken == "" {
 		return nil, nil
 	}
 	homeDir, err := ensureGuestHome(baseDir)
@@ -134,6 +156,11 @@ func prepareAgentHomeEnv(baseDir string, secrets map[string]string) ([]string, e
 	}
 	if err := seedOpenSpecSkills(homeDir, defaultSkillsStore); err != nil {
 		return nil, err
+	}
+	if mobbinToken != "" {
+		if err := seedMobbinPluginAndAuth(homeDir, defaultMobbinPluginStore, mobbinToken); err != nil {
+			return nil, err
+		}
 	}
 	return append(env, "HOME="+homeDir), nil
 }
@@ -185,6 +212,214 @@ func writeOpenCodeConfig(homeDir string) (string, error) {
 		}
 	}
 	return cfgPath, nil
+}
+
+// seedMobbinPluginAndAuth stages the pinned Mobbin plugin metadata, skill
+// symlinks, Streamable HTTP MCP config, and OAuth credential state strictly
+// under the ephemeral tmpfs homeDir without touching /work.
+func seedMobbinPluginAndAuth(homeDir, pluginStore, mobbinToken string) error {
+	pluginDir, err := stageMobbinPlugin(homeDir, pluginStore)
+	if err != nil {
+		return err
+	}
+	if err := symlinkMobbinSkills(homeDir, pluginStore, pluginDir); err != nil {
+		return err
+	}
+	return writeMobbinAuthConfig(homeDir, pluginDir, mobbinToken)
+}
+
+func stageMobbinPlugin(homeDir, pluginStore string) (string, error) {
+	pluginDir := filepath.Join(homeDir, ".gemini", "config", "plugins", "mobbin")
+	if err := os.MkdirAll(pluginDir, 0700); err != nil {
+		return "", fmt.Errorf("create mobbin plugin dir: %w", err)
+	}
+	manifest := []byte("{\"name\":\"mobbin\"}\n")
+	if pluginStore != "" {
+		data, err := os.ReadFile(filepath.Join(pluginStore, "plugin.json")) //nolint:gosec // pluginStore is fixed in production and test-supplied in unit tests
+		switch {
+		case err == nil && len(strings.TrimSpace(string(data))) > 0:
+			manifest = data
+		case err != nil && !errors.Is(err, os.ErrNotExist):
+			return "", fmt.Errorf("read mobbin plugin.json: %w", err)
+		}
+	}
+	manifestPath := filepath.Join(pluginDir, "plugin.json")
+	if err := os.WriteFile(manifestPath, manifest, 0600); err != nil { //nolint:gosec // manifestPath is fixed under ephemeral tmpfs homeDir
+		return "", fmt.Errorf("write mobbin plugin.json: %w", err)
+	}
+	for _, p := range []string{
+		filepath.Join(homeDir, ".gemini"),
+		filepath.Join(homeDir, ".gemini", "config"),
+		filepath.Join(homeDir, ".gemini", "config", "plugins"),
+		pluginDir,
+		manifestPath,
+	} {
+		if err := chownGuest(p); err != nil {
+			return "", fmt.Errorf("chown mobbin plugin path %s: %w", p, err)
+		}
+	}
+	return pluginDir, nil
+}
+
+func symlinkMobbinSkills(homeDir, pluginStore, pluginDir string) error {
+	if pluginStore == "" {
+		return nil
+	}
+	skillsSrc := filepath.Join(pluginStore, "skills")
+	entries, err := os.ReadDir(skillsSrc)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read mobbin skills store: %w", err)
+	}
+	pluginSkillsDst := filepath.Join(pluginDir, "skills")
+	if err := os.Symlink(skillsSrc, pluginSkillsDst); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("symlink mobbin plugin skills: %w", err)
+	}
+	_ = chownGuest(pluginSkillsDst)
+
+	targets := []string{
+		filepath.Join(homeDir, ".agents", "skills"),
+		filepath.Join(homeDir, ".config", "opencode", "skills"),
+	}
+	for _, dstRoot := range targets {
+		if err := symlinkSkillEntries(skillsSrc, dstRoot, entries); err != nil {
+			return err
+		}
+	}
+	for _, dir := range []string{
+		filepath.Join(homeDir, ".agents"),
+		filepath.Join(homeDir, ".agents", "skills"),
+		filepath.Join(homeDir, ".config"),
+		filepath.Join(homeDir, ".config", "opencode"),
+		filepath.Join(homeDir, ".config", "opencode", "skills"),
+	} {
+		if err := chownGuest(dir); err != nil {
+			return fmt.Errorf("chown mobbin skills dir %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+func symlinkSkillEntries(skillsSrc, dstRoot string, entries []os.DirEntry) error {
+	if err := os.MkdirAll(dstRoot, 0755); err != nil { //nolint:gosec // guest user skill discovery directory
+		return fmt.Errorf("create mobbin skills dir %s: %w", dstRoot, err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		src := filepath.Join(skillsSrc, entry.Name())
+		dst := filepath.Join(dstRoot, entry.Name())
+		if err := os.Symlink(src, dst); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("symlink mobbin skill %s: %w", entry.Name(), err)
+		}
+		_ = chownGuest(dst)
+	}
+	return nil
+}
+
+func writeMobbinAuthConfig(homeDir, pluginDir, mobbinToken string) error {
+	trimmed := strings.TrimSpace(mobbinToken)
+	parsed := parseGuestMobbinToken(trimmed)
+
+	server := mobbinMCPServer{ServerURL: mobbinMCPServerURL}
+	if !parsed.isOAuthBundle {
+		server.Headers = map[string]string{
+			"Authorization": "Bearer " + parsed.accessToken,
+		}
+	}
+	cfgBytes, err := json.MarshalIndent(mobbinMCPConfig{
+		MCPServers: map[string]mobbinMCPServer{"mobbin": server},
+	}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal mobbin mcp_config.json: %w", err)
+	}
+	cfgBytes = append(cfgBytes, '\n')
+	mcpConfigPath := filepath.Join(pluginDir, "mcp_config.json")
+	if err := os.WriteFile(mcpConfigPath, cfgBytes, 0600); err != nil {
+		return fmt.Errorf("write mobbin mcp_config.json: %w", err)
+	}
+	if err := chownGuest(mcpConfigPath); err != nil {
+		return fmt.Errorf("chown mobbin mcp_config.json: %w", err)
+	}
+
+	if parsed.isOAuthBundle {
+		return writeAntigravityPluginSecrets(homeDir, trimmed, parsed.accountKey)
+	}
+	return nil
+}
+
+func parseGuestMobbinToken(trimmed string) guestMobbinToken {
+	if !strings.HasPrefix(trimmed, "{") {
+		return guestMobbinToken{accessToken: trimmed}
+	}
+	var doc struct {
+		ClientID    string `json:"client_id"`
+		AccountKey  string `json:"account_key"`
+		AccessToken string `json:"access_token"`
+		Token       struct {
+			AccessToken string `json:"access_token"`
+		} `json:"token"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return guestMobbinToken{accessToken: trimmed}
+	}
+	clientID := strings.TrimSpace(doc.ClientID)
+	nestedAccess := strings.TrimSpace(doc.Token.AccessToken)
+	topAccess := strings.TrimSpace(doc.AccessToken)
+	if clientID != "" && nestedAccess != "" {
+		return guestMobbinToken{
+			isOAuthBundle: true,
+			accessToken:   nestedAccess,
+			accountKey:    strings.TrimSpace(doc.AccountKey),
+		}
+	}
+	if topAccess != "" {
+		return guestMobbinToken{accessToken: topAccess}
+	}
+	if nestedAccess != "" {
+		return guestMobbinToken{accessToken: nestedAccess}
+	}
+	return guestMobbinToken{accessToken: trimmed}
+}
+
+func writeAntigravityPluginSecrets(homeDir, serializedOAuth, accountKey string) error {
+	cfgDir := filepath.Join(homeDir, ".config", "antigravity")
+	if err := os.MkdirAll(cfgDir, 0700); err != nil {
+		return fmt.Errorf("create antigravity config dir: %w", err)
+	}
+	secretStore := map[string]string{
+		mobbinOAuthBaseKey: serializedOAuth,
+	}
+	if accountKey != "" {
+		secretStore[accountKey] = serializedOAuth
+	}
+	data, err := json.MarshalIndent(secretStore, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal antigravity plugin-secrets.json: %w", err)
+	}
+	data = append(data, '\n')
+	secretsPath := filepath.Join(cfgDir, "plugin-secrets.json")
+	if err := os.WriteFile(secretsPath, data, 0600); err != nil {
+		return fmt.Errorf("write antigravity plugin-secrets.json: %w", err)
+	}
+
+	paths := []string{homeDir, filepath.Join(homeDir, ".config"), cfgDir, secretsPath}
+	if scope, _, ok := strings.Cut(accountKey, "/mcp-oauth:"); ok && scope != "" {
+		scopePath := filepath.Join(cfgDir, "credential-user-scope")
+		if err := os.WriteFile(scopePath, []byte(scope), 0600); err != nil {
+			return fmt.Errorf("write antigravity credential-user-scope: %w", err)
+		}
+		paths = append(paths, scopePath)
+	}
+	for _, p := range paths {
+		if err := chownGuest(p); err != nil {
+			return fmt.Errorf("chown antigravity path %s: %w", p, err)
+		}
+	}
+	return nil
 }
 
 // seedOpenSpecSkills symlinks pre-baked OpenSpec skills from skillsStore into
@@ -248,8 +483,15 @@ func redactValuesForGuest(secrets map[string]string) []string {
 	if len(secrets) == 0 {
 		return nil
 	}
-	sensitive := make(map[string]string, 5)
-	for _, key := range []string{"AGY_OAUTH_TOKEN", "GEMINI_API_KEY", "MELIOUS_API_KEY", "FORGEJO_TOKEN", "GIT_TOKEN"} {
+	sensitive := make(map[string]string, 6)
+	for _, key := range []string{
+		"AGY_OAUTH_TOKEN",
+		"GEMINI_API_KEY",
+		"MELIOUS_API_KEY",
+		"MOBBIN_OAUTH_TOKEN",
+		"FORGEJO_TOKEN",
+		"GIT_TOKEN",
+	} {
 		if v := secrets[key]; v != "" {
 			sensitive[key] = v
 		}

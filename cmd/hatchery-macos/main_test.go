@@ -235,7 +235,7 @@ func TestValidateStepInput(t *testing.T) {
 	if err := validateStepInput(microvm.StepInput{Command: "ok", Credentials: []string{"agy", "agy"}}); err == nil {
 		t.Fatal("expected error for duplicate credential")
 	}
-	if err := validateStepInput(microvm.StepInput{Command: "ok", Credentials: []string{"agy", "forgejo", "melious"}}); err != nil {
+	if err := validateStepInput(microvm.StepInput{Command: "ok", Credentials: []string{"agy", "forgejo", "melious", "mobbin"}}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -355,6 +355,180 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 		got4 := ensureLocalBinPath([]string{"FOO=bar"})
 		if len(got4) != 2 || !strings.HasPrefix(got4[1], "PATH="+localBin+":"+opencodeBin+":") {
 			t.Errorf("absent PATH: got %v", got4)
+		}
+	})
+}
+
+func TestPrepareJobEnvMobbinCredential(t *testing.T) {
+	origReader := readKeychainSecret
+	origFinder := findKeychainAccounts
+	t.Cleanup(func() {
+		readKeychainSecret = origReader
+		findKeychainAccounts = origFinder
+	})
+
+	oauthJSON := `{"client_id":"mobbin-cid","token":{"access_token":"mac-mobbin-access","refresh_token":"mac-mobbin-refresh"}}`
+	encodedB64 := "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(oauthJSON))
+
+	t.Run("loads from HATCHERY_MOBBIN_OAUTH_TOKEN env and registers secrets for redaction", func(t *testing.T) {
+		t.Setenv("HATCHERY_MOBBIN_OAUTH_TOKEN", encodedB64)
+		readKeychainSecret = func(_, _ string) (string, error) {
+			return "", errors.New("should not query keychain when env set")
+		}
+		_, redact, err := prepareJobEnv(microvm.StepInput{
+			Command:     "echo ok",
+			Credentials: []string{microvm.CredentialMobbin},
+		}, t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatalf("prepareJobEnv: %v", err)
+		}
+		for _, want := range []string{encodedB64, oauthJSON, "mac-mobbin-access", "mac-mobbin-refresh"} {
+			if !slices.Contains(redact, want) {
+				t.Fatalf("redact missing %q: %v", want, redact)
+			}
+		}
+	})
+
+	t.Run("loads from hatchery-mobbin keychain user then empty fallback", func(t *testing.T) {
+		t.Setenv("HATCHERY_MOBBIN_OAUTH_TOKEN", "")
+		t.Setenv("USER", "sachin")
+		readKeychainSecret = func(service, account string) (string, error) {
+			if service == mobbinKeychainService && account == "sachin" {
+				return oauthJSON, nil
+			}
+			return "", errors.New("not found")
+		}
+		_, redact, err := prepareJobEnv(microvm.StepInput{
+			Command:     "echo ok",
+			Credentials: []string{microvm.CredentialMobbin},
+		}, t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatalf("prepareJobEnv user keychain: %v", err)
+		}
+		if !slices.Contains(redact, "mac-mobbin-access") || !slices.Contains(redact, "mac-mobbin-refresh") {
+			t.Fatalf("unexpected redact: %v", redact)
+		}
+
+		readKeychainSecret = func(service, account string) (string, error) {
+			if service == mobbinKeychainService && account == "" {
+				return `{"access_token":"fallback-acc-11"}`, nil
+			}
+			return "", errors.New("not found")
+		}
+		_, redact, err = prepareJobEnv(microvm.StepInput{
+			Command:     "echo ok",
+			Credentials: []string{microvm.CredentialMobbin},
+		}, t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatalf("prepareJobEnv fallback keychain: %v", err)
+		}
+		if !slices.Contains(redact, "fallback-acc-11") {
+			t.Fatalf("unexpected fallback redact: %v", redact)
+		}
+	})
+
+	t.Run("loads from antigravity.plugins scoped and unscoped accounts stripping go-keyring-base64", func(t *testing.T) {
+		t.Setenv("HATCHERY_MOBBIN_OAUTH_TOKEN", "")
+		t.Setenv("USER", "sachin")
+
+		hexEncoded := hex.EncodeToString([]byte(encodedB64))
+		findKeychainAccounts = func(service string) ([]string, error) {
+			if service == antigravityPluginsKeychainService {
+				return []string{
+					"user-scope-1/mcp-oauth:other:https://other.example/mcp",
+					"user-scope-1/" + mobbinMCPAccountSuffix,
+				}, nil
+			}
+			return nil, errors.New("unexpected service")
+		}
+		readKeychainSecret = func(service, account string) (string, error) {
+			if service == antigravityPluginsKeychainService && account == "user-scope-1/"+mobbinMCPAccountSuffix {
+				return hexEncoded, nil
+			}
+			return "", errors.New("not found")
+		}
+		_, redact, err := prepareJobEnv(microvm.StepInput{
+			Command:     "echo ok",
+			Credentials: []string{microvm.CredentialMobbin},
+		}, t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatalf("prepareJobEnv antigravity scoped: %v", err)
+		}
+		for _, want := range []string{oauthJSON, "mac-mobbin-access", "mac-mobbin-refresh"} {
+			if !slices.Contains(redact, want) {
+				t.Fatalf("scoped redact missing %q: %v", want, redact)
+			}
+		}
+
+		// Unscoped direct fallback when findKeychainAccounts returns empty.
+		findKeychainAccounts = func(string) ([]string, error) { return nil, nil }
+		readKeychainSecret = func(service, account string) (string, error) {
+			if service == antigravityPluginsKeychainService && account == mobbinMCPAccountSuffix {
+				return encodedB64, nil
+			}
+			return "", errors.New("not found")
+		}
+		_, redact, err = prepareJobEnv(microvm.StepInput{
+			Command:     "echo ok",
+			Credentials: []string{microvm.CredentialMobbin},
+		}, t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatalf("prepareJobEnv antigravity unscoped: %v", err)
+		}
+		if !slices.Contains(redact, "mac-mobbin-access") {
+			t.Fatalf("unscoped redact missing access_token: %v", redact)
+		}
+	})
+
+	t.Run("missing everywhere returns actionable error", func(t *testing.T) {
+		t.Setenv("HATCHERY_MOBBIN_OAUTH_TOKEN", "")
+		findKeychainAccounts = func(string) ([]string, error) { return nil, errors.New("none") }
+		readKeychainSecret = func(_, _ string) (string, error) { return "", errors.New("not found") }
+		_, _, err := prepareJobEnv(microvm.StepInput{
+			Command:     "echo ok",
+			Credentials: []string{microvm.CredentialMobbin},
+		}, t.TempDir(), t.TempDir())
+		if err == nil {
+			t.Fatal("expected error when mobbin credential is missing")
+		}
+		for _, hint := range []string{"HATCHERY_MOBBIN_OAUTH_TOKEN", mobbinKeychainService, antigravityPluginsKeychainService} {
+			if !strings.Contains(err.Error(), hint) {
+				t.Fatalf("error %q missing actionable hint %q", err.Error(), hint)
+			}
+		}
+	})
+
+	t.Run("parseKeychainAccounts parses quoted and hex-annotated dump output", func(t *testing.T) {
+		scopedHex := hex.EncodeToString([]byte("scope-hex/" + mobbinMCPAccountSuffix))
+		dump := strings.Join([]string{
+			`keychain: "/Users/sachin/Library/Keychains/login.keychain-db"`,
+			`class: "inet"`,
+			`attributes:`,
+			`    "svce"<blob>="antigravity.plugins"`,
+			`    "acct"<blob>="ignored-inet-account"`,
+			`keychain: "/Users/sachin/Library/Keychains/login.keychain-db"`,
+			`class: "genp"`,
+			`attributes:`,
+			`    "acct"<blob>="user-scope-1/` + mobbinMCPAccountSuffix + `"`,
+			`    "svce"<blob>="antigravity.plugins"`,
+			`keychain: "/Users/sachin/Library/Keychains/login.keychain-db"`,
+			`class: "genp"`,
+			`attributes:`,
+			`    "acct"<blob>=0x` + scopedHex,
+			`    "svce"<blob>="antigravity.plugins"`,
+			`keychain: "/Users/sachin/Library/Keychains/login.keychain-db"`,
+			`class: "genp"`,
+			`attributes:`,
+			`    "acct"<blob>="other-service-acct"`,
+			`    "svce"<blob>="other.service"`,
+		}, "\n")
+		got := parseKeychainAccounts(dump, antigravityPluginsKeychainService)
+		want := []string{
+			"user-scope-1/" + mobbinMCPAccountSuffix,
+			"scope-hex/" + mobbinMCPAccountSuffix,
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("parseKeychainAccounts = %v, want %v", got, want)
 		}
 	})
 }

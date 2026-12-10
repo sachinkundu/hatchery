@@ -23,6 +23,10 @@ func TestSanitizeAndTruncate(t *testing.T) {
 	melEnvVal := "melEnvSecretValue42"
 	melQuotedVal := "melQuoted Secret 99"
 	melSingleVal := "melSingleSecret77"
+	mobEnvVal := "mobbinEnvSecretValue42"
+	mobDoubleVal := `{\"token\":{\"access_token\":\"mobDoubleAcc\"}}`
+	mobSingleVal := `{"token":{"access_token":"mobSingleAcc","refresh_token":"mobSingleRef"}}`
+	keyringBlob := "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(`{"access_token":"keyringInnerTok"}`))
 	bearerVal := "ya29." + strings.Repeat("t", 16)
 	b64Creds := base64.StdEncoding.EncodeToString([]byte("user:pass"))
 	bearer := "Bearer " + bearerVal
@@ -40,11 +44,16 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		"env1=MELIOUS_API_KEY=" + melEnvVal + "; echo ok",
 		`env2=export MELIOUS_API_KEY="` + melQuotedVal + `"`,
 		`env3=export MELIOUS_API_KEY='` + melSingleVal + `'`,
+		"env4=MOBBIN_OAUTH_TOKEN=" + mobEnvVal + "; echo mob",
+		`env5=export MOBBIN_OAUTH_TOKEN="` + mobDoubleVal + `"`,
+		`env6=export MOBBIN_OAUTH_TOKEN='` + mobSingleVal + `'`,
+		"keyring=" + keyringBlob,
 		"prose=MELIOUS_API_KEY is loaded from systemd credentials",
+		"prose2=MOBBIN_OAUTH_TOKEN is loaded from systemd credentials",
 		"url=https://gituser:" + urlSecret + "@forgejo.local/owner/repo.git",
-		`json={"access_token":"tok123","refresh_token":"ref456","id_token":"id789","client_secret":"sec000","api_key":"key111","melious_api_key":"meljson123","password":"pw222"}`,
-		`escaped={\"access_token\":\"escTok\",\"melious_api_key\":\"escMel\",\"authorization\":\"escAuth\"}`,
-		`query=https://api.example.com/cb?access_token=qtok&client_secret=qsec&melious_api_key=qmel&ok=keepme`,
+		`json={"access_token":"tok123","refresh_token":"ref456","id_token":"id789","client_secret":"sec000","api_key":"key111","melious_api_key":"meljson123","mobbin_oauth_token":"mobjson123","password":"pw222"}`,
+		`escaped={\"access_token\":\"escTok\",\"melious_api_key\":\"escMel\",\"mobbin_oauth_token\":\"escMob\",\"authorization\":\"escAuth\"}`,
+		`query=https://api.example.com/cb?access_token=qtok&client_secret=qsec&melious_api_key=qmel&mobbin_oauth_token=qmob&ok=keepme`,
 	}, "\n")
 
 	got := Sanitize(input)
@@ -61,6 +70,11 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		melEnvVal,
 		melQuotedVal,
 		melSingleVal,
+		mobEnvVal,
+		"mobDoubleAcc",
+		"mobSingleAcc",
+		"mobSingleRef",
+		keyringBlob,
 		urlSecret,
 		"tok123",
 		"ref456",
@@ -68,13 +82,16 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		"sec000",
 		"key111",
 		"meljson123",
+		"mobjson123",
 		"pw222",
 		"escTok",
 		"escMel",
+		"escMob",
 		"escAuth",
 		"qtok",
 		"qsec",
 		"qmel",
+		"qmob",
 	} {
 		if strings.Contains(got, forbidden) {
 			t.Fatalf("Sanitize failed to scrub %q in:\n%s", forbidden, got)
@@ -86,26 +103,33 @@ func TestSanitizeAndTruncate(t *testing.T) {
 	if !strings.Contains(got, "MELIOUS_API_KEY is loaded from systemd credentials") {
 		t.Fatalf("Sanitize broke non-secret MELIOUS_API_KEY prose: %s", got)
 	}
-	if !strings.Contains(got, "; echo ok") {
-		t.Fatalf("Sanitize consumed trailing shell command after MELIOUS_API_KEY assignment: %s", got)
+	if !strings.Contains(got, "MOBBIN_OAUTH_TOKEN is loaded from systemd credentials") {
+		t.Fatalf("Sanitize broke non-secret MOBBIN_OAUTH_TOKEN prose: %s", got)
+	}
+	if !strings.Contains(got, "; echo ok") || !strings.Contains(got, "; echo mob") {
+		t.Fatalf("Sanitize consumed trailing shell command after env assignment: %s", got)
 	}
 
 	nested := map[string]any{
-		"Access-Token":    "rawSecretValue",
-		"Authorization":   "rawHeader",
-		"MELIOUS_API_KEY": "rawMeliousEnvKey",
-		"melious-api-key": "rawMeliousDashKey",
+		"Access-Token":       "rawSecretValue",
+		"Authorization":      "rawHeader",
+		"MELIOUS_API_KEY":    "rawMeliousEnvKey",
+		"melious-api-key":    "rawMeliousDashKey",
+		"MOBBIN_OAUTH_TOKEN": "rawMobbinEnvKey",
+		"mobbin-oauth-token": "rawMobbinDashKey",
 		"nested": map[string]any{
-			"api_key":         "nestedKey",
-			"melious_api_key": "nestedMeliousKey",
-			"safe":            "value with " + lfSk + " and " + melKey,
+			"api_key":            "nestedKey",
+			"melious_api_key":    "nestedMeliousKey",
+			"mobbin_oauth_token": "nestedMobbinKey",
+			"safe":               "value with " + lfSk + " and " + melKey + " and " + keyringBlob,
 		},
 		"items":   []any{"hello " + linAPI, 42},
 		"strings": []string{"token " + ghTok},
 	}
 	cleanMap := SanitizeMap(nested)
 	if cleanMap["Access-Token"] != RedactedPlaceholder || cleanMap["Authorization"] != RedactedPlaceholder ||
-		cleanMap["MELIOUS_API_KEY"] != RedactedPlaceholder || cleanMap["melious-api-key"] != RedactedPlaceholder {
+		cleanMap["MELIOUS_API_KEY"] != RedactedPlaceholder || cleanMap["melious-api-key"] != RedactedPlaceholder ||
+		cleanMap["MOBBIN_OAUTH_TOKEN"] != RedactedPlaceholder || cleanMap["mobbin-oauth-token"] != RedactedPlaceholder {
 		t.Fatalf("expected direct secret keys masked, got %#v", cleanMap)
 	}
 	rawClean, err := json.Marshal(cleanMap)
@@ -114,7 +138,8 @@ func TestSanitizeAndTruncate(t *testing.T) {
 	}
 	for _, secret := range []string{
 		"rawSecretValue", "rawHeader", "rawMeliousEnvKey", "rawMeliousDashKey",
-		"nestedKey", "nestedMeliousKey", lfSk, linAPI, ghTok, melKey,
+		"rawMobbinEnvKey", "rawMobbinDashKey", "nestedKey", "nestedMeliousKey",
+		"nestedMobbinKey", keyringBlob, lfSk, linAPI, ghTok, melKey,
 	} {
 		if strings.Contains(string(rawClean), secret) {
 			t.Fatalf("SanitizeMap leaked %q: %s", secret, string(rawClean))
