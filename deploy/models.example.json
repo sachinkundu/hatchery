@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "providers": {
+    "ultra": {
+      "runner": "agy",
+      "credential": "agy"
+    },
+    "melious": {
+      "runner": "opencode",
+      "npm": "@ai-sdk/openai-compatible",
+      "base_url": "https://api.melious.ai/v1",
+      "credential": "melious"
+    }
+  },
+  "catalog": {
+    "ultra/gemini-4-carbon-high": {
+      "label": "Gemini 4 Carbon (High)",
+      "input_modalities": ["text", "image"],
+      "context_window": 1000000,
+      "pricing_usd_per_1m": { "input": 1.25, "output": 10.00, "thinking": 10.00, "cache_read": 0.31 }
+    },
+    "ultra/gemini-4-neon-high": {
+      "label": "Gemini 4 Neon (High)",
+      "input_modalities": ["text", "image"],
+      "context_window": 1000000,
+      "pricing_usd_per_1m": { "input": 0.50, "output": 3.00, "thinking": 3.00, "cache_read": 0.125 }
+    },
+    "ultra/gemini-4-hydrogen-high": {
+      "label": "Gemini 4 Hydrogen (High)",
+      "input_modalities": ["text", "image"],
+      "context_window": 1000000,
+      "pricing_usd_per_1m": { "input": 0.15, "output": 0.60, "thinking": 0.60, "cache_read": 0.0375 }
+    },
+    "ultra/claude-opus-5-5-high": {
+      "label": "Claude Opus 5.5 (High)",
+      "input_modalities": ["text", "image"],
+      "context_window": 200000,
+      "pricing_usd_per_1m": { "input": 15.00, "output": 75.00, "thinking": 75.00, "cache_read": 1.50 }
+    },
+    "ultra/claude-sonnet-5-5-high": {
+      "label": "Claude Sonnet 5.5 (High)",
+      "input_modalities": ["text", "image"],
+      "context_window": 200000,
+      "pricing_usd_per_1m": { "input": 3.00, "output": 15.00, "thinking": 15.00, "cache_read": 0.30 }
+    },
+    "melious/glm-5.3": {
+      "label": "GLM 5.3 (Melious)",
+      "input_modalities": ["text"],
+      "context_window": 1000000,
+      "pricing_usd_per_1m": { "input": 1.08, "output": 3.24, "thinking": 3.24, "cache_read": 0.22 }
+    },
+    "melious/glm-5.3-flash": {
+      "label": "GLM 5.3 Flash (Melious · Vision)",
+      "input_modalities": ["text", "image"],
+      "context_window": 1000000,
+      "pricing_usd_per_1m": { "input": 0.11, "output": 0.43, "thinking": 0.43, "cache_read": 0.02 }
+    },
+    "melious/kimi-k2.7-code": {
+      "label": "Kimi K2.7 Code (Melious · Vision)",
+      "input_modalities": ["text", "image"],
+      "context_window": 262144,
+      "pricing_usd_per_1m": { "input": 1.13, "output": 5.02, "thinking": 5.02, "cache_read": 0.17 }
+    },
+    "melious/kimi-k2.6": {
+      "label": "Kimi K2.6 (Melious · Vision)",
+      "input_modalities": ["text", "image"],
+      "context_window": 262144,
+      "pricing_usd_per_1m": { "input": 1.13, "output": 5.02, "thinking": 5.02, "cache_read": 0.17 }
+    }
+  },
+  "profiles": {
+    "melious-reviews": {
+      "planner": "ultra/gemini-4-carbon-high",
+      "plan_reviewer": "melious/glm-5.3",
+      "demo_planner": "melious/glm-5.3",
+      "implementer": "ultra/gemini-4-neon-high",
+      "code_reviewer": "melious/glm-5.3",
+      "bug_reviewer": "melious/glm-5.3",
+      "demo_verifier": "melious/glm-5.3-flash",
+      "archiver": "ultra/gemini-4-neon-high",
+      "ci_fixer": "ultra/gemini-4-neon-high",
+      "bug_reproducer": "ultra/gemini-4-neon-high",
+      "bug_fixer": "ultra/gemini-4-neon-high",
+      "exploratory_tester": "ultra/gemini-4-neon-high",
+      "bug_verifier": "ultra/gemini-4-neon-high",
+      "compounder": "ultra/gemini-4-neon-high"
+    },
+    "all-ultra": {
+      "planner": "ultra/gemini-4-carbon-high",
+      "plan_reviewer": "ultra/claude-opus-5-5-high",
+      "demo_planner": "ultra/claude-opus-5-5-high",
+      "implementer": "ultra/gemini-4-neon-high",
+      "code_reviewer": "ultra/claude-sonnet-5-5-high",
+      "bug_reviewer": "ultra/claude-sonnet-5-5-high",
+      "demo_verifier": "ultra/claude-opus-5-5-high",
+      "archiver": "ultra/gemini-4-neon-high",
+      "ci_fixer": "ultra/gemini-4-neon-high",
+      "bug_reproducer": "ultra/gemini-4-neon-high",
+      "bug_fixer": "ultra/gemini-4-neon-high",
+      "exploratory_tester": "ultra/gemini-4-neon-high",
+      "bug_verifier": "ultra/gemini-4-neon-high",
+      "compounder": "ultra/gemini-4-neon-high"
+    }
+  },
+  "envs": {
+    "prod": {
+      "active_profile": "melious-reviews",
+      "role_overrides": {},
+      "project_overrides": {}
+    },
+    "staging": {
+      "active_profile": "melious-reviews",
+      "role_overrides": {},
+      "project_overrides": {}
+    }
+  }
+}
