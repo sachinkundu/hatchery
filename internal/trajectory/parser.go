@@ -77,8 +77,9 @@ type ResultEnvelope struct {
 	FinishedReason   string          `json:"finished_reason,omitempty"`
 }
 
-// Parsed holds the complete sanitized trajectory and behavioral summary for one agy run.
+// Parsed holds the complete sanitized trajectory and behavioral summary for one agent run.
 type Parsed struct {
+	AgentName      string          `json:"agent_name,omitempty"`
 	ConversationID string          `json:"conversation_id,omitempty"`
 	Init           *InitInfo       `json:"init,omitempty"`
 	Steps          []Step          `json:"steps,omitempty"`
@@ -126,13 +127,17 @@ type rawSubagentInfo struct {
 	Subagents []SubagentRef `json:"subagents"`
 }
 
-// Parse decodes agy --output-format stream-json NDJSON (or legacy --output-format json),
-// scrubs secrets across all fields, preserves partial ACTIVE steps on timeout/crash,
-// and computes the behavioral Summary.
+// Parse decodes agy --output-format stream-json NDJSON (or legacy --output-format json)
+// as well as opencode run --format json NDJSON, scrubs secrets across all fields,
+// preserves partial ACTIVE/incomplete steps on timeout/crash, and computes the behavioral Summary.
 func Parse(stdout string) Parsed {
 	trimmed := strings.TrimSpace(stdout)
 	if trimmed == "" {
 		return Parsed{}
+	}
+
+	if parsed, ok := tryParseOpenCode(trimmed); ok {
+		return parsed
 	}
 
 	var out Parsed
@@ -327,7 +332,7 @@ func decodeToolOutput(raw json.RawMessage) (string, bool) {
 	if err := json.Unmarshal(raw, &s); err == nil {
 		return Sanitize(s), true
 	}
-	return Sanitize(trimmed), true
+	return string(sanitizeRawJSON(raw)), true
 }
 
 func decodeToolError(raw json.RawMessage) *ToolError {

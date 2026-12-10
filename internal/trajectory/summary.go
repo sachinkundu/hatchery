@@ -29,7 +29,7 @@ type Summary struct {
 var (
 	canonicalSkillPattern = regexp.MustCompile(`(?:^|/)(?:skills|\.agents/skills)/([^/]+)/SKILL\.md$`)
 	anySkillPattern       = regexp.MustCompile(`(?:^|/)([^/]+)/SKILL\.md$`)
-	instructionPattern    = regexp.MustCompile(`(?:^|/)(AGENTS\.md|CLAUDE\.md|architecture\.md|openspec/config\.yaml|\.agents/rules/[^\s"'` + "`" + `;|&)]+)$`)
+	instructionPattern    = regexp.MustCompile(`(?:^|/)(AGENTS\.md|CLAUDE\.md|GEMINI\.md|architecture\.md|openspec/config\.yaml|\.agents/rules/[^\s"'` + "`" + `;|&)]+)$`)
 	nonZeroExitPattern    = regexp.MustCompile(`(?i)\b(?:command exited with code|exited with status|exit status|exit code:?)\s+([1-9][0-9]*)\b`)
 	shellReadVerbPattern  = regexp.MustCompile(`(?:^|[;|&\s(])(?:cat|head|tail|sed|awk|less|more|bat|nl|grep|rg)\b`)
 	shellTokenSplit       = regexp.MustCompile(`[\s"'` + "`" + `;|&<>()]+`)
@@ -96,7 +96,7 @@ func inspectToolStep(s *Summary, step Step) {
 		}
 	}
 
-	if toolName == "invoke_subagent" && len(step.Subagents) == 0 && len(params) > 0 {
+	if isSubagentTool(toolName) && len(step.Subagents) == 0 && len(params) > 0 {
 		sub := extractSubagentFromParams(params)
 		if sub.TypeName != "" || sub.Role != "" {
 			s.Subagents = appendUniqueSubagent(s.Subagents, sub)
@@ -147,7 +147,16 @@ func extractReadTargets(toolName string, params map[string]any) []string {
 
 func isFileReadTool(lowerTool string) bool {
 	switch lowerTool {
-	case "read_file", "view_file", "sed_file", "read_resource", "view_file_outline", "view_code_item":
+	case "read", "read_file", "view_file", "sed_file", "read_resource", "view_file_outline", "view_code_item":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSubagentTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "invoke_subagent", "task", "subagent":
 		return true
 	default:
 		return false
@@ -178,7 +187,7 @@ func extractPathValues(params map[string]any) []string {
 	for k, v := range params {
 		lk := strings.ToLower(strings.TrimSpace(k))
 		switch lk {
-		case "path", "absolutepath", "absolute_path", "file_path", "filepath", "targetfile", "target_file", "file", "uri":
+		case "path", "absolutepath", "absolute_path", "file_path", "filepath", "filename", "targetfile", "target_file", "file", "uri":
 			if str, ok := v.(string); ok && strings.TrimSpace(str) != "" {
 				paths = append(paths, strings.TrimSpace(str))
 			}

@@ -19,21 +19,24 @@ const (
 )
 
 var (
-	bearerTokenPattern = regexp.MustCompile(`(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{4,}`)
-	basicTokenPattern  = regexp.MustCompile(`(?i)\b(Basic)\s+[A-Za-z0-9+/=_-]{4,}`)
-	githubPATPattern   = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b`)
-	langfuseKeyPattern = regexp.MustCompile(`\b(?:sk|pk)-lf-[A-Za-z0-9_-]{6,}\b`)
-	linearKeyPattern   = regexp.MustCompile(`\blin_(?:api|oauth)_[A-Za-z0-9_-]{6,}\b`)
-	urlUserInfoPattern = regexp.MustCompile(`(https?://)[^/\s:@]+:[^/\s@]+@`)
+	bearerTokenPattern            = regexp.MustCompile(`(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{4,}`)
+	basicTokenPattern             = regexp.MustCompile(`(?i)\b(Basic)\s+[A-Za-z0-9+/=_-]{4,}`)
+	githubPATPattern              = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b`)
+	langfuseKeyPattern            = regexp.MustCompile(`\b(?:sk|pk)-lf-[A-Za-z0-9_-]{6,}\b`)
+	linearKeyPattern              = regexp.MustCompile(`\blin_(?:api|oauth)_[A-Za-z0-9_-]{6,}\b`)
+	meliousKeyPattern             = regexp.MustCompile(`\bsk-mel-[A-Za-z0-9_-]{6,}\b`)
+	meliousEnvDoubleQuotedPattern = regexp.MustCompile(`(?i)\b(MELIOUS_API_KEY)="((?:[^"\\]|\\.)+)"`)
+	meliousEnvSingleQuotedPattern = regexp.MustCompile(`(?i)\b(MELIOUS_API_KEY)='([^']+)'`)
+	urlUserInfoPattern            = regexp.MustCompile(`(https?://)[^/\s:@]+:[^/\s@]+@`)
 
 	jsonSecretPattern = regexp.MustCompile(
-		`(?i)"(access_token|refresh_token|id_token|client_secret|api_key|apikey|password|authorization)"(\s*:\s*)"([^"\\]*(?:\\.[^"\\]*)*)"`,
+		`(?i)"(access_token|refresh_token|id_token|client_secret|api_key|apikey|melious_api_key|password|authorization)"(\s*:\s*)"([^"\\]*(?:\\.[^"\\]*)*)"`,
 	)
 	escapedJSONSecretPattern = regexp.MustCompile(
-		`(?i)\\"(access_token|refresh_token|id_token|client_secret|api_key|apikey|password|authorization)\\"(\s*:\s*)\\"([^"\\]*)\\"`,
+		`(?i)\\"(access_token|refresh_token|id_token|client_secret|api_key|apikey|melious_api_key|password|authorization)\\"(\s*:\s*)\\"([^"\\]*)\\"`,
 	)
 	querySecretPattern = regexp.MustCompile(
-		`(?i)\b(access_token|refresh_token|id_token|client_secret|api_key|apikey|password|authorization)=([^&\s"'` + "`" + `]+)`,
+		`(?i)\b(access_token|refresh_token|id_token|client_secret|api_key|apikey|melious_api_key|password|authorization)=([^&;\s"'` + "`" + `|)]+)`,
 	)
 )
 
@@ -46,12 +49,15 @@ func Sanitize(s string) string {
 	out := urlUserInfoPattern.ReplaceAllString(s, "${1}"+RedactedPlaceholder+"@")
 	out = jsonSecretPattern.ReplaceAllString(out, `"$1"$2"`+RedactedPlaceholder+`"`)
 	out = escapedJSONSecretPattern.ReplaceAllString(out, `\"$1\"$2\"`+RedactedPlaceholder+`\"`)
+	out = meliousEnvDoubleQuotedPattern.ReplaceAllString(out, `$1="`+RedactedPlaceholder+`"`)
+	out = meliousEnvSingleQuotedPattern.ReplaceAllString(out, `$1='`+RedactedPlaceholder+`'`)
 	out = querySecretPattern.ReplaceAllString(out, "$1="+RedactedPlaceholder)
 	out = bearerTokenPattern.ReplaceAllString(out, "$1 "+RedactedPlaceholder)
 	out = basicTokenPattern.ReplaceAllString(out, "$1 "+RedactedPlaceholder)
 	out = githubPATPattern.ReplaceAllString(out, RedactedPlaceholder)
 	out = langfuseKeyPattern.ReplaceAllString(out, RedactedPlaceholder)
 	out = linearKeyPattern.ReplaceAllString(out, RedactedPlaceholder)
+	out = meliousKeyPattern.ReplaceAllString(out, RedactedPlaceholder)
 	return out
 }
 
@@ -106,6 +112,7 @@ func isSecretKey(key string) bool {
 		"client_secret",
 		"api_key",
 		"apikey",
+		"melious_api_key",
 		"password",
 		"authorization":
 		return true

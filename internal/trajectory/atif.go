@@ -146,11 +146,16 @@ func BuildATIF(p Parsed, opts BuildOptions) ATIF {
 		finishedReason = p.Result.FinishedReason
 	}
 
+	agentName := Sanitize(strings.TrimSpace(p.AgentName))
+	if agentName == "" {
+		agentName = "agy"
+	}
+
 	doc := ATIF{
 		SchemaVersion: ATIFSchemaVersion,
 		SessionID:     sessionID,
 		Agent: ATIFAgent{
-			Name:      "agy",
+			Name:      agentName,
 			ModelName: modelName,
 		},
 		Steps: steps,
