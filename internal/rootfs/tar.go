@@ -29,6 +29,7 @@ type extractOptions struct {
 	maxTotal            int64
 	preserveOwnership   bool
 	allowAbsSymlinkDest bool
+	allowPOSIXBackslash bool
 }
 
 // ExtractTarStream unpacks a container rootfs tar archive stream into dstRoot
@@ -39,6 +40,7 @@ func ExtractTarStream(r io.Reader, dstRoot string) error {
 		maxTotal:            maxExtractTotalBytes,
 		preserveOwnership:   true,
 		allowAbsSymlinkDest: true,
+		allowPOSIXBackslash: os.PathSeparator == '/',
 	})
 }
 
@@ -65,6 +67,7 @@ func ExtractTarGzFile(archivePath, dstRoot string, maxBytes int64) error {
 		maxTotal:            maxBytes,
 		preserveOwnership:   false,
 		allowAbsSymlinkDest: false,
+		allowPOSIXBackslash: false,
 	})
 }
 
@@ -111,7 +114,7 @@ func extractTarEntry(
 	remaining int64,
 	opts extractOptions,
 ) (int64, deferredDirMode, bool, error) {
-	rel, err := cleanTarRelPath(hdr.Name)
+	rel, err := cleanTarRelPath(hdr.Name, opts.allowPOSIXBackslash)
 	if err != nil {
 		return 0, deferredDirMode{}, false, err
 	}
@@ -129,7 +132,7 @@ func extractTarEntry(
 	case tar.TypeSymlink:
 		return 0, deferredDirMode{}, false, extractTarSymlink(cleanRoot, rel, hdr, opts)
 	case tar.TypeLink:
-		return 0, deferredDirMode{}, false, extractTarHardlink(cleanRoot, rel, hdr.Linkname)
+		return 0, deferredDirMode{}, false, extractTarHardlink(cleanRoot, rel, hdr.Linkname, opts)
 	case tar.TypeChar, tar.TypeBlock, tar.TypeFifo,
 		tar.TypeXHeader, tar.TypeXGlobalHeader, tar.TypeGNULongName, tar.TypeGNULongLink:
 		return 0, deferredDirMode{}, false, nil
@@ -244,8 +247,8 @@ func applyTarOwnership(target string, uid, gid int, preserve bool) error {
 	return os.Lchown(target, uid, gid)
 }
 
-func extractTarHardlink(cleanRoot, rel, linkname string) error {
-	linkRel, err := cleanTarRelPath(linkname)
+func extractTarHardlink(cleanRoot, rel, linkname string, opts extractOptions) error {
+	linkRel, err := cleanTarRelPath(linkname, opts.allowPOSIXBackslash)
 	if err != nil || linkRel == "." {
 		return fmt.Errorf("invalid hardlink target %q for %q", linkname, rel)
 	}
@@ -269,15 +272,18 @@ func extractTarHardlink(cleanRoot, rel, linkname string) error {
 	return nil
 }
 
-func cleanTarRelPath(raw string) (string, error) {
+func cleanTarRelPath(raw string, allowPOSIXBackslash bool) (string, error) {
 	if raw == "" {
 		return ".", nil
 	}
-	if strings.ContainsAny(raw, "\\\x00") {
+	if strings.ContainsRune(raw, '\x00') {
+		return "", fmt.Errorf("unsafe tar path %q", raw)
+	}
+	if (!allowPOSIXBackslash || os.PathSeparator != '/') && strings.ContainsRune(raw, '\\') {
 		return "", fmt.Errorf("unsafe tar path %q", raw)
 	}
 	trimmed := strings.TrimLeft(raw, "/")
-	for seg := range strings.SplitSeq(trimmed, "/") {
+	for seg := range strings.SplitSeq(strings.ReplaceAll(trimmed, "\\", "/"), "/") {
 		if seg == ".." {
 			return "", fmt.Errorf("tar path traversal %q", raw)
 		}
