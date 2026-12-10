@@ -81,7 +81,7 @@ Follow [`docs/project-onboarding.md`](docs/project-onboarding.md) for the six-la
 
 For Staging/Prod Hatchet tenant isolation, drain-gated promotion, per-project Firecracker `Dockerfile` rootfs overlays, and self-hosting Hatchery, see [`docs/staging-and-self-hosting.md`](docs/staging-and-self-hosting.md).
 
-For the planned Mobbin-grounded UI/UX designer workflow, visual `[Proposal]`/`[Design]` mockup PRs, and animated `.webp` motion verification, see [`docs/ui-ux-mobbin-flow.md`](docs/ui-ux-mobbin-flow.md).
+For the planned iOS-only Mobbin-grounded UI/UX designer workflow, visual `[Proposal]`/`[Design]` mockup PRs, and animated `.webp` SwiftUI motion verification (with non-iOS UI design skipped for now), see [`docs/ui-ux-mobbin-flow.md`](docs/ui-ux-mobbin-flow.md).
 
 For the planned on-demand Factory Cockpit UI (`cmd/hatchery-ui` behind tailnet-only Tailscale Serve), live sandbox `stream-json` bridge, and Technical Instrument Motion specification, see [`docs/factory-cockpit.md`](docs/factory-cockpit.md) and the approved Light/Dark reference blueprint [`docs/designs/factory-cockpit/cockpit-blueprint.html`](docs/designs/factory-cockpit/cockpit-blueprint.html).
 
