@@ -45,6 +45,7 @@ func handlePlanDemo(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		return devFlowState{}, err
 	}
 	state.ensureOpenSpecDefaults()
+	rt = rt.withProjectImage(state.effectiveRootfsImage())
 
 	if err := runPlanDemoLoop(ctx, rt, in, &state); err != nil {
 		return state, err
@@ -95,6 +96,7 @@ func runDemoPlanValidation(ctx hatchet.Context, rt devFlowRuntime, state *devFlo
 	res, runErr := rt.sandbox.RunStep(ctx, "demo-plan-validate", state.DemoPlanCycles, microvm.Request{
 		Command:    buildValidateDemoPlanCommand(state.ChangeID, state.ChangeDir),
 		ResumeFrom: state.WorkspaceJobID,
+		Image:      state.effectiveRootfsImage(),
 	})
 	if res.ID != "" && runErr == nil {
 		state.WorkspaceJobID = res.ID
@@ -119,6 +121,7 @@ func runSandboxedDemoVerify(
 	runRes, runErr := codeRT.sandbox.RunStep(ctx, "demo-run", cycle, microvm.Request{
 		Command:    buildDemoReplayCommand(),
 		ResumeFrom: state.codeWorkspaceID(),
+		Image:      state.effectiveRootfsImage(),
 	})
 	if runRes.ID != "" {
 		state.setCodeWorkspaceID(runRes.ID)
@@ -174,6 +177,7 @@ func refreshDemoAfterCIFix(ctx hatchet.Context, rt devFlowRuntime, state *devFlo
 	res, runErr := codeRT.sandbox.RunStep(ctx, "demo-run", cycle, microvm.Request{
 		Command:    buildOptionalDemoReplayCommand(),
 		ResumeFrom: state.codeWorkspaceID(),
+		Image:      state.effectiveRootfsImage(),
 	})
 	if runErr != nil {
 		ctx.Log(fmt.Sprintf("[ci-and-fix] post-CI demo refresh failed (continuing with previous demo): %v", runErr))
@@ -221,6 +225,7 @@ func publishDemoToPR(ctx hatchet.Context, codeRT devFlowRuntime, provider forge.
 	res, err := codeRT.sandbox.RunStep(ctx, "demo-bundle", cycle, microvm.Request{
 		Command:    buildDemoBundleCommand(),
 		ResumeFrom: state.codeWorkspaceID(),
+		Image:      state.effectiveRootfsImage(),
 	})
 	if err != nil {
 		return false, fmt.Errorf("publish-demo: extract demo bundle: %w", err)

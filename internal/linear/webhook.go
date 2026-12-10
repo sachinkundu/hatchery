@@ -99,6 +99,7 @@ type TriggerPayload struct {
 	SetupCommand   string            `json:"setup_command,omitempty"`
 	VerifyCommand  string            `json:"verify_command,omitempty"`
 	DeveloperDir   string            `json:"developer_dir,omitempty"`
+	Dockerfile     string            `json:"dockerfile,omitempty"`
 }
 
 // HumanResponsePayload is the payload pushed to Hatchet on linear:human:response.
@@ -293,6 +294,7 @@ func buildTriggerPayload(issueID, title, defaultRepo string, projCfg ProjectConf
 		trigger.SetupCommand = projCfg.SetupCommand
 		trigger.VerifyCommand = projCfg.VerifyCommand
 		trigger.DeveloperDir = projCfg.DeveloperDir
+		trigger.Dockerfile = projCfg.Dockerfile
 	}
 	return trigger
 }

@@ -39,6 +39,7 @@ func newBugFlowState(in devFlowInput) devFlowState {
 		SetupCommand:  strings.TrimSpace(in.SetupCommand),
 		VerifyCommand: strings.TrimSpace(in.VerifyCommand),
 		DeveloperDir:  strings.TrimSpace(in.DeveloperDir),
+		Dockerfile:    strings.TrimSpace(in.Dockerfile),
 	}
 }
 

@@ -117,10 +117,12 @@ func runProposeAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devF
 	}
 	in := raw.withDefaults()
 	state.ensureOpenSpecDefaults()
+	rt = rt.withProjectImage(state.effectiveRootfsImage())
 
 	bootRes, err := rt.sandbox.RunStep(ctx, "openspec-bootstrap", 1, microvm.Request{
 		Command:     buildBootstrapOpenSpecCommand(state.BaseBranch, state.ProposalBranch, state.ChangeID),
 		ResumeFrom:  state.WorkspaceJobID,
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -138,6 +140,7 @@ func runDesignAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFl
 	}
 	in := raw.withDefaults()
 	state.ensureOpenSpecDefaults()
+	rt = rt.withProjectImage(state.effectiveRootfsImage())
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 		return state, fmt.Errorf("design-and-review: move issue to Planning: %w", err)
@@ -147,6 +150,7 @@ func runDesignAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFl
 	syncRes, err := rt.sandbox.RunStep(ctx, "design-sync-base", 1, microvm.Request{
 		Command:     buildSyncOpenSpecBranchCommand(state.BaseBranch, state.DesignBranch),
 		ResumeFrom:  state.WorkspaceJobID,
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -163,6 +167,7 @@ func runSpecsAndTasks(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlow
 	}
 	in := raw.withDefaults()
 	state.ensureOpenSpecDefaults()
+	rt = rt.withProjectImage(state.effectiveRootfsImage())
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 		return state, fmt.Errorf("specs-and-tasks: move issue to Planning: %w", err)
@@ -172,6 +177,7 @@ func runSpecsAndTasks(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlow
 	syncRes, err := rt.sandbox.RunStep(ctx, "specs-sync-base", 1, microvm.Request{
 		Command:     buildSyncOpenSpecBranchCommand(state.BaseBranch, state.Branch),
 		ResumeFrom:  state.WorkspaceJobID,
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -401,6 +407,7 @@ func runOpenSpecStrictValidation(ctx hatchet.Context, rt devFlowRuntime, state *
 	valRes, runErr := rt.sandbox.RunStep(ctx, "openspec-validate", state.SpecTasksCycles, microvm.Request{
 		Command:    buildValidateOpenSpecCommand(state.ChangeID, state.ChangeDir),
 		ResumeFrom: state.WorkspaceJobID,
+		Image:      state.effectiveRootfsImage(),
 	})
 	if valRes.ID != "" && runErr == nil {
 		state.WorkspaceJobID = valRes.ID
@@ -462,6 +469,7 @@ func pushArtifactFiles(ctx hatchet.Context, rt devFlowRuntime, state *devFlowSta
 	pushRes, err := rt.sandbox.RunStep(ctx, stage, cycle, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.WorkspaceJobID,
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {

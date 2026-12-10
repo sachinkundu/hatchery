@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -492,5 +495,183 @@ func TestSandboxPreconditionFailedAndFetchLog(t *testing.T) {
 
 	if _, err := fetchSandboxLog(context.Background(), client, "missing", "stdout.log", 1024); err == nil {
 		t.Fatal("expected error for missing log artifact")
+	}
+}
+
+func TestEnsureSandboxImage_UnixSocketAndRunnerBinding(t *testing.T) {
+	// Use a short directory under /tmp to stay well within macOS's 104-byte sun_path limit.
+	sockDir, err := os.MkdirTemp("/tmp", "hrun-")
+	if err != nil {
+		t.Fatalf("mkdir temp socket dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "r.sock")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var (
+		mu             sync.Mutex
+		gotEnsureReqs  []ensureImageRequest
+		gotStepReqs    []microvm.Request
+		nextEnsureResp ensureImageResponse
+		nextEnsureCode int
+		nextEnsureMsg  string
+		ensureDelay    time.Duration
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/images/ensure", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req ensureImageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		gotEnsureReqs = append(gotEnsureReqs, req)
+		delay := ensureDelay
+		code := nextEnsureCode
+		msg := nextEnsureMsg
+		resp := nextEnsureResp
+		mu.Unlock()
+
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		if code != 0 && code != http.StatusOK {
+			http.Error(w, msg, code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	mux.HandleFunc("/jobs/", func(w http.ResponseWriter, r *http.Request) {
+		var req microvm.Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		gotStepReqs = append(gotStepReqs, req)
+		mu.Unlock()
+		jobID := strings.TrimPrefix(r.URL.Path, "/jobs/")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(microvm.Result{ID: jobID, State: "completed"})
+	})
+
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Intentionally configure a tiny 40ms client.Timeout to prove ensureSandboxImage
+	// ignores the 10s polling Timeout so slow cold Docker builds succeed.
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, "unix", sockPath)
+			},
+		},
+		Timeout: 40 * time.Millisecond,
+	}
+
+	const jobID = "550e8400-e29b-41d4-a716-446655440000-intake-1"
+
+	// 1. Explicit Dockerfile with delay exceeding client.Timeout.
+	mu.Lock()
+	ensureDelay = 90 * time.Millisecond
+	nextEnsureCode = http.StatusOK
+	nextEnsureResp = ensureImageResponse{Image: "sachin-hatchery-0123456789abcdef.ext4", CacheHit: false}
+	mu.Unlock()
+
+	img, err := ensureSandboxImage(context.Background(), client, jobID, "sachin/hatchery", "  deploy/ci.Dockerfile  ")
+	if err != nil {
+		t.Fatalf("ensureSandboxImage explicit dockerfile: %v", err)
+	}
+	if img != "sachin-hatchery-0123456789abcdef.ext4" {
+		t.Fatalf("image = %q, want sachin-hatchery-0123456789abcdef.ext4", img)
+	}
+
+	// 2. Empty fallback (neither explicit dockerfile nor .hatchery/Dockerfile exists).
+	mu.Lock()
+	ensureDelay = 0
+	nextEnsureResp = ensureImageResponse{Image: "", CacheHit: false}
+	mu.Unlock()
+
+	img, err = ensureSandboxImage(context.Background(), client, jobID, "sachin/hatchery-test", "")
+	if err != nil {
+		t.Fatalf("ensureSandboxImage fallback: %v", err)
+	}
+	if img != "" {
+		t.Fatalf("fallback image = %q, want empty", img)
+	}
+
+	// 3. HTTP error from runner surfaces as *sandboxHTTPError.
+	mu.Lock()
+	nextEnsureCode = http.StatusBadRequest
+	nextEnsureMsg = "configured dockerfile not found"
+	mu.Unlock()
+
+	_, err = ensureSandboxImage(context.Background(), client, jobID, "sachin/hatchery", "missing.Dockerfile")
+	var httpErr *sandboxHTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusBadRequest || !strings.Contains(httpErr.Message, "not found") {
+		t.Fatalf("got err=%v, want 400 sandboxHTTPError", err)
+	}
+
+	// 4. Invalid image name returned by server is rejected fail-closed.
+	mu.Lock()
+	nextEnsureCode = http.StatusOK
+	nextEnsureResp = ensureImageResponse{Image: "../escape.ext4"}
+	mu.Unlock()
+	if _, err := ensureSandboxImage(context.Background(), client, jobID, "sachin/hatchery", "deploy/ci.Dockerfile"); err == nil {
+		t.Fatal("expected error for invalid image name from runner")
+	}
+
+	// 5. Validation errors for missing client/jobID/repo.
+	if _, err := ensureSandboxImage(context.Background(), nil, jobID, "sachin/hatchery", ""); err == nil {
+		t.Fatal("expected error for nil client")
+	}
+	if _, err := ensureSandboxImage(context.Background(), client, "", "sachin/hatchery", ""); err == nil {
+		t.Fatal("expected error for empty jobID")
+	}
+	if _, err := ensureSandboxImage(context.Background(), client, jobID, "", ""); err == nil {
+		t.Fatal("expected error for empty repo")
+	}
+
+	// 6. httpSandboxRunner.withImage binds image onto RunStep when req.Image is unset,
+	// preserves explicit req.Image, and EnsureImage calls the Unix socket endpoint.
+	mu.Lock()
+	nextEnsureCode = http.StatusOK
+	nextEnsureResp = ensureImageResponse{Image: "sachin-hatchery-fedcba9876543210.ext4", CacheHit: true}
+	mu.Unlock()
+
+	runner := httpSandboxRunner{client: client}
+	ensured, err := runner.EnsureImage(context.Background(), jobID, "sachin/hatchery", "deploy/ci.Dockerfile")
+	if err != nil || ensured != "sachin-hatchery-fedcba9876543210.ext4" {
+		t.Fatalf("httpSandboxRunner.EnsureImage = (%q, %v)", ensured, err)
+	}
+
+	ctx := newFakeHatchetContext(context.Background(), "550e8400-e29b-41d4-a716-446655440000")
+	bound := runner.withImage(ensured)
+	if _, err := bound.RunStep(ctx, "implement", 1, microvm.Request{Command: "make check"}); err != nil {
+		t.Fatalf("bound.RunStep default image: %v", err)
+	}
+	if _, err := bound.RunStep(ctx, "implement", 2, microvm.Request{Command: "make check", Image: "explicit-override-1111111111111111.ext4"}); err != nil {
+		t.Fatalf("bound.RunStep explicit image: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotEnsureReqs) < 2 || gotEnsureReqs[0].JobID != jobID || gotEnsureReqs[0].Repo != "sachin/hatchery" || gotEnsureReqs[0].Dockerfile != "deploy/ci.Dockerfile" {
+		t.Fatalf("unexpected ensure requests: %+v", gotEnsureReqs)
+	}
+	if len(gotStepReqs) != 2 || gotStepReqs[0].Image != ensured || gotStepReqs[1].Image != "explicit-override-1111111111111111.ext4" {
+		t.Fatalf("unexpected step requests: %+v", gotStepReqs)
 	}
 }

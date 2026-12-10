@@ -35,10 +35,18 @@ type recordedSandboxCall struct {
 	req   microvm.Request
 }
 
+type recordedEnsureImageCall struct {
+	workspaceJobID string
+	repo           string
+	dockerfile     string
+}
+
 type fakeSandboxRunner struct {
-	calls []recordedSandboxCall
-	runFn func(call recordedSandboxCall) (microvm.Result, error)
-	logs  map[string]string
+	calls       []recordedSandboxCall
+	runFn       func(call recordedSandboxCall) (microvm.Result, error)
+	ensureCalls []recordedEnsureImageCall
+	ensureFn    func(workspaceJobID, repo, dockerfile string) (string, error)
+	logs        map[string]string
 }
 
 func (f *fakeSandboxRunner) RunStep(_ hatchet.Context, stage string, cycle int, req microvm.Request) (microvm.Result, error) {
@@ -51,6 +59,18 @@ func (f *fakeSandboxRunner) RunStep(_ hatchet.Context, stage string, cycle int, 
 		ID:    fmt.Sprintf("job-%s-%d", stage, cycle),
 		State: "completed",
 	}, nil
+}
+
+func (f *fakeSandboxRunner) EnsureImage(_ context.Context, workspaceJobID, repo, dockerfile string) (string, error) {
+	f.ensureCalls = append(f.ensureCalls, recordedEnsureImageCall{
+		workspaceJobID: workspaceJobID,
+		repo:           repo,
+		dockerfile:     dockerfile,
+	})
+	if f.ensureFn != nil {
+		return f.ensureFn(workspaceJobID, repo, dockerfile)
+	}
+	return "", nil
 }
 
 func (f *fakeSandboxRunner) ReadLog(_ context.Context, jobID, name string) (string, error) {
@@ -2025,4 +2045,262 @@ func TestMultiAgentCodeReviewPRPostingAndFallbacks(t *testing.T) {
 	if got := parseArchivedDir("HEAD_SHA=abc\nARCHIVED_DIR=openspec/changes/archive/2026-12-07-sac-1\n"); got != "openspec/changes/archive/2026-12-07-sac-1" {
 		t.Fatalf("parseArchivedDir = %q", got)
 	}
+}
+
+func TestDevFlow_ProjectRootfsImagePropagationAndRefresh(t *testing.T) {
+	const (
+		imgV1 = "sachin-hatchery-1111111111111111.ext4"
+		imgV2 = "sachin-hatchery-2222222222222222.ext4"
+		imgV3 = "sachin-hatchery-3333333333333333.ext4"
+	)
+
+	t.Run("explicit project dockerfile, propagation across all stages, and refresh on revision", func(t *testing.T) {
+		lin := &fakeLinearClient{
+			issue: linear.Issue{Identifier: "SAC-395", Title: "Wire project rootfs"},
+		}
+		fg := &fakeForgeProvider{}
+		verifyAttempts := 0
+		sb := &fakeSandboxRunner{
+			ensureFn: func(workspaceJobID, repo, dockerfile string) (string, error) {
+				if repo != "sachin/hatchery" || dockerfile != "deploy/ci.Dockerfile" {
+					t.Errorf("EnsureImage(%q, %q, %q) unexpected args", workspaceJobID, repo, dockerfile)
+				}
+				switch {
+				case strings.HasPrefix(workspaceJobID, "fc-intake"):
+					return imgV1, nil
+				case strings.HasPrefix(workspaceJobID, "fc-push-pr"):
+					return imgV2, nil
+				case strings.HasPrefix(workspaceJobID, "fc-push-ci-fix"):
+					return imgV3, nil
+				default:
+					return imgV3, nil
+				}
+			},
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				id := fmt.Sprintf("fc-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "intake":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base001\n"}, nil
+				case "propose", "design", "specs-tasks", "plan-demo", "implement", "fix-ci", "openspec-archive":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"})}, nil
+				case "proposal-review", "design-review", "specs-tasks-review", "code-review", "demo-verify":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"ok"}`)})}, nil
+				case "push-proposal", "push-design", "open-pr", "push-pr", "push-ci-fix":
+					return microvm.Result{ID: id, State: "completed", Stdout: fmt.Sprintf("HEAD_SHA=%s\n", id)}, nil
+				case "verify-ci":
+					verifyAttempts++
+					if verifyAttempts == 1 {
+						return microvm.Result{ID: id, State: "failed", Stderr: "lint error"}, errors.New("exit status 1")
+					}
+					return microvm.Result{ID: id, State: "completed", Stdout: "ok"}, nil
+				case "demo-bundle":
+					return microvm.Result{ID: id, State: "completed", Stdout: "DEMO_BUNDLE_EMPTY=true\n"}, nil
+				case "archive-push":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=arch001\nARCHIVED_DIR=openspec/changes/archive/2026-12-10-sac-395\n"}, nil
+				default:
+					return microvm.Result{ID: id, State: "completed"}, nil
+				}
+			},
+		}
+
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  lin,
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			prompts: mustTestPrompts(t),
+			projects: map[string]linear.ProjectConfig{
+				"hatchery": {
+					Repo:       "sachin/hatchery",
+					Dockerfile: "deploy/ci.Dockerfile",
+				},
+			},
+		}
+		// Leave in.Dockerfile empty to also verify rt.projects fallback by Repo.
+		in := devFlowInput{
+			IssueID:       "SAC-395",
+			Title:         "Wire project rootfs",
+			GitProvider:   "forgejo",
+			GitRemote:     "https://forgejo.local/sachin/hatchery.git",
+			VMGitRemote:   "http://10.200.0.1:8098/sachin/hatchery.git",
+			Repo:          "sachin/hatchery",
+			BaseBranch:    "main",
+			CIMode:        "local",
+			VerifyCommand: "make check",
+			WaitForHuman:  false,
+		}
+
+		ctx := &fakeDurableContext{}
+		state, err := handleIntake(ctx, in, rt)
+		if err != nil {
+			t.Fatalf("intake: %v", err)
+		}
+		if state.Dockerfile != "deploy/ci.Dockerfile" || state.RootfsImage != imgV1 {
+			t.Fatalf("post-intake Dockerfile=%q RootfsImage=%q, want deploy/ci.Dockerfile and %s", state.Dockerfile, state.RootfsImage, imgV1)
+		}
+		ctx.parentState = state
+		state, err = runTestPlanningDAG(ctx, in, rt)
+		if err != nil {
+			t.Fatalf("planning DAG: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handlePlanDemo(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("plan-demo: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleOpenPR(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("open-pr: %v", err)
+		}
+		ctx.parentState = state
+		state, err = runTestImplementationDAG(ctx, in, rt)
+		if err != nil {
+			t.Fatalf("implementation DAG: %v", err)
+		}
+		if state.RootfsImage != imgV2 {
+			t.Fatalf("post-impl RootfsImage = %q, want refreshed %s", state.RootfsImage, imgV2)
+		}
+		ctx.parentState = state
+		state, err = handleCIAndFix(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("ci-and-fix: %v", err)
+		}
+		if state.RootfsImage != imgV3 {
+			t.Fatalf("post-ci RootfsImage = %q, want refreshed %s", state.RootfsImage, imgV3)
+		}
+		ctx.parentState = state
+		state, err = handlePRReview(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("pr-review: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleArchiveChange(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("archive-change: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleConclude(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("conclude: %v", err)
+		}
+
+		// Verify EnsureImage was called at intake + after apply-change push + after ci fix push.
+		if len(sb.ensureCalls) != 3 {
+			t.Fatalf("ensureCalls = %+v, want 3 calls", sb.ensureCalls)
+		}
+
+		// Verify every Firecracker call got the expected image version.
+		seenVerifyCI := 0
+		for _, call := range sb.calls {
+			switch call.stage {
+			case "intake":
+				if call.req.Image != "" {
+					t.Errorf("intake clone should use default rootfs, got Image=%q", call.req.Image)
+				}
+			case "openspec-bootstrap", "propose", "proposal-review", "push-proposal",
+				"design-sync-base", "design", "design-review", "push-design",
+				"specs-sync-base", "specs-tasks", "openspec-validate", "specs-tasks-review",
+				"plan-demo", "demo-plan-validate", "open-pr", "implement", "push-pr":
+				if call.req.Image != imgV1 {
+					t.Errorf("stage %s cycle %d Image=%q, want %s", call.stage, call.cycle, call.req.Image, imgV1)
+				}
+			case "code-review", "demo-verify", "fix-ci", "push-ci-fix":
+				if call.req.Image != imgV2 {
+					t.Errorf("stage %s cycle %d Image=%q, want %s", call.stage, call.cycle, call.req.Image, imgV2)
+				}
+			case "verify-ci":
+				seenVerifyCI++
+				want := imgV2
+				if seenVerifyCI == 2 {
+					want = imgV3
+				}
+				if call.req.Image != want {
+					t.Errorf("verify-ci #%d Image=%q, want %s", seenVerifyCI, call.req.Image, want)
+				}
+			case "demo-run":
+				// Cycle 1 runs in code-review (imgV2); post-CI demo refresh runs on imgV3.
+				if call.req.Image != imgV2 && call.req.Image != imgV3 {
+					t.Errorf("demo-run cycle %d Image=%q, want %s or %s", call.cycle, call.req.Image, imgV2, imgV3)
+				}
+			case "demo-bundle", "archive-checkout", "openspec-archive", "archive-push":
+				if call.req.Image != imgV3 {
+					t.Errorf("stage %s Image=%q, want %s", call.stage, call.req.Image, imgV3)
+				}
+			}
+		}
+		if state.FinalState != "Done" {
+			t.Fatalf("FinalState = %q, want Done", state.FinalState)
+		}
+	})
+
+	t.Run("convention .hatchery/Dockerfile auto-detection and default rootfs fallback", func(t *testing.T) {
+		autoSB := &fakeSandboxRunner{
+			ensureFn: func(_, _, dockerfile string) (string, error) {
+				if dockerfile != "" {
+					t.Errorf("expected empty explicit dockerfile for convention auto-detect, got %q", dockerfile)
+				}
+				return "sachin-app-aaaaaaaaaaaaaaaa.ext4", nil
+			},
+		}
+		in := devFlowInput{
+			IssueID:     "SAC-395A",
+			GitRemote:   "https://forgejo.local/sachin/app.git",
+			VMGitRemote: "http://10.200.0.1:8098/sachin/app.git",
+			Repo:        "sachin/app",
+		}
+		st, err := handleIntake(&fakeDurableContext{}, in, devFlowRuntime{sandbox: autoSB})
+		if err != nil {
+			t.Fatalf("auto-detect intake: %v", err)
+		}
+		if st.RootfsImage != "sachin-app-aaaaaaaaaaaaaaaa.ext4" || len(autoSB.ensureCalls) != 1 {
+			t.Fatalf("auto-detect state=%+v ensureCalls=%+v", st, autoSB.ensureCalls)
+		}
+
+		// Fallback to default rootfs.ext4 when runner returns "".
+		fallbackSB := &fakeSandboxRunner{
+			ensureFn: func(_, _, _ string) (string, error) { return "", nil },
+		}
+		stFallback, err := handleIntake(&fakeDurableContext{}, in, devFlowRuntime{sandbox: fallbackSB})
+		if err != nil {
+			t.Fatalf("fallback intake: %v", err)
+		}
+		if stFallback.RootfsImage != "" || len(fallbackSB.ensureCalls) != 1 {
+			t.Fatalf("fallback state=%+v ensureCalls=%+v", stFallback, fallbackSB.ensureCalls)
+		}
+
+		// EnsureImage failure fails intake cleanly.
+		errSB := &fakeSandboxRunner{
+			ensureFn: func(_, _, _ string) (string, error) { return "", errors.New("docker build failed") },
+		}
+		if _, err := handleIntake(&fakeDurableContext{}, in, devFlowRuntime{sandbox: errSB}); err == nil || !strings.Contains(err.Error(), "docker build failed") {
+			t.Fatalf("expected ensure error, got %v", err)
+		}
+	})
+
+	t.Run("macos code_runner skips EnsureImage and clears effectiveRootfsImage", func(t *testing.T) {
+		sb := &fakeSandboxRunner{
+			ensureFn: func(_, _, _ string) (string, error) {
+				t.Fatal("EnsureImage must not be called for code_runner=macos")
+				return "", nil
+			},
+		}
+		in := devFlowInput{
+			IssueID:    "IOS-99",
+			GitRemote:  "https://forgejo.local/sachin/ios.git",
+			Repo:       "sachin/ios",
+			CodeRunner: "macos",
+			Dockerfile: "deploy/ci.Dockerfile",
+		}
+		st, err := handleIntake(&fakeDurableContext{}, in, devFlowRuntime{sandbox: sb})
+		if err != nil {
+			t.Fatalf("macos intake: %v", err)
+		}
+		if st.RootfsImage != "" || len(sb.ensureCalls) != 0 {
+			t.Fatalf("expected empty RootfsImage and 0 ensure calls, got image=%q calls=%d", st.RootfsImage, len(sb.ensureCalls))
+		}
+		st.RootfsImage = "should-be-ignored-1111111111111111.ext4"
+		if got := st.effectiveRootfsImage(); got != "" {
+			t.Fatalf("effectiveRootfsImage for macos = %q, want empty", got)
+		}
+	})
 }

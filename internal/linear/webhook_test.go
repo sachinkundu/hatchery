@@ -437,3 +437,60 @@ func TestClassifyEvents_EnvPropagation(t *testing.T) {
 		t.Fatalf("legacy comment = (%s, env=%q), want (%s, %q)", legacyCommentRes.Kind, legacyCommentRes.Env, ActionHumanResponse, EnvProd)
 	}
 }
+
+func TestClassifyIssueEvent_DockerfilePropagation(t *testing.T) {
+	cfg := RouterConfig{
+		AppActorID:    "app-1",
+		TriggerStates: []string{"Todo"},
+		Projects: map[string]ProjectConfig{
+			"hatchery": {
+				Repo:       "sachin/hatchery",
+				Dockerfile: "deploy/ci.Dockerfile",
+			},
+			"hatchery-test": {
+				Repo: "sachin/hatchery-test",
+			},
+		},
+	}
+	ev := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       &WebhookActor{ID: "human-1", Type: "user"},
+		UpdatedFrom: map[string]any{"stateId": "st-backlog"},
+	}
+
+	devIssue := WebhookIssueData{
+		ID:         "uuid-df-1",
+		Identifier: "SAC-395",
+		Title:      "Wire project dockerfile",
+		State:      &WorkflowState{ID: "st-todo", Name: "Todo"},
+		Project:    &Project{ID: "p-hatchery", Name: "hatchery"},
+	}
+	devRes := ClassifyIssueEvent(ev, devIssue, cfg)
+	if devRes.Kind != ActionTriggerFlow || devRes.Trigger == nil {
+		t.Fatalf("got %+v, want ActionTriggerFlow", devRes)
+	}
+	if devRes.Trigger.Dockerfile != "deploy/ci.Dockerfile" {
+		t.Fatalf("dev Trigger.Dockerfile = %q, want deploy/ci.Dockerfile", devRes.Trigger.Dockerfile)
+	}
+
+	bugIssue := devIssue
+	bugIssue.Labels = []IssueLabel{{ID: "l-bug", Name: "Bug"}}
+	bugRes := ClassifyIssueEvent(ev, bugIssue, cfg)
+	if bugRes.Kind != ActionTriggerBugFlow || bugRes.Trigger == nil {
+		t.Fatalf("got %+v, want ActionTriggerBugFlow", bugRes)
+	}
+	if bugRes.Trigger.Dockerfile != "deploy/ci.Dockerfile" {
+		t.Fatalf("bug Trigger.Dockerfile = %q, want deploy/ci.Dockerfile", bugRes.Trigger.Dockerfile)
+	}
+
+	defaultIssue := devIssue
+	defaultIssue.Project = &Project{ID: "p-test", Name: "hatchery-test"}
+	defaultRes := ClassifyIssueEvent(ev, defaultIssue, cfg)
+	if defaultRes.Kind != ActionTriggerFlow || defaultRes.Trigger == nil {
+		t.Fatalf("got %+v, want ActionTriggerFlow", defaultRes)
+	}
+	if defaultRes.Trigger.Dockerfile != "" {
+		t.Fatalf("default Trigger.Dockerfile = %q, want empty", defaultRes.Trigger.Dockerfile)
+	}
+}

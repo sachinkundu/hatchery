@@ -64,6 +64,7 @@ type exploratoryProjectState struct {
 	Repo            string                     `json:"repo"`
 	BaseBranch      string                     `json:"base_branch"`
 	CodeRunner      string                     `json:"code_runner,omitempty"`
+	RootfsImage     string                     `json:"rootfs_image,omitempty"`
 	WorkspaceJobID  string                     `json:"workspace_job_id,omitempty"`
 	HeadSHA         string                     `json:"head_sha,omitempty"`
 	TestingCount    int                        `json:"testing_count"`
@@ -230,6 +231,7 @@ func runSandboxedBugVerification(
 		Prompt:     promptText,
 		JSONSchema: prompts.BugVerifyBatchSchema,
 		ResumeFrom: projState.WorkspaceJobID,
+		Image:      projState.RootfsImage,
 		Repo:       sel.Config.Repo,
 	})
 	if res.ID != "" {
@@ -447,6 +449,7 @@ func runSandboxedExploration(
 		Prompt:     promptText,
 		JSONSchema: prompts.ExploratoryReportSchema,
 		ResumeFrom: projState.WorkspaceJobID,
+		Image:      projState.RootfsImage,
 		Repo:       sel.Config.Repo,
 	})
 	if res.ID != "" {

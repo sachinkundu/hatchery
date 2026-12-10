@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"hatchery/internal/rootfs"
 )
 
 // Project target environments used to isolate staging and production Hatchet tenants.
@@ -81,6 +83,7 @@ type ProjectConfig struct {
 	SetupCommand  string            `json:"setup_command,omitempty"`  // optional command run once after checkout on code_runner
 	VerifyCommand string            `json:"verify_command,omitempty"` // verification command used by ci_mode=local and agent prompts
 	DeveloperDir  string            `json:"developer_dir,omitempty"`  // optional Xcode DEVELOPER_DIR for code_runner=macos
+	Dockerfile    string            `json:"dockerfile,omitempty"`     // optional relative Dockerfile path for Firecracker rootfs
 	Exploratory   ExploratoryConfig `json:"exploratory,omitzero"`
 }
 
@@ -173,6 +176,11 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 	cfg.SetupCommand = strings.TrimSpace(cfg.SetupCommand)
 	cfg.VerifyCommand = strings.TrimSpace(cfg.VerifyCommand)
 	cfg.DeveloperDir = strings.TrimSpace(cfg.DeveloperDir)
+	dockerfile, err := resolveProjectDockerfile(name, cfg.Dockerfile)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg.Dockerfile = dockerfile
 	exploratory, err := resolveExploratoryConfig(name, cfg.Exploratory)
 	if err != nil {
 		return ProjectConfig{}, err
@@ -189,6 +197,18 @@ func resolveProjectEnv(name, raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("linear: project %q has unsupported env %q", name, env)
 	}
+}
+
+func resolveProjectDockerfile(name, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	clean, err := rootfs.ValidateDockerfilePath(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("linear: project %q has invalid dockerfile: %w", name, err)
+	}
+	return clean, nil
 }
 
 func resolveExploratoryConfig(name string, exp ExploratoryConfig) (ExploratoryConfig, error) {

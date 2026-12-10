@@ -126,7 +126,8 @@ Every repository managed by Hatchery should satisfy these local conventions befo
    - `host`: inherits `git_provider`, `git_remote`, `vm_git_remote`, `bot_username`, and `git_author` from `hosts.<name>`.
    - `code_runner`: `"firecracker"` (default) or `"macos"`.
    - `ci_mode`: `"forge"` (default, waits for Forgejo/GitHub CI) or `"local"` (runs `verify_command` inside the worker).
-   - `setup_command`: optional shell command run once right after `macos-checkout` (e.g., `make generate`).
+   - `dockerfile`: optional relative path to a Dockerfile inside the repository (e.g., `"deploy/ci.Dockerfile"`) used to build and cache a per-project Firecracker `ext4` rootfs via `POST /images/ensure` (ignored when `code_runner: "macos"`). Paths are validated fail-closed (no leading `/`, `..`, `\`, or NUL). When omitted, Firecracker projects auto-detect `.hatchery/Dockerfile` if present or fall back to Hatchery's default `rootfs.ext4`. When explicitly configured, a missing file fails intake with HTTP 400. In `dev-flow` and `bug-flow`, active project images are automatically refreshed after agent code pushes (cache hit when unchanged; fails fast if a Dockerfile edit breaks the build).
+   - `setup_command`: optional shell command run once after checkout (e.g., `make generate` on macOS, or `go mod download` on Firecracker). When a Firecracker project uses a custom `dockerfile` or `.hatchery/Dockerfile`, `setup_command` is automatically deferred to run inside the resolved project rootfs image rather than the minimal default rootfs.
    - `verify_command`: injected into agent prompts (`implement`, `code-review`, `ci-fix`, `pr-feedback`, `bug-flow`) and executed by `ci_mode: "local"`.
    - `developer_dir`: optional `DEVELOPER_DIR` validated under `/Applications/` or `/Library/Developer/` on `hatchery-macos`.
 

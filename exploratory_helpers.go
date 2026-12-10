@@ -189,6 +189,7 @@ func projectDevFlowState(cfg linear.ProjectConfig) devFlowState {
 		SetupCommand:  strings.TrimSpace(cfg.SetupCommand),
 		VerifyCommand: strings.TrimSpace(cfg.VerifyCommand),
 		DeveloperDir:  strings.TrimSpace(cfg.DeveloperDir),
+		Dockerfile:    strings.TrimSpace(cfg.Dockerfile),
 	}
 }
 
@@ -253,12 +254,13 @@ func checkoutExploratoryWorkspace(
 	if err != nil {
 		return devFlowRuntime{}, err
 	}
+	cloneSetup := resolveCloneSetupCommand(cfg.SetupCommand, cfg.Dockerfile, pState.usesMacOSCodeRunner())
 	cmd := buildExploratoryCloneCommand(
 		cloneURL,
 		pState.BaseBranch,
 		cfg.GitAuthor.Name,
 		cfg.GitAuthor.Email,
-		cfg.SetupCommand,
+		cloneSetup,
 	)
 	res, err := codeRT.sandbox.RunStep(ctx, "exploratory-checkout", 1, microvm.Request{
 		Command:     cmd,
@@ -271,7 +273,49 @@ func checkoutExploratoryWorkspace(
 	if sha := parseHeadSHA(res.Stdout); sha != "" {
 		projState.HeadSHA = sha
 	}
+	if !pState.usesMacOSCodeRunner() {
+		image, imgErr := codeRT.ensureProjectImage(ctx, projState.WorkspaceJobID, cfg.Repo, cfg.Dockerfile)
+		if imgErr != nil {
+			return devFlowRuntime{}, fmt.Errorf("ensure rootfs image for %s: %w", cfg.Repo, imgErr)
+		}
+		projState.RootfsImage = image
+		if image != "" {
+			ctx.Log(fmt.Sprintf("[rootfs] using project image %s for %s", image, projectName))
+		}
+		codeRT = codeRT.withProjectImage(image)
+		if err := runDeferredExploratorySetup(ctx, codeRT, pState, cfg, projState); err != nil {
+			return devFlowRuntime{}, err
+		}
+	}
 	return codeRT, nil
+}
+
+func runDeferredExploratorySetup(
+	ctx hatchet.Context,
+	codeRT devFlowRuntime,
+	pState devFlowState,
+	cfg linear.ProjectConfig,
+	projState *exploratoryProjectState,
+) error {
+	if projState.RootfsImage == "" || strings.TrimSpace(cfg.SetupCommand) == "" {
+		return nil
+	}
+	setupRes, err := codeRT.sandbox.RunStep(ctx, "exploratory-setup", 1, microvm.Request{
+		Command:     buildProjectSetupCommand(cfg.SetupCommand),
+		ResumeFrom:  projState.WorkspaceJobID,
+		Image:       projState.RootfsImage,
+		Credentials: []string{pState.gitCredential()},
+	})
+	if err != nil {
+		return fmt.Errorf("run setup_command for %s: %w", cfg.Repo, err)
+	}
+	if setupRes.ID != "" {
+		projState.WorkspaceJobID = setupRes.ID
+	}
+	if sha := parseHeadSHA(setupRes.Stdout); sha != "" {
+		projState.HeadSHA = sha
+	}
+	return nil
 }
 
 func ensureCleanExploratoryWorkspace(
@@ -285,6 +329,9 @@ func ensureCleanExploratoryWorkspace(
 		return checkoutExploratoryWorkspace(ctx, rt, projectName, cfg, projState)
 	}
 	pState := projectDevFlowState(cfg)
+	if !pState.usesMacOSCodeRunner() {
+		pState.RootfsImage = projState.RootfsImage
+	}
 	codeRT, err := rt.withCodeRunner(pState)
 	if err != nil {
 		return devFlowRuntime{}, err
@@ -292,6 +339,7 @@ func ensureCleanExploratoryWorkspace(
 	res, err := codeRT.sandbox.RunStep(ctx, "exploratory-clean", 1, microvm.Request{
 		Command:    buildExploratoryCleanCommand(),
 		ResumeFrom: projState.WorkspaceJobID,
+		Image:      pState.effectiveRootfsImage(),
 	})
 	if err != nil {
 		return devFlowRuntime{}, fmt.Errorf("clean workspace for %s: %w", cfg.Repo, err)
@@ -714,6 +762,7 @@ func buildProjectBugTriggerPayload(cfg linear.ProjectConfig, issue linear.Issue)
 		SetupCommand:   cfg.SetupCommand,
 		VerifyCommand:  cfg.VerifyCommand,
 		DeveloperDir:   cfg.DeveloperDir,
+		Dockerfile:     cfg.Dockerfile,
 	}
 }
 

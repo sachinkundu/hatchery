@@ -284,3 +284,76 @@ func TestProjectConfig_EnvValidationAndDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectConfig_DockerfileValidationAndNormalization(t *testing.T) {
+	raw := `{
+		"projects": {
+			"omitted": {
+				"repo": "sachin/omitted",
+				"git_remote": "https://forgejo.local/sachin/omitted.git"
+			},
+			"blank": {
+				"repo": "sachin/blank",
+				"git_remote": "https://forgejo.local/sachin/blank.git",
+				"dockerfile": "   "
+			},
+			"explicit": {
+				"repo": "sachin/hatchery",
+				"git_remote": "https://forgejo.local/sachin/hatchery.git",
+				"dockerfile": "  deploy/ci.Dockerfile  "
+			},
+			"dot-slash": {
+				"repo": "sachin/dot-slash",
+				"git_remote": "https://forgejo.local/sachin/dot-slash.git",
+				"dockerfile": " ./build//linux.Dockerfile "
+			}
+		}
+	}`
+	projects, err := ParseProjectRegistry([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseProjectRegistry: %v", err)
+	}
+	wantDF := map[string]string{
+		"omitted":   "",
+		"blank":     "",
+		"explicit":  "deploy/ci.Dockerfile",
+		"dot-slash": "build/linux.Dockerfile",
+	}
+	for name, want := range wantDF {
+		if got := projects[name].Dockerfile; got != want {
+			t.Fatalf("project %q Dockerfile = %q, want %q", name, got, want)
+		}
+	}
+
+	badPaths := []string{
+		"/etc/Dockerfile",
+		"../Dockerfile",
+		"deploy/../../Dockerfile",
+		".",
+		"./",
+		`deploy\\ci.Dockerfile`,
+		"deploy/ci\\u0000.Dockerfile",
+	}
+	for _, bad := range badPaths {
+		badRaw := `{"projects":{"p":{"repo":"a/b","git_remote":"https://x/a/b.git","dockerfile":"` + bad + `"}}}`
+		_, err := ParseProjectRegistry([]byte(badRaw))
+		if err == nil {
+			t.Fatalf("expected error for dockerfile %q", bad)
+		}
+		if !strings.Contains(err.Error(), "has invalid dockerfile") {
+			t.Fatalf("unexpected error for dockerfile %q: %v", bad, err)
+		}
+	}
+
+	exampleProjects, err := LoadProjectRegistry(filepath.Join("..", "..", "deploy", "projects.example.json"))
+	if err != nil {
+		t.Fatalf("LoadProjectRegistry(deploy/projects.example.json): %v", err)
+	}
+	hatcheryCfg, ok := exampleProjects["hatchery"]
+	if !ok {
+		t.Fatal("deploy/projects.example.json missing hatchery project")
+	}
+	if hatcheryCfg.Dockerfile != "deploy/ci.Dockerfile" || hatcheryCfg.Env != EnvProd {
+		t.Fatalf("unexpected hatchery example config: %+v", hatcheryCfg)
+	}
+}

@@ -67,6 +67,7 @@ func registerBugFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 func handleBugIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (devFlowState, error) {
 	in := raw.withBugDefaults()
 	state := newBugFlowState(in)
+	state.Dockerfile = rt.resolveProjectDockerfile(state.Repo, state.Dockerfile)
 
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
@@ -80,7 +81,8 @@ func handleBugIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (
 		return devFlowState{}, err
 	}
 
-	cmd := buildBugCloneCommand(cloneURL, state.BaseBranch, state.Branch, in.GitAuthorName, in.GitAuthorEmail, state.SetupCommand)
+	cloneSetup := resolveCloneSetupCommand(state.SetupCommand, state.Dockerfile, state.usesMacOSCodeRunner())
+	cmd := buildBugCloneCommand(cloneURL, state.BaseBranch, state.Branch, in.GitAuthorName, in.GitAuthorEmail, cloneSetup)
 	res, err := codeRT.sandbox.RunStep(ctx, "intake", 1, microvm.Request{
 		Command:     cmd,
 		Credentials: []string{state.gitCredential()},
@@ -94,11 +96,41 @@ func handleBugIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (
 	}
 	state.Trace = append(state.Trace, "intake:clone")
 
+	if err := ensureIntakeRootfsImage(ctx, codeRT, &state); err != nil {
+		return state, err
+	}
+	if err := runDeferredBugSetup(ctx, codeRT, &state); err != nil {
+		return state, err
+	}
+
 	if err := codeRT.moveLinear(ctx, state.IssueID, "In Progress", "Hatchery Bug Intake", ""); err != nil {
 		return state, fmt.Errorf("intake: move linear issue to In Progress: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:In Progress")
 	return state, nil
+}
+
+func runDeferredBugSetup(ctx hatchet.Context, codeRT devFlowRuntime, state *devFlowState) error {
+	if state.usesMacOSCodeRunner() || state.RootfsImage == "" || strings.TrimSpace(state.SetupCommand) == "" {
+		return nil
+	}
+	stepRT := codeRT.withProjectImage(state.effectiveRootfsImage())
+	setupRes, err := stepRT.sandbox.RunStep(ctx, "intake-setup", 1, microvm.Request{
+		Command:     buildProjectSetupCommand(state.SetupCommand),
+		ResumeFrom:  state.codeWorkspaceID(),
+		Image:       state.effectiveRootfsImage(),
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return fmt.Errorf("intake: run setup_command on %s: %w", state.Repo, err)
+	}
+	if setupRes.ID != "" {
+		state.setCodeWorkspaceID(setupRes.ID)
+	}
+	if sha := parseHeadSHA(setupRes.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	return nil
 }
 
 func handleBugReproduce(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
@@ -218,6 +250,9 @@ func handleFixBug(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.
 	if err := runSingleBugFixCycle(ctx, codeRT, in, &state, ""); err != nil {
 		return state, err
 	}
+	if err := refreshProjectRootfsImage(ctx, codeRT, &state); err != nil {
+		return state, fmt.Errorf("fix-bug: %w", err)
+	}
 	return state, nil
 }
 
@@ -274,6 +309,7 @@ func handleBugOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, 
 	pushRes, err := codeRT.sandbox.RunStep(ctx, "open-pr", 1, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.codeWorkspaceID(),
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -368,6 +404,10 @@ func runBugReviewAndReviseLoop(
 		if err := pushBugReviewPatch(ctx, codeRT, state); err != nil {
 			return err
 		}
+		if err := refreshProjectRootfsImage(ctx, codeRT, state); err != nil {
+			return fmt.Errorf("code-review: %w", err)
+		}
+		codeRT = codeRT.withProjectImage(state.effectiveRootfsImage())
 	}
 }
 
@@ -414,6 +454,7 @@ func pushBugReviewPatch(ctx hatchet.Context, codeRT devFlowRuntime, state *devFl
 	pushRes, err := codeRT.sandbox.RunStep(ctx, "push-bug-fix", cycle, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.codeWorkspaceID(),
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {

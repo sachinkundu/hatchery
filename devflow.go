@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -65,12 +66,49 @@ func (rt devFlowRuntime) now() time.Time {
 	return time.Now().UTC()
 }
 
+func (rt devFlowRuntime) withProjectImage(image string) devFlowRuntime {
+	if r, ok := rt.sandbox.(httpSandboxRunner); ok {
+		rt.sandbox = r.withImage(image)
+	}
+	return rt
+}
+
+func (rt devFlowRuntime) ensureProjectImage(ctx context.Context, workspaceJobID, repo, dockerfile string) (string, error) {
+	ensurer, ok := rt.sandbox.(sandboxImageEnsurer)
+	if !ok {
+		return "", nil
+	}
+	if strings.TrimSpace(workspaceJobID) == "" || strings.TrimSpace(repo) == "" {
+		return "", nil
+	}
+	return ensurer.EnsureImage(ctx, workspaceJobID, repo, strings.TrimSpace(dockerfile))
+}
+
+func (rt devFlowRuntime) resolveProjectDockerfile(repo, explicit string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+	targetRepo := strings.Trim(strings.TrimSpace(repo), "/")
+	if targetRepo == "" || len(rt.projects) == 0 {
+		return ""
+	}
+	for _, key := range slices.Sorted(maps.Keys(rt.projects)) {
+		cfg := rt.projects[key]
+		if strings.EqualFold(strings.Trim(strings.TrimSpace(cfg.Repo), "/"), targetRepo) {
+			if df := strings.TrimSpace(cfg.Dockerfile); df != "" {
+				return df
+			}
+		}
+	}
+	return ""
+}
+
 func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, error) {
 	if !state.usesMacOSCodeRunner() {
 		if rt.sandbox == nil {
 			return devFlowRuntime{}, errors.New("sandbox runner is not configured")
 		}
-		return rt, nil
+		return rt.withProjectImage(state.effectiveRootfsImage()), nil
 	}
 	if rt.macosSandbox == nil {
 		return devFlowRuntime{}, errors.New("macos sandbox runner is not configured for code_runner=macos")
@@ -148,6 +186,7 @@ type devFlowInput struct {
 	SetupCommand          string        `json:"setup_command,omitempty"`
 	VerifyCommand         string        `json:"verify_command,omitempty"`
 	DeveloperDir          string        `json:"developer_dir,omitempty"`
+	Dockerfile            string        `json:"dockerfile,omitempty"`
 }
 
 type devFlowState struct {
@@ -170,6 +209,8 @@ type devFlowState struct {
 	SetupCommand           string   `json:"setup_command,omitempty"`
 	VerifyCommand          string   `json:"verify_command,omitempty"`
 	DeveloperDir           string   `json:"developer_dir,omitempty"`
+	Dockerfile             string   `json:"dockerfile,omitempty"`
+	RootfsImage            string   `json:"rootfs_image,omitempty"`
 	WorkspaceJobID         string   `json:"workspace_job_id,omitempty"`
 	CodeWorkspaceJobID     string   `json:"code_workspace_job_id,omitempty"`
 	Plan                   string   `json:"plan,omitempty"`
@@ -245,6 +286,75 @@ func (s devFlowState) gitCredential() string {
 
 func (s devFlowState) usesMacOSCodeRunner() bool {
 	return strings.EqualFold(strings.TrimSpace(s.CodeRunner), "macos")
+}
+
+func (s devFlowState) effectiveRootfsImage() string {
+	if s.usesMacOSCodeRunner() {
+		return ""
+	}
+	return strings.TrimSpace(s.RootfsImage)
+}
+
+func ensureIntakeRootfsImage(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState) error {
+	if state.usesMacOSCodeRunner() {
+		return nil
+	}
+	image, err := rt.ensureProjectImage(ctx, state.codeWorkspaceID(), state.Repo, state.Dockerfile)
+	if err != nil {
+		return fmt.Errorf("intake: ensure rootfs image for %s: %w", state.Repo, err)
+	}
+	state.RootfsImage = image
+	if image != "" {
+		ctx.Log(fmt.Sprintf("[rootfs] using project image %s", image))
+	}
+	return nil
+}
+
+// refreshProjectRootfsImage re-evaluates the project rootfs image after agent code
+// changes when a project explicitly configures a Dockerfile or already booted from a
+// convention .hatchery/Dockerfile. It intentionally skips repositories with neither to
+// avoid unpacking workspaces on every push, and fails fast if a Dockerfile edit breaks
+// the image build so downstream checks never run against a stale environment.
+func refreshProjectRootfsImage(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState) error {
+	if state.usesMacOSCodeRunner() {
+		return nil
+	}
+	if strings.TrimSpace(state.Dockerfile) == "" && strings.TrimSpace(state.RootfsImage) == "" {
+		return nil
+	}
+	image, err := rt.ensureProjectImage(ctx, state.codeWorkspaceID(), state.Repo, state.Dockerfile)
+	if err != nil {
+		return fmt.Errorf("refresh rootfs image for %s: %w", state.Repo, err)
+	}
+	if image != state.RootfsImage {
+		ctx.Log(fmt.Sprintf("[rootfs] updated project image %q -> %q", state.RootfsImage, image))
+		state.RootfsImage = image
+	}
+	return nil
+}
+
+// resolveCloneSetupCommand determines whether setup_command runs inline during the
+// initial clone step. For Firecracker projects with an explicit dockerfile, setup_command
+// is deferred until after EnsureImage builds the project rootfs; when no explicit
+// dockerfile is set, it is guarded on the absence of .hatchery/Dockerfile so convention
+// Dockerfiles also defer setup_command into the project rootfs.
+func resolveCloneSetupCommand(setupCmd, dockerfile string, isMacOS bool) string {
+	trimmed := strings.TrimSpace(setupCmd)
+	if trimmed == "" || isMacOS {
+		return trimmed
+	}
+	if strings.TrimSpace(dockerfile) != "" {
+		return ""
+	}
+	return "if [ ! -f .hatchery/Dockerfile ]; then\n" + trimmed + "\nfi"
+}
+
+func buildProjectSetupCommand(setupCmd string) string {
+	return strings.Join([]string{
+		"set -eu",
+		strings.TrimSpace(setupCmd),
+		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+	}, "\n")
 }
 
 func (s devFlowState) usesLocalCI() bool {
@@ -489,6 +599,7 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 		SetupCommand:   strings.TrimSpace(in.SetupCommand),
 		VerifyCommand:  strings.TrimSpace(in.VerifyCommand),
 		DeveloperDir:   strings.TrimSpace(in.DeveloperDir),
+		Dockerfile:     rt.resolveProjectDockerfile(in.Repo, in.Dockerfile),
 	}
 
 	if rt.linear != nil {
@@ -517,6 +628,10 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 	}
 	state.Trace = append(state.Trace, "intake:clone")
 
+	if err := ensureIntakeRootfsImage(ctx, rt, &state); err != nil {
+		return state, err
+	}
+
 	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 		return state, fmt.Errorf("intake: move linear issue to Planning: %w", err)
 	}
@@ -535,11 +650,13 @@ func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt 
 	if err != nil {
 		return devFlowState{}, err
 	}
+	rt = rt.withProjectImage(state.effectiveRootfsImage())
 
 	pushCmd := buildOpenPRPushCommand(state.BaseBranch, state.Branch, state.IssueID, state.Title)
 	pushRes, err := rt.sandbox.RunStep(ctx, "open-pr", 1, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.WorkspaceJobID,
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -764,6 +881,7 @@ func runCIWindow(
 		if err := runCIFixStep(ctx, rt, in, state, restoreState, summary, logs, humanGuidance); err != nil {
 			return false, lastSummary, lastLogs, err
 		}
+		rt = rt.withProjectImage(state.effectiveRootfsImage())
 		humanGuidance = ""
 	}
 	return false, lastSummary, lastLogs, nil
@@ -811,6 +929,7 @@ func observeLocalCIOnce(ctx hatchet.Context, rt devFlowRuntime, state *devFlowSt
 	res, runErr := rt.sandbox.RunStep(ctx, "verify-ci", state.CICycles, microvm.Request{
 		Command:    verifyCmd,
 		ResumeFrom: state.codeWorkspaceID(),
+		Image:      state.effectiveRootfsImage(),
 	})
 	if runErr == nil {
 		return true, "local verification passed: " + verifyCmd, "", nil
@@ -860,6 +979,7 @@ func runCIFixStep(
 	pushRes, err := rt.sandbox.RunStep(ctx, "push-ci-fix", state.CICycles, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.codeWorkspaceID(),
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -868,6 +988,9 @@ func runCIFixStep(
 	state.setCodeWorkspaceID(pushRes.ID)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
+	}
+	if err := refreshProjectRootfsImage(ctx, rt, state); err != nil {
+		return fmt.Errorf("ci-and-fix: %w", err)
 	}
 	state.Trace = append(state.Trace, fmt.Sprintf("fix-ci:%d", state.CICycles))
 	return nil
@@ -1001,6 +1124,7 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 		return devFlowState{}, err
 	}
 	state.ensureOpenSpecDefaults()
+	rt = rt.withProjectImage(state.effectiveRootfsImage())
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {
 		return state, fmt.Errorf("archive-change: move issue to Concluding: %w", err)
@@ -1010,6 +1134,7 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 	checkoutRes, err := rt.sandbox.RunStep(ctx, "archive-checkout", 1, microvm.Request{
 		Command:     buildArchiveCheckoutCommand(state.BaseBranch),
 		ResumeFrom:  state.WorkspaceJobID,
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -1039,6 +1164,7 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 	pushRes, err := rt.sandbox.RunStep(ctx, "archive-push", 1, microvm.Request{
 		Command:     buildArchivePushCommand(state.BaseBranch, state.IssueID, state.ChangeID),
 		ResumeFrom:  state.WorkspaceJobID,
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {

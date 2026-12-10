@@ -363,6 +363,7 @@ func handlePRFeedbackRound(
 ) error {
 	state.PRFeedbackCycles++
 	round := state.PRFeedbackCycles
+	rt = rt.withProjectImage(state.effectiveRootfsImage())
 	state.Trace = append(state.Trace, fmt.Sprintf("pr:feedback:%d:%s", round, decision.Summary))
 	ctx.Log(fmt.Sprintf("[pr-review] round %d (%s); running agent update loop", round, decision.Summary))
 
@@ -370,12 +371,14 @@ func handlePRFeedbackRound(
 	if err != nil {
 		return err
 	}
+	rt = rt.withProjectImage(state.effectiveRootfsImage())
 
 	prevSHA := state.HeadSHA
 	pushCmd := buildPushPRFeedbackCommand(state.Branch, state.IssueID, round)
 	pushRes, err := rt.sandbox.RunStep(ctx, "push-pr-feedback", round, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.codeWorkspaceID(),
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -445,25 +448,20 @@ func runPRFeedbackLoop(
 		state.setCodeWorkspaceID(implRes.ID)
 		summary = strings.TrimSpace(implOut.Response)
 		state.Diff = summary
+		if err := refreshProjectRootfsImage(ctx, rt, state); err != nil {
+			return "", fmt.Errorf("pr-feedback round %d cycle %d: %w", round, cycle, err)
+		}
+		rt = rt.withProjectImage(state.effectiveRootfsImage())
 
 		codeVerdict, err := runSandboxedCodeReview(ctx, rt, in, state, stepCycle, "PR Review")
 		if err != nil {
 			return "", fmt.Errorf("pr-feedback-review round %d cycle %d: %w", round, cycle, err)
 		}
-		demoApproved := true
-		demoFeedback = ""
-		if verifyDemo {
-			demoVerdict, demoErr := runSandboxedDemoVerify(ctx, rt, in, state, stepCycle, "PR Review")
-			if demoErr != nil {
-				return "", fmt.Errorf("pr-feedback-demo-verify round %d cycle %d: %w", round, cycle, demoErr)
-			}
-			state.DemoVerdict = demoVerdict.Verdict
-			state.DemoFeedback = demoVerdict.Feedback
-			demoApproved = demoVerdict.Verdict == "approve"
-			if !demoApproved {
-				demoFeedback = demoVerdict.Feedback
-			}
+		demoApproved, nextDemoFeedback, err := verifyPRFeedbackDemo(ctx, rt, in, state, verifyDemo, round, cycle, stepCycle)
+		if err != nil {
+			return "", err
 		}
+		demoFeedback = nextDemoFeedback
 		if codeVerdict.Verdict == "approve" && demoApproved {
 			return summary, nil
 		}
@@ -473,6 +471,29 @@ func runPRFeedbackLoop(
 		}
 	}
 	return summary, nil
+}
+
+func verifyPRFeedbackDemo(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	verifyDemo bool,
+	round, cycle, stepCycle int,
+) (bool, string, error) {
+	if !verifyDemo {
+		return true, "", nil
+	}
+	demoVerdict, err := runSandboxedDemoVerify(ctx, rt, in, state, stepCycle, "PR Review")
+	if err != nil {
+		return false, "", fmt.Errorf("pr-feedback-demo-verify round %d cycle %d: %w", round, cycle, err)
+	}
+	state.DemoVerdict = demoVerdict.Verdict
+	state.DemoFeedback = demoVerdict.Feedback
+	if demoVerdict.Verdict == "approve" {
+		return true, "", nil
+	}
+	return false, demoVerdict.Feedback, nil
 }
 
 func formatPRFeedbackReply(round int, kindsSummary, agentSummary, headSHA string, pushedNewCommit, demoRefreshed bool) string {

@@ -22,6 +22,7 @@ const (
 	sandboxScheduleLimit = 2 * microvm.RunLimit
 	sandboxTaskLimit     = 2*microvm.RunLimit + 5*time.Minute
 	sandboxPollInterval  = 2 * time.Second
+	ensureImageTimeout   = 20 * time.Minute
 )
 
 type workspaceInput = microvm.StepInput
@@ -177,6 +178,74 @@ func (e *sandboxHTTPError) Error() string {
 func isSandboxPreconditionFailed(err error) bool {
 	var httpErr *sandboxHTTPError
 	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusPreconditionFailed
+}
+
+type ensureImageRequest struct {
+	JobID      string `json:"job_id"`
+	Repo       string `json:"repo"`
+	Dockerfile string `json:"dockerfile,omitempty"`
+}
+
+type ensureImageResponse struct {
+	Image    string `json:"image"`
+	CacheHit bool   `json:"cache_hit"`
+}
+
+func ensureSandboxImage(ctx context.Context, client *http.Client, workspaceJobID, repo, dockerfile string) (string, error) {
+	if client == nil {
+		return "", errors.New("sandbox client is required")
+	}
+	jobID := strings.TrimSpace(workspaceJobID)
+	repoName := strings.TrimSpace(repo)
+	if jobID == "" || repoName == "" {
+		return "", errors.New("workspace job ID and repo are required to ensure rootfs image")
+	}
+
+	payload, err := json.Marshal(ensureImageRequest{
+		JobID:      jobID,
+		Repo:       repoName,
+		Dockerfile: strings.TrimSpace(dockerfile),
+	})
+	if err != nil {
+		return "", fmt.Errorf("encode ensure-image request: %w", err)
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, ensureImageTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://runner/images/ensure", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	// Reuse the runner transport without the 10s polling Timeout so cold Docker builds can complete.
+	reqClient := *client
+	reqClient.Timeout = 0
+	resp, err := reqClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("contact sandbox runner ensure-image: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		message, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", &sandboxHTTPError{
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			Message:    strings.TrimSpace(string(message)),
+		}
+	}
+
+	var result ensureImageResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&result); err != nil {
+		return "", fmt.Errorf("read ensure-image response: %w", err)
+	}
+	image := strings.TrimSpace(result.Image)
+	if image != "" && !microvm.ValidImageName(image) {
+		return "", fmt.Errorf("sandbox runner returned invalid image name %q", image)
+	}
+	return image, nil
 }
 
 func fetchSandboxLog(ctx context.Context, client *http.Client, jobID, name string, maxBytes int64) (string, error) {

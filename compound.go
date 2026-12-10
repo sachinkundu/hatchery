@@ -157,6 +157,7 @@ type compoundTargetState struct {
 	BaseBranch       string                  `json:"base_branch"`
 	CompoundBranch   string                  `json:"compound_branch"`
 	HeadSHA          string                  `json:"head_sha,omitempty"`
+	RootfsImage      string                  `json:"rootfs_image,omitempty"`
 	WorkspaceJobID   string                  `json:"workspace_job_id,omitempty"`
 	Digest           langfuse.FrictionDigest `json:"digest"`
 	Proposal         compoundProposal        `json:"proposal,omitzero"`
@@ -396,13 +397,14 @@ func proposeCompoundForTarget(
 	if err != nil {
 		return err
 	}
+	stepRT := rt.withProjectImage(target.RootfsImage)
 
 	digestBytes, err := langfuse.MarshalBoundedDigest(target.Digest, langfuse.MaxFrictionDigestBytes)
 	if err != nil {
 		return fmt.Errorf("propose-compound: marshal friction digest: %w", err)
 	}
 
-	promptText, err := rt.renderPrompt(prompts.Compounder, prompts.CompounderData{
+	promptText, err := stepRT.renderPrompt(prompts.Compounder, prompts.CompounderData{
 		Repo:                target.Repo,
 		BaseBranch:          target.BaseBranch,
 		CompoundBranch:      target.CompoundBranch,
@@ -418,7 +420,7 @@ func proposeCompoundForTarget(
 		return err
 	}
 
-	res, out, err := runCompoundAgyStep(ctx, rt, agyStepSpec{
+	res, out, err := runCompoundAgyStep(ctx, stepRT, agyStepSpec{
 		Workflow:   compoundFlowWorkflowName,
 		Stage:      "propose-compound",
 		Cycle:      attempt,
@@ -428,6 +430,7 @@ func proposeCompoundForTarget(
 		Prompt:     promptText,
 		JSONSchema: prompts.CompoundProposalSchema,
 		ResumeFrom: target.WorkspaceJobID,
+		Image:      target.RootfsImage,
 		Repo:       target.Repo,
 	})
 	if res.ID != "" {
@@ -443,7 +446,7 @@ func proposeCompoundForTarget(
 	}
 	target.Proposal = proposal
 
-	return inspectAndValidateCompoundChanges(ctx, rt, in, target, attempt)
+	return inspectAndValidateCompoundChanges(ctx, stepRT, in, target, attempt)
 }
 
 func prepareCompoundSandboxWorkspace(
@@ -459,35 +462,56 @@ func prepareCompoundSandboxWorkspace(
 	}
 
 	if attempt == 1 || strings.TrimSpace(target.WorkspaceJobID) == "" {
-		cloneURL, err := resolveCompoundCloneURL(target.Project, cfg)
-		if err != nil {
-			return false, false, err
-		}
-		cmd := buildCompoundCheckoutCommand(cloneURL, target.BaseBranch, target.CompoundBranch, cfg.GitAuthor.Name, cfg.GitAuthor.Email, digestBytes)
-		res, err := codeRT.sandbox.RunStep(ctx, "compound-checkout", attempt, microvm.Request{
-			Command:     cmd,
-			Credentials: []string{projectDevFlowState(cfg).gitCredential()},
-		})
-		if err != nil {
-			return false, false, fmt.Errorf("propose-compound: checkout %s: %w", target.Repo, err)
-		}
-		target.WorkspaceJobID = res.ID
-		if sha := parseHeadSHA(res.Stdout); sha != "" {
-			target.HeadSHA = sha
-		}
-		return parseBoolMarker(res.Stdout, "HAS_EVALS_DIR="), parseBoolMarker(res.Stdout, "IS_HATCHERY_REPO="), nil
+		return checkoutCompoundWorkspace(ctx, codeRT, cfg, target, attempt, digestBytes)
 	}
 
 	cmd := buildCompoundRetryPrepCommand(digestBytes)
-	res, err := codeRT.sandbox.RunStep(ctx, "compound-retry-prep", attempt, microvm.Request{
+	stepRT := codeRT.withProjectImage(target.RootfsImage)
+	res, err := stepRT.sandbox.RunStep(ctx, "compound-retry-prep", attempt, microvm.Request{
 		Command:    cmd,
 		ResumeFrom: target.WorkspaceJobID,
+		Image:      target.RootfsImage,
 	})
 	if err != nil {
 		return false, false, fmt.Errorf("propose-compound: retry prep %s: %w", target.Repo, err)
 	}
 	if res.ID != "" {
 		target.WorkspaceJobID = res.ID
+	}
+	return parseBoolMarker(res.Stdout, "HAS_EVALS_DIR="), parseBoolMarker(res.Stdout, "IS_HATCHERY_REPO="), nil
+}
+
+func checkoutCompoundWorkspace(
+	ctx hatchet.Context,
+	codeRT devFlowRuntime,
+	cfg linear.ProjectConfig,
+	target *compoundTargetState,
+	attempt int,
+	digestBytes []byte,
+) (bool, bool, error) {
+	cloneURL, err := resolveCompoundCloneURL(target.Project, cfg)
+	if err != nil {
+		return false, false, err
+	}
+	pState := projectDevFlowState(cfg)
+	cmd := buildCompoundCheckoutCommand(cloneURL, target.BaseBranch, target.CompoundBranch, cfg.GitAuthor.Name, cfg.GitAuthor.Email, digestBytes)
+	res, err := codeRT.sandbox.RunStep(ctx, "compound-checkout", attempt, microvm.Request{
+		Command:     cmd,
+		Credentials: []string{pState.gitCredential()},
+	})
+	if err != nil {
+		return false, false, fmt.Errorf("propose-compound: checkout %s: %w", target.Repo, err)
+	}
+	target.WorkspaceJobID = res.ID
+	if sha := parseHeadSHA(res.Stdout); sha != "" {
+		target.HeadSHA = sha
+	}
+	if !pState.usesMacOSCodeRunner() {
+		image, imgErr := codeRT.ensureProjectImage(ctx, target.WorkspaceJobID, target.Repo, cfg.Dockerfile)
+		if imgErr != nil {
+			return false, false, fmt.Errorf("propose-compound: ensure rootfs image for %s: %w", target.Repo, imgErr)
+		}
+		target.RootfsImage = image
 	}
 	return parseBoolMarker(res.Stdout, "HAS_EVALS_DIR="), parseBoolMarker(res.Stdout, "IS_HATCHERY_REPO="), nil
 }
@@ -503,6 +527,7 @@ func inspectAndValidateCompoundChanges(
 	res, err := codeRT.sandbox.RunStep(ctx, "compound-inspect", attempt, microvm.Request{
 		Command:    inspectCmd,
 		ResumeFrom: target.WorkspaceJobID,
+		Image:      target.RootfsImage,
 	})
 	if err != nil {
 		return fmt.Errorf("propose-compound: inspect changes on %s: %w", target.Repo, err)
@@ -981,10 +1006,12 @@ func openPRForCompoundTarget(
 		return errors.New("open-compound-pr: sandbox runner is not configured")
 	}
 	pState := projectDevFlowState(cfg)
+	stepRT := rt.withProjectImage(target.RootfsImage)
 
-	pushRes, err := rt.sandbox.RunStep(ctx, "compound-push", 1, microvm.Request{
+	pushRes, err := stepRT.sandbox.RunStep(ctx, "compound-push", 1, microvm.Request{
 		Command:     buildCompoundPushCommand(target.CompoundBranch),
 		ResumeFrom:  target.WorkspaceJobID,
+		Image:       target.RootfsImage,
 		Credentials: []string{pState.gitCredential()},
 	})
 	if err != nil {
