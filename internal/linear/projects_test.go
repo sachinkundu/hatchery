@@ -3,6 +3,7 @@ package linear
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -170,5 +171,116 @@ func TestExploratoryConfig_ParseTrimValidateAndDefaults(t *testing.T) {
 	ht := exampleProjects["hatchery-test"]
 	if !ht.Exploratory.Enabled || ht.Exploratory.MaxBugsPerRun != 3 || ht.Exploratory.MaxFixAttempts != 2 {
 		t.Fatalf("unexpected hatchery-test exploratory config in projects.example.json: %+v", ht.Exploratory)
+	}
+}
+
+func TestProjectConfig_EnvValidationAndDefaults(t *testing.T) {
+	// Direct EffectiveEnv normalization and defaults.
+	effectiveCases := []struct {
+		env  string
+		want string
+	}{
+		{env: "", want: EnvProd},
+		{env: "   ", want: EnvProd},
+		{env: "prod", want: EnvProd},
+		{env: "  PROD  ", want: EnvProd},
+		{env: "staging", want: EnvStaging},
+		{env: "  STAGING  ", want: EnvStaging},
+		{env: "unknown", want: EnvProd},
+	}
+	for _, tc := range effectiveCases {
+		cfg := ProjectConfig{Env: tc.env}
+		if got := cfg.EffectiveEnv(); got != tc.want {
+			t.Fatalf("ProjectConfig{Env: %q}.EffectiveEnv() = %q, want %q", tc.env, got, tc.want)
+		}
+	}
+
+	raw := `{
+		"projects": {
+			"omitted": {
+				"repo": "sachin/omitted",
+				"git_remote": "https://forgejo.local/sachin/omitted.git"
+			},
+			"explicit-prod": {
+				"repo": "sachin/explicit-prod",
+				"git_remote": "https://forgejo.local/sachin/explicit-prod.git",
+				"env": "prod"
+			},
+			"explicit-staging": {
+				"repo": "sachin/explicit-staging",
+				"git_remote": "https://forgejo.local/sachin/explicit-staging.git",
+				"env": "staging"
+			},
+			"normalized-staging": {
+				"repo": "sachin/normalized-staging",
+				"git_remote": "https://forgejo.local/sachin/normalized-staging.git",
+				"env": "  STAGING  "
+			},
+			"normalized-prod": {
+				"repo": "sachin/normalized-prod",
+				"git_remote": "https://forgejo.local/sachin/normalized-prod.git",
+				"env": "  PROD  "
+			}
+		}
+	}`
+	projects, err := ParseProjectRegistry([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseProjectRegistry: %v", err)
+	}
+
+	wantParsed := map[string]struct {
+		env       string
+		effective string
+	}{
+		"omitted":            {env: "", effective: EnvProd},
+		"explicit-prod":      {env: EnvProd, effective: EnvProd},
+		"explicit-staging":   {env: EnvStaging, effective: EnvStaging},
+		"normalized-staging": {env: EnvStaging, effective: EnvStaging},
+		"normalized-prod":    {env: EnvProd, effective: EnvProd},
+	}
+	for name, want := range wantParsed {
+		got, ok := projects[name]
+		if !ok {
+			t.Fatalf("missing parsed project %q", name)
+		}
+		if got.Env != want.env {
+			t.Fatalf("project %q Env = %q, want %q", name, got.Env, want.env)
+		}
+		if got.EffectiveEnv() != want.effective {
+			t.Fatalf("project %q EffectiveEnv() = %q, want %q", name, got.EffectiveEnv(), want.effective)
+		}
+	}
+
+	// Fail-closed rejection of unknown env values.
+	badEnvs := []string{"dev", "production", "stage", "  QA  "}
+	for _, bad := range badEnvs {
+		badRaw := `{"projects":{"p":{"repo":"a/b","git_remote":"https://x/a/b.git","env":"` + bad + `"}}}`
+		_, err := ParseProjectRegistry([]byte(badRaw))
+		if err == nil {
+			t.Fatalf("expected validation error for env %q", bad)
+		}
+		if !strings.Contains(err.Error(), `has unsupported env`) {
+			t.Fatalf("unexpected error for env %q: %v", bad, err)
+		}
+	}
+
+	// Verify deploy/projects.example.json loads with expected EffectiveEnv values.
+	exampleProjects, err := LoadProjectRegistry(filepath.Join("..", "..", "deploy", "projects.example.json"))
+	if err != nil {
+		t.Fatalf("LoadProjectRegistry(deploy/projects.example.json): %v", err)
+	}
+	exampleWant := map[string]string{
+		"hatchery-test":     EnvStaging,
+		"hatchery-ios-test": EnvStaging,
+		"polestr":           EnvProd,
+	}
+	for name, want := range exampleWant {
+		cfg, ok := exampleProjects[name]
+		if !ok {
+			t.Fatalf("deploy/projects.example.json missing project %q", name)
+		}
+		if cfg.Env != want || cfg.EffectiveEnv() != want {
+			t.Fatalf("deploy/projects.example.json project %q env=%q effective=%q, want %q", name, cfg.Env, cfg.EffectiveEnv(), want)
+		}
 	}
 }
