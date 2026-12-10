@@ -4,7 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"hatchery/internal/rootfs"
@@ -15,6 +19,54 @@ const (
 	EnvProd    = "prod"
 	EnvStaging = "staging"
 )
+
+// UI/UX design configuration constants for platform/provider routing and mockup rendering.
+const (
+	UIPlatformIOS         = "ios"
+	UIProviderMobbin      = "mobbin"
+	UIProviderNone        = "none"
+	DefaultMockupViewport = "393x852"
+)
+
+var mockupViewportRe = regexp.MustCompile(`^(\d{3,4})x(\d{3,4})$`)
+
+// UIDesignConfig configures per-project UI/UX design mockup generation and reference grounding.
+type UIDesignConfig struct {
+	Enabled           bool     `json:"enabled,omitempty"`
+	Platform          string   `json:"platform,omitempty"`
+	Provider          string   `json:"provider,omitempty"`
+	DesignSystemPath  string   `json:"design_system_path,omitempty"`
+	ScreensPath       string   `json:"screens_path,omitempty"`
+	MobbinCollections []string `json:"mobbin_collections,omitempty"`
+	MockupViewport    string   `json:"mockup_viewport,omitempty"`
+}
+
+// EffectiveProvider returns the normalized UI design provider, defaulting to "mobbin"
+// when enabled for iOS or "none" otherwise.
+func (u UIDesignConfig) EffectiveProvider() string {
+	if provider := strings.ToLower(strings.TrimSpace(u.Provider)); provider != "" {
+		return provider
+	}
+	if u.Enabled && strings.EqualFold(strings.TrimSpace(u.Platform), UIPlatformIOS) {
+		return UIProviderMobbin
+	}
+	return UIProviderNone
+}
+
+// HasIOSMobbinUIDesign reports whether the iOS Mobbin UI/UX designer flow is enabled.
+func (u UIDesignConfig) HasIOSMobbinUIDesign() bool {
+	return u.Enabled &&
+		strings.EqualFold(strings.TrimSpace(u.Platform), UIPlatformIOS) &&
+		u.EffectiveProvider() == UIProviderMobbin
+}
+
+// EffectiveViewport returns the configured mockup viewport or DefaultMockupViewport ("393x852").
+func (u UIDesignConfig) EffectiveViewport() string {
+	if viewport := strings.TrimSpace(u.MockupViewport); viewport != "" {
+		return viewport
+	}
+	return DefaultMockupViewport
+}
 
 // GitAuthConfig describes how Hatchery authenticates as a native bot on a Git host.
 type GitAuthConfig struct {
@@ -86,6 +138,7 @@ type ProjectConfig struct {
 	DeveloperDir  string            `json:"developer_dir,omitempty"`  // optional Xcode DEVELOPER_DIR for code_runner=macos
 	Dockerfile    string            `json:"dockerfile,omitempty"`     // optional relative Dockerfile path for Firecracker rootfs
 	Exploratory   ExploratoryConfig `json:"exploratory,omitzero"`
+	UIDesign      UIDesignConfig    `json:"ui_design,omitzero"`
 }
 
 // EffectiveEnv returns the normalized target environment for a project ("staging" or default "prod").
@@ -161,17 +214,34 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 	if cfg.BaseBranch == "" {
 		cfg.BaseBranch = "main"
 	}
+	if err := resolveProjectRunnerFields(name, &cfg); err != nil {
+		return ProjectConfig{}, err
+	}
+	exploratory, err := resolveExploratoryConfig(name, cfg.Exploratory)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg.Exploratory = exploratory
+	uiDesign, err := resolveUIDesignConfig(name, cfg.UIDesign)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg.UIDesign = uiDesign
+	return cfg, nil
+}
+
+func resolveProjectRunnerFields(name string, cfg *ProjectConfig) error {
 	cfg.CodeRunner = strings.ToLower(strings.TrimSpace(cfg.CodeRunner))
 	if cfg.CodeRunner != "" && cfg.CodeRunner != "firecracker" && cfg.CodeRunner != "macos" {
-		return ProjectConfig{}, fmt.Errorf("linear: project %q has unsupported code_runner %q", name, cfg.CodeRunner)
+		return fmt.Errorf("linear: project %q has unsupported code_runner %q", name, cfg.CodeRunner)
 	}
 	cfg.CIMode = strings.ToLower(strings.TrimSpace(cfg.CIMode))
 	if cfg.CIMode != "" && cfg.CIMode != "forge" && cfg.CIMode != "local" {
-		return ProjectConfig{}, fmt.Errorf("linear: project %q has unsupported ci_mode %q", name, cfg.CIMode)
+		return fmt.Errorf("linear: project %q has unsupported ci_mode %q", name, cfg.CIMode)
 	}
 	env, err := resolveProjectEnv(name, cfg.Env, cfg.StagingCD)
 	if err != nil {
-		return ProjectConfig{}, err
+		return err
 	}
 	cfg.Env = env
 	cfg.SetupCommand = strings.TrimSpace(cfg.SetupCommand)
@@ -179,15 +249,10 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 	cfg.DeveloperDir = strings.TrimSpace(cfg.DeveloperDir)
 	dockerfile, err := resolveProjectDockerfile(name, cfg.Dockerfile)
 	if err != nil {
-		return ProjectConfig{}, err
+		return err
 	}
 	cfg.Dockerfile = dockerfile
-	exploratory, err := resolveExploratoryConfig(name, cfg.Exploratory)
-	if err != nil {
-		return ProjectConfig{}, err
-	}
-	cfg.Exploratory = exploratory
-	return cfg, nil
+	return nil
 }
 
 func resolveProjectEnv(name, raw string, stagingCD bool) (string, error) {
@@ -227,6 +292,117 @@ func resolveExploratoryConfig(name string, exp ExploratoryConfig) (ExploratoryCo
 		return ExploratoryConfig{}, fmt.Errorf("linear: project %q has negative exploratory.max_fix_attempts %d", name, exp.MaxFixAttempts)
 	}
 	return exp, nil
+}
+
+func resolveUIDesignConfig(name string, ui UIDesignConfig) (UIDesignConfig, error) {
+	ui.Platform = strings.ToLower(strings.TrimSpace(ui.Platform))
+	ui.Provider = strings.ToLower(strings.TrimSpace(ui.Provider))
+
+	if err := validateUIPlatform(name, ui.Platform); err != nil {
+		return UIDesignConfig{}, err
+	}
+	if err := validateUIProvider(name, ui.Provider); err != nil {
+		return UIDesignConfig{}, err
+	}
+	if ui.Provider == UIProviderMobbin && ui.Platform != UIPlatformIOS {
+		return UIDesignConfig{}, fmt.Errorf("linear: project %q ui_design provider %q is only supported for platform %q", name, UIProviderMobbin, UIPlatformIOS)
+	}
+	if ui.Enabled && ui.Platform != UIPlatformIOS && ui.Provider != UIProviderNone {
+		return UIDesignConfig{}, fmt.Errorf("linear: project %q ui_design provider %q is only supported for platform %q", name, UIProviderMobbin, UIPlatformIOS)
+	}
+
+	designSystemPath, err := validateRelativeRepoPath(name, "design_system_path", ui.DesignSystemPath)
+	if err != nil {
+		return UIDesignConfig{}, err
+	}
+	ui.DesignSystemPath = designSystemPath
+
+	screensPath, err := validateRelativeRepoPath(name, "screens_path", ui.ScreensPath)
+	if err != nil {
+		return UIDesignConfig{}, err
+	}
+	ui.ScreensPath = screensPath
+
+	ui.MobbinCollections = normalizeMobbinCollections(ui.MobbinCollections)
+
+	viewport, err := validateMockupViewport(name, ui.MockupViewport)
+	if err != nil {
+		return UIDesignConfig{}, err
+	}
+	ui.MockupViewport = viewport
+
+	return ui, nil
+}
+
+func validateUIPlatform(name, platform string) error {
+	switch platform {
+	case "", UIPlatformIOS, "web", "android", "desktop":
+		return nil
+	default:
+		return fmt.Errorf("linear: project %q has unsupported ui_design.platform %q", name, platform)
+	}
+}
+
+func validateUIProvider(name, provider string) error {
+	switch provider {
+	case "", UIProviderMobbin, UIProviderNone:
+		return nil
+	default:
+		return fmt.Errorf("linear: project %q has unsupported ui_design.provider %q", name, provider)
+	}
+}
+
+func validateRelativeRepoPath(name, field, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "\\\x00") {
+		return "", fmt.Errorf("linear: project %q has invalid ui_design.%s %q", name, field, raw)
+	}
+	for seg := range strings.SplitSeq(trimmed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("linear: project %q ui_design.%s must not contain traversal: %q", name, field, raw)
+		}
+	}
+	clean := path.Clean(trimmed)
+	if clean == "." || clean == "" || !fs.ValidPath(clean) {
+		return "", fmt.Errorf("linear: project %q has invalid ui_design.%s %q", name, field, raw)
+	}
+	return clean, nil
+}
+
+func normalizeMobbinCollections(collections []string) []string {
+	if len(collections) == 0 {
+		return nil
+	}
+	trimmed := make([]string, 0, len(collections))
+	for _, entry := range collections {
+		if clean := strings.TrimSpace(entry); clean != "" {
+			trimmed = append(trimmed, clean)
+		}
+	}
+	if len(trimmed) == 0 {
+		return nil
+	}
+	return trimmed
+}
+
+func validateMockupViewport(name, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	matches := mockupViewportRe.FindStringSubmatch(trimmed)
+	if matches == nil {
+		return "", fmt.Errorf("linear: project %q has invalid ui_design.mockup_viewport %q", name, raw)
+	}
+	width, errW := strconv.Atoi(matches[1])
+	height, errH := strconv.Atoi(matches[2])
+	if errW != nil || errH != nil || width <= 0 || height <= 0 {
+		return "", fmt.Errorf("linear: project %q has invalid ui_design.mockup_viewport %q", name, raw)
+	}
+	return trimmed, nil
 }
 
 func applyHostDefaults(cfg *ProjectConfig, host GitHostConfig) {

@@ -101,6 +101,7 @@ type TriggerPayload struct {
 	DeveloperDir   string            `json:"developer_dir,omitempty"`
 	Dockerfile     string            `json:"dockerfile,omitempty"`
 	StagingCD      bool              `json:"staging_cd,omitempty"`
+	UIDesign       UIDesignConfig    `json:"ui_design,omitzero"`
 }
 
 // HumanResponsePayload is the payload pushed to Hatchet on linear:human:response.
@@ -297,6 +298,8 @@ func buildTriggerPayload(issueID, title, defaultRepo string, projCfg ProjectConf
 		trigger.DeveloperDir = projCfg.DeveloperDir
 		trigger.Dockerfile = projCfg.Dockerfile
 		trigger.StagingCD = projCfg.StagingCD
+		trigger.UIDesign = projCfg.UIDesign
+		trigger.UIDesign.MobbinCollections = slices.Clone(projCfg.UIDesign.MobbinCollections)
 	}
 	return trigger
 }
