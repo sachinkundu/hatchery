@@ -127,11 +127,13 @@ def test_discover_smoke_hello_task_and_build_harbor_command(tmp_path: Path) -> N
         env_backend="firecracker",
         model="gemini-3-flash",
         agents_md_path=tmp_path / "AGENTS.md",
+        design_system_path=tmp_path / "docs" / "design-system.md",
         harbor_executable="/usr/local/bin/harbor",
     )
     assert "--agent" in cmd
     assert "hatchery_evals.agy_agent:AgyAgent" in cmd
     assert "hatchery_evals.firecracker_env:HatcheryFirecrackerEnvironment" in cmd
+    assert any(arg.startswith("design_system_path=") for arg in cmd)
     assert "--n-concurrent" in cmd
     assert cmd[cmd.index("--n-concurrent") + 1] == "1"
 
@@ -148,7 +150,7 @@ def test_discover_smoke_hello_task_and_build_harbor_command(tmp_path: Path) -> N
     assert parser.parse_args(["compare", "--baseline", "main", "--candidate", "HEAD"]).model == "gemini-4-neon-high"
 
 
-def test_discover_all_12_tiered_eval_tasks() -> None:
+def test_discover_all_15_tiered_eval_tasks() -> None:
     tasks_dir = Path(__file__).resolve().parents[1] / "tasks"
     all_tasks = discover_tasks(tasks_dir)
     by_tier: dict[str, list[str]] = {}
@@ -159,10 +161,13 @@ def test_discover_all_12_tiered_eval_tasks() -> None:
         assert (task.task_dir / "environment" / "Dockerfile").is_file()
         assert (task.task_dir / "tests" / "test.sh").is_file()
 
-    assert len(by_tier.get("A", [])) == 4
-    assert len(by_tier.get("B", [])) == 4
-    assert len(by_tier.get("C", [])) == 4
-    assert len(all_tasks) == 13
+    assert len(by_tier.get("A", [])) == 5
+    assert len(by_tier.get("B", [])) == 5
+    assert len(by_tier.get("C", [])) == 5
+    assert len(all_tasks) == 16
+    assert "tier-a-negative-non-ios-and-non-ui-fastpath" in by_tier["A"]
+    assert "tier-b-ios-design-token-and-motion-contract" in by_tier["B"]
+    assert "tier-c-ios-demo-verifier-design-drift" in by_tier["C"]
 
 
 def test_langfuse_v4_reporter_endpoints_and_otel_headers() -> None:

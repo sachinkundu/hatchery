@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -403,6 +404,7 @@ func proposeCompoundForTarget(
 		return fmt.Errorf("propose-compound: marshal friction digest: %w", err)
 	}
 
+	designSystemPath, _ := allowedDesignSystemCompoundPath(cfg.UIDesign)
 	promptText, err := stepRT.renderPrompt(prompts.Compounder, prompts.CompounderData{
 		Repo:                target.Repo,
 		BaseBranch:          target.BaseBranch,
@@ -414,6 +416,8 @@ func proposeCompoundForTarget(
 		DigestPath:          compoundDigestSandboxPath,
 		DigestJSON:          string(digestBytes),
 		EvalFeedback:        evalFeedback,
+		IOSUIDesignEnabled:  cfg.UIDesign.HasIOSMobbinUIDesign(),
+		DesignSystemPath:    designSystemPath,
 	})
 	if err != nil {
 		return err
@@ -450,7 +454,7 @@ func proposeCompoundForTarget(
 	}
 	target.Proposal = proposal
 
-	return inspectAndValidateCompoundChanges(ctx, stepRT, in, target, attempt)
+	return inspectAndValidateCompoundChanges(ctx, stepRT, in, cfg.UIDesign, target, attempt)
 }
 
 func prepareCompoundSandboxWorkspace(
@@ -524,10 +528,15 @@ func inspectAndValidateCompoundChanges(
 	ctx hatchet.Context,
 	codeRT devFlowRuntime,
 	in compoundFlowInput,
+	uiDesign linear.UIDesignConfig,
 	target *compoundTargetState,
 	attempt int,
 ) error {
-	inspectCmd := buildCompoundInspectCommand(target.BaseBranch, target.CompoundBranch, attempt)
+	var extraPaths []string
+	if designPath, ok := allowedDesignSystemCompoundPath(uiDesign); ok {
+		extraPaths = append(extraPaths, designPath)
+	}
+	inspectCmd := buildCompoundInspectCommand(target.BaseBranch, target.CompoundBranch, attempt, extraPaths...)
 	res, err := codeRT.sandbox.RunStep(ctx, "compound-inspect", attempt, microvm.Request{
 		Command:    inspectCmd,
 		ResumeFrom: target.WorkspaceJobID,
@@ -542,7 +551,7 @@ func inspectAndValidateCompoundChanges(
 	stdout, _ := readFullStepLogs(ctx, codeRT.sandbox, res)
 
 	changedFiles, netDelta, baselineTar, candidateTar := parseCompoundInspectOutput(stdout)
-	if err := validateCompoundChanges(changedFiles, netDelta, in.MaxNetAgentsMDLines); err != nil {
+	if err := validateCompoundChangesForProject(changedFiles, netDelta, in.MaxNetAgentsMDLines, uiDesign); err != nil {
 		return fmt.Errorf("propose-compound %s: %w", target.Repo, err)
 	}
 
@@ -603,9 +612,35 @@ func buildCompoundRetryPrepCommand(digestJSON []byte) string {
 	}, "\n")
 }
 
-func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int) string {
+func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int, extraPaths ...string) string {
 	baseRef := "origin/" + cmp.Or(strings.TrimSpace(baseBranch), "main")
 	msg := fmt.Sprintf("chore(compound): apply trace-driven improvements (attempt %d)", attempt)
+	archivePaths := []string{
+		"AGENTS.md",
+		"openspec/config.yaml",
+		".agents",
+		"prompts",
+		"evals/tasks",
+		"Makefile",
+		".golangci.yml",
+		".forgejo/workflows",
+	}
+	seen := make(map[string]bool, len(archivePaths)+len(extraPaths))
+	for _, p := range archivePaths {
+		seen[p] = true
+	}
+	for _, raw := range extraPaths {
+		if clean, ok := sanitizeCompoundExtraPath(raw); ok && !seen[clean] {
+			seen[clean] = true
+			archivePaths = append(archivePaths, clean)
+		}
+	}
+	quotedPaths := make([]string, 0, len(archivePaths))
+	for _, p := range archivePaths {
+		quotedPaths = append(quotedPaths, shellQuote(p))
+	}
+	pathArgs := strings.Join(quotedPaths, " ")
+
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", shellQuote(compoundBranch)),
@@ -618,9 +653,9 @@ func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int)
 		`printf 'AGENTS_MD_NET_DELTA=%s\n' "${net_delta:-0}"`,
 		`base_dir="${TMPDIR:-/tmp}/compound-base" && cand_dir="${TMPDIR:-/tmp}/compound-cand"`,
 		`rm -rf "$base_dir" "$cand_dir" && mkdir -p "$base_dir" "$cand_dir"`,
-		fmt.Sprintf(`base_files=$(git ls-tree -r --name-only %s -- AGENTS.md openspec/config.yaml .agents prompts evals/tasks Makefile .golangci.yml .forgejo/workflows 2>/dev/null || true)`, shellQuote(baseRef)),
-		`if [ -n "$base_files" ]; then printf '%s\n' "$base_files" | xargs git archive ` + shellQuote(baseRef) + ` -- | tar -x -C "$base_dir"; fi`,
-		`for p in AGENTS.md openspec/config.yaml .agents prompts evals/tasks Makefile .golangci.yml .forgejo/workflows; do if [ -e "$p" ]; then mkdir -p "$cand_dir/$(dirname "$p")" && cp -a "$p" "$cand_dir/$p"; fi; done`,
+		fmt.Sprintf(`base_files=$(git ls-tree -r --name-only %s -- %s 2>/dev/null || true)`, shellQuote(baseRef), pathArgs),
+		`if [ -n "$base_files" ]; then printf '%s\n' "$base_files" | tr '\n' '\0' | xargs -0 git archive ` + shellQuote(baseRef) + ` -- | tar -x -C "$base_dir"; fi`,
+		fmt.Sprintf(`for p in %s; do if [ -e "$p" ]; then mkdir -p "$cand_dir/$(dirname "$p")" && cp -a "$p" "$cand_dir/$p"; fi; done`, pathArgs),
 		`printf 'BASELINE_TAR_B64=%s\n' "$(tar -czf - -C "$base_dir" . | base64 | tr -d '\n')"`,
 		`printf 'CANDIDATE_TAR_B64=%s\n' "$(tar -czf - -C "$cand_dir" . | base64 | tr -d '\n')"`,
 		`rm -rf "$base_dir" "$cand_dir"`,
@@ -660,12 +695,19 @@ func parseCompoundInspectOutput(stdout string) ([]string, int, string, string) {
 
 // validateCompoundChanges enforces compound-flow's path allowlist and AGENTS.md net line budget.
 func validateCompoundChanges(changedFiles []string, agentsMDNetDelta, maxNetAgentsMDLines int) error {
+	return validateCompoundChangesForProject(changedFiles, agentsMDNetDelta, maxNetAgentsMDLines, linear.UIDesignConfig{})
+}
+
+// validateCompoundChangesForProject enforces compound-flow's path allowlist (including
+// an iOS project's validated design_system_path when enabled) and AGENTS.md net line budget.
+func validateCompoundChangesForProject(changedFiles []string, agentsMDNetDelta, maxNetAgentsMDLines int, uiDesign linear.UIDesignConfig) error {
 	if len(changedFiles) == 0 {
 		return errors.New("no files changed by compounder")
 	}
+	extraAllowed, _ := allowedDesignSystemCompoundPath(uiDesign)
 	var disallowed []string
 	for _, p := range changedFiles {
-		if !isAllowedCompoundPath(p) {
+		if !isAllowedCompoundPathWithExtra(p, extraAllowed) {
 			disallowed = append(disallowed, p)
 		}
 	}
@@ -680,6 +722,48 @@ func validateCompoundChanges(changedFiles []string, agentsMDNetDelta, maxNetAgen
 		return fmt.Errorf("guardrail rejected AGENTS.md net line delta +%d (limit <= +%d)", agentsMDNetDelta, limit)
 	}
 	return nil
+}
+
+// allowedDesignSystemCompoundPath returns the cleaned relative DesignSystemPath when
+// iOS Mobbin UI/UX design compounding is enabled and the path passes fail-closed safety checks.
+func allowedDesignSystemCompoundPath(uiDesign linear.UIDesignConfig) (string, bool) {
+	if !uiDesign.HasIOSMobbinUIDesign() {
+		return "", false
+	}
+	return sanitizeCompoundExtraPath(uiDesign.DesignSystemPath)
+}
+
+func sanitizeCompoundExtraPath(rawPath string) (string, bool) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "\\\x00") {
+		return "", false
+	}
+	if slices.Contains(strings.Split(trimmed, "/"), "..") {
+		return "", false
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." || !fs.ValidPath(cleaned) || isProtectedCompoundMetaPath(cleaned) {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func isProtectedCompoundMetaPath(cleaned string) bool {
+	return cleaned == ".git" ||
+		strings.HasPrefix(cleaned, ".git/") ||
+		cleaned == ".hatchery" ||
+		strings.HasPrefix(cleaned, ".hatchery/")
+}
+
+func isAllowedCompoundPathWithExtra(rawPath, extraAllowed string) bool {
+	if isAllowedCompoundPath(rawPath) {
+		return true
+	}
+	if extraAllowed == "" {
+		return false
+	}
+	cleaned, ok := sanitizeCompoundExtraPath(rawPath)
+	return ok && cleaned == extraAllowed
 }
 
 func isAllowedCompoundPath(rawPath string) bool {

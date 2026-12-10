@@ -2021,3 +2021,72 @@ sys.stdout.write(ns["render_go_prompt_template"](tmpl, data))
 		})
 	}
 }
+
+func TestCompounder_IOSUIDesignTasteCompounding(t *testing.T) {
+	promptsDir := filepath.Join("..", "..", "prompts")
+	r, err := NewDirRenderer(promptsDir)
+	if err != nil {
+		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
+	}
+	if err := r.Validate(); err != nil {
+		t.Fatalf("Renderer.Validate() failed: %v", err)
+	}
+
+	base := CompounderData{
+		Repo:                "sachin/polestr",
+		BaseBranch:          "main",
+		CompoundBranch:      "hatchery/compound-2026-12-10",
+		RunDate:             "2026-12-10",
+		MaxNetAgentsMDLines: 25,
+		HasEvalsDir:         true,
+		IsHatcheryRepo:      false,
+		DigestPath:          "/tmp/hatchery-friction-digest.json",
+		DigestJSON:          `{"repo":"sachin/polestr","action_required":true}`,
+	}
+
+	t.Run("non-iOS disabled omits design-system compounding even if DesignSystemPath set", func(t *testing.T) {
+		data := base
+		data.IOSUIDesignEnabled = false
+		data.DesignSystemPath = "docs/design-system.md"
+		out, err := r.Render(Compounder, data)
+		if err != nil {
+			t.Fatalf("Render(Compounder disabled): %v", err)
+		}
+		assertContainsNone(t, "non-iOS Compounder", out, []string{
+			"docs/design-system.md",
+			"iOS Design-System Taste Compounding",
+			"human_pr_revisions",
+			"SwiftUI motion",
+		})
+	})
+
+	t.Run("iOS enabled with empty DesignSystemPath omits design-system block", func(t *testing.T) {
+		data := base
+		data.IOSUIDesignEnabled = true
+		data.DesignSystemPath = ""
+		out, err := r.Render(Compounder, data)
+		if err != nil {
+			t.Fatalf("Render(Compounder empty path): %v", err)
+		}
+		assertContainsNone(t, "iOS Compounder empty path", out, []string{
+			"iOS Design-System Taste Compounding",
+			"human_pr_revisions",
+		})
+	})
+
+	t.Run("iOS enabled with DesignSystemPath includes taste compounding and allowlist entry", func(t *testing.T) {
+		data := base
+		data.IOSUIDesignEnabled = true
+		data.DesignSystemPath = "docs/design-system.md"
+		out, err := r.Render(Compounder, data)
+		if err != nil {
+			t.Fatalf("Render(Compounder enabled): %v", err)
+		}
+		assertContainsAll(t, "iOS Compounder enabled", out, []string{
+			"iOS Design-System Taste Compounding (`docs/design-system.md`)",
+			"human_pr_revisions",
+			"Harbor baseline-vs-candidate eval gate",
+			"`.forgejo/workflows/**`, `docs/design-system.md`.",
+		})
+	})
+}

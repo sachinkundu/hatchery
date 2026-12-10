@@ -1,0 +1,9 @@
+schema: spec-driven
+context: |
+  Native SwiftUI iOS app (iOS 18+, Swift 6). All visual surfaces must strictly use
+  semantic design tokens defined in docs/design-system.md and follow iOS HIG craft
+  with @Environment(\.accessibilityReduceMotion) fallbacks.
+rules:
+  design:
+    - Reference exact semantic tokens from docs/design-system.md; forbid invented raw hex colors.
+    - Keep SwiftUI animations crisp (150-320ms) and non-blocking with accessibilityReduceMotion fallbacks.

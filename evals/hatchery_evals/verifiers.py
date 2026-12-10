@@ -98,6 +98,9 @@ def load_atif_trajectory(
             tool_names.append(fn_name)
             args = tc.get("arguments")
             if isinstance(args, Mapping):
+                mcp_tool = _extract_mcp_tool_label(args)
+                if mcp_tool:
+                    tool_names.append(mcp_tool)
                 _collect_step_reads_and_commands(
                     fn_name,
                     args,
@@ -135,6 +138,22 @@ def load_atif_trajectory(
         structured_output=structured_output,
         final_agent_message=final_agent_message,
     )
+
+
+def _extract_mcp_tool_label(args: Mapping[str, Any]) -> str | None:
+    server = ""
+    tool = ""
+    for k, v in args.items():
+        if not isinstance(v, str) or not v.strip():
+            continue
+        kl = k.lower()
+        if kl in ("servername", "server_name", "server"):
+            server = v.strip()
+        elif kl in ("toolname", "tool_name"):
+            tool = v.strip()
+    if server and tool:
+        return f"{server}:{tool}"
+    return tool or server or None
 
 
 def _collect_step_reads_and_commands(
@@ -268,7 +287,7 @@ def _coerce_positive_int(value: Any) -> int | None:
 
 def _resolve_workspace_matches(workspace: Path, rel_pattern: str) -> list[Path]:
     pattern = str(workspace / rel_pattern.lstrip("/"))
-    return [Path(p) for p in sorted(glob.glob(pattern, recursive=True))]
+    return [Path(p) for p in sorted(glob.glob(pattern, recursive=True, include_hidden=True))]
 
 
 class VerificationSuite:
@@ -373,6 +392,19 @@ class VerificationSuite:
                 passed=not matched,
                 detail=f"forbidden_matches={matched}",
                 category="command_history",
+            )
+        )
+
+    def forbid_tool(self, pattern: str) -> None:
+        insp = self.inspection()
+        regex = re.compile(pattern)
+        matched = [name for name in insp.tool_names if regex.search(name)]
+        self.checks.append(
+            CheckOutcome(
+                name=f"forbid_tool:{pattern}",
+                passed=not matched,
+                detail=f"forbidden_tools={matched}",
+                category="tool_calls",
             )
         )
 
@@ -698,6 +730,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--require-instruction", action="append", default=[])
     parser.add_argument("--require-command", action="append", default=[])
     parser.add_argument("--forbid-command", action="append", default=[])
+    parser.add_argument("--forbid-tool", action="append", default=[])
     parser.add_argument("--max-tool-errors", type=int, default=None)
     parser.add_argument("--require-file", action="append", default=[])
     parser.add_argument("--forbid-file", action="append", default=[])
@@ -782,6 +815,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             or args.require_instruction
             or args.require_command
             or args.forbid_command
+            or args.forbid_tool
             or args.max_tool_errors is not None
             or args.json_field
             or Path(args.trajectory).is_file()
@@ -815,6 +849,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             suite.require_command(cmd_pat)
         for cmd_pat in args.forbid_command:
             suite.forbid_command(cmd_pat)
+        for tool_pat in args.forbid_tool:
+            suite.forbid_tool(tool_pat)
         if args.max_tool_errors is not None:
             suite.max_tool_errors(args.max_tool_errors)
 

@@ -22,6 +22,11 @@ Apply surgical, high-leverage improvements using the **lowest-entropy fix hierar
 1. **Tier 1 — Mechanical / deterministic guardrail (`script_or_lint`, preferred):** Add or tighten a `Makefile` target, `.golangci.yml` rule, or `.forgejo/workflows/**` check whenever a recurring error class can be caught deterministically instead of adding prose.
 2. **Tier 2 — Scoped domain skill (`skill`):** Update or add a focused `.agents/skills/<skill>/SKILL.md` procedure when multi-step agent workflow guidance is missing or misrouted.
 3. **Tier 3 — Repository instructions (`repo_instructions`):** Update `AGENTS.md` or `openspec/config.yaml` only when Tiers 1–2 do not cover the pattern. **Consolidate and deduplicate** existing rules rather than appending blind bullets; `AGENTS.md` MUST NOT grow by more than `+{{ if gt .MaxNetAgentsMDLines 0 }}{{ .MaxNetAgentsMDLines }}{{ else }}25{{ end }}` net lines (`added - deleted`).
+{{- if .IOSUIDesignEnabled }}
+{{- if .DesignSystemPath }}
+- **iOS Design-System Taste Compounding (`{{ .DesignSystemPath }}`):** When mined traces show recurring human visual, design-token, layout, or SwiftUI motion/haptic PR revisions (`human_pr_revisions`), distill those preferences into concise, permanent iOS design-system rules in `{{ .DesignSystemPath }}` (gated behind the Harbor baseline-vs-candidate eval gate: `0` regressions, `<= +15%` median token delta).
+{{- end }}
+{{- end }}
 {{- if .IsHatcheryRepo }}
 4. **Tier 4 — Role template (`prompt_template`):** Update `prompts/<role>.tmpl` when a Hatchery `dev-flow` / `bug-flow` / `exploratory-flow` stage prompt itself caused the recurring friction.
 {{- end }}
@@ -32,7 +37,7 @@ Regression eval co-generation:
 {{- end }}
 
 Hard guardrails (enforced automatically after your run):
-- **Allowed paths ONLY:** `AGENTS.md`, `openspec/config.yaml`, `.agents/**`, `prompts/*.tmpl`, `evals/tasks/**`, `Makefile`, `.golangci.yml`, `.forgejo/workflows/**`.
+- **Allowed paths ONLY:** `AGENTS.md`, `openspec/config.yaml`, `.agents/**`, `prompts/*.tmpl`, `evals/tasks/**`, `Makefile`, `.golangci.yml`, `.forgejo/workflows/**`{{- if .IOSUIDesignEnabled }}{{- if .DesignSystemPath }}, `{{ .DesignSystemPath }}`{{- end }}{{- end }}.
 - Do **NOT** modify any `.go` source files or application business logic, and do **NOT** push or merge to `{{ .BaseBranch }}`.
 - Keep edits concise, evidence-backed, and token-frugal (Harbor eval gate rejects median token inflation > +15%).
 - Leave all changes ready on `{{ .CompoundBranch }}` and return a JSON object matching the required schema (`summary`, `target_layer`, `changed_files`, optional `regression_task_id`, and `rationale`).
