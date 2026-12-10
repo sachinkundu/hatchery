@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -38,6 +39,7 @@ var (
 	stagePattern  = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 	jobIDPattern  = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:-[a-z][a-z0-9-]{0,31}-[0-9]{1,4})?$`)
 	bundlePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}\.tar(\.gz)?$`)
+	imagePattern  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}\.ext4$`)
 	modelPattern  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$`)
 )
 
@@ -48,6 +50,11 @@ const (
 )
 
 func ValidJobID(id string) bool { return jobIDPattern.MatchString(id) }
+
+// ValidImageName reports whether name is a safe custom rootfs image filename.
+func ValidImageName(name string) bool {
+	return imagePattern.MatchString(name) && !strings.Contains(name, "..") && !strings.Contains(name, "/")
+}
 
 // ValidCredential reports whether name is a supported runtime credential profile.
 func ValidCredential(name string) bool {
@@ -78,6 +85,7 @@ type Request struct {
 	Command     string   `json:"command,omitempty"`
 	Bundle      string   `json:"bundle,omitempty"`
 	ResumeFrom  string   `json:"resume_from,omitempty"`
+	Image       string   `json:"image,omitempty"`
 	Model       string   `json:"model,omitempty"`
 	Credentials []string `json:"credentials,omitempty"`
 	Fixture     bool     `json:"timeout_fixture,omitempty"`
@@ -86,9 +94,11 @@ type Request struct {
 // StepInput is the Hatchet task input schema shared by sandbox-job (Firecracker)
 // and ios-sandbox-job (macOS).
 type StepInput struct {
-	Command      string   `json:"command"`
-	Bundle       string   `json:"bundle,omitempty"`
-	ResumeFrom   string   `json:"resume_from,omitempty"`
+	Command    string `json:"command"`
+	Bundle     string `json:"bundle,omitempty"`
+	ResumeFrom string `json:"resume_from,omitempty"`
+	// Image selects an optional custom Firecracker rootfs image (.ext4); ignored by macOS runners.
+	Image        string   `json:"image,omitempty"`
 	Stage        string   `json:"stage,omitempty"`
 	Cycle        int      `json:"cycle,omitempty"`
 	Model        string   `json:"model,omitempty"`
@@ -127,6 +137,9 @@ func (r Request) validateSource() error {
 	if r.Bundle != "" || r.ResumeFrom != "" {
 		return errors.New("workspace inputs require a command")
 	}
+	if r.Image != "" {
+		return errors.New("image requires a command")
+	}
 	if r.Model != "" || len(r.Credentials) > 0 {
 		return errors.New("model and credentials require a command")
 	}
@@ -145,6 +158,9 @@ func (r Request) validateCommand() error {
 	}
 	if r.ResumeFrom != "" && (r.Bundle != "" || !ValidJobID(r.ResumeFrom)) {
 		return errors.New("resume_from must be a job ID and is exclusive with bundle")
+	}
+	if r.Image != "" && !ValidImageName(r.Image) {
+		return errors.New("image must be a valid lowercase .ext4 filename without path traversal")
 	}
 	if r.Model != "" && !modelPattern.MatchString(r.Model) {
 		return errors.New("model must be a valid model identifier")

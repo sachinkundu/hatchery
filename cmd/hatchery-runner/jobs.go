@@ -35,16 +35,18 @@ type jobServer struct {
 	runVMFn        func(ctx context.Context, result *microvm.Result, request microvm.Request, bundle string, secrets map[string]string) error
 	checkSpaceFn   func() error
 
-	mu       sync.Mutex
-	activeID string
-	stop     context.CancelFunc
+	mu          sync.Mutex
+	activeID    string
+	activeImage string
+	stop        context.CancelFunc
 }
 
 var (
-	errBusy      = errors.New("sandbox runner is busy")
-	errConflict  = errors.New("job ID was submitted with a different request")
-	errDiskSpace = errors.New("sandbox storage has less than 12 GiB available")
-	errWorkspace = errors.New("workspace bundle or saved workspace disk was not found")
+	errBusy        = errors.New("sandbox runner is busy")
+	errConflict    = errors.New("job ID was submitted with a different request")
+	errDiskSpace   = errors.New("sandbox storage has less than 12 GiB available")
+	errWorkspace   = errors.New("workspace bundle or saved workspace disk was not found")
+	errRootfsImage = errors.New("rootfs image was not found")
 )
 
 func (s *jobServer) submit(w http.ResponseWriter, r *http.Request) {
@@ -126,7 +128,7 @@ func (s *jobServer) start(id string, request microvm.Request) (microvm.Result, e
 		return microvm.Result{}, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s.activeID, s.stop = id, cancel
+	s.activeID, s.activeImage, s.stop = id, request.Image, cancel
 	go s.run(ctx, cancel, record, request, bundle, secrets)
 	return record.Result, nil
 }
@@ -149,6 +151,11 @@ func (s *jobServer) validateStartResources(request microvm.Request) (string, map
 			return "", nil, errWorkspace
 		}
 	}
+	if request.Image != "" {
+		if _, err := rootfsSourcePath(request.Image); err != nil {
+			return "", nil, err
+		}
+	}
 	secrets, err := s.loadCredentials(request.Credentials)
 	if err != nil {
 		return "", nil, err
@@ -167,6 +174,21 @@ func bundlePath(name string) (string, error) {
 	}
 	if info.Size() <= 0 || info.Size() > microvm.MaxBundleBytes {
 		return "", errors.New("workspace bundle must be between 1 byte and 256 MiB")
+	}
+	return path, nil
+}
+
+func rootfsSourcePath(image string) (string, error) {
+	if image == "" {
+		return filepath.Join(stateDir, "rootfs.ext4"), nil
+	}
+	if !microvm.ValidImageName(image) {
+		return "", errRootfsImage
+	}
+	path := filepath.Join(imagesPath(), image)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+		return "", errRootfsImage
 	}
 	return path, nil
 }
@@ -223,7 +245,7 @@ func (s *jobServer) run(ctx context.Context, cancel context.CancelFunc, record j
 	if err := writeRecord(record.ArtifactDir, record); err != nil {
 		log.Printf("job %s: save terminal status: %v", record.ID, err)
 	}
-	s.activeID, s.stop = "", nil
+	s.activeID, s.activeImage, s.stop = "", "", nil
 	log.Printf("job %s finished (state=%s timed_out=%t stdout=%d stderr=%d)", record.ID, record.State, record.TimedOut, record.StdoutBytes, record.StderrBytes)
 }
 
@@ -256,6 +278,28 @@ func (s *jobServer) lookupLocked(id string) (microvm.Result, error) {
 		}
 	}
 	return record.Result, nil
+}
+
+type runnerStatusResponse struct {
+	Status      string `json:"status"`
+	Busy        bool   `json:"busy"`
+	ActiveJobID string `json:"active_job_id"`
+	ActiveImage string `json:"active_image"`
+}
+
+func (s *jobServer) runnerStatus(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	resp := runnerStatusResponse{
+		Status:      "ok",
+		Busy:        s.activeID != "",
+		ActiveJobID: s.activeID,
+		ActiveImage: s.activeImage,
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(resp); err != nil {
+		log.Printf("write runner status: %v", err)
+	}
 }
 
 func (s *jobServer) status(w http.ResponseWriter, r *http.Request) {
@@ -457,7 +501,7 @@ func writeStartError(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, errDiskSpace):
 		http.Error(w, err.Error(), http.StatusInsufficientStorage)
-	case errors.Is(err, errWorkspace):
+	case errors.Is(err, errWorkspace), errors.Is(err, errRootfsImage):
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, errCredential):
 		http.Error(w, err.Error(), http.StatusPreconditionFailed)

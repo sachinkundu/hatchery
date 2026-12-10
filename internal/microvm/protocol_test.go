@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -29,6 +30,41 @@ func TestValidJobID(t *testing.T) {
 	for _, tc := range cases {
 		if got := ValidJobID(tc.id); got != tc.want {
 			t.Errorf("ValidJobID(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}
+
+func TestValidImageName(t *testing.T) {
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"a.ext4", true},
+		{"base.ext4", true},
+		{"proj-go-1.26.ext4", true},
+		{"my_image-2.0.ext4", true},
+		{"0abc.ext4", true},
+		{strings.Repeat("a", 128) + ".ext4", true},
+		{"", false},
+		{".ext4", false},
+		{"../a.ext4", false},
+		{"a/b.ext4", false},
+		{"a..b.ext4", false},
+		{"a..ext4", false},
+		{"Upper.ext4", false},
+		{"-leading.ext4", false},
+		{"_leading.ext4", false},
+		{".hidden.ext4", false},
+		{"image.img", false},
+		{"image.ext4.gz", false},
+		{"image.tar.gz", false},
+		{strings.Repeat("a", 129) + ".ext4", false},
+		{"a\\b.ext4", false},
+		{"a b.ext4", false},
+	}
+	for _, tc := range cases {
+		if got := ValidImageName(tc.name); got != tc.want {
+			t.Errorf("ValidImageName(%q) = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
@@ -105,6 +141,10 @@ func TestRequestValidate(t *testing.T) {
 			},
 		},
 		{
+			name: "command with custom rootfs image",
+			req:  Request{Command: "go test ./...", Image: "proj-go-1.26.ext4"},
+		},
+		{
 			name: "timeout fixture with built-in source",
 			req:  Request{Source: FixtureSource, Fixture: true},
 		},
@@ -126,6 +166,41 @@ func TestRequestValidate(t *testing.T) {
 		{
 			name:    "source with resume_from",
 			req:     Request{Source: "package main", ResumeFrom: validUUID},
+			wantErr: true,
+		},
+		{
+			name:    "source with image",
+			req:     Request{Source: "package main", Image: "proj-go-1.26.ext4"},
+			wantErr: true,
+		},
+		{
+			name:    "command with traversal image",
+			req:     Request{Command: "ls", Image: "../a.ext4"},
+			wantErr: true,
+		},
+		{
+			name:    "command with slash image",
+			req:     Request{Command: "ls", Image: "a/b.ext4"},
+			wantErr: true,
+		},
+		{
+			name:    "command with double-dot image",
+			req:     Request{Command: "ls", Image: "a..b.ext4"},
+			wantErr: true,
+		},
+		{
+			name:    "command with uppercase image",
+			req:     Request{Command: "ls", Image: "MyImage.ext4"},
+			wantErr: true,
+		},
+		{
+			name:    "command with wrong image suffix",
+			req:     Request{Command: "ls", Image: "image.img"},
+			wantErr: true,
+		},
+		{
+			name:    "command with too-long image",
+			req:     Request{Command: "ls", Image: strings.Repeat("a", 129) + ".ext4"},
 			wantErr: true,
 		},
 		{

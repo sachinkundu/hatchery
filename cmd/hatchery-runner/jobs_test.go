@@ -48,6 +48,7 @@ func setupRunnerDirs(t *testing.T) {
 
 func newTestMux(s *jobServer) *http.ServeMux {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", s.runnerStatus)
 	mux.HandleFunc("PUT /jobs/{id}", s.submit)
 	mux.HandleFunc("GET /jobs/{id}", s.status)
 	mux.HandleFunc("POST /jobs/{id}/cancel", s.cancel)
@@ -389,6 +390,7 @@ func TestBundlePathAndErrorResponses(t *testing.T) {
 		{errConflict, http.StatusConflict},
 		{errDiskSpace, http.StatusInsufficientStorage},
 		{errWorkspace, http.StatusNotFound},
+		{errRootfsImage, http.StatusNotFound},
 		{errCredential, http.StatusPreconditionFailed},
 		{errors.New("boom"), http.StatusInternalServerError},
 	}
@@ -462,5 +464,150 @@ func TestStepJobIDChainingAndCredentialInjection(t *testing.T) {
 	}
 	if strings.Contains(string(jobJSON), "oauth-live-secret") || strings.Contains(string(jobJSON), "forgejo-live-secret") {
 		t.Fatalf("job.json leaked secret: %s", jobJSON)
+	}
+}
+
+func TestCustomRootfsImageValidationAndRunnerStatus(t *testing.T) {
+	if got := imagesPath(); got != imagesDir {
+		t.Fatalf("default imagesPath() = %q, want %q", got, imagesDir)
+	}
+	setupRunnerDirs(t)
+	if err := os.MkdirAll(imagesPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-regular entries (directory, symlink) and empty files in images/ must be rejected.
+	if err := os.Mkdir(filepath.Join(imagesPath(), "dir.ext4"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imagesPath(), "empty.ext4"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(stateDir, "outside.ext4")
+	if err := os.WriteFile(targetFile, []byte("outside"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetFile, filepath.Join(imagesPath(), "link.ext4")); err != nil {
+		t.Fatal(err)
+	}
+	// Regular custom image.
+	const customImg = "proj-go-1.26.ext4"
+	if err := os.WriteFile(filepath.Join(imagesPath(), customImg), []byte("ext4-bytes"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var seenImage string
+	srv := &jobServer{
+		checkSpaceFn: func() error { return nil },
+		runVMFn: func(ctx context.Context, res *microvm.Result, req microvm.Request, _ string, _ map[string]string) error {
+			seenImage = req.Image
+			close(started)
+			select {
+			case <-release:
+				code := 0
+				res.ExitStatus = &code
+				res.Stage = "run"
+				return nil
+			case <-ctx.Done():
+				return nil
+			}
+		},
+	}
+	mux := newTestMux(srv)
+
+	// Idle GET /status.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("idle /status code = %d, want 200", rec.Code)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"status":"ok","busy":false,"active_job_id":"","active_image":""}` {
+		t.Fatalf("idle /status body = %s", got)
+	}
+
+	// Missing custom image -> 404.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"missing.ext4"}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing image status = %d (%s), want 404", rec.Code, rec.Body.String())
+	}
+
+	// Directory as custom image -> 404.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"dir.ext4"}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("directory image status = %d (%s), want 404", rec.Code, rec.Body.String())
+	}
+
+	// Empty (0-byte) file as custom image -> 404.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"empty.ext4"}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("empty image status = %d (%s), want 404", rec.Code, rec.Body.String())
+	}
+
+	// Symlink as custom image -> 404.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"link.ext4"}`)))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("symlink image status = %d (%s), want 404", rec.Code, rec.Body.String())
+	}
+
+	// Invalid image name via HTTP -> 400.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"../outside.ext4"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid image name status = %d (%s), want 400", rec.Code, rec.Body.String())
+	}
+
+	// Direct rootfsSourcePath rejects invalid name.
+	if _, err := rootfsSourcePath("../outside.ext4"); !errors.Is(err, errRootfsImage) {
+		t.Fatalf("rootfsSourcePath traversal err = %v, want errRootfsImage", err)
+	}
+
+	// Valid custom image starts job and populates GET /status while running.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"`+customImg+`"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid custom image submit status = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	<-started
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("busy /status code = %d, want 200", rec.Code)
+	}
+	var busyStatus runnerStatusResponse
+	if err := json.NewDecoder(rec.Body).Decode(&busyStatus); err != nil {
+		t.Fatalf("decode busy /status: %v", err)
+	}
+	if busyStatus.Status != "ok" || !busyStatus.Busy || busyStatus.ActiveJobID != testJobID1 || busyStatus.ActiveImage != customImg {
+		t.Fatalf("busy /status = %+v, want busy with id=%s image=%s", busyStatus, testJobID1, customImg)
+	}
+
+	// Release VM and wait for completion; /status returns idle again.
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rec = httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/"+testJobID1, nil))
+		var res microvm.Result
+		_ = json.NewDecoder(rec.Body).Decode(&res)
+		if res.State == "completed" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if seenImage != customImg {
+		t.Fatalf("runVMFn saw image = %q, want %q", seenImage, customImg)
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if got := strings.TrimSpace(rec.Body.String()); got != `{"status":"ok","busy":false,"active_job_id":"","active_image":""}` {
+		t.Fatalf("post-completion /status body = %s", got)
 	}
 }

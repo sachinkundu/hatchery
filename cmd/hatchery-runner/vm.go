@@ -122,14 +122,23 @@ func waitForVM(
 	}
 }
 
+func linkJailAssets(root, image string) error {
+	if err := os.Link(filepath.Join(stateDir, "vmlinux"), filepath.Join(root, "vmlinux")); err != nil {
+		return err
+	}
+	rootfsSrc, err := rootfsSourcePath(image)
+	if err != nil {
+		return err
+	}
+	return os.Link(rootfsSrc, filepath.Join(root, "rootfs.ext4"))
+}
+
 func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, request microvm.Request, bundle string, secrets map[string]string) (*os.File, error) {
 	if err := os.Mkdir(root, 0700); err != nil {
 		return nil, err
 	}
-	for _, asset := range []string{"vmlinux", "rootfs.ext4"} {
-		if err := os.Link(filepath.Join(stateDir, asset), filepath.Join(root, asset)); err != nil {
-			return nil, err
-		}
+	if err := linkJailAssets(root, request.Image); err != nil {
+		return nil, err
 	}
 	if err := os.WriteFile(filepath.Join(root, "vm.json"), vmConfig, 0644); err != nil { //nolint:gosec // readable by jailed vmmUID inside chroot
 		return nil, err
