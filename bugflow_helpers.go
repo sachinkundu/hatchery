@@ -41,6 +41,7 @@ func newBugFlowState(in devFlowInput) devFlowState {
 		DeveloperDir:  strings.TrimSpace(in.DeveloperDir),
 		Dockerfile:    strings.TrimSpace(in.Dockerfile),
 		StagingCD:     in.StagingCD,
+		SkipLinear:    in.SkipLinear,
 	}
 }
 
@@ -60,10 +61,11 @@ func resolveBugCloneURL(in devFlowInput, state devFlowState) (string, error) {
 }
 
 func hydrateBugLinearIssue(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState) error {
-	if rt.linear == nil {
+	lin := rt.linearFor(state.SkipLinear)
+	if lin == nil {
 		return nil
 	}
-	issue, err := rt.linear.GetIssue(ctx, state.IssueID)
+	issue, err := lin.GetIssue(ctx, state.IssueID)
 	if err != nil {
 		return fmt.Errorf("intake: fetch linear issue %s: %w", state.IssueID, err)
 	}

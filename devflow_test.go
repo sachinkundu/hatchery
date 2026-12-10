@@ -95,10 +95,11 @@ type recordedEnsureState struct {
 }
 
 type fakeLinearClient struct {
-	issue   linear.Issue
-	getErr  error
-	moveErr error
-	moves   []recordedLinearMove
+	issue    linear.Issue
+	getErr   error
+	getCalls int
+	moveErr  error
+	moves    []recordedLinearMove
 
 	projectIssuesFn func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error)
 	listFilters     []linear.ListProjectIssuesFilter
@@ -120,6 +121,7 @@ type fakeLinearClient struct {
 }
 
 func (f *fakeLinearClient) GetIssue(_ context.Context, idOrIdentifier string) (linear.Issue, error) {
+	f.getCalls++
 	if f.getErr != nil {
 		return linear.Issue{}, f.getErr
 	}
@@ -2817,6 +2819,349 @@ func TestDevFlowConclude_StagingCDGate(t *testing.T) {
 		}
 		if slices.ContainsFunc(linNil.moves, func(m recordedLinearMove) bool { return m.state == "Done" }) {
 			t.Fatalf("must not mark Done when stagingCD deployer is nil: %+v", linNil.moves)
+		}
+	})
+}
+
+func TestDevFlowSkipLinearMakesZeroLinearCalls(t *testing.T) {
+	t.Run("full 12-node dev-flow DAG with WaitForHuman=false and SkipLinear=true", func(t *testing.T) {
+		lin := &fakeLinearClient{
+			getErr:  errors.New("Entity not found: Issue"),
+			moveErr: errors.New("unexpected MoveAndComment when skip_linear=true"),
+		}
+		fg := &fakeForgeProvider{
+			ciResponses: []forge.CIStatus{{State: forge.CIStateSuccess, Summary: "all green"}},
+		}
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "intake", "openspec-bootstrap", "design-sync-base", "specs-sync-base", "openspec-validate", "demo-plan-validate", "demo-run":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base001\n"}, nil
+				case "propose", "design", "specs-tasks", "plan-demo", "implement", "openspec-archive":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"})}, nil
+				case "proposal-review", "design-review", "specs-tasks-review", "code-review", "demo-verify":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"ok"}`)})}, nil
+				case "push-proposal", "push-design", "open-wip-pr", "push-pr":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=sha1234\n"}, nil
+				case "demo-bundle":
+					return microvm.Result{ID: id, State: "completed", Stdout: "DEMO_BUNDLE_EMPTY=true\n"}, nil
+				case "archive-checkout":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=main001\n"}, nil
+				case "archive-push":
+					return microvm.Result{ID: id, State: "completed", Stdout: "ARCHIVE_PUSHED=true\nHEAD_SHA=arch999\nARCHIVED_DIR=openspec/changes/archive/2026-12-10-stg-e2e\n"}, nil
+				default:
+					t.Fatalf("unexpected sandbox stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  lin,
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			prompts: mustTestPrompts(t),
+		}
+		in := devFlowInput{
+			IssueID:      "STG-E2E-20261210-120000",
+			Title:        "Staging E2E canary: add ClampInt helper",
+			GitProvider:  "forgejo",
+			GitRemote:    "https://forgejo.local/sachin/hatchery-test.git",
+			VMGitRemote:  "http://10.200.0.1:8098/sachin/hatchery-test.git",
+			Repo:         "sachin/hatchery-test",
+			BaseBranch:   "main",
+			WaitForHuman: false,
+			SkipLinear:   true,
+		}
+
+		ctx := &fakeDurableContext{}
+		state, err := handleIntake(ctx, in, rt)
+		if err != nil {
+			t.Fatalf("handleIntake: %v", err)
+		}
+		if !state.SkipLinear {
+			t.Fatalf("expected state.SkipLinear=true after intake")
+		}
+		if state.Title != in.Title {
+			t.Fatalf("state.Title = %q, want %q", state.Title, in.Title)
+		}
+
+		// Downstream tasks should keep skipping Linear even when raw.SkipLinear is false
+		// because state.SkipLinear is persisted across parent outputs.
+		downstreamIn := in
+		downstreamIn.SkipLinear = false
+
+		ctx.parentState = state
+		state, err = runTestPlanningDAG(ctx, downstreamIn, rt)
+		if err != nil {
+			t.Fatalf("planning DAG: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handlePlanDemo(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("plan-demo: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleOpenWIPPR(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("open-wip-pr: %v", err)
+		}
+		ctx.parentState = state
+		state, err = runTestImplementationDAG(ctx, downstreamIn, rt)
+		if err != nil {
+			t.Fatalf("implementation DAG: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleCIAndFix(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("ci-and-fix: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handlePRReview(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("pr-review: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleArchiveChange(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("archive-change: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleConclude(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("conclude: %v", err)
+		}
+
+		if state.FinalState != "Done" || !state.PRApproved {
+			t.Fatalf("unexpected final state: FinalState=%q PRApproved=%v", state.FinalState, state.PRApproved)
+		}
+		if len(fg.mergedPRs) != 3 {
+			t.Fatalf("expected 3 auto-merged PRs ([Proposal], [Design], Code), got %v", fg.mergedPRs)
+		}
+		if lin.getCalls != 0 || len(lin.moves) != 0 {
+			t.Fatalf("expected ZERO Linear API calls with SkipLinear=true, got getCalls=%d moves=%+v", lin.getCalls, lin.moves)
+		}
+	})
+
+	t.Run("non-interactive auth failure and red CI fail fast without Linear calls", func(t *testing.T) {
+		lin := &fakeLinearClient{
+			getErr:  errors.New("Entity not found: Issue"),
+			moveErr: errors.New("unexpected MoveAndComment when skip_linear=true"),
+		}
+		var authAttempts int
+		authSB := &fakeSandboxRunner{
+			runFn: func(_ recordedSandboxCall) (microvm.Result, error) {
+				authAttempts++
+				return microvm.Result{
+					ID:     "job-auth-fail",
+					State:  "completed",
+					Stdout: `{"status":"ERROR","error":"authentication failed or timed out"}`,
+				}, nil
+			},
+		}
+		rtAuth := devFlowRuntime{
+			sandbox: authSB,
+			linear:  lin,
+			prompts: mustTestPrompts(t),
+		}
+		ctx := &fakeDurableContext{}
+		st := devFlowState{IssueID: "STG-E2E-1", Repo: "sachin/hatchery-test", SkipLinear: true}
+		_, _, err := runAgyStepWithAuthEscalation(ctx, rtAuth, devFlowInput{
+			IssueID:      "STG-E2E-1",
+			WaitForHuman: false,
+			SkipLinear:   true,
+		}, &st, agyStepSpec{
+			Stage:        "propose",
+			Cycle:        1,
+			Model:        defaultPlanModel,
+			Mode:         agyModeAuto,
+			PromptName:   prompts.Proposer,
+			Prompt:       "test",
+			RestoreState: "Planning",
+		})
+		if err == nil || !strings.Contains(err.Error(), "authentication failed") {
+			t.Fatalf("expected fast auth failure error, got %v", err)
+		}
+		if authAttempts != 1 {
+			t.Fatalf("expected exactly 1 auth attempt when WaitForHuman=false, got %d", authAttempts)
+		}
+
+		// Interactive auth gate with SkipLinear=true resumes without calling Linear.
+		gateCtx := &fakeDurableContext{
+			waitResults: []humanGateResponse{{IssueID: "STG-E2E-1", Gate: "auth", Action: "resume"}},
+		}
+		if err := escalateAuthGate(gateCtx, rtAuth, devFlowInput{IssueID: "STG-E2E-1", WaitForHuman: true}, &st, "Planning"); err != nil {
+			t.Fatalf("escalateAuthGate(WaitForHuman=true, SkipLinear=true): %v", err)
+		}
+
+		// Red CI with WaitForHuman=false fails fast after MaxCICycles instead of looping unboundedly.
+		var ciFixCalls int
+		ciSB := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				switch call.stage {
+				case "fix-ci":
+					ciFixCalls++
+					return microvm.Result{ID: fmt.Sprintf("job-fix-%d", call.cycle), State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "tried fix"})}, nil
+				case "push-ci-fix":
+					return microvm.Result{ID: fmt.Sprintf("job-push-%d", call.cycle), State: "completed", Stdout: fmt.Sprintf("HEAD_SHA=red%d\n", call.cycle)}, nil
+				default:
+					t.Fatalf("unexpected CI stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		fgRed := &fakeForgeProvider{
+			ciResponses: []forge.CIStatus{
+				{State: forge.CIStateFailure, Summary: "lint failed"},
+				{State: forge.CIStateFailure, Summary: "lint still failed"},
+			},
+			failingLogs: "golangci-lint error",
+		}
+		rtCI := devFlowRuntime{
+			sandbox: ciSB,
+			linear:  lin,
+			forge:   func(_, _ string) (forge.Provider, error) { return fgRed, nil },
+			prompts: mustTestPrompts(t),
+		}
+		ciCtx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "STG-E2E-1",
+				Repo:           "sachin/hatchery-test",
+				Branch:         "hatchery/stg-e2e-1",
+				HeadSHA:        "init001",
+				WorkspaceJobID: "job-impl-1",
+				SkipLinear:     true,
+			},
+		}
+		_, ciErr := handleCIAndFix(ciCtx, devFlowInput{
+			IssueID:      "STG-E2E-1",
+			MaxCICycles:  2,
+			WaitForHuman: false,
+		}, nil, rtCI)
+		if ciErr == nil || !strings.Contains(ciErr.Error(), "CI failed after 2 cycle(s)") {
+			t.Fatalf("expected bounded CI failure error, got %v", ciErr)
+		}
+		if ciFixCalls != 2 {
+			t.Fatalf("expected exactly 2 fix-ci calls, got %d", ciFixCalls)
+		}
+		if lin.getCalls != 0 || len(lin.moves) != 0 {
+			t.Fatalf("expected ZERO Linear API calls, got getCalls=%d moves=%+v", lin.getCalls, lin.moves)
+		}
+	})
+
+	t.Run("full 8-node bug-flow DAG and non-interactive failure gates skip Linear", func(t *testing.T) {
+		lin := &fakeLinearClient{
+			getErr:  errors.New("Entity not found: Issue"),
+			moveErr: errors.New("unexpected MoveAndComment when skip_linear=true"),
+		}
+		fg := &fakeForgeProvider{
+			ciResponses: []forge.CIStatus{{State: forge.CIStateSuccess, Summary: "all green"}},
+		}
+		reproCalls := 0
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "intake":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=bugbase1\n"}, nil
+				case "reproduce":
+					reproCalls++
+					if reproCalls == 1 {
+						return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"status":"cannot_reproduce","summary":"retry once"}`})}, nil
+					}
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"status":"reproduced","summary":"repro ok","root_cause":"off by one","repro_test_path":"calc_test.go","repro_command":"go test ./..."}`})}, nil
+				case "fix-bug":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "fixed bug"})}, nil
+				case "open-pr":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=bugfix1\n"}, nil
+				case "code-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"looks good"}`)})}, nil
+				default:
+					t.Fatalf("unexpected bug-flow stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		rt := devFlowRuntime{
+			sandbox: sb,
+			linear:  lin,
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			prompts: mustTestPrompts(t),
+		}
+
+		bugIn := devFlowInput{
+			IssueID:       "STG-BUG-1",
+			Title:         "Synthetic bug canary",
+			GitProvider:   "forgejo",
+			GitRemote:     "https://forgejo.local/sachin/hatchery-test.git",
+			VMGitRemote:   "http://10.200.0.1:8098/sachin/hatchery-test.git",
+			Repo:          "sachin/hatchery-test",
+			BaseBranch:    "main",
+			MaxPlanCycles: 2,
+			WaitForHuman:  false,
+			SkipLinear:    true,
+		}
+		ctx := &fakeDurableContext{}
+		state, err := handleBugIntake(ctx, bugIn, rt)
+		if err != nil {
+			t.Fatalf("handleBugIntake: %v", err)
+		}
+		downstreamIn := bugIn
+		downstreamIn.SkipLinear = false
+
+		ctx.parentState = state
+		state, err = handleBugReproduce(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("handleBugReproduce: %v", err)
+		}
+		if reproCalls != 2 || slices.Contains(state.Trace, "linear:Needs Human") {
+			t.Fatalf("expected 2 non-interactive repro attempts without Needs Human escalation, calls=%d trace=%v", reproCalls, state.Trace)
+		}
+		ctx.parentState = state
+		state, err = handleFixBug(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("handleFixBug: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleBugOpenPR(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("handleBugOpenPR: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleBugCodeReview(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("handleBugCodeReview: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleBugCIAndFix(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("handleBugCIAndFix: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleBugMergePR(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("handleBugMergePR: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleBugConclude(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("handleBugConclude: %v", err)
+		}
+		if state.FinalState != "Testing" || !state.AutoMerged {
+			t.Fatalf("unexpected bug-flow final state: FinalState=%q AutoMerged=%v", state.FinalState, state.AutoMerged)
+		}
+
+		// handleBugMergePR fails fast when WaitForHuman=false and review did not approve (never blocks on WaitForEvent).
+		blockedState := state
+		blockedState.ReviewVerdict = "revise"
+		blockedState.AutoMerged = false
+		ctx.parentState = blockedState
+		if _, err := handleBugMergePR(ctx, downstreamIn, nil, rt); err == nil || !strings.Contains(err.Error(), "wait_for_human=false") {
+			t.Fatalf("expected non-blocking merge-pr error when review did not approve, got %v", err)
+		}
+		if lin.getCalls != 0 || len(lin.moves) != 0 {
+			t.Fatalf("expected ZERO Linear API calls across bug-flow, got getCalls=%d moves=%+v", lin.getCalls, lin.moves)
 		}
 	})
 }

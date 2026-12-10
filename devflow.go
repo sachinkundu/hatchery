@@ -139,7 +139,24 @@ func (rt devFlowRuntime) deployToStagingIfEnabled(ctx hatchet.Context, state *de
 	return nil
 }
 
+func (rt devFlowRuntime) linearFor(skip bool) linearClient {
+	if skip {
+		return nil
+	}
+	return rt.linear
+}
+
+func (rt devFlowRuntime) withLinearFor(skip bool) devFlowRuntime {
+	rt.linear = rt.linearFor(skip)
+	return rt
+}
+
+func (rt devFlowRuntime) withLinearForFlow(in devFlowInput, state devFlowState) devFlowRuntime {
+	return rt.withLinearFor(in.SkipLinear || state.SkipLinear)
+}
+
 func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, error) {
+	rt = rt.withLinearFor(state.SkipLinear)
 	if !state.usesMacOSCodeRunner() {
 		if rt.sandbox == nil {
 			return devFlowRuntime{}, errors.New("sandbox runner is not configured")
@@ -212,6 +229,7 @@ type devFlowInput struct {
 	MaxImplCycles         int           `json:"max_impl_cycles,omitempty"`
 	MaxCICycles           int           `json:"max_ci_cycles,omitempty"`
 	WaitForHuman          bool          `json:"wait_for_human,omitempty"`
+	SkipLinear            bool          `json:"skip_linear,omitempty"`
 	AutoMerge             *bool         `json:"auto_merge,omitempty"`
 	SimulatePlanRevisions int           `json:"simulate_plan_revisions,omitempty"`
 	SimulateImplRevisions int           `json:"simulate_impl_revisions,omitempty"`
@@ -248,6 +266,7 @@ type devFlowState struct {
 	DeveloperDir           string   `json:"developer_dir,omitempty"`
 	Dockerfile             string   `json:"dockerfile,omitempty"`
 	StagingCD              bool     `json:"staging_cd,omitempty"`
+	SkipLinear             bool     `json:"skip_linear,omitempty"`
 	StagingVersion         string   `json:"staging_version,omitempty"`
 	RootfsImage            string   `json:"rootfs_image,omitempty"`
 	WorkspaceJobID         string   `json:"workspace_job_id,omitempty"`
@@ -550,51 +569,51 @@ func buildDevFlow(client *hatchet.Client, rt devFlowRuntime) (hatchet.WorkflowBa
 	wf := client.NewWorkflow("dev-flow")
 
 	intake := wf.NewTask("intake", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
-		return handleIntake(ctx, raw, rt)
+		return handleIntake(ctx, raw, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts()...)
 
 	proposeAndReview := wf.NewDurableTask("propose-and-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleProposeAndReview(ctx, raw, intake, rt)
+		return handleProposeAndReview(ctx, raw, intake, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(intake)...)
 
 	designAndReview := wf.NewDurableTask("design-and-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleDesignAndReview(ctx, raw, proposeAndReview, rt)
+		return handleDesignAndReview(ctx, raw, proposeAndReview, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(proposeAndReview)...)
 
 	specsAndTasks := wf.NewDurableTask("specs-and-tasks", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleSpecsAndTasks(ctx, raw, designAndReview, rt)
+		return handleSpecsAndTasks(ctx, raw, designAndReview, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(designAndReview)...)
 
 	planDemo := wf.NewDurableTask("plan-demo", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handlePlanDemo(ctx, raw, specsAndTasks, rt)
+		return handlePlanDemo(ctx, raw, specsAndTasks, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(specsAndTasks)...)
 
 	openWIPPR := wf.NewTask(devFlowOpenWIPPRNode, func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
-		return handleOpenWIPPR(ctx, raw, planDemo, rt)
+		return handleOpenWIPPR(ctx, raw, planDemo, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(planDemo)...)
 
 	applyChange := wf.NewDurableTask("apply-change", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleApplyChange(ctx, raw, openWIPPR, rt)
+		return handleApplyChange(ctx, raw, openWIPPR, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(openWIPPR)...)
 
 	codeReview := wf.NewDurableTask("code-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleCodeReview(ctx, raw, applyChange, rt)
+		return handleCodeReview(ctx, raw, applyChange, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(applyChange)...)
 
 	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleCIAndFix(ctx, raw, codeReview, rt)
+		return handleCIAndFix(ctx, raw, codeReview, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(codeReview)...)
 
 	prReview := wf.NewDurableTask("pr-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handlePRReview(ctx, raw, ciAndFix, rt)
+		return handlePRReview(ctx, raw, ciAndFix, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(ciAndFix)...)
 
 	archiveChange := wf.NewDurableTask("archive-change", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleArchiveChange(ctx, raw, prReview, rt)
+		return handleArchiveChange(ctx, raw, prReview, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(prReview)...)
 
 	conclude := wf.NewDurableTask("conclude", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleConclude(ctx, raw, archiveChange, rt)
+		return handleConclude(ctx, raw, archiveChange, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(archiveChange)...)
 
 	return wf, []*hatchet.Task{
@@ -658,10 +677,12 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 		DeveloperDir:   strings.TrimSpace(in.DeveloperDir),
 		Dockerfile:     rt.resolveProjectDockerfile(in.Repo, in.Dockerfile),
 		StagingCD:      in.StagingCD || rt.resolveProjectStagingCD(in.Repo),
+		SkipLinear:     in.SkipLinear,
 	}
 
-	if rt.linear != nil {
-		issue, err := rt.linear.GetIssue(ctx, in.IssueID)
+	rt = rt.withLinearFor(state.SkipLinear)
+	if lin := rt.linearFor(state.SkipLinear); lin != nil {
+		issue, err := lin.GetIssue(ctx, in.IssueID)
 		if err != nil {
 			return devFlowState{}, fmt.Errorf("intake: fetch linear issue %s: %w", in.IssueID, err)
 		}
@@ -670,6 +691,8 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 		}
 		state.IssueDescription = issue.Description
 		state.IssueURL = issue.URL
+	} else if state.SkipLinear {
+		ctx.Log(fmt.Sprintf("[linear] skip_linear=true; skipping Linear API calls for %s", state.IssueID))
 	}
 
 	cmd := buildCloneCommand(cloneURL, state.BaseBranch, state.Branch, in.GitAuthorName, in.GitAuthorEmail)
@@ -704,7 +727,7 @@ func formatOpenWIPPRComment(state devFlowState) string {
 	return fmt.Sprintf("WIP Draft PR opened (follow implementation commits live): %s", state.PRURL)
 }
 
-func handleOpenWIPPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+func handleOpenWIPPR(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
 	if rt.sandbox == nil {
 		return devFlowState{}, errors.New("open-wip-pr: sandbox runner is not configured")
 	}
@@ -715,7 +738,8 @@ func handleOpenWIPPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, 
 	if err != nil {
 		return devFlowState{}, err
 	}
-	rt = rt.withProjectImage(state.effectiveRootfsImage())
+	state.SkipLinear = state.SkipLinear || raw.SkipLinear
+	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
 
 	pushCmd := buildOpenPRPushCommand(state.BaseBranch, state.Branch, state.IssueID, state.Title)
 	pushRes, err := rt.sandbox.RunStep(ctx, devFlowOpenWIPPRNode, 1, microvm.Request{
@@ -836,6 +860,7 @@ func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 }
 
 func runCIAndFix(ctx hatchet.DurableContext, in devFlowInput, state devFlowState, rt devFlowRuntime) (devFlowState, error) {
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: %w", err)
@@ -872,6 +897,7 @@ func ensureCIGreen(
 	state *devFlowState,
 	restoreState string,
 ) error {
+	rt = rt.withLinearForFlow(in, *state)
 	var humanGuidance string
 	for {
 		passed, lastSummary, lastLogs, err := runCIWindow(ctx, rt, in, provider, state, restoreState, humanGuidance)
@@ -882,32 +908,47 @@ func ensureCIGreen(
 			state.CIPassed = true
 			return nil
 		}
-
-		escComment := formatCIEscalationComment(*state, in.MaxCICycles, lastSummary, lastLogs)
-		if err := rt.moveLinear(ctx, state.IssueID, "Needs Human", "Hatchery CI", escComment); err != nil {
-			return fmt.Errorf("ci-and-fix: move issue to Needs Human: %w", err)
+		if !in.WaitForHuman {
+			return fmt.Errorf("ci-and-fix: CI failed after %d cycle(s) on %s (HEAD %s): %s", in.MaxCICycles, state.Branch, state.HeadSHA, lastSummary)
 		}
-		state.Trace = append(state.Trace, "linear:Needs Human")
-
-		gate, err := waitHumanGate(ctx, in, state.IssueID, "ci-escalation", &state.Trace)
+		humanGuidance, err = escalateCIFailure(ctx, rt, in, provider, state, restoreState, lastSummary, lastLogs)
 		if err != nil {
 			return err
 		}
-		if gate.Action == "abort" {
-			return fmt.Errorf("dev-flow aborted at CI escalation: %s", gate.Feedback)
-		}
-		humanGuidance = gate.Feedback
-
-		if state.PRNumber > 0 && provider != nil {
-			if pr, prErr := provider.GetPR(ctx, state.Repo, state.PRNumber); prErr == nil && pr.HeadSHA != "" {
-				state.HeadSHA = pr.HeadSHA
-			}
-		}
-		if err := rt.moveLinear(ctx, state.IssueID, restoreState, "", ""); err != nil {
-			return fmt.Errorf("ci-and-fix: restore issue state %s: %w", restoreState, err)
-		}
-		state.Trace = append(state.Trace, "linear:"+restoreState)
 	}
+}
+
+func escalateCIFailure(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	provider forge.Provider,
+	state *devFlowState,
+	restoreState, lastSummary, lastLogs string,
+) (string, error) {
+	escComment := formatCIEscalationComment(*state, in.MaxCICycles, lastSummary, lastLogs)
+	if err := rt.moveLinear(ctx, state.IssueID, "Needs Human", "Hatchery CI", escComment); err != nil {
+		return "", fmt.Errorf("ci-and-fix: move issue to Needs Human: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Needs Human")
+
+	gate, err := waitHumanGate(ctx, in, state.IssueID, "ci-escalation", &state.Trace)
+	if err != nil {
+		return "", err
+	}
+	if gate.Action == "abort" {
+		return "", fmt.Errorf("dev-flow aborted at CI escalation: %s", gate.Feedback)
+	}
+	if state.PRNumber > 0 && provider != nil {
+		if pr, prErr := provider.GetPR(ctx, state.Repo, state.PRNumber); prErr == nil && pr.HeadSHA != "" {
+			state.HeadSHA = pr.HeadSHA
+		}
+	}
+	if err := rt.moveLinear(ctx, state.IssueID, restoreState, "", ""); err != nil {
+		return "", fmt.Errorf("ci-and-fix: restore issue state %s: %w", restoreState, err)
+	}
+	state.Trace = append(state.Trace, "linear:"+restoreState)
+	return gate.Feedback, nil
 }
 
 func runCIWindow(
@@ -1084,6 +1125,7 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		return devFlowState{}, err
 	}
 	state.ensureOpenSpecDefaults()
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
 		return state, fmt.Errorf("pr-review: %w", err)
@@ -1142,6 +1184,7 @@ func observePRSurface(
 	state devFlowState,
 	botUser string,
 ) (devFlowState, error) {
+	rt = rt.withLinearFor(in.SkipLinear || state.SkipLinear)
 	seenReviews := make(map[int64]bool)
 	seenComments := make(map[int64]bool)
 
@@ -1220,7 +1263,8 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 		return devFlowState{}, err
 	}
 	state.ensureOpenSpecDefaults()
-	rt = rt.withProjectImage(state.effectiveRootfsImage())
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
+	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {
 		return state, fmt.Errorf("archive-change: move issue to Concluding: %w", err)
@@ -1277,11 +1321,13 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 	return state, nil
 }
 
-func handleConclude(ctx hatchet.DurableContext, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
 	}
+	state.SkipLinear = state.SkipLinear || raw.SkipLinear
+	rt = rt.withLinearFor(state.SkipLinear)
 
 	if !slices.Contains(state.Trace, "linear:Concluding") {
 		if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {

@@ -18,6 +18,7 @@ func handleApplyChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hat
 		return devFlowState{}, err
 	}
 	state.ensureOpenSpecDefaults()
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
 
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {

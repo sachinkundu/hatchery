@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Trigger and poll an autonomous Staging E2E canary dev-flow run (with
-# wait_for_human=false) against the Staging Hatchet tenant.
+# wait_for_human=false, skip_linear=true) against the Staging Hatchet tenant.
 #
 # Safety guarantee: fail-closed against HATCHERY_STAGING_PROJECTS_FILE
 # (/etc/hatchery/projects-staging.json by default), never passes tokens on CLI
@@ -14,7 +14,7 @@ Usage: verify-staging-e2e.sh [options]
 
 Resolve a Staging project from HATCHERY_STAGING_PROJECTS_FILE, extract the
 Staging tenant ID from HATCHERY_STAGING_TOKEN_FILE, trigger an autonomous
-dev-flow canary run (wait_for_human=false) on the Staging Hatchet tenant,
+dev-flow canary run (wait_for_human=false, skip_linear=true) on the Staging Hatchet tenant,
 and poll until COMPLETED (exit 0) or FAILED/CANCELLED/timeout (exit 1).
 
 Options:
@@ -357,6 +357,7 @@ def build_dev_flow_input(project_cfg: dict, custom_title: str) -> dict:
         "issue_id": issue_id,
         "title": title,
         "wait_for_human": False,
+        "skip_linear": True,
         "repo": project_cfg["repo"],
         "git_remote": project_cfg["git_remote"],
         "base_branch": project_cfg["base_branch"],
@@ -402,6 +403,8 @@ def extract_run_id(data: object) -> str:
 
 
 def extract_status_and_tasks(data: object) -> tuple[str, list[dict], str]:
+    if isinstance(data, str):
+        return data.strip().upper(), [], ""
     if not isinstance(data, dict):
         return "", [], ""
     run_obj = data.get("run")
@@ -557,10 +560,13 @@ def main() -> None:
     print(f"Dashboard URL: {run_dashboard_url}", flush=True)
 
     poll_urls = [
-        f"{api_url}/api/v1/stable/tenants/{encoded_tenant}/workflow-runs/{encoded_run}",
         f"{api_url}/api/v1/stable/workflow-runs/{encoded_run}",
+        f"{api_url}/api/v1/stable/workflow-runs/{encoded_run}/status",
+        f"{api_url}/api/v1/stable/tenants/{encoded_tenant}/workflow-runs/{encoded_run}",
     ]
     active_poll_url: str | None = None
+    primary_not_found_polls = 0
+    max_primary_not_found_before_pin = 2
 
     deadline = time.monotonic() + timeout_s
     last_summary = ""
@@ -573,6 +579,8 @@ def main() -> None:
         poll_code = 0
         poll_resp: object = None
         transient_err: str | None = None
+        saw_not_found = False
+        primary_status = 0
         for idx, candidate_url in enumerate(candidates):
             try:
                 poll_code, poll_resp = http_json(
@@ -585,11 +593,32 @@ def main() -> None:
             except TransientPollError as exc:
                 transient_err = str(exc)
                 break
+            if idx == 0:
+                primary_status = poll_code
             if poll_code == 200:
-                active_poll_url = candidate_url
+                if active_poll_url is None:
+                    if (
+                        idx == 0
+                        or primary_status != 404
+                        or primary_not_found_polls >= max_primary_not_found_before_pin
+                    ):
+                        active_poll_url = candidate_url
+                    else:
+                        primary_not_found_polls += 1
                 break
-            if poll_code == 404 and idx + 1 < len(candidates):
-                continue
+            if poll_code == 404:
+                saw_not_found = True
+                if idx + 1 < len(candidates):
+                    continue
+                if active_poll_url is None:
+                    transient_err = f"HTTP 404 (waiting for Hatchet run {run_id} to become visible)"
+                    break
+            elif poll_code == 403:
+                if idx + 1 < len(candidates):
+                    continue
+                if active_poll_url is None and saw_not_found:
+                    transient_err = f"HTTP 404/403 (waiting for Hatchet run {run_id} to become visible)"
+                    break
             if 500 <= poll_code <= 599:
                 detail = f": {poll_resp}" if isinstance(poll_resp, str) and poll_resp else ""
                 transient_err = f"HTTP {poll_code}{detail}"

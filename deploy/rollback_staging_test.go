@@ -563,6 +563,7 @@ func TestVerifyStagingE2EHelpAndDryRun(t *testing.T) {
 			"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 			`"workflowName": "dev-flow"`,
 			`"wait_for_human": false`,
+			`"skip_linear": true`,
 			`"title": "Custom canary check"`,
 			`"repo": "sachin/hatchery-test"`,
 			`"git_remote": "https://forgejo.local:8460/sachin/hatchery-test.git"`,
@@ -583,14 +584,22 @@ func TestVerifyStagingE2EHelpAndDryRun(t *testing.T) {
 }
 
 func TestVerifyStagingE2ECompletedAndPollFallback(t *testing.T) {
-	runCase := func(t *testing.T, useGlobalV1PollPath bool) {
+	type pollMode string
+	const (
+		pollModePrimaryGlobalV1  pollMode = "primary-global-v1"
+		pollMode403ToStatusStr   pollMode = "403-to-status-string"
+		pollModeFallbackToTenant pollMode = "403-404-to-tenant"
+	)
+
+	runCase := func(t *testing.T, mode pollMode) {
 		t.Helper()
 		f := newVerifyE2EFixture(t)
 		const runID = "run-e2e-canary-123"
 
 		var mu sync.Mutex
 		var gotTrigger map[string]any
-		var pollCount int
+		var pollPaths []string
+		var successPollCount int
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if gotAuth := r.Header.Get("Authorization"); gotAuth != "Bearer "+f.tokenValue {
@@ -598,11 +607,11 @@ func TestVerifyStagingE2ECompletedAndPollFallback(t *testing.T) {
 				return
 			}
 			triggerPath := "/api/v1/stable/tenants/" + testStagingTenantID + "/workflow-runs/trigger"
-			tenantPollPath := "/api/v1/stable/tenants/" + testStagingTenantID + "/workflow-runs/" + runID
 			globalPollPath := "/api/v1/stable/workflow-runs/" + runID
+			statusPollPath := "/api/v1/stable/workflow-runs/" + runID + "/status"
+			tenantPollPath := "/api/v1/stable/tenants/" + testStagingTenantID + "/workflow-runs/" + runID
 
-			switch {
-			case r.Method == http.MethodPost && r.URL.Path == triggerPath:
+			if r.Method == http.MethodPost && r.URL.Path == triggerPath {
 				var body map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					http.Error(w, "bad json", http.StatusBadRequest)
@@ -618,10 +627,29 @@ func TestVerifyStagingE2ECompletedAndPollFallback(t *testing.T) {
 						"status":   "QUEUED",
 					},
 				})
-			case r.Method == http.MethodGet && r.URL.Path == tenantPollPath && !useGlobalV1PollPath:
+				return
+			}
+
+			if r.Method != http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+
+			mu.Lock()
+			pollPaths = append(pollPaths, r.URL.Path)
+			mu.Unlock()
+
+			switch mode {
+			case pollModePrimaryGlobalV1:
+				if r.URL.Path != globalPollPath {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte("null"))
+					return
+				}
 				mu.Lock()
-				pollCount++
-				n := pollCount
+				successPollCount++
+				n := successPollCount
 				mu.Unlock()
 				status := "RUNNING"
 				if n >= 2 {
@@ -638,22 +666,52 @@ func TestVerifyStagingE2ECompletedAndPollFallback(t *testing.T) {
 						{"displayName": "conclude", "status": status},
 					},
 				})
-			case r.Method == http.MethodGet && r.URL.Path == globalPollPath && useGlobalV1PollPath:
-				mu.Lock()
-				pollCount++
-				mu.Unlock()
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"run": map[string]any{
-						"metadata": map[string]any{"id": runID},
-						"status":   "COMPLETED",
-					},
-					"tasks": []map[string]any{
-						{"displayName": "conclude", "status": "COMPLETED"},
-					},
-				})
-			default:
+			case pollMode403ToStatusStr:
+				if r.URL.Path == globalPollPath {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte("null"))
+					return
+				}
+				if r.URL.Path == statusPollPath {
+					mu.Lock()
+					successPollCount++
+					n := successPollCount
+					mu.Unlock()
+					status := "RUNNING"
+					if n >= 2 {
+						status = "COMPLETED"
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(status)
+					return
+				}
 				http.NotFound(w, r)
+			case pollModeFallbackToTenant:
+				switch r.URL.Path {
+				case globalPollPath:
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte("null"))
+				case statusPollPath:
+					http.NotFound(w, r)
+				case tenantPollPath:
+					mu.Lock()
+					successPollCount++
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"run": map[string]any{
+							"metadata": map[string]any{"id": runID},
+							"status":   "COMPLETED",
+						},
+						"tasks": []map[string]any{
+							{"displayName": "conclude", "status": "COMPLETED"},
+						},
+					})
+				default:
+					http.NotFound(w, r)
+				}
 			}
 		}))
 		defer srv.Close()
@@ -672,6 +730,7 @@ func TestVerifyStagingE2ECompletedAndPollFallback(t *testing.T) {
 		mu.Lock()
 		wfName, _ := gotTrigger["workflowName"].(string)
 		inputObj, _ := gotTrigger["input"].(map[string]any)
+		gotPollPaths := append([]string(nil), pollPaths...)
 		mu.Unlock()
 		if wfName != "dev-flow" {
 			t.Errorf("workflowName = %q, want %q", wfName, "dev-flow")
@@ -679,9 +738,32 @@ func TestVerifyStagingE2ECompletedAndPollFallback(t *testing.T) {
 		if waitForHuman, ok := inputObj["wait_for_human"].(bool); !ok || waitForHuman {
 			t.Errorf("input.wait_for_human = %v (ok=%v), want false", waitForHuman, ok)
 		}
+		if skipLinear, ok := inputObj["skip_linear"].(bool); !ok || !skipLinear {
+			t.Errorf("input.skip_linear = %v (ok=%v), want true", skipLinear, ok)
+		}
 		issueID, _ := inputObj["issue_id"].(string)
 		if !strings.HasPrefix(issueID, "STG-E2E-") {
 			t.Errorf("input.issue_id = %q, want STG-E2E- prefix", issueID)
+		}
+		globalPollPath := "/api/v1/stable/workflow-runs/" + runID
+		statusPollPath := "/api/v1/stable/workflow-runs/" + runID + "/status"
+		tenantPollPath := "/api/v1/stable/tenants/" + testStagingTenantID + "/workflow-runs/" + runID
+		switch mode {
+		case pollModePrimaryGlobalV1:
+			want := []string{globalPollPath, globalPollPath}
+			if strings.Join(gotPollPaths, ",") != strings.Join(want, ",") {
+				t.Errorf("poll paths = %v, want %v", gotPollPaths, want)
+			}
+		case pollMode403ToStatusStr:
+			want := []string{globalPollPath, statusPollPath, statusPollPath}
+			if strings.Join(gotPollPaths, ",") != strings.Join(want, ",") {
+				t.Errorf("poll paths = %v, want %v", gotPollPaths, want)
+			}
+		case pollModeFallbackToTenant:
+			want := []string{globalPollPath, statusPollPath, tenantPollPath}
+			if strings.Join(gotPollPaths, ",") != strings.Join(want, ",") {
+				t.Errorf("poll paths = %v, want %v", gotPollPaths, want)
+			}
 		}
 		for _, want := range []string{
 			runID,
@@ -698,11 +780,139 @@ func TestVerifyStagingE2ECompletedAndPollFallback(t *testing.T) {
 		}
 	}
 
-	t.Run("tenant-scoped poll endpoint completes", func(t *testing.T) {
-		runCase(t, false)
+	t.Run("primary global v1 workflow-runs poll endpoint completes first", func(t *testing.T) {
+		runCase(t, pollModePrimaryGlobalV1)
 	})
-	t.Run("404 fallback to global v1 workflow-runs poll endpoint completes", func(t *testing.T) {
-		runCase(t, true)
+	t.Run("403 on primary falls back to /status bare JSON string endpoint", func(t *testing.T) {
+		runCase(t, pollMode403ToStatusStr)
+	})
+	t.Run("403 and 404 fall back to tenant-scoped workflow-runs endpoint", func(t *testing.T) {
+		runCase(t, pollModeFallbackToTenant)
+	})
+	t.Run("403 across all poll endpoints fails closed", func(t *testing.T) {
+		f := newVerifyE2EFixture(t)
+		const runID = "run-all-403"
+		var pollCount atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost {
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": runID})
+				return
+			}
+			pollCount.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("null"))
+		}))
+		defer srv.Close()
+
+		_, stderr, err := runScript(t, verifyStagingE2EScriptPath(t), f.env(srv.URL),
+			"--timeout", "10", "--poll-interval", "1")
+		if err == nil {
+			t.Fatal("expected non-zero exit when all poll endpoints return 403")
+		}
+		if pollCount.Load() != 3 {
+			t.Errorf("expected all 3 fallback URLs to be tried, got %d requests", pollCount.Load())
+		}
+		if !strings.Contains(stderr, "HTTP 403") {
+			t.Errorf("stderr = %q, want HTTP 403 error", stderr)
+		}
+	})
+
+	t.Run("post-trigger 404 OLAP lag retries transiently until primary endpoint becomes visible", func(t *testing.T) {
+		f := newVerifyE2EFixture(t)
+		const runID = "run-olap-lag"
+		globalPollPath := "/api/v1/stable/workflow-runs/" + runID
+		statusPollPath := "/api/v1/stable/workflow-runs/" + runID + "/status"
+		tenantPollPath := "/api/v1/stable/tenants/" + testStagingTenantID + "/workflow-runs/" + runID
+
+		var primaryHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost {
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": runID})
+				return
+			}
+			switch r.URL.Path {
+			case globalPollPath:
+				if primaryHits.Add(1) == 1 {
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"run": map[string]any{"status": "COMPLETED"},
+					"tasks": []map[string]any{
+						{"displayName": "conclude", "status": "COMPLETED"},
+					},
+				})
+			case statusPollPath:
+				http.NotFound(w, r)
+			case tenantPollPath:
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("null"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		stdout, stderr, err := runScript(t, verifyStagingE2EScriptPath(t), f.env(srv.URL),
+			"--timeout", "10", "--poll-interval", "1")
+		if err != nil {
+			t.Fatalf("expected OLAP lag retry to succeed, got %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "transient poll error") {
+			t.Errorf("stderr = %q, want transient poll error notice", stderr)
+		}
+		if !strings.Contains(stdout, "tasks=1/1") || !strings.Contains(stdout, "PASSED") {
+			t.Errorf("stdout = %q, want tasks=1/1 and PASSED", stdout)
+		}
+	})
+
+	t.Run("first-tick 404 on primary does not permanently pin /status when primary recovers", func(t *testing.T) {
+		f := newVerifyE2EFixture(t)
+		const runID = "run-upgrade-primary"
+		globalPollPath := "/api/v1/stable/workflow-runs/" + runID
+		statusPollPath := "/api/v1/stable/workflow-runs/" + runID + "/status"
+
+		var primaryHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost {
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": runID})
+				return
+			}
+			switch r.URL.Path {
+			case globalPollPath:
+				if primaryHits.Add(1) == 1 {
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"run": map[string]any{"status": "COMPLETED"},
+					"tasks": []map[string]any{
+						{"displayName": "intake", "status": "COMPLETED"},
+						{"displayName": "conclude", "status": "COMPLETED"},
+					},
+				})
+			case statusPollPath:
+				_ = json.NewEncoder(w).Encode("RUNNING")
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		stdout, stderr, err := runScript(t, verifyStagingE2EScriptPath(t), f.env(srv.URL),
+			"--timeout", "10", "--poll-interval", "1")
+		if err != nil {
+			t.Fatalf("expected recovery to primary endpoint to succeed, got %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if primaryHits.Load() < 2 {
+			t.Errorf("expected primary endpoint to be re-probed after first-tick 404, got %d hits", primaryHits.Load())
+		}
+		if !strings.Contains(stdout, "tasks=2/2") || !strings.Contains(stdout, "PASSED") {
+			t.Errorf("stdout = %q, want tasks=2/2 and PASSED", stdout)
+		}
 	})
 
 	t.Run("transient 502 during poll is retried until COMPLETED", func(t *testing.T) {

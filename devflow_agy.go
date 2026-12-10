@@ -650,6 +650,9 @@ func runAgyStepWithAuthEscalation(
 	for attempt := 0; ; attempt++ {
 		res, parsed, authFailed, err := executeAgyAttempt(ctx, rt, spec, cmd, attempt)
 		if authFailed {
+			if !in.WaitForHuman {
+				return res, parsed, fmt.Errorf("agy %s authentication failed (refresh token via ./deploy/sync-agy-oauth.sh)", spec.Stage)
+			}
 			if escErr := escalateAuthGate(ctx, rt, in, state, spec.RestoreState); escErr != nil {
 				return res, parsed, escErr
 			}
@@ -751,6 +754,7 @@ func escalateAuthGate(
 	state *devFlowState,
 	restoreState string,
 ) error {
+	rt = rt.withLinearFor(in.SkipLinear || state.SkipLinear)
 	if err := rt.moveLinear(ctx, state.IssueID, "Needs Human", "Hatchery", authEscalationComment); err != nil {
 		return fmt.Errorf("move issue to Needs Human for auth escalation: %w", err)
 	}

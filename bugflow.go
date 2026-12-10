@@ -30,35 +30,35 @@ func registerBugFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 	wf := client.NewWorkflow("bug-flow", hatchet.WithWorkflowConcurrency(bugFlowConcurrency()))
 
 	intake := wf.NewTask("intake", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
-		return handleBugIntake(ctx, raw, rt)
+		return handleBugIntake(ctx, raw, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts()...)
 
 	reproduce := wf.NewDurableTask("reproduce", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleBugReproduce(ctx, raw, intake, rt)
+		return handleBugReproduce(ctx, raw, intake, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(intake)...)
 
 	fixBug := wf.NewDurableTask("fix-bug", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleFixBug(ctx, raw, reproduce, rt)
+		return handleFixBug(ctx, raw, reproduce, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(reproduce)...)
 
 	openPR := wf.NewTask("open-pr", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
-		return handleBugOpenPR(ctx, raw, fixBug, rt)
+		return handleBugOpenPR(ctx, raw, fixBug, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(fixBug)...)
 
 	codeReview := wf.NewDurableTask("code-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleBugCodeReview(ctx, raw, openPR, rt)
+		return handleBugCodeReview(ctx, raw, openPR, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(openPR)...)
 
 	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleBugCIAndFix(ctx, raw, codeReview, rt)
+		return handleBugCIAndFix(ctx, raw, codeReview, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(codeReview)...)
 
 	mergePR := wf.NewDurableTask("merge-pr", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleBugMergePR(ctx, raw, ciAndFix, rt)
+		return handleBugMergePR(ctx, raw, ciAndFix, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(ciAndFix)...)
 
 	wf.NewTask("conclude", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
-		return handleBugConclude(ctx, raw, mergePR, rt)
+		return handleBugConclude(ctx, raw, mergePR, rt.withLinearFor(raw.SkipLinear))
 	}, sandboxTaskOpts(mergePR)...)
 
 	return wf
@@ -140,6 +140,7 @@ func handleBugReproduce(ctx hatchet.DurableContext, raw devFlowInput, parent *ha
 	if err != nil {
 		return devFlowState{}, err
 	}
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
 		return state, fmt.Errorf("reproduce: %w", err)
@@ -209,9 +210,17 @@ func escalateBugReproGate(
 	verdict bugReproVerdict,
 	attempt int,
 ) (string, error) {
-	if !in.WaitForHuman && attempt >= max(in.MaxPlanCycles, defaultDevFlowCycles) {
-		return "", fmt.Errorf("reproduce: could not reproduce %s after %d attempt(s): %s", state.IssueID, attempt, verdict.Summary)
+	if !in.WaitForHuman {
+		maxAttempts := in.MaxPlanCycles
+		if maxAttempts <= 0 {
+			maxAttempts = defaultDevFlowCycles
+		}
+		if attempt >= maxAttempts {
+			return "", fmt.Errorf("reproduce: could not reproduce %s after %d attempt(s): %s", state.IssueID, attempt, verdict.Summary)
+		}
+		return "", nil
 	}
+	codeRT = codeRT.withLinearFor(in.SkipLinear || state.SkipLinear)
 	comment := formatBugReproEscalationComment(*state, verdict)
 	if err := codeRT.moveLinear(ctx, state.IssueID, "Needs Human", "Hatchery Bug Reproducer", comment); err != nil {
 		return "", fmt.Errorf("reproduce: move issue to Needs Human: %w", err)
@@ -243,6 +252,7 @@ func handleFixBug(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.
 		return state, nil
 	}
 	in := raw.withBugDefaults()
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
 		return state, fmt.Errorf("fix-bug: %w", err)
@@ -289,7 +299,7 @@ func runSingleBugFixCycle(
 	return nil
 }
 
-func handleBugOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+func handleBugOpenPR(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
@@ -297,6 +307,7 @@ func handleBugOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, 
 	if state.ShortCircuited {
 		return state, nil
 	}
+	state.SkipLinear = state.SkipLinear || raw.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
 		return state, fmt.Errorf("open-pr: %w", err)
@@ -353,6 +364,7 @@ func handleBugCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 		return state, nil
 	}
 	in := raw.withBugDefaults()
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
 		return state, fmt.Errorf("code-review: %w", err)
@@ -489,6 +501,7 @@ func handleBugMergePR(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 		return state, nil
 	}
 	in := raw.withBugDefaults()
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	codeRT, err := rt.withCodeRunner(state)
 	if err != nil {
 		return state, fmt.Errorf("merge-pr: %w", err)
@@ -513,7 +526,20 @@ func handleBugMergePR(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 	if !hasForge || state.PRNumber <= 0 {
 		return state, errors.New("merge-pr: forge PR is required for human PR review fallback")
 	}
+	return runBugPRHumanReviewFallback(ctx, codeRT, in, provider, state)
+}
 
+func runBugPRHumanReviewFallback(
+	ctx hatchet.DurableContext,
+	codeRT devFlowRuntime,
+	in devFlowInput,
+	provider forge.Provider,
+	state devFlowState,
+) (devFlowState, error) {
+	if !in.WaitForHuman {
+		return state, fmt.Errorf("merge-pr: autonomous auto-merge blocked (auto_merge=%t, review_verdict=%q, ci_passed=%t) and wait_for_human=false",
+			in.bugAutoMergeEnabled(), state.ReviewVerdict, state.CIPassed)
+	}
 	reviewBody := formatBugPRReviewComment(in, state)
 	if err := codeRT.moveLinear(ctx, state.IssueID, "PR Review", "Hatchery PR Review", reviewBody); err != nil {
 		return state, fmt.Errorf("merge-pr: move issue to PR Review: %w", err)
@@ -558,11 +584,13 @@ func autoMergeBugPR(ctx hatchet.Context, provider forge.Provider, hasForge bool,
 	return nil
 }
 
-func handleBugConclude(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+func handleBugConclude(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err
 	}
+	state.SkipLinear = state.SkipLinear || raw.SkipLinear
+	rt = rt.withLinearFor(state.SkipLinear)
 
 	if !slices.Contains(state.Trace, "linear:Concluding") {
 		if err := rt.moveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {
