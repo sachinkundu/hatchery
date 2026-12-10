@@ -1,0 +1,471 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"hatchery/internal/forge"
+)
+
+const (
+	defaultSockPath       = "/run/hatchery-cd.sock"
+	defaultForgejoURL     = "http://127.0.0.1:8098"
+	defaultCDRepo         = "sachin/hatchery"
+	defaultSrcDir         = "/opt/hatchery/src"
+	defaultStagingDir     = "/opt/hatchery-staging"
+	defaultStagingPrevDir = "/opt/hatchery-staging-prev"
+	defaultProdDir        = "/opt/hatchery"
+
+	maxRequestBodyBytes   = 64 << 10
+	maxErrorOutputBytes   = 1024
+	deployWriteDeadline   = 25 * time.Minute
+	syncWriteDeadline     = 10 * time.Minute
+	rollbackWriteDeadline = 5 * time.Minute
+	deployScriptTimeout   = 10 * time.Minute
+	rollbackScriptTimeout = 5 * time.Minute
+	cmdKillWaitDelay      = 5 * time.Second
+
+	defaultCIPollInterval = 10 * time.Second
+	defaultCIWaitTimeout  = 20 * time.Minute
+	defaultCIGracePeriod  = 90 * time.Second
+)
+
+var hexSHARegexp = regexp.MustCompile("^[0-9a-f]{40}$")
+
+type ciChecker interface {
+	GetCIStatus(ctx context.Context, repo, sha string) (forge.CIStatus, error)
+	WaitForCI(ctx context.Context, repo, sha string, opts forge.WaitCIOptions) (forge.CIStatus, error)
+}
+
+type cmdRunner interface {
+	Run(ctx context.Context, name string, args ...string) ([]byte, error)
+}
+
+type execCmdRunner struct{}
+
+func (execCmdRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // operator-configured git and deploy scripts
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = cmdKillWaitDelay
+	return cmd.CombinedOutput()
+}
+
+type cdServer struct {
+	repo           string
+	srcDir         string
+	stagingDir     string
+	stagingPrevDir string
+	prodDir        string
+	deployScript   string
+	rollbackScript string
+	ci             ciChecker
+	runner         cmdRunner
+	waitCIOpts     forge.WaitCIOptions
+
+	deployMu sync.Mutex
+}
+
+type statusResponse struct {
+	Status             string `json:"status"`
+	StagingVersion     string `json:"staging_version"`
+	StagingPrevVersion string `json:"staging_prev_version"`
+	RolledBackSHA      string `json:"rolled_back_sha"`
+	ProdVersion        string `json:"prod_version"`
+}
+
+type deployStagingRequest struct {
+	MinSHA string `json:"min_sha"`
+	Force  bool   `json:"force"`
+}
+
+type deployStagingResponse struct {
+	Status          string `json:"status"`
+	SHA             string `json:"sha"`
+	Version         string `json:"version"`
+	AlreadyDeployed bool   `json:"already_deployed"`
+}
+
+type syncMainResponse struct {
+	Status  string `json:"status"`
+	Action  string `json:"action"`
+	Reason  string `json:"reason,omitempty"`
+	SHA     string `json:"sha"`
+	Version string `json:"version,omitempty"`
+}
+
+type rollbackStagingResponse struct {
+	Status        string `json:"status"`
+	Version       string `json:"version"`
+	RolledBackSHA string `json:"rolled_back_sha"`
+}
+
+type errorResponse struct {
+	Status string `json:"status"`
+	Error  string `json:"error"`
+}
+
+func (s *cdServer) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", s.handleStatus)
+	mux.HandleFunc("POST /deploy-staging", s.handleDeployStaging)
+	mux.HandleFunc("POST /sync-main", s.handleSyncMain)
+	mux.HandleFunc("POST /rollback-staging", s.handleRollbackStaging)
+	return mux
+}
+
+func (s *cdServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, statusResponse{
+		Status:             "ok",
+		StagingVersion:     readFirstLine(filepath.Join(s.stagingDir, "VERSION")),
+		StagingPrevVersion: readFirstLine(filepath.Join(s.stagingPrevDir, "VERSION")),
+		RolledBackSHA:      readFirstLine(filepath.Join(s.stagingDir, ".rolled-back-sha")),
+		ProdVersion:        readFirstLine(filepath.Join(s.prodDir, "VERSION")),
+	})
+}
+
+func (s *cdServer) handleDeployStaging(w http.ResponseWriter, r *http.Request) {
+	var req deployStagingRequest
+	if err := decodeStrictJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
+		return
+	}
+	if req.MinSHA != "" && !hexSHARegexp.MatchString(req.MinSHA) {
+		writeError(w, http.StatusBadRequest, "min_sha must be a 40-character lowercase hex SHA")
+		return
+	}
+
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(deployWriteDeadline))
+
+	s.deployMu.Lock()
+	defer s.deployMu.Unlock()
+
+	if s.ci == nil {
+		writeError(w, http.StatusBadGateway, "Forgejo CI checker is not configured")
+		return
+	}
+
+	mainSHA, err := s.fetchMainSHA(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	if req.MinSHA != "" {
+		if err := s.verifyAncestor(r.Context(), req.MinSHA, mainSHA); err != nil {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+	}
+
+	if !req.Force && readFirstLine(filepath.Join(s.stagingDir, ".rolled-back-sha")) == mainSHA {
+		writeError(w, http.StatusConflict, fmt.Sprintf("refusing to redeploy rolled-back commit %s (pass force=true to override)", mainSHA))
+		return
+	}
+
+	ciStatus, err := s.ci.WaitForCI(r.Context(), s.repo, mainSHA, s.effectiveWaitCIOpts())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, fmt.Sprintf("wait for Forgejo CI on %s: %v", mainSHA, err))
+		return
+	}
+	if ciStatus.State != forge.CIStateSuccess {
+		writeError(w, http.StatusBadGateway, formatFailedCISummary(mainSHA, ciStatus))
+		return
+	}
+
+	curVer := readFirstLine(filepath.Join(s.stagingDir, "VERSION"))
+	if !req.Force && versionHasSHA(curVer, mainSHA) {
+		writeJSON(w, http.StatusOK, deployStagingResponse{
+			Status:          "ok",
+			SHA:             mainSHA,
+			Version:         curVer,
+			AlreadyDeployed: true,
+		})
+		return
+	}
+
+	newVer, err := s.runDeployScript(r.Context(), mainSHA, req.Force)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	log.Printf("deployed staging sha=%s version=%q force=%t", mainSHA, newVer, req.Force)
+	writeJSON(w, http.StatusOK, deployStagingResponse{
+		Status:          "ok",
+		SHA:             mainSHA,
+		Version:         newVer,
+		AlreadyDeployed: false,
+	})
+}
+
+func (s *cdServer) handleSyncMain(w http.ResponseWriter, r *http.Request) {
+	var req struct{}
+	if err := decodeStrictJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
+		return
+	}
+
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(syncWriteDeadline))
+
+	s.deployMu.Lock()
+	defer s.deployMu.Unlock()
+
+	if s.ci == nil {
+		writeError(w, http.StatusBadGateway, "Forgejo CI checker is not configured")
+		return
+	}
+
+	mainSHA, err := s.fetchMainSHA(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	curVer := readFirstLine(filepath.Join(s.stagingDir, "VERSION"))
+	if versionHasSHA(curVer, mainSHA) {
+		writeJSON(w, http.StatusOK, syncMainResponse{
+			Status: "ok",
+			Action: "noop",
+			Reason: "already_deployed",
+			SHA:    mainSHA,
+		})
+		return
+	}
+
+	if readFirstLine(filepath.Join(s.stagingDir, ".rolled-back-sha")) == mainSHA {
+		writeJSON(w, http.StatusOK, syncMainResponse{
+			Status: "ok",
+			Action: "noop",
+			Reason: "pinned_rollback",
+			SHA:    mainSHA,
+		})
+		return
+	}
+
+	ciStatus, err := s.ci.GetCIStatus(r.Context(), s.repo, mainSHA)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, fmt.Sprintf("check Forgejo CI on %s: %v", mainSHA, err))
+		return
+	}
+
+	s.applySyncMainCI(r.Context(), w, mainSHA, ciStatus)
+}
+
+func (s *cdServer) applySyncMainCI(ctx context.Context, w http.ResponseWriter, mainSHA string, ciStatus forge.CIStatus) {
+	switch ciStatus.State {
+	case forge.CIStatePending:
+		writeJSON(w, http.StatusOK, syncMainResponse{
+			Status: "ok",
+			Action: "pending_ci",
+			SHA:    mainSHA,
+		})
+	case forge.CIStateSuccess:
+		newVer, err := s.runDeployScript(ctx, mainSHA, false)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		log.Printf("sync-main deployed staging sha=%s version=%q", mainSHA, newVer)
+		writeJSON(w, http.StatusOK, syncMainResponse{
+			Status:  "ok",
+			Action:  "deployed",
+			SHA:     mainSHA,
+			Version: newVer,
+		})
+	default:
+		writeJSON(w, http.StatusOK, syncMainResponse{
+			Status: "ok",
+			Action: "skipped_failed_ci",
+			SHA:    mainSHA,
+		})
+	}
+}
+
+func (s *cdServer) handleRollbackStaging(w http.ResponseWriter, r *http.Request) {
+	var req struct{}
+	if err := decodeStrictJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
+		return
+	}
+
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(rollbackWriteDeadline))
+
+	s.deployMu.Lock()
+	defer s.deployMu.Unlock()
+
+	// Detach from HTTP request cancellation once we commit to executing the script so a
+	// short-lived caller (such as a webhook nudge) cannot kill a staging rollback mid-swap.
+	scriptCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), rollbackScriptTimeout)
+	defer cancel()
+
+	out, err := s.execRunner().Run(scriptCtx, s.rollbackScript)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, formatCommandError("rollback-staging", err, out))
+		return
+	}
+
+	restoredVer := readFirstLine(filepath.Join(s.stagingDir, "VERSION"))
+	rolledBackSHA := readFirstLine(filepath.Join(s.stagingDir, ".rolled-back-sha"))
+	log.Printf("rolled back staging version=%q rolled_back_sha=%s", restoredVer, rolledBackSHA)
+	writeJSON(w, http.StatusOK, rollbackStagingResponse{
+		Status:        "ok",
+		Version:       restoredVer,
+		RolledBackSHA: rolledBackSHA,
+	})
+}
+
+func (s *cdServer) execRunner() cmdRunner {
+	if s.runner != nil {
+		return s.runner
+	}
+	return execCmdRunner{}
+}
+
+func (s *cdServer) effectiveWaitCIOpts() forge.WaitCIOptions {
+	opts := s.waitCIOpts
+	if opts.PollInterval <= 0 {
+		opts.PollInterval = defaultCIPollInterval
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = defaultCIWaitTimeout
+	}
+	if opts.InitialGracePeriod <= 0 {
+		opts.InitialGracePeriod = defaultCIGracePeriod
+	}
+	return opts
+}
+
+func (s *cdServer) fetchMainSHA(ctx context.Context) (string, error) {
+	runner := s.execRunner()
+	if out, err := runner.Run(ctx, "git", "-C", s.srcDir, "fetch", "--prune", "origin"); err != nil {
+		return "", fmt.Errorf("%s", formatCommandError("git fetch origin", err, out))
+	}
+	out, err := runner.Run(ctx, "git", "-C", s.srcDir, "rev-parse", "--verify", "origin/main^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("%s", formatCommandError("resolve origin/main", err, out))
+	}
+	sha := strings.TrimSpace(string(out))
+	if !hexSHARegexp.MatchString(sha) {
+		return "", fmt.Errorf("resolve origin/main: unexpected commit SHA %q", sha)
+	}
+	return sha, nil
+}
+
+func (s *cdServer) verifyAncestor(ctx context.Context, minSHA, mainSHA string) error {
+	if out, err := s.execRunner().Run(ctx, "git", "-C", s.srcDir, "merge-base", "--is-ancestor", minSHA, mainSHA); err != nil {
+		detail := trimOutput(out)
+		if detail != "" {
+			return fmt.Errorf("min_sha %s is not an ancestor of origin/main (%s): %s", minSHA, mainSHA, detail)
+		}
+		return fmt.Errorf("min_sha %s is not an ancestor of origin/main (%s)", minSHA, mainSHA)
+	}
+	return nil
+}
+
+func (s *cdServer) runDeployScript(ctx context.Context, mainSHA string, force bool) (string, error) {
+	args := []string{"--ref", mainSHA}
+	if force {
+		args = append(args, "--force")
+	}
+	// Detach from HTTP request cancellation once CI is verified so caller disconnects or
+	// short nudge timeouts cannot kill deploy-staging.sh mid-build or leave flock orphaned.
+	scriptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deployScriptTimeout)
+	defer cancel()
+
+	out, err := s.execRunner().Run(scriptCtx, s.deployScript, args...)
+	if err != nil {
+		return "", fmt.Errorf("%s", formatCommandError("deploy-staging", err, out))
+	}
+	return readFirstLine(filepath.Join(s.stagingDir, "VERSION")), nil
+}
+
+func versionHasSHA(version, sha string) bool {
+	return sha != "" && strings.HasPrefix(version, sha+" ")
+}
+
+func readFirstLine(path string) string {
+	data, err := os.ReadFile(path) //nolint:gosec // operator-configured staging/prod metadata files
+	if err != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(string(data), "\n")
+	return strings.TrimSpace(line)
+}
+
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func formatFailedCISummary(sha string, status forge.CIStatus) string {
+	summary := strings.TrimSpace(status.Summary)
+	if summary != "" {
+		return fmt.Sprintf("Forgejo CI on %s did not succeed (state=%s: %s)", sha, status.State, summary)
+	}
+	return fmt.Sprintf("Forgejo CI on %s did not succeed (state=%s)", sha, status.State)
+}
+
+func formatCommandError(action string, err error, out []byte) string {
+	detail := trimOutput(out)
+	if detail != "" {
+		return fmt.Sprintf("%s failed: %v (%s)", action, err, detail)
+	}
+	return fmt.Sprintf("%s failed: %v", action, err)
+}
+
+func trimOutput(out []byte) string {
+	trimmed := strings.TrimSpace(string(out))
+	if len(trimmed) > maxErrorOutputBytes {
+		return trimmed[len(trimmed)-maxErrorOutputBytes:]
+	}
+	return trimmed
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, errorResponse{
+		Status: "error",
+		Error:  msg,
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

@@ -1,0 +1,19 @@
+[Unit]
+Description=Hatchery Staging Continuous Deployment daemon
+Requires=hatchery-cd.socket
+After=hatchery-cd.socket
+
+[Service]
+ExecStart=/usr/local/libexec/hatchery/hatchery-cd
+LoadCredential=forgejo-token:/etc/hatchery/forgejo-token
+Environment=HATCHERY_FORGEJO_URL=http://127.0.0.1:8098
+Environment=HATCHERY_CD_REPO=sachin/hatchery
+Environment=HATCHERY_SRC_DIR=/opt/hatchery/src
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=120s
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

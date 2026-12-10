@@ -20,6 +20,7 @@
       "host": "local-forgejo",
       "repo": "sachin/hatchery",
       "env": "prod",
+      "staging_cd": true,
       "base_branch": "main",
       "trigger_states": ["Ready", "Todo"],
       "dockerfile": "deploy/ci.Dockerfile",

@@ -1,0 +1,7 @@
+[Unit]
+Description=Sync Hatchery main branch to Staging via hatchery-cd
+After=hatchery-cd.socket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/curl -fsS --max-time 300 --unix-socket /run/hatchery-cd.sock -X POST http://cd/sync-main

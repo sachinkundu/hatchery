@@ -675,3 +675,114 @@ func TestEnsureSandboxImage_UnixSocketAndRunnerBinding(t *testing.T) {
 		t.Fatalf("unexpected step requests: %+v", gotStepReqs)
 	}
 }
+
+func TestHTTPStagingCDClientAndRuntimeEnvWiring(t *testing.T) {
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	var gotReq stagingCDDeployRequest
+	var nextCode int
+	var nextBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/deploy-staging" {
+			http.Error(w, "bad route", http.StatusNotFound)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(nextCode)
+		_, _ = w.Write([]byte(nextBody))
+	}))
+	defer srv.Close()
+
+	client := httpStagingCDClient{client: srv.Client(), baseURL: srv.URL}
+
+	// 1. Success returning version.
+	nextCode = http.StatusOK
+	nextBody = `{"status":"ok","sha":"` + sha + `","version":"` + sha + ` 2026-12-10T10:00:00Z","already_deployed":false}`
+	ver, err := client.DeployStaging(context.Background(), sha)
+	if err != nil || ver != sha+" 2026-12-10T10:00:00Z" || gotReq.MinSHA != sha {
+		t.Fatalf("DeployStaging = (%q, %v) req=%+v", ver, err, gotReq)
+	}
+
+	// 2. Fallback to SHA when version empty.
+	nextBody = `{"status":"ok","sha":"` + sha + `"}`
+	ver, err = client.DeployStaging(context.Background(), "")
+	if err != nil || ver != sha {
+		t.Fatalf("DeployStaging sha fallback = (%q, %v)", ver, err)
+	}
+
+	// 3. Empty version and SHA fails closed.
+	nextBody = `{"status":"ok"}`
+	if _, err := client.DeployStaging(context.Background(), sha); err == nil {
+		t.Fatal("expected error for empty version and sha")
+	}
+
+	// 4. Non-200 JSON error and plain error surface message.
+	nextCode = http.StatusBadGateway
+	nextBody = `{"status":"error","error":"CI red on main"}`
+	if _, err := client.DeployStaging(context.Background(), sha); err == nil || !strings.Contains(err.Error(), "CI red on main") {
+		t.Fatalf("expected JSON error message, got %v", err)
+	}
+	nextCode = http.StatusConflict
+	nextBody = "not an ancestor"
+	if _, err := client.DeployStaging(context.Background(), sha); err == nil || !strings.Contains(err.Error(), "not an ancestor") {
+		t.Fatalf("expected plain error message, got %v", err)
+	}
+
+	// 5. Nil client fails closed.
+	if _, err := (httpStagingCDClient{}).DeployStaging(context.Background(), sha); err == nil {
+		t.Fatal("expected error for nil http client")
+	}
+
+	// 6. Unix socket wiring via HATCHERY_CD_SOCK.
+	sockDir, err := os.MkdirTemp("/tmp", "hcd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "cd.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	unixSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","sha":"` + sha + `","version":"` + sha + ` 2026-12-10T11:00:00Z"}`))
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = unixSrv.Serve(ln) }()
+	defer func() { _ = unixSrv.Close() }()
+
+	t.Setenv("HATCHERY_CD_SOCK", sockPath)
+	cdClient := newStagingCDClient()
+	ver, err = cdClient.DeployStaging(context.Background(), sha)
+	if err != nil || ver != sha+" 2026-12-10T11:00:00Z" {
+		t.Fatalf("unix DeployStaging = (%q, %v)", ver, err)
+	}
+
+	// 7. newDevFlowRuntime enables stagingCD on prod and disables it on staging.
+	t.Setenv("HATCHERY_PROMPTS_DIR", "prompts")
+	t.Setenv("HATCHERY_PROJECTS_FILE", "")
+	t.Setenv("LINEAR_CLIENT_ID", "")
+	t.Setenv("LINEAR_CLIENT_SECRET", "")
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("HATCHERY_ENV", "prod")
+	prodRT, err := newDevFlowRuntime(nil, nil, nil)
+	if err != nil {
+		t.Fatalf("newDevFlowRuntime(prod): %v", err)
+	}
+	if prodRT.stagingCD == nil {
+		t.Fatal("expected prod runtime to configure stagingCD")
+	}
+
+	t.Setenv("HATCHERY_ENV", "staging")
+	stagingRT, err := newDevFlowRuntime(nil, nil, nil)
+	if err != nil {
+		t.Fatalf("newDevFlowRuntime(staging): %v", err)
+	}
+	if stagingRT.stagingCD != nil {
+		t.Fatal("expected staging runtime to leave stagingCD nil")
+	}
+}

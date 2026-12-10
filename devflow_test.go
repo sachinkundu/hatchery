@@ -2686,3 +2686,137 @@ func TestOpenWIPPRCommentAndErrors(t *testing.T) {
 		})
 	})
 }
+
+type fakeStagingCDDeployer struct {
+	version string
+	err     error
+	calls   []string
+	onCall  func(minSHA string)
+}
+
+func (f *fakeStagingCDDeployer) DeployStaging(_ context.Context, minSHA string) (string, error) {
+	f.calls = append(f.calls, minSHA)
+	if f.onCall != nil {
+		f.onCall(minSHA)
+	}
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.version, nil
+}
+
+func TestDevFlowConclude_StagingCDGate(t *testing.T) {
+	const sha = "4444444444444444444444444444444444444444"
+	const deployedVersion = sha + " 2026-12-10T12:00:00Z"
+
+	t.Run("deploys to staging before moving Linear to Done", func(t *testing.T) {
+		var order []string
+		lin := &fakeLinearClient{}
+		cd := &fakeStagingCDDeployer{
+			version: deployedVersion,
+			onCall: func(minSHA string) {
+				order = append(order, "cd:"+minSHA)
+				if slices.ContainsFunc(lin.moves, func(m recordedLinearMove) bool { return m.state == "Done" }) {
+					t.Error("Linear moved to Done before Staging CD completed")
+				}
+			},
+		}
+		rt := devFlowRuntime{
+			linear:    lin,
+			stagingCD: cd,
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:   "SAC-447",
+				Title:     "Staging CD gate",
+				Repo:      "sachin/hatchery",
+				HeadSHA:   sha,
+				StagingCD: true,
+			},
+		}
+
+		state, err := handleConclude(ctx, devFlowInput{IssueID: "SAC-447"}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleConclude: %v", err)
+		}
+		if len(cd.calls) != 1 || cd.calls[0] != sha {
+			t.Fatalf("cd calls = %v, want [%s]", cd.calls, sha)
+		}
+		if state.StagingVersion != deployedVersion || state.FinalState != "Done" {
+			t.Fatalf("unexpected state: StagingVersion=%q FinalState=%q", state.StagingVersion, state.FinalState)
+		}
+		wantTrace := []string{"linear:Concluding", "cd:staging:" + deployedVersion, "conclude", "linear:Done"}
+		if !slices.Equal(state.Trace, wantTrace) {
+			t.Fatalf("trace = %v, want %v", state.Trace, wantTrace)
+		}
+		wantLine := "- **Staging Deployment:** `" + deployedVersion + "` live on `hatchery-staging.service`"
+		if !strings.Contains(state.Report, wantLine) {
+			t.Fatalf("report missing staging deployment line:\n%s", state.Report)
+		}
+		if len(lin.moves) != 2 || lin.moves[0].state != "Concluding" || lin.moves[1].state != "Done" {
+			t.Fatalf("unexpected linear moves: %+v", lin.moves)
+		}
+		if len(order) != 1 || order[0] != "cd:"+sha {
+			t.Fatalf("unexpected order: %v", order)
+		}
+	})
+
+	t.Run("falls back to runtime projects registry when state.StagingCD unset", func(t *testing.T) {
+		lin := &fakeLinearClient{}
+		cd := &fakeStagingCDDeployer{version: deployedVersion}
+		rt := devFlowRuntime{
+			linear:    lin,
+			stagingCD: cd,
+			projects: map[string]linear.ProjectConfig{
+				"hatchery": {Repo: "sachin/hatchery", StagingCD: true},
+			},
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID: "SAC-448",
+				Repo:    "sachin/hatchery",
+				HeadSHA: sha,
+			},
+		}
+		state, err := handleConclude(ctx, devFlowInput{}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleConclude fallback: %v", err)
+		}
+		if len(cd.calls) != 1 || state.StagingVersion != deployedVersion {
+			t.Fatalf("expected fallback staging deploy, calls=%v version=%q", cd.calls, state.StagingVersion)
+		}
+	})
+
+	t.Run("fails closed without moving Linear to Done when deploy fails or deployer nil", func(t *testing.T) {
+		deployErr := errors.New("CI red on origin/main")
+		lin := &fakeLinearClient{}
+		rt := devFlowRuntime{
+			linear:    lin,
+			stagingCD: &fakeStagingCDDeployer{err: deployErr},
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:   "SAC-449",
+				Repo:      "sachin/hatchery",
+				HeadSHA:   sha,
+				StagingCD: true,
+			},
+		}
+		state, err := handleConclude(ctx, devFlowInput{}, nil, rt)
+		if !errors.Is(err, deployErr) {
+			t.Fatalf("err = %v, want %v", err, deployErr)
+		}
+		if state.FinalState == "Done" || slices.ContainsFunc(lin.moves, func(m recordedLinearMove) bool { return m.state == "Done" }) {
+			t.Fatalf("must not mark Done on deploy failure: state=%+v moves=%+v", state, lin.moves)
+		}
+
+		// Nil deployer also fails closed.
+		linNil := &fakeLinearClient{}
+		if _, err := handleConclude(ctx, devFlowInput{}, nil, devFlowRuntime{linear: linNil}); err == nil {
+			t.Fatal("expected error when staging_cd enabled and stagingCD deployer is nil")
+		}
+		if slices.ContainsFunc(linNil.moves, func(m recordedLinearMove) bool { return m.state == "Done" }) {
+			t.Fatalf("must not mark Done when stagingCD deployer is nil: %+v", linNil.moves)
+		}
+	})
+}

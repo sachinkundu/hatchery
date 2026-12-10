@@ -22,6 +22,7 @@ const (
 	bugFlowWorkflowName = "bug-flow"
 	humanEventKey       = "linear:human:response"
 	maxWebhookBodyBytes = 1 << 20 // 1 MiB
+	cdSyncTimeout       = 10 * time.Second
 )
 
 type hatchetDispatcher interface {
@@ -44,6 +45,7 @@ type bridge struct {
 	issues              issueFetcher
 	dispatcher          hatchetDispatcher
 	stagingDispatcher   hatchetDispatcher
+	cdSyncer            func(ctx context.Context)
 	now                 func() time.Time
 	replayWindow        time.Duration
 }
@@ -138,20 +140,20 @@ func (b *bridge) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	repo, botUser, env, tracked := b.resolveForgeRepo(body)
-	if !tracked {
-		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: fmt.Sprintf("untracked repository %q", repo)})
+	match := b.resolveForgeRepo(body)
+	if !match.tracked {
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: fmt.Sprintf("untracked repository %q", match.repo)})
 		return
 	}
 
 	eventType := firstHeader(r, forge.ForgejoEventTypeHeader, forge.ForgejoEventHeader, forge.GiteaEventHeader, forge.GitHubEventHeader)
-	classified, err := forge.ClassifyForgejoWebhook(eventType, body, botUser)
+	classified, err := forge.ClassifyForgejoWebhook(eventType, body, match.botUser)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, webhookResponse{Status: "error", Reason: err.Error()})
 		return
 	}
 
-	b.dispatchForge(r.Context(), w, env, classified)
+	b.dispatchForge(r.Context(), w, match, classified)
 }
 
 func (b *bridge) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
@@ -167,48 +169,66 @@ func (b *bridge) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	repo, botUser, env, tracked := b.resolveForgeRepo(body)
-	if !tracked {
-		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: fmt.Sprintf("untracked repository %q", repo)})
+	match := b.resolveForgeRepo(body)
+	if !match.tracked {
+		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: fmt.Sprintf("untracked repository %q", match.repo)})
 		return
 	}
 
 	eventType := r.Header.Get(forge.GitHubEventHeader)
-	classified, err := forge.ClassifyGitHubWebhook(eventType, body, botUser)
+	classified, err := forge.ClassifyGitHubWebhook(eventType, body, match.botUser)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, webhookResponse{Status: "error", Reason: err.Error()})
 		return
 	}
 
-	b.dispatchForge(r.Context(), w, env, classified)
+	b.dispatchForge(r.Context(), w, match, classified)
 }
 
-func (b *bridge) resolveForgeRepo(body []byte) (string, string, string, bool) {
+type forgeRepoMatch struct {
+	repo      string
+	botUser   string
+	env       string
+	stagingCD bool
+	tracked   bool
+}
+
+func (b *bridge) resolveForgeRepo(body []byte) forgeRepoMatch {
 	var peek struct {
 		Repository *struct {
 			FullName string `json:"full_name"`
 		} `json:"repository"`
 	}
 	if err := json.Unmarshal(body, &peek); err != nil || peek.Repository == nil {
-		return "", "", "", false
+		return forgeRepoMatch{}
 	}
 	repo := strings.Trim(strings.TrimSpace(peek.Repository.FullName), "/")
 	if repo == "" {
-		return "", "", "", false
+		return forgeRepoMatch{}
 	}
 	for _, name := range slices.Sorted(maps.Keys(b.router.Projects)) {
 		cfg := b.router.Projects[name]
 		if strings.EqualFold(strings.Trim(strings.TrimSpace(cfg.Repo), "/"), repo) {
-			return repo, cfg.BotUsername, cfg.EffectiveEnv(), true
+			return forgeRepoMatch{
+				repo:      repo,
+				botUser:   cfg.BotUsername,
+				env:       cfg.EffectiveEnv(),
+				stagingCD: cfg.StagingCD,
+				tracked:   true,
+			}
 		}
 	}
 	if b.router.DefaultRepo != "" && strings.EqualFold(strings.Trim(strings.TrimSpace(b.router.DefaultRepo), "/"), repo) {
-		return repo, "", linear.EnvProd, true
+		return forgeRepoMatch{
+			repo:    repo,
+			env:     linear.EnvProd,
+			tracked: true,
+		}
 	}
-	return repo, "", "", false
+	return forgeRepoMatch{repo: repo}
 }
 
-func (b *bridge) dispatchForge(ctx context.Context, w http.ResponseWriter, env string, classified forge.ClassifiedWebhook) {
+func (b *bridge) dispatchForge(ctx context.Context, w http.ResponseWriter, match forgeRepoMatch, classified forge.ClassifiedWebhook) {
 	if classified.Kind == forge.WebhookActionIgnore {
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: classified.Reason})
 		return
@@ -218,8 +238,8 @@ func (b *bridge) dispatchForge(ctx context.Context, w http.ResponseWriter, env s
 		return
 	}
 
-	envLabel := normalizeEnvLabel(env)
-	disp, err := b.dispatcherForEnv(env)
+	envLabel := normalizeEnvLabel(match.env)
+	disp, err := b.dispatcherForEnv(match.env)
 	if err != nil {
 		log.Printf("hatchet dispatcher unavailable (env=%s action=%s): %v", envLabel, classified.Kind, err)
 		writeJSON(w, http.StatusBadGateway, webhookResponse{Status: "error", Reason: err.Error()})
@@ -235,6 +255,9 @@ func (b *bridge) dispatchForge(ctx context.Context, w http.ResponseWriter, env s
 		}
 		log.Printf("pushed %s env=%s repo=%s pr=#%d action=%s author=%s",
 			forge.PREventKey, envLabel, classified.PREvent.Repo, classified.PREvent.PRNumber, classified.PREvent.Action, classified.PREvent.Author)
+		if match.stagingCD && classified.PREvent.Action == "merged" && b.cdSyncer != nil {
+			go b.nudgeCDSync(context.WithoutCancel(ctx))
+		}
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ok", Action: string(classified.Kind), Reason: classified.Reason})
 	case forge.WebhookActionCIStatus:
 		if err := disp.PushForgeCIEvent(ctx, *classified.CIEvent); err != nil {
@@ -246,6 +269,12 @@ func (b *bridge) dispatchForge(ctx context.Context, w http.ResponseWriter, env s
 			forge.CIStatusEventKey, envLabel, classified.CIEvent.Repo, classified.CIEvent.SHA, classified.CIEvent.State)
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ok", Action: string(classified.Kind), Reason: classified.Reason})
 	}
+}
+
+func (b *bridge) nudgeCDSync(parentCtx context.Context) {
+	syncCtx, cancel := context.WithTimeout(parentCtx, cdSyncTimeout)
+	defer cancel()
+	b.cdSyncer(syncCtx)
 }
 
 func firstHeader(r *http.Request, names ...string) string {

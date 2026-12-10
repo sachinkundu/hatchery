@@ -80,6 +80,7 @@ type ProjectConfig struct {
 	CodeRunner    string            `json:"code_runner,omitempty"`    // "firecracker" (default) or "macos"
 	CIMode        string            `json:"ci_mode,omitempty"`        // "forge" (default) or "local"
 	Env           string            `json:"env,omitempty"`            // "prod" (default) or "staging"
+	StagingCD     bool              `json:"staging_cd,omitempty"`     // deploy origin/main to Staging before Done/Testing
 	SetupCommand  string            `json:"setup_command,omitempty"`  // optional command run once after checkout on code_runner
 	VerifyCommand string            `json:"verify_command,omitempty"` // verification command used by ci_mode=local and agent prompts
 	DeveloperDir  string            `json:"developer_dir,omitempty"`  // optional Xcode DEVELOPER_DIR for code_runner=macos

@@ -37,8 +37,8 @@ flowchart LR
     RUNNER --> IMG["Cached Per-Project Rootfs (<repo>-<sha256>.ext4 + 4-Binary Overlay)"]
 
     PW -->|"1. Build & Verify hatchery PR"| PR["Forgejo PR Merged to main"]
-    PR -->|"2. deploy-staging.sh"| SW
-    SW -->|"3. E2E Verify on hatchery-test"| PROMOTE["4. promote-prod.sh (Drain Check: 0 Active Prod Runs)"]
+    PR -->|"2. hatchery-cd (CI-gated deploy-staging.sh)"| SW
+    SW -->|"3. verify-staging-e2e.sh on hatchery-test"| PROMOTE["4. promote-prod.sh (Drain Check: 0 Active Prod Runs)"]
     PROMOTE -->|"Atomic Binary + Prompt Swap"| PW
 ```
 
@@ -88,19 +88,46 @@ Rather than exposing a second Tailscale Funnel or maintaining duplicate Forgejo 
 Deployments follow a strict two-stage artifact lifecycle on `homedesktop`, never rebuilding directly into Production:
 
 ```text
-/opt/hatchery-staging/   <── candidate build (hatchery, hatchery-linear, prompts/, VERSION)
-/opt/hatchery/           <── live Production (atomically promoted from staging)
-/opt/hatchery-prev/      <── previous Production snapshot (instant rollback target)
+/opt/hatchery-staging/       <── live Staging build (hatchery, hatchery-linear, prompts/, VERSION, optional .rolled-back-sha)
+/opt/hatchery-staging-prev/  <── previous Staging snapshot (instant rollback target for rollback-staging.sh)
+/opt/hatchery/               <── live Production (atomically promoted from staging)
+/opt/hatchery-prev/          <── previous Production snapshot (instant rollback target for rollback-prod.sh)
 ```
+
+### Continuous Deployment to Staging (`cmd/hatchery-cd` + `Done`-on-Staging Gate)
+
+Every green commit on `sachin/hatchery` `main` is continuously deployed to `hatchery-staging.service` while Production stays strictly manual and drain-gated:
+
+- **Privileged CD daemon (`cmd/hatchery-cd`):** Socket-activated systemd unit (`deploy/hatchery-cd.socket` at `/run/hatchery-cd.sock`, mode `0660`, group `hatchery-vm`, paired with `deploy/hatchery-cd.service` running `/usr/local/libexec/hatchery/hatchery-cd`). Serializes deploy/rollback operations via an internal mutex, verifies Forgejo CI on `origin/main` via `internal/forge`, and never deploys a red or pending commit:
+  - `GET /status`: returns `staging_version`, `staging_prev_version`, `rolled_back_sha`, and `prod_version`.
+  - `POST /deploy-staging` (`{"min_sha":"<optional-40-hex>","force":bool}`): fetches `origin/main`, verifies `min_sha` is an ancestor of `origin/main` (`409 Conflict` if not yet landed), waits up to 20m for Forgejo CI `success` (`502 Bad Gateway` fail-closed otherwise), skips if already deployed unless `force: true`, and executes `deploy/deploy-staging.sh --ref <sha>`.
+  - `POST /sync-main`: non-blocking poll of `origin/main`; returns `already_deployed`, `pinned_rollback` (when `/opt/hatchery-staging/.rolled-back-sha` matches `origin/main`), `pending_ci`, `skipped_failed_ci`, or `deployed`.
+  - `POST /rollback-staging`: executes `deploy/rollback-staging.sh` and returns restored `version` and `rolled_back_sha`.
+- **`Done`-on-Staging workflow gate (`staging_cd: true`):** Projects configured with `"staging_cd": true` in `/etc/hatchery/projects.json` (intended exclusively for the `hatchery` repository managed by `hatchery-cd`) invoke `POST /deploy-staging` over `/run/hatchery-cd.sock` inside `conclude` (`dev-flow` before moving Linear to **`Done`**, and non-short-circuited `bug-flow` before moving Linear to **`Testing`**) from the Production worker (`HATCHERY_ENV != staging`). If `main` CI fails, the commit is pinned rolled back in `.rolled-back-sha` (`409 Conflict`), or Staging deploy fails, `conclude` fails closed so the issue is never marked `Done`/`Testing` before the change is live on Staging. Completion reports record the deployed Staging `VERSION`.
+- **Background sync for direct/manual merges:** `deploy/hatchery-cd-sync.timer` + `deploy/hatchery-cd-sync.service` call `POST /sync-main` every 60 seconds, and `hatchery-linear.service` (with `SupplementaryGroups=hatchery-vm`) sends a best-effort async `POST /sync-main` nudge whenever a `pull_request` `merged` webhook arrives for a `staging_cd: true` repository. Once CI is verified, `hatchery-cd` detaches deploy/rollback script execution from the caller HTTP context so a short nudge timeout cannot abort a Staging deploy mid-build.
+- **Host installation on `homedesktop`:**
+  ```bash
+  CGO_ENABLED=0 go build -trimpath -o /usr/local/libexec/hatchery/hatchery-cd ./cmd/hatchery-cd
+  sudo install -m 0644 deploy/hatchery-cd.{socket,service} deploy/hatchery-cd-sync.{service,timer} /etc/systemd/system/
+  sudo systemctl daemon-reload && sudo systemctl enable --now hatchery-cd.socket hatchery-cd-sync.timer
+  ```
 
 ### `deploy/deploy-staging.sh` (Safe Anytime)
 
 Runs while Production is busy with zero impact on active `polestr` runs:
 
 1. Fetches the target Git ref (commit SHA or `origin/main`) in `/opt/hatchery/src`.
-2. Compiles `hatchery` and `hatchery-linear` into `/opt/hatchery-staging/*.next`, writes the exact Git SHA to `/opt/hatchery-staging/VERSION`, syncs `prompts/` → `/opt/hatchery-staging/prompts/`, and atomically swaps binaries (`mv -T`).
+2. Snapshots the existing `/opt/hatchery-staging/` into `/opt/hatchery-staging-prev/`, compiles `hatchery` and `hatchery-linear` into `/opt/hatchery-staging/*.next`, writes `<sha> <utc-timestamp>` to `/opt/hatchery-staging/VERSION`, syncs `prompts/` → `/opt/hatchery-staging/prompts/`, and atomically swaps binaries (`mv -T`).
 3. Restarts `hatchery-staging.service` and verifies `systemctl is-active hatchery-staging.service`.
-4. Operator runs an E2E verification on `hatchery-test` (and `hatchery-ios-test` if macOS paths changed) inside the Staging tenant.
+4. Operator (or automation) runs `deploy/verify-staging-e2e.sh` against `hatchery-test` (and `hatchery-ios-test` if macOS paths changed) inside the Staging tenant before promoting to Production.
+
+### `deploy/rollback-staging.sh` & `.rolled-back-sha` Pin Protection
+
+Atomically restores `/opt/hatchery-staging-prev/` → `/opt/hatchery-staging/`, restarts `hatchery-staging.service`, and writes the broken commit SHA to `/opt/hatchery-staging/.rolled-back-sha`. `POST /sync-main` checks `.rolled-back-sha` and returns `pinned_rollback` so the 60s timer and PR-merge nudges never re-deploy a rolled-back revision until a newer commit lands on `main` (or an operator explicitly calls `POST /deploy-staging` with `{"force":true}`).
+
+### `deploy/verify-staging-e2e.sh`
+
+Triggers a canary verification run on the Staging Hatchet tenant (`hatchery-test`) to validate that `hatchery-staging.service` executes cleanly end-to-end before running drain-gated `deploy/promote-prod.sh`.
 
 ### `deploy/promote-prod.sh` (Fail-Closed & Atomic)
 

@@ -1282,3 +1282,115 @@ func TestBugFlow_ProjectRootfsImagePropagation(t *testing.T) {
 		t.Fatalf("convention dockerfile resolveCloneSetupCommand = %q, want guarded setup", got)
 	}
 }
+
+func TestBugFlowConclude_StagingCDGate(t *testing.T) {
+	const sha = "5555555555555555555555555555555555555555"
+	const deployedVersion = sha + " 2026-12-10T12:30:00Z"
+
+	t.Run("deploys to staging before moving Linear to Testing", func(t *testing.T) {
+		lin := &fakeLinearClient{}
+		cd := &fakeStagingCDDeployer{
+			version: deployedVersion,
+			onCall: func(_ string) {
+				if slices.ContainsFunc(lin.moves, func(m recordedLinearMove) bool { return m.state == "Testing" }) {
+					t.Error("Linear moved to Testing before Staging CD completed")
+				}
+			},
+		}
+		rt := devFlowRuntime{
+			linear:    lin,
+			stagingCD: cd,
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:    "SAC-551",
+				Title:      "Fix daemon crash",
+				Repo:       "sachin/hatchery",
+				HeadSHA:    sha,
+				AutoMerged: true,
+				StagingCD:  true,
+			},
+		}
+		state, err := handleBugConclude(ctx, devFlowInput{}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleBugConclude: %v", err)
+		}
+		if len(cd.calls) != 1 || cd.calls[0] != sha {
+			t.Fatalf("cd calls = %v, want [%s]", cd.calls, sha)
+		}
+		if state.StagingVersion != deployedVersion || state.FinalState != "Testing" {
+			t.Fatalf("unexpected bug conclude state: StagingVersion=%q FinalState=%q", state.StagingVersion, state.FinalState)
+		}
+		wantLine := "- **Staging Deployment:** `" + deployedVersion + "` live on `hatchery-staging.service`"
+		if !strings.Contains(state.Report, wantLine) {
+			t.Fatalf("bug report missing staging deployment line:\n%s", state.Report)
+		}
+		if !slices.Equal(state.Trace, []string{"linear:Concluding", "cd:staging:" + deployedVersion, "conclude", "linear:Testing"}) {
+			t.Fatalf("unexpected trace: %v", state.Trace)
+		}
+	})
+
+	t.Run("short-circuited already_fixed skips staging deploy", func(t *testing.T) {
+		lin := &fakeLinearClient{}
+		cd := &fakeStagingCDDeployer{version: deployedVersion}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-552",
+				Repo:           "sachin/hatchery",
+				HeadSHA:        sha,
+				ShortCircuited: true,
+				StagingCD:      true,
+			},
+		}
+		state, err := handleBugConclude(ctx, devFlowInput{}, nil, devFlowRuntime{linear: lin, stagingCD: cd})
+		if err != nil {
+			t.Fatalf("handleBugConclude short-circuit: %v", err)
+		}
+		if len(cd.calls) != 0 || state.StagingVersion != "" || state.FinalState != "Testing" {
+			t.Fatalf("expected skipped staging deploy on short-circuit, calls=%v state=%+v", cd.calls, state)
+		}
+	})
+
+	t.Run("deploy failure blocks move to Testing", func(t *testing.T) {
+		deployErr := errors.New("staging deploy failed")
+		lin := &fakeLinearClient{}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:   "SAC-553",
+				Repo:      "sachin/hatchery",
+				HeadSHA:   sha,
+				StagingCD: true,
+			},
+		}
+		state, err := handleBugConclude(ctx, devFlowInput{}, nil, devFlowRuntime{
+			linear:    lin,
+			stagingCD: &fakeStagingCDDeployer{err: deployErr},
+		})
+		if !errors.Is(err, deployErr) {
+			t.Fatalf("err = %v, want %v", err, deployErr)
+		}
+		if state.FinalState == "Testing" || slices.ContainsFunc(lin.moves, func(m recordedLinearMove) bool { return m.state == "Testing" }) {
+			t.Fatalf("must not move to Testing on deploy failure: state=%+v moves=%+v", state, lin.moves)
+		}
+	})
+
+	t.Run("handleBugIntake propagates staging_cd from project registry", func(t *testing.T) {
+		rt := devFlowRuntime{
+			sandbox: &fakeSandboxRunner{},
+			projects: map[string]linear.ProjectConfig{
+				"hatchery": {Repo: "sachin/hatchery", StagingCD: true},
+			},
+		}
+		state, err := handleBugIntake(&fakeDurableContext{}, devFlowInput{
+			IssueID:   "SAC-554",
+			Repo:      "sachin/hatchery",
+			GitRemote: "https://forgejo.local/sachin/hatchery.git",
+		}, rt)
+		if err != nil {
+			t.Fatalf("handleBugIntake: %v", err)
+		}
+		if !state.StagingCD {
+			t.Fatal("expected handleBugIntake to resolve StagingCD=true from project registry")
+		}
+	})
+}

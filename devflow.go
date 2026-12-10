@@ -57,6 +57,7 @@ type devFlowRuntime struct {
 	trajectoryDir  string
 	projects       map[string]linear.ProjectConfig
 	triggerBugFlow bugFlowTriggerFunc
+	stagingCD      stagingCDDeployer
 	nowFn          func() time.Time
 }
 
@@ -102,6 +103,40 @@ func (rt devFlowRuntime) resolveProjectDockerfile(repo, explicit string) string 
 		}
 	}
 	return ""
+}
+
+func (rt devFlowRuntime) resolveProjectStagingCD(repo string) bool {
+	targetRepo := strings.Trim(strings.TrimSpace(repo), "/")
+	if targetRepo == "" || len(rt.projects) == 0 {
+		return false
+	}
+	for _, key := range slices.Sorted(maps.Keys(rt.projects)) {
+		cfg := rt.projects[key]
+		if strings.EqualFold(strings.Trim(strings.TrimSpace(cfg.Repo), "/"), targetRepo) && cfg.StagingCD {
+			return true
+		}
+	}
+	return false
+}
+
+func (rt devFlowRuntime) deployToStagingIfEnabled(ctx hatchet.Context, state *devFlowState) error {
+	if !state.StagingCD && !rt.resolveProjectStagingCD(state.Repo) {
+		return nil
+	}
+	if rt.stagingCD == nil {
+		return errors.New("conclude: staging CD is enabled but staging CD deployer is not configured")
+	}
+	minSHA := strings.TrimSpace(state.HeadSHA)
+	ctx.Log(fmt.Sprintf("[cd] deploying %s (min_sha=%s) to staging before completion", state.Repo, minSHA))
+	version, err := rt.stagingCD.DeployStaging(ctx, minSHA)
+	if err != nil {
+		return fmt.Errorf("conclude: deploy to staging: %w", err)
+	}
+	version = strings.TrimSpace(version)
+	state.StagingVersion = version
+	state.Trace = append(state.Trace, "cd:staging:"+version)
+	ctx.Log(fmt.Sprintf("[cd] staging deployment live: %s", version))
+	return nil
 }
 
 func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, error) {
@@ -188,6 +223,7 @@ type devFlowInput struct {
 	VerifyCommand         string        `json:"verify_command,omitempty"`
 	DeveloperDir          string        `json:"developer_dir,omitempty"`
 	Dockerfile            string        `json:"dockerfile,omitempty"`
+	StagingCD             bool          `json:"staging_cd,omitempty"`
 }
 
 type devFlowState struct {
@@ -211,6 +247,8 @@ type devFlowState struct {
 	VerifyCommand          string   `json:"verify_command,omitempty"`
 	DeveloperDir           string   `json:"developer_dir,omitempty"`
 	Dockerfile             string   `json:"dockerfile,omitempty"`
+	StagingCD              bool     `json:"staging_cd,omitempty"`
+	StagingVersion         string   `json:"staging_version,omitempty"`
 	RootfsImage            string   `json:"rootfs_image,omitempty"`
 	WorkspaceJobID         string   `json:"workspace_job_id,omitempty"`
 	CodeWorkspaceJobID     string   `json:"code_workspace_job_id,omitempty"`
@@ -619,6 +657,7 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 		VerifyCommand:  strings.TrimSpace(in.VerifyCommand),
 		DeveloperDir:   strings.TrimSpace(in.DeveloperDir),
 		Dockerfile:     rt.resolveProjectDockerfile(in.Repo, in.Dockerfile),
+		StagingCD:      in.StagingCD || rt.resolveProjectStagingCD(in.Repo),
 	}
 
 	if rt.linear != nil {
@@ -1220,6 +1259,10 @@ func handleConclude(ctx hatchet.DurableContext, _ devFlowInput, parent *hatchet.
 		state.Trace = append(state.Trace, "linear:Concluding")
 	}
 
+	if err := rt.deployToStagingIfEnabled(ctx, &state); err != nil {
+		return state, err
+	}
+
 	state.CompoundLog = "Deferred to daily compound-flow"
 	state.Report = formatDevFlowCompletionReport(state)
 	state.FinalState = "Done"
@@ -1260,6 +1303,10 @@ func formatDevFlowCompletionReport(state devFlowState) string {
 		fmt.Fprintf(&b, "- **OpenSpec Archive:** `%s` archived at `%s`\n", changeID, archivedDir)
 	} else if changeID != "" {
 		fmt.Fprintf(&b, "- **OpenSpec Change:** `%s`\n", changeID)
+	}
+
+	if stagingVer := strings.TrimSpace(state.StagingVersion); stagingVer != "" {
+		fmt.Fprintf(&b, "- **Staging Deployment:** `%s` live on `hatchery-staging.service`\n", stagingVer)
 	}
 
 	fmt.Fprintf(

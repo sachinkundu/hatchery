@@ -182,11 +182,18 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 		trajectoryDir:  strings.TrimSpace(os.Getenv("HATCHERY_TRAJECTORY_DIR")),
 		triggerBugFlow: newBugFlowTrigger(client),
 	}
-	projects, err := loadRuntimeProjects()
+	workerEnv, err := resolveWorkerEnv()
+	if err != nil {
+		return devFlowRuntime{}, err
+	}
+	projects, err := loadRuntimeProjectsForEnv(workerEnv)
 	if err != nil {
 		return devFlowRuntime{}, err
 	}
 	rt.projects = projects
+	if workerEnv != linear.EnvStaging {
+		rt.stagingCD = newStagingCDClient()
+	}
 	if lfCfg, ok := langfuse.ConfigFromEnv(); ok {
 		lfClient, lfErr := langfuse.NewClient(lfCfg)
 		if lfErr != nil {
@@ -249,6 +256,10 @@ func loadRuntimeProjects() (map[string]linear.ProjectConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	return loadRuntimeProjectsForEnv(workerEnv)
+}
+
+func loadRuntimeProjectsForEnv(workerEnv string) (map[string]linear.ProjectConfig, error) {
 	projectsFile := strings.TrimSpace(os.Getenv("HATCHERY_PROJECTS_FILE"))
 	if projectsFile == "" {
 		return map[string]linear.ProjectConfig{}, nil
