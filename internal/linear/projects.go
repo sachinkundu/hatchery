@@ -8,6 +8,12 @@ import (
 	"strings"
 )
 
+// Project target environments used to isolate staging and production Hatchet tenants.
+const (
+	EnvProd    = "prod"
+	EnvStaging = "staging"
+)
+
 // GitAuthConfig describes how Hatchery authenticates as a native bot on a Git host.
 type GitAuthConfig struct {
 	Type           string `json:"type"`                      // e.g. "bot_token", "github_app", "project_token"
@@ -71,10 +77,19 @@ type ProjectConfig struct {
 	GitAuthor     GitAuthorConfig   `json:"git_author,omitzero"`
 	CodeRunner    string            `json:"code_runner,omitempty"`    // "firecracker" (default) or "macos"
 	CIMode        string            `json:"ci_mode,omitempty"`        // "forge" (default) or "local"
+	Env           string            `json:"env,omitempty"`            // "prod" (default) or "staging"
 	SetupCommand  string            `json:"setup_command,omitempty"`  // optional command run once after checkout on code_runner
 	VerifyCommand string            `json:"verify_command,omitempty"` // verification command used by ci_mode=local and agent prompts
 	DeveloperDir  string            `json:"developer_dir,omitempty"`  // optional Xcode DEVELOPER_DIR for code_runner=macos
 	Exploratory   ExploratoryConfig `json:"exploratory,omitzero"`
+}
+
+// EffectiveEnv returns the normalized target environment for a project ("staging" or default "prod").
+func (p ProjectConfig) EffectiveEnv() string {
+	if strings.ToLower(strings.TrimSpace(p.Env)) == EnvStaging {
+		return EnvStaging
+	}
+	return EnvProd
 }
 
 type projectRegistryFile struct {
@@ -150,6 +165,11 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 	if cfg.CIMode != "" && cfg.CIMode != "forge" && cfg.CIMode != "local" {
 		return ProjectConfig{}, fmt.Errorf("linear: project %q has unsupported ci_mode %q", name, cfg.CIMode)
 	}
+	env, err := resolveProjectEnv(name, cfg.Env)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg.Env = env
 	cfg.SetupCommand = strings.TrimSpace(cfg.SetupCommand)
 	cfg.VerifyCommand = strings.TrimSpace(cfg.VerifyCommand)
 	cfg.DeveloperDir = strings.TrimSpace(cfg.DeveloperDir)
@@ -159,6 +179,16 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 	}
 	cfg.Exploratory = exploratory
 	return cfg, nil
+}
+
+func resolveProjectEnv(name, raw string) (string, error) {
+	env := strings.ToLower(strings.TrimSpace(raw))
+	switch env {
+	case "", EnvProd, EnvStaging:
+		return env, nil
+	default:
+		return "", fmt.Errorf("linear: project %q has unsupported env %q", name, env)
+	}
 }
 
 func resolveExploratoryConfig(name string, exp ExploratoryConfig) (ExploratoryConfig, error) {
