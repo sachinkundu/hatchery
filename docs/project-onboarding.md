@@ -98,10 +98,10 @@ Every repository managed by Hatchery should satisfy these local conventions befo
      security find-generic-password -s hatchery-forgejo -a hatchery-bot >/dev/null && echo "OK"
      security find-generic-password -s hatchery-melious >/dev/null && echo "OK"
      ```
-  4. Verify every required tool resolves inside the exact LaunchAgent `PATH` from [`deploy/com.hatchery.ios-worker.plist`](../deploy/com.hatchery.ios-worker.plist):
+  4. Verify every required tool resolves inside the exact LaunchAgent `PATH` from [`deploy/com.hatchery.ios-worker.plist`](../deploy/com.hatchery.ios-worker.plist) (and [`deploy/com.hatchery.ios-worker-staging.plist`](../deploy/com.hatchery.ios-worker-staging.plist)), including `hatchery-mockup` (`~/.local/bin/hatchery-mockup`), `ffmpeg`, and `img2webp`/`cwebp` (`brew install ffmpeg webp`) for iOS UI/UX mockup rendering and animated `.webp` Simulator demo captures:
      ```bash
      PATH="$HOME/.opencode/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-       zsh -c 'for c in agy opencode openspec termshot xcodegen swiftformat swiftlint periphery gitleaks semgrep sonar-scanner jq sips xcrun xcodebuild; do printf "%-15s %s\n" "$c" "$(command -v "$c" || echo MISSING)"; done'
+       zsh -c 'for c in agy opencode openspec termshot hatchery-mockup ffmpeg img2webp cwebp xcodegen swiftformat swiftlint periphery gitleaks semgrep sonar-scanner jq sips xcrun xcodebuild; do printf "%-15s %s\n" "$c" "$(command -v "$c" || echo MISSING)"; done'
      ```
   5. Confirm the target iOS Simulator (`iPhone 16`) is available via `xcrun simctl list devices available`.
 

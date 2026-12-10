@@ -19,6 +19,7 @@ Options:
   --dns-server <ip>          Guest DNS resolver IP (default: 10.200.0.1)
   --docker-builder <name>    Optional Buildx builder for isolated builds (default: $HATCHERY_DOCKER_BUILDER)
   --build-arg <KEY=VALUE>    Docker build argument (repeatable)
+  --alias <name.ext4>        Optional hard-link alias filename in images-dir (e.g. ios-planning.ext4)
 USAGE
     exit 1
 }
@@ -31,6 +32,7 @@ images_dir="${HATCHERY_IMAGES_DIR:-/var/lib/hatchery-firecracker/images}"
 ca_bundle="${HATCHERY_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
 dns_server="${HATCHERY_DNS_SERVER:-10.200.0.1}"
 docker_builder="${HATCHERY_DOCKER_BUILDER:-}"
+alias_name=""
 build_args=()
 
 while [[ $# -gt 0 ]]; do
@@ -80,6 +82,15 @@ while [[ $# -gt 0 ]]; do
             build_args+=(--build-arg "$2")
             shift 2
             ;;
+        --alias)
+            [[ $# -ge 2 ]] || usage
+            alias_name="$2"
+            shift 2
+            ;;
+        --alias=*)
+            alias_name="${1#*=}"
+            shift
+            ;;
         -h|--help)
             usage
             ;;
@@ -93,6 +104,13 @@ done
 if [[ -z "$repo" ]]; then
     echo "--repo is required" >&2
     usage
+fi
+
+if [[ -n "$alias_name" ]]; then
+    if [[ ! "$alias_name" =~ ^[a-z0-9][a-z0-9._-]*\.ext4$ ]] || [[ "$alias_name" == *".."* ]]; then
+        echo "invalid --alias basename: $alias_name (expected ^[a-z0-9][a-z0-9._-]*\\.ext4\$)" >&2
+        exit 1
+    fi
 fi
 
 context_dir="$(cd "$context_dir" && pwd)"
@@ -115,9 +133,46 @@ if [[ ${#build_args[@]} -gt 0 ]]; then
 fi
 
 runner_bin="${HATCHERY_RUNNER_BIN:-/usr/local/libexec/hatchery/hatchery-runner}"
-if [[ -x "$runner_bin" ]]; then
-    exec "$runner_bin" "${cmd_args[@]}"
+run_build() {
+    if [[ -x "$runner_bin" ]]; then
+        "$runner_bin" "${cmd_args[@]}"
+        return
+    fi
+    (cd "$repo_root" && go run ./cmd/hatchery-runner "${cmd_args[@]}")
+}
+
+if [[ -z "$alias_name" ]]; then
+    if [[ -x "$runner_bin" ]]; then
+        exec "$runner_bin" "${cmd_args[@]}"
+    fi
+    cd "$repo_root"
+    exec go run ./cmd/hatchery-runner "${cmd_args[@]}"
 fi
 
-cd "$repo_root"
-exec go run ./cmd/hatchery-runner "${cmd_args[@]}"
+output="$(run_build)"
+printf '%s\n' "$output"
+
+built_image=""
+if command -v jq >/dev/null 2>&1; then
+    built_image="$(printf '%s\n' "$output" | jq -r '.image // empty' | tail -n 1)"
+fi
+if [[ -z "$built_image" ]]; then
+    built_image="$(printf '%s\n' "$output" | sed -n 's/.*"image"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | tail -n 1)"
+fi
+
+if [[ -z "$built_image" ]] || [[ ! "$built_image" =~ ^[a-z0-9][a-z0-9._-]*\.ext4$ ]] || [[ "$built_image" == *".."* ]]; then
+    echo "failed to determine built image name from --build-image output" >&2
+    exit 1
+fi
+
+src_path="$images_dir/$built_image"
+dst_path="$images_dir/$alias_name"
+if [[ ! -f "$src_path" || -L "$src_path" ]]; then
+    echo "built image is not a regular file: $src_path" >&2
+    exit 1
+fi
+
+# Create a regular-file hard-link (NEVER a symlink: rootfsSourcePath rejects symlinks).
+if [[ "$built_image" != "$alias_name" ]]; then
+    ln -f "$src_path" "$dst_path"
+fi

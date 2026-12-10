@@ -48,9 +48,9 @@ type OverlayConfig struct {
 }
 
 // ApplyOverlay installs the 5 Hatchery guest harness binaries, optional
-// openspec-skills, mobbin-plugin, and busybox, runtime mountpoint directories,
-// OCI image.env, UID/GID 1000 hatchery account entries, CA bundle, resolv.conf,
-// and hosts.
+// openspec-skills, mobbin-plugin, hatchery-mockup + mockup-kit, and busybox,
+// runtime mountpoint directories, OCI image.env, UID/GID 1000 hatchery account
+// entries, CA bundle, resolv.conf, and hosts.
 func ApplyOverlay(stageRoot string, cfg OverlayConfig) error {
 	if strings.TrimSpace(cfg.HarnessDir) == "" {
 		return errors.New("harness directory is required")
@@ -63,6 +63,9 @@ func ApplyOverlay(stageRoot string, cfg OverlayConfig) error {
 		return err
 	}
 	if err := installOptionalSkills(cleanRoot, cfg.HarnessDir); err != nil {
+		return err
+	}
+	if err := installOptionalMockupHarness(cleanRoot, cfg.HarnessDir); err != nil {
 		return err
 	}
 	if err := installOptionalBusybox(cleanRoot, cfg.HarnessDir); err != nil {
@@ -130,6 +133,25 @@ func installOptionalSkills(stageRoot, harnessDir string) error {
 		return err
 	}
 	return installOptionalHarnessTree(stageRoot, harnessDir, "mobbin-plugin", "usr/share/hatchery/mobbin-plugin")
+}
+
+func installOptionalMockupHarness(stageRoot, harnessDir string) error {
+	binSrc := filepath.Join(harnessDir, "hatchery-mockup")
+	if info, err := os.Stat(binSrc); err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("hatchery-mockup in harness directory must be a regular file")
+		}
+		dst, resolveErr := resolveSafeParent(stageRoot, "usr/bin/hatchery-mockup")
+		if resolveErr != nil {
+			return fmt.Errorf("resolve hatchery-mockup target: %w", resolveErr)
+		}
+		if copyErr := copyRegularFile(binSrc, dst, 0755); copyErr != nil {
+			return fmt.Errorf("install optional hatchery-mockup: %w", copyErr)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat hatchery-mockup: %w", err)
+	}
+	return installOptionalHarnessTree(stageRoot, harnessDir, "mockup-kit", "usr/share/hatchery/mockup-kit")
 }
 
 func installOptionalHarnessTree(stageRoot, harnessDir, srcSubdir, dstRel string) error {

@@ -4183,3 +4183,182 @@ func TestDevFlowIntake_UIDesignWiring(t *testing.T) {
 		}
 	})
 }
+
+func TestDevFlow_PlanningRootfsImageSelectionAndPropagation(t *testing.T) {
+	t.Run("planningRootfsImage resolves by project type and env override", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_PLANNING_IMAGE", "")
+
+		iosMacState := devFlowState{
+			CodeRunner:  "macos",
+			RootfsImage: "ignored-on-macos-0123456789abcdef.ext4",
+			UIDesign: linear.UIDesignConfig{
+				Enabled:  true,
+				Platform: linear.UIPlatformIOS,
+				Provider: linear.UIProviderMobbin,
+			},
+		}
+		if got := iosMacState.effectiveRootfsImage(); got != "" {
+			t.Fatalf("effectiveRootfsImage on macos = %q, want empty", got)
+		}
+		if got := iosMacState.planningRootfsImage(); got != defaultIOSPlanningImage {
+			t.Fatalf("planningRootfsImage on iOS Mobbin macos = %q, want %q", got, defaultIOSPlanningImage)
+		}
+
+		t.Setenv("HATCHERY_IOS_PLANNING_IMAGE", "custom-ios-plan-v2.ext4")
+		if got := iosMacState.planningRootfsImage(); got != "custom-ios-plan-v2.ext4" {
+			t.Fatalf("planningRootfsImage with env override = %q, want custom-ios-plan-v2.ext4", got)
+		}
+
+		nonUIMacState := devFlowState{
+			CodeRunner: "macos",
+		}
+		if got := nonUIMacState.planningRootfsImage(); got != "" {
+			t.Fatalf("planningRootfsImage on non-UI macos = %q, want empty", got)
+		}
+
+		nonIOSState := devFlowState{
+			CodeRunner: "firecracker",
+			UIDesign: linear.UIDesignConfig{
+				Enabled:  false,
+				Platform: "web",
+				Provider: linear.UIProviderNone,
+			},
+		}
+		if got := nonIOSState.planningRootfsImage(); got != "" {
+			t.Fatalf("planningRootfsImage on non-iOS without custom rootfs = %q, want empty", got)
+		}
+
+		firecrackerCustom := devFlowState{
+			CodeRunner:  "firecracker",
+			RootfsImage: "sachin-app-0123456789abcdef.ext4",
+			UIDesign: linear.UIDesignConfig{
+				Enabled:  true,
+				Platform: linear.UIPlatformIOS,
+				Provider: linear.UIProviderMobbin,
+			},
+		}
+		if got := firecrackerCustom.planningRootfsImage(); got != "sachin-app-0123456789abcdef.ext4" {
+			t.Fatalf("planningRootfsImage with explicit effectiveRootfsImage = %q, want project image", got)
+		}
+	})
+
+	t.Run("Firecracker planning stages pass planningRootfsImage on iOS Mobbin macos project", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_PLANNING_IMAGE", "")
+
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "propose", "design", "specs-tasks", "plan-demo":
+					return microvm.Result{
+						ID:     id,
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"}),
+					}, nil
+				case "proposal-review", "design-review", "specs-tasks-review":
+					return microvm.Result{
+						ID:     id,
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: []byte(`{"verdict":"approve","summary":"looks good"}`)}),
+					}, nil
+				case "push-proposal", "push-design":
+					return microvm.Result{
+						ID:     id,
+						State:  "completed",
+						Stdout: "HEAD_SHA=abc123\nHAS_VISUAL_BUNDLE=true\n",
+					}, nil
+				case "proposal-design-bundle", "design-design-bundle":
+					return microvm.Result{
+						ID:     id,
+						State:  "completed",
+						Stdout: "VISUAL_BUNDLE_EMPTY=true\n",
+					}, nil
+				default:
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=abc123\n"}, nil
+				}
+			},
+		}
+		provider := &fakeForgeProvider{}
+		rt := devFlowRuntime{
+			sandbox: sb,
+			forge:   func(_, _ string) (forge.Provider, error) { return provider, nil },
+			prompts: mustTestPrompts(t),
+		}
+		in := devFlowInput{
+			IssueID:      "SAC-411",
+			Title:        "iOS planning image propagation",
+			Repo:         "sachin/polestr",
+			GitProvider:  "forgejo",
+			GitRemote:    "https://forgejo.local/sachin/polestr.git",
+			CodeRunner:   "macos",
+			SkipLinear:   true,
+			WaitForHuman: false,
+			UIDesign: linear.UIDesignConfig{
+				Enabled:  true,
+				Platform: linear.UIPlatformIOS,
+				Provider: linear.UIProviderMobbin,
+			},
+		}
+		state := devFlowState{
+			IssueID:        in.IssueID,
+			Title:          in.Title,
+			Repo:           in.Repo,
+			GitProvider:    in.GitProvider,
+			GitRemote:      in.GitRemote,
+			BaseBranch:     "main",
+			CodeRunner:     "macos",
+			SkipLinear:     true,
+			WorkspaceJobID: "job-intake",
+			UIDesign:       in.UIDesign,
+		}
+
+		ctx := &fakeDurableContext{}
+		var err error
+		state, err = runProposeAndReview(ctx, rt, in, state)
+		if err != nil {
+			t.Fatalf("runProposeAndReview: %v", err)
+		}
+		state, err = runDesignAndReview(ctx, rt, in, state)
+		if err != nil {
+			t.Fatalf("runDesignAndReview: %v", err)
+		}
+		state, err = runSpecsAndTasks(ctx, rt, in, state)
+		if err != nil {
+			t.Fatalf("runSpecsAndTasks: %v", err)
+		}
+		ctx.parentState = state
+		if _, err := handlePlanDemo(ctx, in, nil, rt); err != nil {
+			t.Fatalf("handlePlanDemo: %v", err)
+		}
+
+		seen := make(map[string]bool)
+		for _, call := range sb.calls {
+			seen[call.stage] = true
+			if call.req.Image != defaultIOSPlanningImage {
+				t.Errorf("stage %q Image = %q, want %q", call.stage, call.req.Image, defaultIOSPlanningImage)
+			}
+		}
+		for _, wantStage := range []string{
+			"openspec-bootstrap",
+			"propose",
+			"proposal-review",
+			"push-proposal",
+			"proposal-design-bundle",
+			"design-sync-base",
+			"design",
+			"design-review",
+			"push-design",
+			"design-design-bundle",
+			"specs-sync-base",
+			"specs-tasks",
+			"openspec-validate",
+			"specs-tasks-review",
+			"plan-demo",
+			"demo-plan-validate",
+		} {
+			if !seen[wantStage] {
+				t.Errorf("expected planning stage %q to run", wantStage)
+			}
+		}
+	})
+}

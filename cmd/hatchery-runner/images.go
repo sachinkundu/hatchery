@@ -24,6 +24,7 @@ const (
 	ensureImageWriteTimeout  = 20 * time.Minute
 	maxWorkspaceExtractBytes = 1 << 30
 	defaultProjectDockerfile = ".hatchery/Dockerfile"
+	pinnedIOSPlanningImage   = "ios-planning.ext4"
 )
 
 type ensureImageRequest struct {
@@ -38,14 +39,21 @@ type ensureImageResponse struct {
 	CacheHit bool   `json:"cache_hit"`
 }
 
+func pinnedImagesMap() map[string]struct{} {
+	return map[string]struct{}{
+		pinnedIOSPlanningImage: {},
+	}
+}
+
 func (s *jobServer) activeImageMap() map[string]struct{} {
 	s.mu.Lock()
 	active := s.activeImage
 	s.mu.Unlock()
-	if active == "" {
-		return nil
+	pinned := pinnedImagesMap()
+	if active != "" {
+		pinned[active] = struct{}{}
 	}
-	return map[string]struct{}{active: {}}
+	return pinned
 }
 
 func (s *jobServer) rootfsBuilder() *rootfs.Builder {
@@ -308,6 +316,7 @@ func runBuildImageCLI(ctx context.Context, args []string, stdout io.Writer, runn
 		DockerBuilder:   dockerBuilder,
 		TargetFreeBytes: minimumFreeBytes + (4 << 30),
 		FreeSpaceFn:     freeSpaceFn,
+		ActiveImages:    pinnedImagesMap,
 		Runner:          runner,
 	}
 	res, err := builder.Ensure(ctx, rootfs.BuildRequest{

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"hatchery/internal/microvm"
 	"hatchery/internal/rootfs"
@@ -281,5 +282,91 @@ func TestRunBuildImageCLI(t *testing.T) {
 	}
 	if err := runBuildImageCLI(context.Background(), args, &bytes.Buffer{}, runner, lowSpace); !errors.Is(err, rootfs.ErrInsufficientSpace) {
 		t.Fatalf("low-space runBuildImageCLI err = %v, want rootfs.ErrInsufficientSpace", err)
+	}
+}
+
+func TestActiveImageMapPinsIOSPlanningImageFromLRU(t *testing.T) {
+	setupRunnerDirs(t)
+	hDir, caFile := setupRunnerHarnessAndCA(t)
+
+	srv := &jobServer{}
+	idleActive := srv.activeImageMap()
+	if _, ok := idleActive[pinnedIOSPlanningImage]; !ok {
+		t.Fatalf("idle activeImageMap missing %s: %+v", pinnedIOSPlanningImage, idleActive)
+	}
+
+	srv.activeImage = "active-running-0123456789abcdef.ext4"
+	busyActive := srv.activeImageMap()
+	if _, ok := busyActive[pinnedIOSPlanningImage]; !ok {
+		t.Fatalf("busy activeImageMap missing %s: %+v", pinnedIOSPlanningImage, busyActive)
+	}
+	if _, ok := busyActive["active-running-0123456789abcdef.ext4"]; !ok {
+		t.Fatalf("busy activeImageMap missing running image: %+v", busyActive)
+	}
+
+	// Make ios-planning.ext4 the oldest cached image and verify LRU eviction skips it
+	// while evicting older unpinned project images.
+	imgDir := imagesPath()
+	if err := os.MkdirAll(imgDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pinnedPath := filepath.Join(imgDir, pinnedIOSPlanningImage)
+	evictPath := filepath.Join(imgDir, "old-project-0123456789abcdef.ext4")
+	if err := os.WriteFile(pinnedPath, []byte("pinned-ios-planning"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(evictPath, []byte("evictable-project"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-24 * time.Hour)
+	newerTime := time.Now().Add(-12 * time.Hour)
+	if err := os.Chtimes(pinnedPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(evictPath, newerTime, newerTime); err != nil {
+		t.Fatal(err)
+	}
+
+	freeSpaceFn := func(string) (uint64, error) {
+		if _, err := os.Stat(evictPath); err == nil {
+			return 1 << 30, nil // below TargetFreeBytes until unpinned image is evicted
+		}
+		return 64 << 30, nil
+	}
+	ctxDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ctxDir, "Dockerfile"), []byte("FROM scratch\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	builder := &rootfs.Builder{
+		ImagesDir:       imgDir,
+		HarnessDir:      hDir,
+		CABundlePath:    caFile,
+		TargetFreeBytes: 16 << 30,
+		FreeSpaceFn:     freeSpaceFn,
+		ActiveImages:    srv.activeImageMap,
+		Runner:          &stubRootfsRunner{},
+	}
+	if _, err := builder.Ensure(context.Background(), rootfs.BuildRequest{
+		ContextDir: ctxDir,
+		Dockerfile: "Dockerfile",
+		Repo:       "sachin/newapp",
+	}); err != nil {
+		t.Fatalf("builder.Ensure: %v", err)
+	}
+
+	if _, err := os.Stat(pinnedPath); err != nil {
+		t.Fatalf("expected %s to be protected from LRU eviction: %v", pinnedIOSPlanningImage, err)
+	}
+	if _, err := os.Stat(evictPath); !os.IsNotExist(err) {
+		t.Fatalf("expected unpinned image to be evicted, got err=%v", err)
+	}
+
+	// Even when free space remains permanently low, direct LRU pruning must never evict ios-planning.ext4.
+	alwaysLow := func(string) (uint64, error) { return 1 << 30, nil }
+	if _, err := rootfs.PruneLRU(imgDir, 16<<30, alwaysLow, srv.activeImageMap()); err != nil {
+		t.Fatalf("PruneLRU: %v", err)
+	}
+	if _, err := os.Stat(pinnedPath); err != nil {
+		t.Fatalf("expected %s to survive permanent low-space LRU pruning: %v", pinnedIOSPlanningImage, err)
 	}
 }

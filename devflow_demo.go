@@ -53,7 +53,7 @@ func handlePlanDemo(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	}
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
-	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
+	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.planningRootfsImage())
 
 	if err := runPlanDemoLoop(ctx, rt, in, &state); err != nil {
 		return state, err
@@ -77,6 +77,7 @@ func runPlanDemoLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowIn
 			PromptName:   prompts.DemoPlanner,
 			Prompt:       promptText,
 			ResumeFrom:   state.WorkspaceJobID,
+			Image:        state.planningRootfsImage(),
 			RestoreState: "Planning",
 		})
 		if err != nil {
@@ -104,7 +105,7 @@ func runDemoPlanValidation(ctx hatchet.Context, rt devFlowRuntime, state *devFlo
 	res, runErr := rt.sandbox.RunStep(ctx, "demo-plan-validate", state.DemoPlanCycles, microvm.Request{
 		Command:    buildValidateDemoPlanCommand(state.ChangeID, state.ChangeDir),
 		ResumeFrom: state.WorkspaceJobID,
-		Image:      state.effectiveRootfsImage(),
+		Image:      state.planningRootfsImage(),
 	})
 	if res.ID != "" && runErr == nil {
 		state.WorkspaceJobID = res.ID
