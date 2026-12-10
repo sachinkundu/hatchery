@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -21,7 +22,6 @@ import (
 const (
 	guestUser = 1000
 	workDir   = "/work/workspace"
-	toolDir   = "/work/.hatchery"
 )
 
 func main() {
@@ -76,6 +76,7 @@ func run(logs *guestLogs) (*os.File, microvm.GuestResult) {
 		result.Error = err.Error()
 		return nil, result
 	}
+	defer cleanupGuestTmp()
 	if err := mountRuntimeTmpfs(); err != nil {
 		result.Error = err.Error()
 		return workspace, result
@@ -156,7 +157,9 @@ func runGoSource(logs *guestLogs, source string) microvm.GuestResult {
 		return result
 	}
 	result.Stage = "build"
-	result.ExitStatus, result.Error = execute(&logs.stdout, &logs.stderr, nil, "/go/bin/go", "build", "-p=2", "-o", toolDir+"/program", "main.go")
+	goBin, goArgs := resolveCommand(guestFileExists, "", "/usr/local/go/bin/go", "/go/bin/go")
+	goArgs = append(goArgs, "build", "-p=2", "-o", toolDir+"/program", "main.go")
+	result.ExitStatus, result.Error = execute(&logs.stdout, &logs.stderr, nil, goBin, goArgs...)
 	if result.ExitStatus != nil && *result.ExitStatus == 0 {
 		result.Stage = "run"
 		result.ExitStatus, result.Error = execute(&logs.stdout, &logs.stderr, nil, toolDir+"/program")
@@ -166,7 +169,9 @@ func runGoSource(logs *guestLogs, source string) microvm.GuestResult {
 
 func archiveWorkspace(logs *guestLogs) (int64, string) {
 	archive := &archiveWriter{w: io.NewOffsetWriter(logs.disk, microvm.ArchiveOffset)}
-	code, errText := execute(archive, &logs.stderr, nil, "/bin/busybox", "tar", "-czf", "-", "-C", workDir, ".")
+	tarBin, tarArgs := resolveCommand(guestFileExists, "tar", "/bin/tar", "/usr/bin/tar")
+	tarArgs = append(tarArgs, "-czf", "-", "-C", workDir, ".")
+	code, errText := execute(archive, &logs.stderr, nil, tarBin, tarArgs...)
 	switch {
 	case archive.full:
 		return 0, "workspace archive exceeds 128 MiB"
@@ -194,7 +199,81 @@ func mountWorkspace() (*os.File, error) {
 			return nil, err
 		}
 	}
+	if err := mountGuestTmp(); err != nil {
+		return nil, err
+	}
 	return os.Open("/work")
+}
+
+func mountGuestTmp() error {
+	return mountGuestTmpWith(toolDir, "/tmp", os.Lstat, os.RemoveAll, os.MkdirAll, os.Chmod, os.Stat, syscall.Mount)
+}
+
+func cleanupGuestTmp() {
+	cleanupGuestTmpWith(toolDir, "/tmp", syscall.Unmount, os.RemoveAll)
+}
+
+func cleanupGuestTmpWith(
+	baseToolDir, targetDir string,
+	unmountFn func(target string, flags int) error,
+	removeAllFn func(path string) error,
+) {
+	_ = unmountFn(targetDir, 0)
+	_ = removeAllFn(filepath.Join(baseToolDir, "tmp"))
+}
+
+func ensureRealDir(path string, lstatFn func(string) (os.FileInfo, error)) error {
+	info, err := lstatFn(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%s is not a real directory", path)
+	}
+	return nil
+}
+
+func mountGuestTmpWith(
+	baseToolDir, targetDir string,
+	lstatFn func(name string) (os.FileInfo, error),
+	removeAllFn func(path string) error,
+	mkdirAllFn func(path string, perm os.FileMode) error,
+	chmodFn func(name string, mode os.FileMode) error,
+	statFn func(name string) (os.FileInfo, error),
+	mountFn func(source, target, fstype string, flags uintptr, data string) error,
+) error {
+	const tmpMode = os.ModeSticky | 0777
+	if err := ensureRealDir(baseToolDir, lstatFn); err != nil {
+		return fmt.Errorf("verify guest tool dir: %w", err)
+	}
+	srcDir := filepath.Join(baseToolDir, "tmp")
+	// Remove any leftover /tmp contents or attacker-planted symlink from a resumed workspace disk.
+	if err := removeAllFn(srcDir); err != nil {
+		return fmt.Errorf("reset guest tmp dir: %w", err)
+	}
+	if err := mkdirAllFn(srcDir, tmpMode); err != nil {
+		return fmt.Errorf("create guest tmp dir: %w", err)
+	}
+	if err := ensureRealDir(srcDir, lstatFn); err != nil {
+		return fmt.Errorf("verify guest tmp dir: %w", err)
+	}
+	if err := chmodFn(srcDir, tmpMode); err != nil {
+		return fmt.Errorf("chmod guest tmp dir: %w", err)
+	}
+	info, err := statFn(targetDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("stat %s: %w", targetDir, err)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	if err := mountFn(srcDir, targetDir, "", syscall.MS_BIND, ""); err != nil {
+		return fmt.Errorf("bind mount %s: %w", targetDir, err)
+	}
+	return nil
 }
 
 func readInput(logs *guestLogs) (microvm.GuestInput, error) {
@@ -217,7 +296,9 @@ func readInput(logs *guestLogs) (microvm.GuestInput, error) {
 			flags = "-xzf"
 		}
 		data := io.NewSectionReader(f, microvm.InputOffset, input.BundleBytes)
-		code, message := execute(&logs.stdout, &logs.stderr, data, "/bin/busybox", "tar", flags, "-")
+		tarBin, tarArgs := resolveCommand(guestFileExists, "tar", "/bin/tar", "/usr/bin/tar")
+		tarArgs = append(tarArgs, flags, "-")
+		code, message := execute(&logs.stdout, &logs.stderr, data, tarBin, tarArgs...)
 		if code == nil {
 			return input, fmt.Errorf("unpack workspace: %s", message)
 		}
@@ -226,18 +307,6 @@ func readInput(logs *guestLogs) (microvm.GuestInput, error) {
 		}
 	}
 	return input, nil
-}
-
-func guestEnv() []string {
-	return []string{
-		"PATH=/go/bin:/usr/bin:/bin", "GOROOT=/go", "HOME=" + toolDir, "TMPDIR=" + toolDir, "GOCACHE=" + toolDir + "/cache",
-		"SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
-		"GIT_EXEC_PATH=/usr/lib/git-core",
-		"GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"CGO_ENABLED=0", "GOENV=off", "GOTOOLCHAIN=local", "GOMAXPROCS=2",
-		"OPENSPEC_TELEMETRY=0", "OPENSPEC_NO_COMPLETIONS=1", "OPENSPEC_NO_UPDATE_CHECK=1", "NO_COLOR=1",
-	}
 }
 
 func execute(stdout, stderr io.Writer, stdin io.Reader, executable string, args ...string) (*int, string) {

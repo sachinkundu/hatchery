@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"hatchery/internal/microvm"
@@ -170,6 +171,151 @@ func TestMountDevPtsWith(t *testing.T) {
 	}
 	if err := mountDevPtsWith(okMount, okMkdir, missingStat, func(_, _ string) error { return os.ErrPermission }); err == nil {
 		t.Fatal("expected symlink error")
+	}
+}
+
+func TestMountGuestTmpWith(t *testing.T) {
+	baseDir := filepath.Join(t.TempDir(), ".hatchery")
+	if err := os.MkdirAll(baseDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	targetDir := filepath.Join(t.TempDir(), "tmp-target")
+	if err := os.MkdirAll(targetDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant a symlink inside baseDir/tmp pointing at a private victim directory
+	// (simulating an attacker on a resumed workspace.ext4).
+	victimDir := filepath.Join(t.TempDir(), "victim")
+	if err := os.MkdirAll(victimDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	victimFile := filepath.Join(victimDir, "keep")
+	if err := os.WriteFile(victimFile, []byte("intact"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	plantedTmp := filepath.Join(baseDir, "tmp")
+	if err := os.Symlink(victimDir, plantedTmp); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotSource, gotTarget string
+	var gotMountFlags uintptr
+	var mounted bool
+	okMount := func(src, dst, _ string, flags uintptr, _ string) error {
+		mounted = true
+		gotSource = src
+		gotTarget = dst
+		gotMountFlags = flags
+		return nil
+	}
+
+	if err := mountGuestTmpWith(baseDir, targetDir, os.Lstat, os.RemoveAll, os.MkdirAll, os.Chmod, os.Stat, okMount); err != nil {
+		t.Fatalf("happy path with planted symlink error: %v", err)
+	}
+	if !mounted || gotSource != plantedTmp || gotTarget != targetDir || gotMountFlags != syscall.MS_BIND {
+		t.Fatalf("mount = (%v, %q -> %q, %#x)", mounted, gotSource, gotTarget, gotMountFlags)
+	}
+
+	// Verify victimDir was neither chmodded nor deleted.
+	victimInfo, err := os.Lstat(victimDir)
+	if err != nil {
+		t.Fatalf("victimDir stat: %v", err)
+	}
+	if victimInfo.Mode().Perm() != 0700 || victimInfo.Mode()&os.ModeSticky != 0 {
+		t.Fatalf("victimDir mode = %v, want 0700 without sticky bit", victimInfo.Mode())
+	}
+	if data, err := os.ReadFile(victimFile); err != nil || string(data) != "intact" {
+		t.Fatalf("victimFile = (%q, %v), want intact", data, err)
+	}
+
+	// Verify baseDir/tmp is now a real directory with sticky 01777 permissions.
+	tmpInfo, err := os.Lstat(plantedTmp)
+	if err != nil {
+		t.Fatalf("lstat tmp: %v", err)
+	}
+	if tmpInfo.Mode()&os.ModeSymlink != 0 || !tmpInfo.IsDir() {
+		t.Fatalf("tmp mode = %v, want real directory", tmpInfo.Mode())
+	}
+	if tmpInfo.Mode()&os.ModeSticky == 0 || tmpInfo.Mode().Perm() != 0777 {
+		t.Fatalf("tmp mode = %v, want sticky 0777", tmpInfo.Mode())
+	}
+
+	// Stale files from a previous boot are wiped on re-mount.
+	staleFile := filepath.Join(plantedTmp, "stale-secret")
+	if err := os.WriteFile(staleFile, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mountGuestTmpWith(baseDir, targetDir, os.Lstat, os.RemoveAll, os.MkdirAll, os.Chmod, os.Stat, okMount); err != nil {
+		t.Fatalf("remount error: %v", err)
+	}
+	if _, err := os.Lstat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stale file to be wiped, stat err = %v", err)
+	}
+
+	// Cleanup unmounts /tmp and removes baseDir/tmp.
+	var unmounted string
+	cleanupGuestTmpWith(baseDir, targetDir, func(target string, _ int) error {
+		unmounted = target
+		return nil
+	}, os.RemoveAll)
+	if unmounted != targetDir {
+		t.Fatalf("unmounted = %q, want %q", unmounted, targetDir)
+	}
+	if _, err := os.Lstat(plantedTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected cleanup to remove %s, err = %v", plantedTmp, err)
+	}
+
+	// Symlinked baseToolDir is rejected without mounting.
+	symlinkBase := filepath.Join(t.TempDir(), "symlink-tool")
+	if err := os.Symlink(victimDir, symlinkBase); err != nil {
+		t.Fatal(err)
+	}
+	mounted = false
+	if err := mountGuestTmpWith(symlinkBase, targetDir, os.Lstat, os.RemoveAll, os.MkdirAll, os.Chmod, os.Stat, okMount); err == nil {
+		t.Fatal("expected error for symlinked baseToolDir")
+	}
+	if mounted {
+		t.Fatal("expected no mount when baseToolDir is a symlink")
+	}
+
+	// Missing target /tmp is a clean no-op.
+	mounted = false
+	missingTarget := filepath.Join(t.TempDir(), "missing-tmp")
+	if err := mountGuestTmpWith(baseDir, missingTarget, os.Lstat, os.RemoveAll, os.MkdirAll, os.Chmod, os.Stat, okMount); err != nil {
+		t.Fatalf("missing /tmp should succeed: %v", err)
+	}
+	if mounted {
+		t.Fatal("expected no mount when /tmp does not exist")
+	}
+
+	// Non-directory /tmp skips bind mount cleanly.
+	fileTarget := filepath.Join(t.TempDir(), "file-tmp")
+	if err := os.WriteFile(fileTarget, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mountGuestTmpWith(baseDir, fileTarget, os.Lstat, os.RemoveAll, os.MkdirAll, os.Chmod, os.Stat, okMount); err != nil {
+		t.Fatalf("non-dir /tmp should succeed: %v", err)
+	}
+	if mounted {
+		t.Fatal("expected no mount when /tmp is not a directory")
+	}
+
+	// Error paths propagate cleanly.
+	if err := mountGuestTmpWith(baseDir, targetDir, os.Lstat, func(_ string) error { return os.ErrPermission }, os.MkdirAll, os.Chmod, os.Stat, okMount); err == nil {
+		t.Fatal("expected removeAll error")
+	}
+	if err := mountGuestTmpWith(baseDir, targetDir, os.Lstat, os.RemoveAll, func(_ string, _ os.FileMode) error { return os.ErrPermission }, os.Chmod, os.Stat, okMount); err == nil {
+		t.Fatal("expected mkdir error")
+	}
+	if err := mountGuestTmpWith(baseDir, targetDir, os.Lstat, os.RemoveAll, os.MkdirAll, func(_ string, _ os.FileMode) error { return os.ErrPermission }, os.Stat, okMount); err == nil {
+		t.Fatal("expected chmod error")
+	}
+	if err := mountGuestTmpWith(baseDir, targetDir, os.Lstat, os.RemoveAll, os.MkdirAll, os.Chmod, func(_ string) (os.FileInfo, error) { return nil, os.ErrPermission }, okMount); err == nil {
+		t.Fatal("expected stat error")
+	}
+	if err := mountGuestTmpWith(baseDir, targetDir, os.Lstat, os.RemoveAll, os.MkdirAll, os.Chmod, os.Stat, func(_, _, _ string, _ uintptr, _ string) error { return os.ErrPermission }); err == nil {
+		t.Fatal("expected bind mount error")
 	}
 }
 
