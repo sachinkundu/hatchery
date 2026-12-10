@@ -141,9 +141,9 @@ install_opencode() {
         package_scope="@opencode"
     fi
 
-    local target="linux-x64-musl"
+    local target="linux-x64"
     if [[ -r /proc/cpuinfo ]] && ! grep -qw avx2 /proc/cpuinfo; then
-        target="linux-x64-baseline-musl"
+        target="linux-x64-baseline"
     fi
 
     local registry="${HATCHERY_NPM_REGISTRY:-https://registry.npmjs.org}"
@@ -162,6 +162,10 @@ install_opencode() {
         exit 1
     fi
     install -m 0755 "$bin" "$dst"
+    if [[ -n "$image" ]]; then
+        copy_elf_deps "$dst"
+    fi
+    "$dst" --version >/dev/null
 }
 
 install -m 0755 "${HATCHERY_BUSYBOX:-/bin/busybox}" "$root/bin/busybox"
@@ -296,7 +300,7 @@ export_harness() {
 # Install agy CLI (static musl build by default, or HATCHERY_AGY override).
 install_agy
 
-# Install OpenCode v2 CLI (static musl npm build by default, or HATCHERY_OPENCODE override).
+# Install OpenCode v2 CLI (glibc npm build by default, or HATCHERY_OPENCODE override).
 install_opencode
 
 # Install OpenSpec CLI standalone binary and pre-generated agent skills.

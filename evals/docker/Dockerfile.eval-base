@@ -79,12 +79,12 @@ RUN set -eux; \
     ln -sf /usr/local/bin/agy /usr/bin/agy; \
     rm -rf "${tmp}"
 
-# Install static OpenCode v2 CLI from the official npm musl distribution.
+# Install OpenCode v2 CLI from the official npm glibc distribution.
 RUN set -eux; \
     arch="$(uname -m)"; \
     case "${arch}" in \
-        x86_64) target="linux-x64-musl" ;; \
-        aarch64|arm64) target="linux-arm64-musl" ;; \
+        x86_64) target="linux-x64" ;; \
+        aarch64|arm64) target="linux-arm64" ;; \
         *) echo "Unsupported architecture: ${arch}" >&2; exit 1 ;; \
     esac; \
     tmp="$(mktemp -d)"; \
@@ -103,6 +103,7 @@ RUN set -eux; \
     tar -xzf "${tmp}/opencode.tgz" -C "${tmp}/unpack" package/bin/opencode; \
     install -m 0755 "${tmp}/unpack/package/bin/opencode" /usr/local/bin/opencode; \
     ln -sf /usr/local/bin/opencode /usr/bin/opencode; \
+    /usr/local/bin/opencode --version; \
     rm -rf "${tmp}"
 
 # Install standalone openspec CLI and pre-seed OpenSpec skills identically to deploy/build-guest.sh.
@@ -172,4 +173,4 @@ WORKDIR /workspace
 STOPSIGNAL SIGKILL
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD agy --version >/dev/null 2>&1 || exit 1
+    CMD agy --version >/dev/null 2>&1 && opencode --version >/dev/null 2>&1 || exit 1
