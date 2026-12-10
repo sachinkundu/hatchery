@@ -27,6 +27,7 @@ const (
 	defaultCodeReviewModel = "claude-sonnet-5-5-high"
 	defaultDevFlowModel    = defaultImplModel
 	humanEventKey          = "linear:human:response"
+	devFlowOpenWIPPRNode   = "open-wip-pr"
 )
 
 type linearClient interface {
@@ -503,6 +504,11 @@ func sandboxTaskOpts(parents ...*hatchet.Task) []hatchet.TaskOption {
 }
 
 func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.WorkflowBase {
+	wf, _ := buildDevFlow(client, rt)
+	return wf
+}
+
+func buildDevFlow(client *hatchet.Client, rt devFlowRuntime) (hatchet.WorkflowBase, []*hatchet.Task) {
 	wf := client.NewWorkflow("dev-flow")
 
 	intake := wf.NewTask("intake", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
@@ -525,13 +531,13 @@ func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 		return handlePlanDemo(ctx, raw, specsAndTasks, rt)
 	}, sandboxTaskOpts(specsAndTasks)...)
 
-	openPR := wf.NewTask("open-pr", func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
-		return handleOpenPR(ctx, raw, planDemo, rt)
+	openWIPPR := wf.NewTask(devFlowOpenWIPPRNode, func(ctx hatchet.Context, raw devFlowInput) (devFlowState, error) {
+		return handleOpenWIPPR(ctx, raw, planDemo, rt)
 	}, sandboxTaskOpts(planDemo)...)
 
 	applyChange := wf.NewDurableTask("apply-change", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleApplyChange(ctx, raw, openPR, rt)
-	}, sandboxTaskOpts(openPR)...)
+		return handleApplyChange(ctx, raw, openWIPPR, rt)
+	}, sandboxTaskOpts(openWIPPR)...)
 
 	codeReview := wf.NewDurableTask("code-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handleCodeReview(ctx, raw, applyChange, rt)
@@ -549,11 +555,24 @@ func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.Workflow
 		return handleArchiveChange(ctx, raw, prReview, rt)
 	}, sandboxTaskOpts(prReview)...)
 
-	wf.NewDurableTask("conclude", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+	conclude := wf.NewDurableTask("conclude", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handleConclude(ctx, raw, archiveChange, rt)
 	}, sandboxTaskOpts(archiveChange)...)
 
-	return wf
+	return wf, []*hatchet.Task{
+		intake,
+		proposeAndReview,
+		designAndReview,
+		specsAndTasks,
+		planDemo,
+		openWIPPR,
+		applyChange,
+		codeReview,
+		ciAndFix,
+		prReview,
+		archiveChange,
+		conclude,
+	}
 }
 
 func readParentState(ctx hatchet.Context, parent *hatchet.Task) (devFlowState, error) {
@@ -639,12 +658,19 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 	return state, nil
 }
 
-func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+func formatOpenWIPPRComment(state devFlowState) string {
+	if state.PRNumber > 0 {
+		return fmt.Sprintf("WIP Draft PR #%d opened (follow implementation commits live): %s", state.PRNumber, state.PRURL)
+	}
+	return fmt.Sprintf("WIP Draft PR opened (follow implementation commits live): %s", state.PRURL)
+}
+
+func handleOpenWIPPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
 	if rt.sandbox == nil {
-		return devFlowState{}, errors.New("open-pr: sandbox runner is not configured")
+		return devFlowState{}, errors.New("open-wip-pr: sandbox runner is not configured")
 	}
 	if rt.forge == nil {
-		return devFlowState{}, errors.New("open-pr: forge provider is not configured")
+		return devFlowState{}, errors.New("open-wip-pr: forge provider is not configured")
 	}
 	state, err := readParentState(ctx, parent)
 	if err != nil {
@@ -653,14 +679,14 @@ func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt 
 	rt = rt.withProjectImage(state.effectiveRootfsImage())
 
 	pushCmd := buildOpenPRPushCommand(state.BaseBranch, state.Branch, state.IssueID, state.Title)
-	pushRes, err := rt.sandbox.RunStep(ctx, "open-pr", 1, microvm.Request{
+	pushRes, err := rt.sandbox.RunStep(ctx, devFlowOpenWIPPRNode, 1, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.WorkspaceJobID,
 		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
-		return state, fmt.Errorf("open-pr: push branch %s: %w", state.Branch, err)
+		return state, fmt.Errorf("open-wip-pr: push branch %s: %w", state.Branch, err)
 	}
 	state.WorkspaceJobID = pushRes.ID
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
@@ -669,7 +695,7 @@ func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt 
 
 	provider, err := rt.forge(state.GitProvider, state.GitRemote)
 	if err != nil {
-		return state, fmt.Errorf("open-pr: init forge provider: %w", err)
+		return state, fmt.Errorf("open-wip-pr: init forge provider: %w", err)
 	}
 	pr, err := provider.CreateDraftPR(ctx, forge.CreatePRInput{
 		Repo:  state.Repo,
@@ -680,15 +706,15 @@ func handleOpenPR(ctx hatchet.Context, _ devFlowInput, parent *hatchet.Task, rt 
 		Draft: true,
 	})
 	if err != nil {
-		return state, fmt.Errorf("open-pr: create draft PR: %w", err)
+		return state, fmt.Errorf("open-wip-pr: create draft PR: %w", err)
 	}
 	state.PRNumber = pr.Number
 	state.PRURL = pr.HTMLURL
 
-	if err := rt.moveLinear(ctx, state.IssueID, "In Progress", "", ""); err != nil {
-		return state, fmt.Errorf("open-pr: move issue to In Progress: %w", err)
+	if err := rt.moveLinear(ctx, state.IssueID, "In Progress", "Hatchery", formatOpenWIPPRComment(state)); err != nil {
+		return state, fmt.Errorf("open-wip-pr: move issue to In Progress: %w", err)
 	}
-	state.Trace = append(state.Trace, "open-pr:"+state.PRURL, "linear:In Progress")
+	state.Trace = append(state.Trace, devFlowOpenWIPPRNode+":"+state.PRURL, "linear:In Progress")
 	return state, nil
 }
 
