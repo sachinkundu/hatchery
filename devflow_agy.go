@@ -1544,31 +1544,39 @@ func (s devFlowState) specTasksReviewerPromptData() prompts.SpecTasksReviewerDat
 func (s devFlowState) demoPlannerPromptData(feedback string) prompts.DemoPlannerData {
 	s.ensureOpenSpecDefaults()
 	return prompts.DemoPlannerData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		Repo:             s.Repo,
-		BaseBranch:       s.BaseBranch,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
-		CodeRunner:       s.CodeRunner,
-		Feedback:         feedback,
+		IssueID:                  s.IssueID,
+		Title:                    s.Title,
+		IssueDescription:         s.IssueDescription,
+		Repo:                     s.Repo,
+		BaseBranch:               s.BaseBranch,
+		ChangeID:                 s.ChangeID,
+		ChangeDir:                s.ChangeDir,
+		CodeRunner:               s.CodeRunner,
+		Feedback:                 feedback,
+		IOSUIDesignEnabled:       s.HasIOSMobbinUIDesign(),
+		DesignSystemPath:         s.UIDesign.DesignSystemPath,
+		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
+		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
 	}
 }
 
 func (s devFlowState) demoVerifierPromptData(cycle int) prompts.DemoVerifierData {
 	s.ensureOpenSpecDefaults()
 	return prompts.DemoVerifierData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		Repo:             s.Repo,
-		Branch:           s.Branch,
-		BaseBranch:       s.BaseBranch,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
-		CodeRunner:       s.CodeRunner,
-		Cycle:            cycle,
+		IssueID:                  s.IssueID,
+		Title:                    s.Title,
+		IssueDescription:         s.IssueDescription,
+		Repo:                     s.Repo,
+		Branch:                   s.Branch,
+		BaseBranch:               s.BaseBranch,
+		ChangeID:                 s.ChangeID,
+		ChangeDir:                s.ChangeDir,
+		CodeRunner:               s.CodeRunner,
+		Cycle:                    cycle,
+		IOSUIDesignEnabled:       s.HasIOSMobbinUIDesign(),
+		DesignSystemPath:         s.UIDesign.DesignSystemPath,
+		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
+		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
 	}
 }
 
@@ -1579,17 +1587,21 @@ func (s devFlowState) implementerPromptData(feedback string) prompts.Implementer
 		demoPlanFile = s.ChangeDir + "/demo-plan.md"
 	}
 	return prompts.ImplementerData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
-		DemoPlanFile:     demoPlanFile,
-		CodeRunner:       s.CodeRunner,
-		Feedback:         feedback,
-		VerifyCommand:    s.VerifyCommand,
-		Branch:           s.Branch,
-		BaseBranch:       s.BaseBranch,
+		IssueID:                  s.IssueID,
+		Title:                    s.Title,
+		IssueDescription:         s.IssueDescription,
+		ChangeID:                 s.ChangeID,
+		ChangeDir:                s.ChangeDir,
+		DemoPlanFile:             demoPlanFile,
+		CodeRunner:               s.CodeRunner,
+		Feedback:                 feedback,
+		VerifyCommand:            s.VerifyCommand,
+		Branch:                   s.Branch,
+		BaseBranch:               s.BaseBranch,
+		IOSUIDesignEnabled:       s.HasIOSMobbinUIDesign(),
+		DesignSystemPath:         s.UIDesign.DesignSystemPath,
+		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
+		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
 	}
 }
 
@@ -1648,19 +1660,23 @@ func (s devFlowState) prFeedbackPromptData(prFeedback, reviewFeedback, demoFeedb
 		demoPlanFile = s.ChangeDir + "/demo-plan.md"
 	}
 	return prompts.PRFeedbackData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
-		DemoPlanFile:     demoPlanFile,
-		CodeRunner:       s.CodeRunner,
-		PRURL:            s.PRURL,
-		Branch:           s.Branch,
-		BaseBranch:       s.BaseBranch,
-		PRFeedback:       prFeedback,
-		ReviewFeedback:   reviewFeedback,
-		DemoFeedback:     demoFeedback,
-		VerifyCommand:    s.VerifyCommand,
+		IssueID:                  s.IssueID,
+		Title:                    s.Title,
+		IssueDescription:         s.IssueDescription,
+		ChangeID:                 s.ChangeID,
+		ChangeDir:                s.ChangeDir,
+		DemoPlanFile:             demoPlanFile,
+		CodeRunner:               s.CodeRunner,
+		PRURL:                    s.PRURL,
+		Branch:                   s.Branch,
+		BaseBranch:               s.BaseBranch,
+		PRFeedback:               prFeedback,
+		ReviewFeedback:           reviewFeedback,
+		DemoFeedback:             demoFeedback,
+		VerifyCommand:            s.VerifyCommand,
+		IOSUIDesignEnabled:       s.HasIOSMobbinUIDesign(),
+		DesignSystemPath:         s.UIDesign.DesignSystemPath,
+		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
+		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
 	}
 }
