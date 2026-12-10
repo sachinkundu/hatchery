@@ -56,6 +56,180 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		if err != nil || !strings.Contains(rev, `verdict "approve" or "revise"`) {
 			t.Fatalf("ProposalReviewer = (%q, %v)", rev, err)
 		}
+		for _, forbidden := range []string{"Mobbin", "mobbin", "hatchery-mockup", "ui_impact", ".hatchery/design/proposal", "mockup-kit"} {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("non-iOS proposer prompt unexpectedly contains %q\ngot:\n%s", forbidden, out)
+			}
+			if strings.Contains(rev, forbidden) {
+				t.Errorf("non-iOS proposal_reviewer prompt unexpectedly contains %q\ngot:\n%s", forbidden, rev)
+			}
+		}
+	})
+
+	t.Run("iOS UI/UX proposer & proposal_reviewer (enabled vs disabled)", func(t *testing.T) {
+		propDisabled, err := r.Render(Proposer, ProposerData{
+			IssueID:            "SAC-413",
+			Title:              "Non-iOS backend feature",
+			Repo:               "sachin/hatchery-test",
+			BaseBranch:         "main",
+			ProposalBranch:     "hatchery/sac-413-proposal",
+			ChangeID:           "sac-413",
+			ChangeDir:          "openspec/changes/sac-413",
+			CodeRunner:         "firecracker",
+			IOSUIDesignEnabled: false,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Should Not Leak"},
+			MockupViewport:     "393x852",
+		})
+		if err != nil {
+			t.Fatalf("Render(Proposer disabled) error: %v", err)
+		}
+		revDisabled, err := r.Render(ProposalReviewer, ProposalReviewerData{
+			IssueID:            "SAC-413",
+			Title:              "Non-iOS backend feature",
+			BaseBranch:         "main",
+			ChangeID:           "sac-413",
+			ChangeDir:          "openspec/changes/sac-413",
+			IOSUIDesignEnabled: false,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Should Not Leak"},
+			MockupViewport:     "393x852",
+		})
+		if err != nil {
+			t.Fatalf("Render(ProposalReviewer disabled) error: %v", err)
+		}
+		for _, forbidden := range []string{"Mobbin", "mobbin", "hatchery-mockup", "ui_impact", "Should Not Leak", "docs/design-system.md", "docs/screens.md", "393x852", ".hatchery/design/proposal"} {
+			if strings.Contains(propDisabled, forbidden) {
+				t.Errorf("disabled Proposer leaked %q:\n%s", forbidden, propDisabled)
+			}
+			if strings.Contains(revDisabled, forbidden) {
+				t.Errorf("disabled ProposalReviewer leaked %q:\n%s", forbidden, revDisabled)
+			}
+		}
+
+		propEnabled, err := r.Render(Proposer, ProposerData{
+			IssueID:            "SAC-413",
+			Title:              "Redesign Habit Tracker",
+			IssueDescription:   "Add weekly streak header and quick log sheet",
+			Repo:               "sachin/polestr",
+			BaseBranch:         "main",
+			ProposalBranch:     "hatchery/sac-413-proposal",
+			ChangeID:           "sac-413",
+			ChangeDir:          "openspec/changes/sac-413",
+			CodeRunner:         "macos",
+			VerifyCommand:      "swift test",
+			IOSUIDesignEnabled: true,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Polestr UI & Motion References", "iOS Onboarding"},
+			MockupViewport:     "402x874",
+		})
+		if err != nil {
+			t.Fatalf("Render(Proposer enabled) error: %v", err)
+		}
+		for _, want := range []string{
+			"`docs/design-system.md`",
+			"`docs/screens.md`",
+			"ui_impact: true",
+			"ui_impact: false",
+			"openspec/changes/sac-413/.openspec.yaml",
+			"SwiftData/persistence",
+			"best-practices",
+			"search",
+			"`[Polestr UI & Motion References iOS Onboarding]`",
+			"list_collections",
+			"get_collection_contents",
+			"search_flows",
+			"search_screens",
+			"search_sections",
+			"2–3 distinct UX Concept Variations",
+			"--explore",
+			"hatchery-mockup render --in <board.html> --out .hatchery/design/proposal/assets/<slug>.png --viewport 402x874",
+			"/usr/share/hatchery/mockup-kit/",
+			"hatchery-mockup validate --dir .hatchery/design/proposal",
+			".hatchery/design/proposal/walkthrough.md",
+			"mobbin_url",
+			"best-in-class",
+			"NEVER be committed to Git",
+		} {
+			if !strings.Contains(propEnabled, want) {
+				t.Errorf("enabled Proposer missing %q\ngot:\n%s", want, propEnabled)
+			}
+		}
+
+		revEnabled, err := r.Render(ProposalReviewer, ProposalReviewerData{
+			IssueID:            "SAC-413",
+			Title:              "Redesign Habit Tracker",
+			BaseBranch:         "main",
+			ChangeID:           "sac-413",
+			ChangeDir:          "openspec/changes/sac-413",
+			IOSUIDesignEnabled: true,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Polestr UI & Motion References"},
+			MockupViewport:     "402x874",
+		})
+		if err != nil {
+			t.Fatalf("Render(ProposalReviewer enabled) error: %v", err)
+		}
+		for _, want := range []string{
+			"ui_impact",
+			"openspec/changes/sac-413/.openspec.yaml",
+			"read_file",
+			".hatchery/design/proposal/assets/",
+			".hatchery/design/proposal/walkthrough.md",
+			"`docs/design-system.md`",
+			"`docs/screens.md`",
+			"`402x874`",
+			"`[Polestr UI & Motion References]`",
+			"mobbin_url",
+			"trivial color swaps",
+		} {
+			if !strings.Contains(revEnabled, want) {
+				t.Errorf("enabled ProposalReviewer missing %q\ngot:\n%s", want, revEnabled)
+			}
+		}
+
+		// Enabled without optional ScreensPath / MobbinCollections / MockupViewport uses 393x852 fallback cleanly.
+		propMinEnabled, err := r.Render(Proposer, ProposerData{
+			IssueID:            "SAC-413",
+			Title:              "Minimal iOS config",
+			Repo:               "sachin/hatchery-ios-test",
+			BaseBranch:         "main",
+			ProposalBranch:     "hatchery/sac-413-proposal",
+			ChangeID:           "sac-413",
+			ChangeDir:          "openspec/changes/sac-413",
+			IOSUIDesignEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("Render(Proposer minimal enabled) error: %v", err)
+		}
+		if !strings.Contains(propMinEnabled, "--viewport 393x852") {
+			t.Errorf("minimal enabled Proposer missing default 393x852 viewport:\n%s", propMinEnabled)
+		}
+		if strings.Contains(propMinEnabled, "configured collections:") {
+			t.Errorf("minimal enabled Proposer should omit empty configured collections clause:\n%s", propMinEnabled)
+		}
+
+		revMinEnabled, err := r.Render(ProposalReviewer, ProposalReviewerData{
+			IssueID:            "SAC-413",
+			Title:              "Minimal iOS config",
+			BaseBranch:         "main",
+			ChangeID:           "sac-413",
+			ChangeDir:          "openspec/changes/sac-413",
+			IOSUIDesignEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("Render(ProposalReviewer minimal enabled) error: %v", err)
+		}
+		if !strings.Contains(revMinEnabled, "`393x852`") {
+			t.Errorf("minimal enabled ProposalReviewer missing default 393x852 viewport:\n%s", revMinEnabled)
+		}
+		if err := r.Validate(); err != nil {
+			t.Fatalf("Renderer.Validate() failed: %v", err)
+		}
 	})
 
 	t.Run("designer & design_reviewer", func(t *testing.T) {

@@ -1424,29 +1424,39 @@ func (rt devFlowRuntime) renderPrompt(name prompts.Name, data any) (string, erro
 func (s devFlowState) proposerPromptData(feedback string) prompts.ProposerData {
 	s.ensureOpenSpecDefaults()
 	return prompts.ProposerData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		Repo:             s.Repo,
-		BaseBranch:       s.BaseBranch,
-		ProposalBranch:   s.ProposalBranch,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
-		CodeRunner:       s.CodeRunner,
-		VerifyCommand:    s.VerifyCommand,
-		Feedback:         feedback,
+		IssueID:            s.IssueID,
+		Title:              s.Title,
+		IssueDescription:   s.IssueDescription,
+		Repo:               s.Repo,
+		BaseBranch:         s.BaseBranch,
+		ProposalBranch:     s.ProposalBranch,
+		ChangeID:           s.ChangeID,
+		ChangeDir:          s.ChangeDir,
+		CodeRunner:         s.CodeRunner,
+		VerifyCommand:      s.VerifyCommand,
+		Feedback:           feedback,
+		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		DesignSystemPath:   s.UIDesign.DesignSystemPath,
+		ScreensPath:        s.UIDesign.ScreensPath,
+		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
+		MockupViewport:     s.UIDesign.EffectiveViewport(),
 	}
 }
 
 func (s devFlowState) proposalReviewerPromptData() prompts.ProposalReviewerData {
 	s.ensureOpenSpecDefaults()
 	return prompts.ProposalReviewerData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		BaseBranch:       s.BaseBranch,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
+		IssueID:            s.IssueID,
+		Title:              s.Title,
+		IssueDescription:   s.IssueDescription,
+		BaseBranch:         s.BaseBranch,
+		ChangeID:           s.ChangeID,
+		ChangeDir:          s.ChangeDir,
+		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		DesignSystemPath:   s.UIDesign.DesignSystemPath,
+		ScreensPath:        s.UIDesign.ScreensPath,
+		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
+		MockupViewport:     s.UIDesign.EffectiveViewport(),
 	}
 }
 

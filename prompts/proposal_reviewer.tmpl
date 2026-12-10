@@ -10,5 +10,14 @@ OpenSpec change ID: `{{ .ChangeID }}` (`{{ .ChangeDir }}/proposal.md`, base bran
 Inspect `{{ .ChangeDir }}/proposal.md`, existing `openspec/specs/` capabilities, `git status`, and the codebase to verify:
 1. `{{ .ChangeDir }}/proposal.md` exists and clearly establishes **Why**, **What Changes**, **Capabilities** (reusing exact existing capability paths under `openspec/specs/` for modified behavior, or explicitly opting out via `skip_specs: true` in `.openspec.yaml` only for pure non-behavioral refactors), and **Impact**.
 2. Scope aligns accurately with the issue description without premature line-by-line design/task artifacts (`design.md`, `specs/`, `tasks.md`) or application source code edits.
+{{- if .IOSUIDesignEnabled }}
+3. iOS UI/UX classification (`ui_impact` in `{{ .ChangeDir }}/.openspec.yaml`): verify `ui_impact: true` or `ui_impact: false` is explicitly recorded and accurate. Return `"revise"` if `ui_impact` is missing or if a user-facing iOS UI/UX ticket wrongly marked `ui_impact: false`. When `ui_impact: false` is justified (pure SwiftData/persistence, networking, parser, or headless Swift domain logic), do not require Mobbin research or `.hatchery/design/proposal/` mockups.
+4. When `ui_impact: true`, multimodally inspect every image under `.hatchery/design/proposal/assets/` via `read_file` alongside `.hatchery/design/proposal/walkthrough.md` and {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system guide{{ end }}{{- if .ScreensPath }} (and `{{ .ScreensPath }}`){{- end }} (target iPhone viewport `{{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`{{- if .MobbinCollections }}; configured curated Mobbin collections: `{{ .MobbinCollections }}`{{- end }}). Return `"revise"` if any of the following fail:
+   - `.hatchery/design/proposal/walkthrough.md` or `.hatchery/design/proposal/assets/*` concept mockups (2–3 variations) are missing, blank, clipped, or garbled.
+   - References lack concrete named iOS apps + `mobbin_url` evidence (or rely on vague "best-in-class" puffery or desktop web references instead of iOS).
+   - Mockups copy an external app's brand palette or typography instead of strictly using {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system{{ end }} tokens.
+   - Variations are trivial color swaps rather than distinct, coherent iOS UX/interaction options (or fail to recommend one clear direction).
+   - Binary mockup files under `.hatchery/` were staged or tracked in Git (`git status`).
+{{- end }}
 
 Return a JSON object matching the required schema with verdict "approve" or "revise", a concise summary, and concrete feedback/issues if revisions are needed.
