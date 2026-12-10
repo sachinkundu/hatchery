@@ -511,14 +511,18 @@ func TestForgejoClient_UpdatePRBodyAndReplaceAttachments(t *testing.T) {
 		t.Fatalf("UpdatePRBody = (%+v, %v), patchedBody=%q", pr, err, patchedBody)
 	}
 
-	// Pass 6 assets to confirm capping at maxForgejoPRAttachments (5).
+	// Pass 7 assets to confirm capping at maxForgejoPRAttachments (6).
+	if maxForgejoPRAttachments != 6 {
+		t.Fatalf("maxForgejoPRAttachments = %d, want 6", maxForgejoPRAttachments)
+	}
 	inputs := []AttachmentInput{
 		{Name: "assets/shot1.png", Data: []byte("png-1")},
 		{Name: "shot2.png", Data: []byte("png-2")},
 		{Name: "shot3.png", Data: []byte("png-3")},
 		{Name: "shot4.png", Data: []byte("png-4")},
 		{Name: "shot5.png", Data: []byte("png-5")},
-		{Name: "shot6.png", Data: []byte("png-6")},
+		{Name: "motion6.webp", Data: []byte("webp-6")},
+		{Name: "shot7.png", Data: []byte("png-7")},
 	}
 	uploaded, err := client.ReplacePRAttachments(context.Background(), "sachin/hatchery-test", 15, inputs)
 	if err != nil {
@@ -527,14 +531,17 @@ func TestForgejoClient_UpdatePRBodyAndReplaceAttachments(t *testing.T) {
 	if !slices.Equal(deletedIDs, []string{"10"}) {
 		t.Fatalf("expected only hatchery-demo-* attachment (id 10) deleted, got %v", deletedIDs)
 	}
-	if len(uploaded) != maxForgejoPRAttachments {
-		t.Fatalf("uploaded count = %d, want %d", len(uploaded), maxForgejoPRAttachments)
+	if len(uploaded) != 6 {
+		t.Fatalf("uploaded count = %d, want 6", len(uploaded))
 	}
 	if uploaded[0].Name != "shot1.png" || uploaded[0].DownloadURL != srv.URL+"/attachments/uuid-hatchery-demo-shot1.png" {
 		t.Fatalf("unexpected first attachment: %+v", uploaded[0])
 	}
-	if uploadedContents[0] != "png-1" {
-		t.Fatalf("uploadedContents[0] = %q, want png-1", uploadedContents[0])
+	if uploaded[5].Name != "motion6.webp" || uploaded[5].DownloadURL != srv.URL+"/attachments/uuid-hatchery-demo-motion6.webp" {
+		t.Fatalf("unexpected 6th attachment: %+v", uploaded[5])
+	}
+	if uploadedContents[0] != "png-1" || uploadedContents[5] != "webp-6" {
+		t.Fatalf("unexpected uploadedContents: [0]=%q [5]=%q", uploadedContents[0], uploadedContents[5])
 	}
 
 	if _, err := client.UpdatePRBody(context.Background(), "sachin/hatchery-test", 0, "x"); err == nil {
