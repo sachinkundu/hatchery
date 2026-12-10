@@ -11,5 +11,24 @@ Inspect `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, repository
 1. `{{ .ChangeDir }}/design.md` exists, satisfies the approved `proposal.md`, and adheres to repository architecture, boundaries, and conventions.
 2. Technical decisions, alternatives, error/security boundaries, and trade-offs are concrete and sound, with no unresolved questions that would block writing specs or tasks.
 3. No application source code or out-of-stage files were modified.
+{{- if .IOSUIDesignEnabled }}
+4. iOS UI/UX, Design-Token & SwiftUI Delight Audit (Staff iOS Design System & UX Delight Guardian):
+   - Check `ui_impact` in `{{ .ChangeDir }}/.openspec.yaml`: when `ui_impact: false` is legitimately set (pure SwiftData/persistence, networking, parser, or headless Swift domain logic), do not require Mobbin research, `.hatchery/design/design/` mockups, or the iOS UI/UX motion specification.
+   - When `ui_impact` is not `false`, act as **Staff iOS Design System & UX Delight Guardian**: multimodally inspect every image and motion artifact under `.hatchery/design/design/assets/*` via `read_file` alongside `{{ .ChangeDir }}/design.md`, `.hatchery/design/design/walkthrough.md`, and {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system guide{{ end }}{{- if .ScreensPath }} (and `{{ .ScreensPath }}`){{- end }} (target iPhone viewport `{{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`{{- if .MobbinCollections }}; configured curated Mobbin collections: `{{ .MobbinCollections }}`{{- end }}).
+{{- if .ProposalHumanNotes }}
+
+     Human proposal approval notes that `design.md` and the mockups MUST honor:
+     {{ .ProposalHumanNotes }}
+{{- end }}
+   - Return `"revise"` if any of the following fail:
+     - `{{ .ChangeDir }}/design.md` is missing the `## iOS UI/UX, SwiftUI Motion & Tactile Delight Specification` section or omits exact design-token mapping, SwiftUI spring/transition choreography, `sensoryFeedback` haptics, Dynamic Type / safe-area rules, or a grounded named iOS product + `mobbin_url` precedent table.
+     - Off-system styling, raw ad-hoc hex colors, or magic spacing numbers were invented instead of strictly using {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system{{ end }} tokens.
+     - Any core iOS screen state is missing, blank, clipped, or garbled across Default, Active/Focused/Expanded, inviting & actionable Empty State, Loading/Skeleton, Error/Offline recovery, or Dark/Light semantic appearance parity.
+     - No looping animated `*-motion.webp` storyboard exists under `.hatchery/design/design/assets/` (or `.hatchery/design/design/walkthrough.md` is missing or has broken asset links).
+     - The approved proposal direction or human proposal approval notes (`ProposalHumanNotes`) were ignored or contradicted.
+     - Specified animations are gimmicky, sterile/omitted where transitions matter, or slow/blocking (`>400ms` or blocking user input).
+     - `@Environment(\.accessibilityReduceMotion)` (or VoiceOver) graceful fallback is missing.
+     - Files under `.hatchery/` are staged or tracked in Git (`git status`).
+{{- end }}
 
 Return a JSON object matching the required schema with verdict "approve" or "revise", a concise summary, and concrete feedback/issues if revisions are needed.

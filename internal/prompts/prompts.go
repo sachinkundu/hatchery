@@ -132,51 +132,75 @@ type ProposalReviewerData struct {
 
 // DesignerData holds variables for designer.tmpl (write design.md from repo architecture).
 type DesignerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	Repo             string
-	BaseBranch       string
-	DesignBranch     string
-	ChangeID         string
-	ChangeDir        string
-	CodeRunner       string
-	VerifyCommand    string
-	Feedback         string
+	IssueID            string
+	Title              string
+	IssueDescription   string
+	Repo               string
+	BaseBranch         string
+	DesignBranch       string
+	ChangeID           string
+	ChangeDir          string
+	CodeRunner         string
+	VerifyCommand      string
+	Feedback           string
+	IOSUIDesignEnabled bool
+	DesignSystemPath   string
+	ScreensPath        string
+	MobbinCollections  []string
+	MockupViewport     string
+	ProposalHumanNotes string
 }
 
 // DesignReviewerData holds variables for design_reviewer.tmpl.
 type DesignReviewerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	BaseBranch       string
-	ChangeID         string
-	ChangeDir        string
+	IssueID            string
+	Title              string
+	IssueDescription   string
+	BaseBranch         string
+	ChangeID           string
+	ChangeDir          string
+	IOSUIDesignEnabled bool
+	DesignSystemPath   string
+	ScreensPath        string
+	MobbinCollections  []string
+	MockupViewport     string
+	ProposalHumanNotes string
 }
 
 // SpecTasksData holds variables for spec_tasks.tmpl (write specs/** and tasks.md).
 type SpecTasksData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	Repo             string
-	BaseBranch       string
-	ChangeID         string
-	ChangeDir        string
-	CodeRunner       string
-	VerifyCommand    string
-	Feedback         string
+	IssueID            string
+	Title              string
+	IssueDescription   string
+	Repo               string
+	BaseBranch         string
+	ChangeID           string
+	ChangeDir          string
+	CodeRunner         string
+	VerifyCommand      string
+	Feedback           string
+	IOSUIDesignEnabled bool
+	DesignSystemPath   string
+	ScreensPath        string
+	MobbinCollections  []string
+	MockupViewport     string
+	ProposalHumanNotes string
 }
 
 // SpecTasksReviewerData holds variables for spec_tasks_reviewer.tmpl.
 type SpecTasksReviewerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	BaseBranch       string
-	ChangeID         string
-	ChangeDir        string
+	IssueID            string
+	Title              string
+	IssueDescription   string
+	BaseBranch         string
+	ChangeID           string
+	ChangeDir          string
+	IOSUIDesignEnabled bool
+	DesignSystemPath   string
+	ScreensPath        string
+	MobbinCollections  []string
+	MockupViewport     string
+	ProposalHumanNotes string
 }
 
 // DemoPlannerData holds variables for demo_planner.tmpl (independent end-user demo plan).
