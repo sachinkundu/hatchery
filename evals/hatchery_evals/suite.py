@@ -43,6 +43,7 @@ class CandidateTarget:
     existing_job_dir: Path | None = None
     agents_md_path: Path | None = None
     openspec_config_path: Path | None = None
+    design_system_path: Path | None = None
     prompts_dir: Path | None = None
     skills_dir: Path | None = None
     tasks_dir: Path | None = None
@@ -602,6 +603,7 @@ def materialize_target_ref(
 def _candidate_from_repo_root(label: str, root: Path) -> CandidateTarget:
     agents_md = root / "AGENTS.md"
     openspec_cfg = root / "openspec" / "config.yaml"
+    design_system = root / "docs" / "design-system.md"
     prompts_dir = root / "prompts"
     skills_dir = root / ".agents" / "skills"
     tasks_dir = root / "evals" / "tasks"
@@ -610,6 +612,7 @@ def _candidate_from_repo_root(label: str, root: Path) -> CandidateTarget:
         root_dir=root,
         agents_md_path=agents_md if agents_md.is_file() else None,
         openspec_config_path=openspec_cfg if openspec_cfg.is_file() else None,
+        design_system_path=design_system if design_system.is_file() else None,
         prompts_dir=prompts_dir if prompts_dir.is_dir() else None,
         skills_dir=skills_dir if skills_dir.is_dir() else None,
         tasks_dir=tasks_dir if tasks_dir.is_dir() else None,
@@ -628,6 +631,7 @@ def build_harbor_run_command(
     mode: str = "auto",
     agents_md_path: Path | str | None = None,
     openspec_config_path: Path | str | None = None,
+    design_system_path: Path | str | None = None,
     prompts_dir: Path | str | None = None,
     extra_skills: Sequence[str] | None = None,
     harbor_executable: str | None = None,
@@ -673,6 +677,8 @@ def build_harbor_run_command(
         cmd.extend(["--ak", f"agents_md_path={Path(agents_md_path).resolve()}"])
     if openspec_config_path:
         cmd.extend(["--ak", f"openspec_config_path={Path(openspec_config_path).resolve()}"])
+    if design_system_path:
+        cmd.extend(["--ak", f"design_system_path={Path(design_system_path).resolve()}"])
     if prompts_dir:
         cmd.extend(["--ak", f"prompts_dir={Path(prompts_dir).resolve()}"])
     for skill in extra_skills or []:
@@ -736,6 +742,7 @@ def execute_harbor_suite(
         mode=mode,
         agents_md_path=target.agents_md_path if target else None,
         openspec_config_path=target.openspec_config_path if target else None,
+        design_system_path=target.design_system_path if target else None,
         prompts_dir=target.prompts_dir if target else None,
         extra_skills=skills,
     )

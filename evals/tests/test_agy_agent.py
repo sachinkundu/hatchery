@@ -257,6 +257,8 @@ async def test_agy_agent_stages_skills_overrides_and_wipes_shm_token_on_success(
     cand_agents.write_text("# Candidate AGENTS", encoding="utf-8")
     cand_openspec = tmp_path / "config.candidate.yaml"
     cand_openspec.write_text("schema: spec-driven\n", encoding="utf-8")
+    cand_design_sys = tmp_path / "design-system.candidate.md"
+    cand_design_sys.write_text("# Polestr Tokens\n", encoding="utf-8")
 
     env = FakeSandboxEnvironment(tmp_path, agy_behavior="success")
     logs_dir = tmp_path / "agent_logs"
@@ -266,6 +268,7 @@ async def test_agy_agent_stages_skills_overrides_and_wipes_shm_token_on_success(
         skills_dir="/runtime/skills",
         agents_md_path=str(cand_agents),
         openspec_config_path=str(cand_openspec),
+        design_system_path=str(cand_design_sys),
         oauth_token_file=str(oauth_file),
         json_schema_path="review_verdict",
         mode="plan",
@@ -274,6 +277,7 @@ async def test_agy_agent_stages_skills_overrides_and_wipes_shm_token_on_success(
     await agent.setup(env)
     assert env.files["/workspace/AGENTS.md"] == b"# Candidate AGENTS"
     assert env.files["/workspace/openspec/config.yaml"] == b"schema: spec-driven\n"
+    assert env.files["/workspace/docs/design-system.md"] == b"# Polestr Tokens\n"
     assert any("/workspace/.agents/skills" in cmd for cmd in env.commands_run)
 
     ctx = AgentContext()
@@ -390,3 +394,24 @@ async def test_docker_compose_stdin_ephemeral_upload_avoids_overlay_cp(tmp_path:
     assert env.files["/dev/shm/.hatchery-test"] == b"ram-payload"
     assert len(env.compose_calls) == 1
     assert "-T" in env.compose_calls[0][0]
+
+
+@pytest.mark.asyncio
+async def test_agy_agent_stages_resolved_prompt_template_into_runtime_prompts(tmp_path: Path) -> None:
+    oauth_file = tmp_path / "agy-oauth-token"
+    oauth_file.write_text("synthetic_tok_stage_tmpl", encoding="utf-8")
+
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    tmpl_body = "Proposer for {{ .IssueID }}{{- if .IOSUIDesignEnabled }} [iOS]{{- end }}"
+    (prompts_dir / "proposer.tmpl").write_text(tmpl_body, encoding="utf-8")
+
+    env = FakeSandboxEnvironment(tmp_path, agy_behavior="success")
+    agent = AgyAgent(
+        logs_dir=tmp_path / "logs",
+        prompts_dir=str(prompts_dir),
+        oauth_token_file=str(oauth_file),
+    )
+    instruction = '<!-- hatchery:prompt_template=proposer.tmpl -->\n{"IssueID": "SAC-912", "IOSUIDesignEnabled": false}'
+    await agent.run(instruction, env, AgentContext())
+    assert env.files["/runtime/prompts/proposer.tmpl"].decode("utf-8") == tmpl_body

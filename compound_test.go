@@ -254,6 +254,9 @@ func TestCompoundGuardrailPathAllowlistAndLineBudget(t *testing.T) {
 	if err := validateCompoundChanges([]string{"AGENTS.md"}, 26, 25); err == nil || !strings.Contains(err.Error(), "net line delta +26") {
 		t.Fatalf("expected AGENTS.md +26 line budget error, got: %v", err)
 	}
+	if err := validateCompoundChanges([]string{"AGENTS.md"}, 10, 10); err != nil {
+		t.Fatalf("expected custom AGENTS.md +10 line budget to pass, got: %v", err)
+	}
 	if err := validateCompoundChanges(nil, 0, 25); err == nil {
 		t.Fatal("expected empty changedFiles error")
 	}
@@ -1083,5 +1086,234 @@ func TestCompoundOpenCodeDispatchAndAuthError(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "/etc/hatchery/melious-api-key") || !strings.Contains(err.Error(), "hatchery-melious") {
 		t.Fatalf("expected Melious auth guidance error, got: %v", err)
+	}
+}
+
+func TestCompoundIOSDesignSystemPathAllowlistAndArchiving(t *testing.T) {
+	iosEnabled := linear.UIDesignConfig{
+		Enabled:          true,
+		Platform:         linear.UIPlatformIOS,
+		Provider:         linear.UIProviderMobbin,
+		DesignSystemPath: "docs/design-system.md",
+	}
+
+	gotPath, ok := allowedDesignSystemCompoundPath(iosEnabled)
+	if !ok || gotPath != "docs/design-system.md" {
+		t.Fatalf("allowedDesignSystemCompoundPath(iosEnabled) = (%q, %v), want (docs/design-system.md, true)", gotPath, ok)
+	}
+
+	// Allowlisted DesignSystemPath passes when iOS Mobbin UI design is enabled.
+	if err := validateCompoundChangesForProject([]string{"AGENTS.md", "docs/design-system.md"}, 5, 25, iosEnabled); err != nil {
+		t.Fatalf("expected iOS DesignSystemPath to be allowed, got: %v", err)
+	}
+	if err := validateCompoundChangesForProject([]string{"docs/design-system.md"}, 0, 25, iosEnabled); err != nil {
+		t.Fatalf("expected standalone iOS DesignSystemPath change to be allowed, got: %v", err)
+	}
+
+	// Unlisted files remain rejected even when iOS DesignSystemPath is enabled.
+	for _, disallowed := range []string{
+		"docs/other.md",
+		"docs/design-system.md.bak",
+		"../docs/design-system.md",
+		"/docs/design-system.md",
+		`docs\design-system.md`,
+		"Sources/App.swift",
+	} {
+		err := validateCompoundChangesForProject([]string{disallowed}, 0, 25, iosEnabled)
+		if err == nil || !strings.Contains(err.Error(), "disallowed file path") {
+			t.Fatalf("expected fail-closed rejection for %q, got: %v", disallowed, err)
+		}
+	}
+
+	// Non-iOS or disabled UIDesign configs NEVER allowlist DesignSystemPath.
+	disabledConfigs := []struct {
+		name string
+		cfg  linear.UIDesignConfig
+	}{
+		{
+			name: "zero-value",
+			cfg:  linear.UIDesignConfig{},
+		},
+		{
+			name: "disabled-ios",
+			cfg: linear.UIDesignConfig{
+				Enabled:          false,
+				Platform:         linear.UIPlatformIOS,
+				Provider:         linear.UIProviderMobbin,
+				DesignSystemPath: "docs/design-system.md",
+			},
+		},
+		{
+			name: "provider-none",
+			cfg: linear.UIDesignConfig{
+				Enabled:          true,
+				Platform:         linear.UIPlatformIOS,
+				Provider:         linear.UIProviderNone,
+				DesignSystemPath: "docs/design-system.md",
+			},
+		},
+		{
+			name: "platform-web",
+			cfg: linear.UIDesignConfig{
+				Enabled:          true,
+				Platform:         "web",
+				Provider:         linear.UIProviderNone,
+				DesignSystemPath: "docs/design-system.md",
+			},
+		},
+	}
+	for _, tc := range disabledConfigs {
+		t.Run(tc.name, func(t *testing.T) {
+			if p, allowed := allowedDesignSystemCompoundPath(tc.cfg); allowed || p != "" {
+				t.Fatalf("expected allowedDesignSystemCompoundPath(%s) = ('', false), got (%q, %v)", tc.name, p, allowed)
+			}
+			err := validateCompoundChangesForProject([]string{"docs/design-system.md"}, 0, 25, tc.cfg)
+			if err == nil || !strings.Contains(err.Error(), "disallowed file path") {
+				t.Fatalf("expected non-iOS/disabled config %s to reject docs/design-system.md, got: %v", tc.name, err)
+			}
+		})
+	}
+
+	// Fail-closed validation of malformed/unsafe DesignSystemPath values.
+	unsafePaths := []string{
+		"",
+		"   ",
+		".",
+		"..",
+		"../secrets.md",
+		"docs/../../etc/passwd",
+		"/etc/passwd",
+		`docs\design-system.md`,
+		".git/config",
+		".git",
+		".hatchery/design/walkthrough.md",
+		".hatchery",
+		"docs/bad\x00.md",
+	}
+	for _, unsafe := range unsafePaths {
+		cfg := linear.UIDesignConfig{
+			Enabled:          true,
+			Platform:         linear.UIPlatformIOS,
+			Provider:         linear.UIProviderMobbin,
+			DesignSystemPath: unsafe,
+		}
+		if p, allowed := allowedDesignSystemCompoundPath(cfg); allowed || p != "" {
+			t.Fatalf("expected unsafe DesignSystemPath %q to be rejected, got (%q, %v)", unsafe, p, allowed)
+		}
+	}
+
+	// buildCompoundInspectCommand includes validated DesignSystemPath in baseline & candidate archives,
+	// and ignores unsafe paths fail-closed.
+	cmdWithDesign := buildCompoundInspectCommand("main", "hatchery/compound-2026-12-10", 1, "docs/design-system.md", "../evil.md")
+	if !strings.Contains(cmdWithDesign, "'docs/design-system.md'") {
+		t.Fatalf("expected buildCompoundInspectCommand to archive docs/design-system.md, got:\n%s", cmdWithDesign)
+	}
+	if strings.Contains(cmdWithDesign, "evil.md") {
+		t.Fatalf("buildCompoundInspectCommand must reject traversal extraPath, got:\n%s", cmdWithDesign)
+	}
+	if count := strings.Count(cmdWithDesign, "'docs/design-system.md'"); count < 2 {
+		t.Fatalf("expected docs/design-system.md in both baseline ls-tree and candidate copy loop (count=%d):\n%s", count, cmdWithDesign)
+	}
+
+	cmdDefault := buildCompoundInspectCommand("main", "hatchery/compound-2026-12-10", 1)
+	if strings.Contains(cmdDefault, "design-system.md") {
+		t.Fatalf("default buildCompoundInspectCommand should not contain design-system.md:\n%s", cmdDefault)
+	}
+}
+
+func TestCompoundFlowIOSDesignSystemEndToEndPromptAndInspect(t *testing.T) {
+	now := time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC)
+	baseTar := makeTestTarGzB64(t, map[string]string{
+		"AGENTS.md":             "# iOS Rules\n",
+		"docs/design-system.md": "# Tokens\n",
+	})
+	candTar := makeTestTarGzB64(t, map[string]string{
+		"AGENTS.md":             "# iOS Rules\n",
+		"docs/design-system.md": "# Tokens\n- Avoid raw hex; use Color.surfacePrimary.\n",
+	})
+
+	projects := map[string]linear.ProjectConfig{
+		"polestr": {
+			GitProvider: "forgejo",
+			GitRemote:   "https://forgejo.local/sachin/polestr.git",
+			VMGitRemote: "http://10.200.0.1:3000/sachin/polestr.git",
+			Repo:        "sachin/polestr",
+			BaseBranch:  "main",
+			BotUsername: "hatchery-bot",
+			GitAuthor:   linear.GitAuthorConfig{Name: "Hatchery Bot", Email: "bot@hatchery.local"},
+			CodeRunner:  "macos",
+			UIDesign: linear.UIDesignConfig{
+				Enabled:          true,
+				Platform:         linear.UIPlatformIOS,
+				Provider:         linear.UIProviderMobbin,
+				DesignSystemPath: "docs/design-system.md",
+			},
+		},
+	}
+
+	var seenPrompt string
+	var seenInspectCmd string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "compound-checkout":
+				return microvm.Result{ID: "ws-pol-1", State: "completed", Stdout: "HAS_EVALS_DIR=false\nIS_HATCHERY_REPO=false\nHEAD_SHA=pol1\n"}, nil
+			case "propose-compound":
+				seenPrompt = extractDecodedPromptFromAgyCmd(t, call.req.Command)
+				prop := compoundProposal{
+					Summary:      "Distill recurring human SwiftUI token feedback into docs/design-system.md",
+					TargetLayer:  "repo_instructions",
+					ChangedFiles: []string{"docs/design-system.md"},
+					Rationale:    "Recurring human_pr_revisions caught raw hex usage",
+				}
+				return microvm.Result{
+					ID:     "ws-pol-2",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(mustJSON(t, prop))}),
+				}, nil
+			case "compound-inspect":
+				seenInspectCmd = call.req.Command
+				stdout := strings.Join([]string{
+					"CHANGED_FILES_START",
+					"docs/design-system.md",
+					"CHANGED_FILES_END",
+					"AGENTS_MD_NET_DELTA=0",
+					"BASELINE_TAR_B64=" + baseTar,
+					"CANDIDATE_TAR_B64=" + candTar,
+					"HEAD_SHA=pol2",
+				}, "\n")
+				return microvm.Result{ID: "ws-pol-3", State: "completed", Stdout: stdout}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	target := compoundTargetState{
+		Project:        "polestr",
+		Repo:           "sachin/polestr",
+		BaseBranch:     "main",
+		CompoundBranch: "hatchery/compound-2026-12-10",
+		Digest:         testActionableDigest("sachin/polestr", now),
+	}
+	rt := devFlowRuntime{
+		sandbox:  sb,
+		prompts:  mustTestPrompts(t),
+		projects: projects,
+		nowFn:    func() time.Time { return now },
+	}
+
+	if err := proposeCompoundForTarget(&fakeDurableContext{}, rt, compoundFlowInput{}.withDefaults(), "2026-12-10", &target, "", 1); err != nil {
+		t.Fatalf("proposeCompoundForTarget(polestr): %v", err)
+	}
+	if !strings.Contains(seenPrompt, "iOS Design-System Taste Compounding (`docs/design-system.md`)") {
+		t.Fatalf("compounder prompt missing iOS design-system guidance:\n%s", seenPrompt)
+	}
+	if !strings.Contains(seenInspectCmd, "'docs/design-system.md'") {
+		t.Fatalf("compound-inspect command missing docs/design-system.md archive path:\n%s", seenInspectCmd)
+	}
+	if !slices.Equal(target.ChangedFiles, []string{"docs/design-system.md"}) {
+		t.Fatalf("target.ChangedFiles = %v, want [docs/design-system.md]", target.ChangedFiles)
 	}
 }

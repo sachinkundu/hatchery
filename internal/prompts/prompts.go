@@ -402,6 +402,8 @@ type CompounderData struct {
 	DigestPath          string
 	DigestJSON          string
 	EvalFeedback        string
+	IOSUIDesignEnabled  bool
+	DesignSystemPath    string
 }
 
 // Loader fetches raw prompt template text by name.

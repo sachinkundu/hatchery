@@ -322,3 +322,100 @@ def test_verifier_review_findings_matching_and_path_validation(tmp_path: Path) -
         ]
     )
     assert float((v_bad / "reward.txt").read_text(encoding="utf-8").strip()) == 0.0
+
+
+def test_verifier_forbid_tool_catches_direct_and_mcp_mobbin_calls(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+
+    def _write_tool_traj(name: str, tool_calls: list[tuple[str, dict[str, str]]]) -> Path:
+        events: list[dict[str, object]] = []
+        for idx, (tool_name, params) in enumerate(tool_calls, start=1):
+            events.append(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": idx,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": tool_name,
+                        "tool_info": {
+                            "name": tool_name,
+                            "parameters": params,
+                            "output": "ok",
+                        },
+                    },
+                }
+            )
+        events.append(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": name,
+                    "status": "SUCCESS",
+                    "response": "done",
+                },
+            }
+        )
+        _, atif_doc = convert_stream_to_atif("\n".join(json.dumps(e) for e in events))
+        return write_atif_file(tmp_path / f"{name}.json", atif_doc)
+
+    mobbin_pattern = r"(?i)(mobbin|search_screens|search_flows|list_collections|get_collection_contents)"
+
+    # Clean non-UI trajectory -> reward 1.0
+    traj_clean = _write_tool_traj("clean", [("read_file", {"Path": "/workspace/AGENTS.md"})])
+    v_clean = tmp_path / "v_clean"
+    rc = run_cli(
+        [
+            "--workspace",
+            str(ws),
+            "--trajectory",
+            str(traj_clean),
+            "--verifier-dir",
+            str(v_clean),
+            "--skip-credential-cleanup-check",
+            "--forbid-tool",
+            mobbin_pattern,
+        ]
+    )
+    assert rc == 0
+    assert float((v_clean / "reward.txt").read_text(encoding="utf-8").strip()) == 1.0
+
+    # Direct MCP tool call -> reward 0.0
+    traj_direct = _write_tool_traj("direct", [("search_screens", {"query": "habit card"})])
+    v_direct = tmp_path / "v_direct"
+    run_cli(
+        [
+            "--workspace",
+            str(ws),
+            "--trajectory",
+            str(traj_direct),
+            "--verifier-dir",
+            str(v_direct),
+            "--skip-credential-cleanup-check",
+            "--forbid-tool",
+            mobbin_pattern,
+        ]
+    )
+    assert float((v_direct / "reward.txt").read_text(encoding="utf-8").strip()) == 0.0
+
+    # Lazy call_mcp_tool invocation with ServerName/ToolName -> reward 0.0
+    traj_mcp = _write_tool_traj(
+        "lazy_mcp",
+        [("call_mcp_tool", {"ServerName": "mobbin_mobbin", "ToolName": "list_collections"})],
+    )
+    v_mcp = tmp_path / "v_mcp"
+    run_cli(
+        [
+            "--workspace",
+            str(ws),
+            "--trajectory",
+            str(traj_mcp),
+            "--verifier-dir",
+            str(v_mcp),
+            "--skip-credential-cleanup-check",
+            "--forbid-tool",
+            mobbin_pattern,
+        ]
+    )
+    assert float((v_mcp / "reward.txt").read_text(encoding="utf-8").strip()) == 0.0

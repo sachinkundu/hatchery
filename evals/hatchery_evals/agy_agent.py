@@ -94,6 +94,10 @@ class AgyAgentOptions(InstalledAgentOptions):
         default=None,
         description="Optional candidate openspec/config.yaml uploaded over /workspace/openspec/config.yaml.",
     )
+    design_system_path: str | None = Field(
+        default=None,
+        description="Optional candidate docs/design-system.md uploaded over /workspace/docs/design-system.md.",
+    )
     prompts_dir: str | None = Field(
         default=None,
         description="Optional candidate prompts/ directory for rendering Tier C templates.",
@@ -554,6 +558,20 @@ class AgyAgent(BaseInstalledAgent):
                 posixpath.join(workdir, "openspec", "config.yaml"),
             )
 
+        if self.options.design_system_path:
+            src_ds = Path(self.options.design_system_path).expanduser().resolve()
+            if not src_ds.is_file():
+                raise FileNotFoundError(f"design_system_path not found: {src_ds}")
+            await self.exec_as_agent(
+                environment,
+                command=f"mkdir -p {shlex.quote(posixpath.join(workdir, 'docs'))}",
+            )
+            await self._upload_agent_owned_file(
+                environment,
+                src_ds,
+                posixpath.join(workdir, "docs", "design-system.md"),
+            )
+
     def _resolve_instruction_and_schema(self, raw_instruction: str) -> tuple[str, str | None]:
         """Render Tier C prompt templates when configured and resolve optional JSON schema."""
         rendered_instruction = self.render_instruction(raw_instruction)
@@ -576,6 +594,7 @@ class AgyAgent(BaseInstalledAgent):
             tmpl_path = prompts_root / tmpl_filename
             if not tmpl_path.is_file():
                 raise FileNotFoundError(f"Prompt template not found: {tmpl_path}")
+            self._resolved_prompt_template_path = tmpl_path
 
             template_vars: dict[str, Any] = {}
             if self.options.prompt_vars_path:
@@ -730,12 +749,21 @@ class AgyAgent(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
+        self._resolved_prompt_template_path: Path | None = None
         rendered_instruction, schema_content = self._resolve_instruction_and_schema(instruction)
         oauth_token = resolve_host_agy_oauth_token(
             explicit_file=self.options.oauth_token_file,
             env={**os.environ, **self._extra_env},
         )
         secret_literals = extract_secret_literals(oauth_token)
+
+        if self._resolved_prompt_template_path is not None:
+            await self.exec_as_agent(environment, command="mkdir -p /runtime/prompts")
+            await self._upload_agent_owned_file(
+                environment,
+                self._resolved_prompt_template_path,
+                posixpath.join("/runtime/prompts", self._resolved_prompt_template_path.name),
+            )
 
         start_time = datetime.now(UTC)
         workdir = self.options.workdir or "/workspace"
