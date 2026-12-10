@@ -1145,3 +1145,140 @@ func TestBugFlowHelpersAndErrorBranches(t *testing.T) {
 		}
 	})
 }
+
+func TestBugFlow_ProjectRootfsImagePropagation(t *testing.T) {
+	const (
+		imgV1 = "sachin-hatchery-aaaa1111bbbb2222.ext4"
+		imgV2 = "sachin-hatchery-cccc3333dddd4444.ext4"
+	)
+
+	fg := &fakeForgeProvider{}
+	lin := &fakeLinearClient{issue: linear.Issue{Identifier: "SAC-550", Title: "Fix parser crash"}}
+	sb := &fakeSandboxRunner{
+		ensureFn: func(workspaceJobID, repo, dockerfile string) (string, error) {
+			if repo != "sachin/hatchery" || dockerfile != "deploy/ci.Dockerfile" {
+				t.Errorf("unexpected EnsureImage args: (%q, %q, %q)", workspaceJobID, repo, dockerfile)
+			}
+			if strings.HasPrefix(workspaceJobID, "bug-fix-bug") {
+				return imgV2, nil
+			}
+			return imgV1, nil
+		},
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("bug-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "intake":
+				if strings.Contains(call.req.Command, "go mod download") {
+					t.Errorf("intake clone must defer setup_command when dockerfile is set, got:\n%s", call.req.Command)
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base01\n"}, nil
+			case "intake-setup":
+				if call.req.Image != imgV1 || !strings.Contains(call.req.Command, "go mod download") || call.req.ResumeFrom != "bug-intake-1" {
+					t.Errorf("unexpected intake-setup request: %+v", call.req)
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base01\n"}, nil
+			case "reproduce":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{
+					Status:           "SUCCESS",
+					StructuredOutput: []byte(`{"status":"reproduced","summary":"repro","root_cause":"nil deref","repro_test_path":"x_test.go","repro_command":"go test ./...","failure_excerpt":"panic"}`),
+				})}, nil
+			case "fix-bug":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "fixed nil deref"})}, nil
+			case "open-pr":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=fix01\n"}, nil
+			case "code-review":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{
+					Status:           "SUCCESS",
+					StructuredOutput: []byte(`{"verdict":"approve","summary":"lgtm"}`),
+				})}, nil
+			default:
+				return microvm.Result{ID: id, State: "completed"}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox: sb,
+		linear:  lin,
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		prompts: mustTestPrompts(t),
+		projects: map[string]linear.ProjectConfig{
+			"hatchery": {
+				Repo:       "sachin/hatchery",
+				Dockerfile: "deploy/ci.Dockerfile",
+			},
+		},
+	}
+	in := devFlowInput{
+		IssueID:      "SAC-550",
+		Title:        "Fix parser crash",
+		GitProvider:  "forgejo",
+		GitRemote:    "https://forgejo.local/sachin/hatchery.git",
+		VMGitRemote:  "http://10.200.0.1:8098/sachin/hatchery.git",
+		Repo:         "sachin/hatchery",
+		BaseBranch:   "main",
+		SetupCommand: "go mod download",
+		WaitForHuman: false,
+	}
+
+	state, err := runTestBugFlowDAG(&fakeDurableContext{}, in, rt)
+	if err != nil {
+		t.Fatalf("runTestBugFlowDAG: %v", err)
+	}
+	if state.Dockerfile != "deploy/ci.Dockerfile" || state.RootfsImage != imgV2 || !state.AutoMerged {
+		t.Fatalf("unexpected bug-flow state: df=%q img=%q autoMerged=%v", state.Dockerfile, state.RootfsImage, state.AutoMerged)
+	}
+	if len(sb.ensureCalls) != 2 {
+		t.Fatalf("expected 2 EnsureImage calls (intake + post fix-bug), got %+v", sb.ensureCalls)
+	}
+	for _, call := range sb.calls {
+		switch call.stage {
+		case "intake":
+			if call.req.Image != "" {
+				t.Errorf("intake clone Image=%q, want empty", call.req.Image)
+			}
+		case "intake-setup", "reproduce", "fix-bug":
+			if call.req.Image != imgV1 {
+				t.Errorf("stage %s Image=%q, want %s", call.stage, call.req.Image, imgV1)
+			}
+		case "open-pr", "code-review":
+			if call.req.Image != imgV2 {
+				t.Errorf("stage %s Image=%q, want %s", call.stage, call.req.Image, imgV2)
+			}
+		}
+	}
+
+	// macOS bug-flow skips EnsureImage.
+	macSB := &fakeSandboxRunner{
+		ensureFn: func(_, _, _ string) (string, error) {
+			t.Fatal("EnsureImage must not be called for macOS bug-flow")
+			return "", nil
+		},
+	}
+	macRT := devFlowRuntime{macosSandbox: macSB}
+	macIn := devFlowInput{
+		IssueID:    "IOS-550",
+		GitRemote:  "https://forgejo.local/sachin/ios.git",
+		Repo:       "sachin/ios",
+		CodeRunner: "macos",
+		Dockerfile: "deploy/ci.Dockerfile",
+	}
+	macState, err := handleBugIntake(&fakeDurableContext{}, macIn, macRT)
+	if err != nil {
+		t.Fatalf("macOS handleBugIntake: %v", err)
+	}
+	if macState.RootfsImage != "" || len(macSB.ensureCalls) != 0 {
+		t.Fatalf("unexpected macOS bug-flow rootfs state: %q calls=%d", macState.RootfsImage, len(macSB.ensureCalls))
+	}
+
+	// Verify resolveCloneSetupCommand across all modes.
+	if got := resolveCloneSetupCommand("xcodegen", "deploy/ci.Dockerfile", true); got != "xcodegen" {
+		t.Fatalf("macOS resolveCloneSetupCommand = %q, want xcodegen", got)
+	}
+	if got := resolveCloneSetupCommand("go mod download", "deploy/ci.Dockerfile", false); got != "" {
+		t.Fatalf("explicit dockerfile resolveCloneSetupCommand = %q, want empty", got)
+	}
+	if got := resolveCloneSetupCommand("go mod download", "", false); !strings.Contains(got, "[ ! -f .hatchery/Dockerfile ]") || !strings.Contains(got, "go mod download") {
+		t.Fatalf("convention dockerfile resolveCloneSetupCommand = %q, want guarded setup", got)
+	}
+}

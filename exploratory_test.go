@@ -1145,3 +1145,137 @@ func TestExploratoryErrorBranchesAndHelpers(t *testing.T) {
 		}
 	}
 }
+
+func TestExploratoryFlow_ProjectRootfsImagePropagation(t *testing.T) {
+	const wantImage = "sachin-hatchery-test-1234567890abcdef.ext4"
+
+	cfg := testExploratoryProjectConfig()
+	cfg.Dockerfile = "deploy/ci.Dockerfile"
+
+	var triggered []linear.TriggerPayload
+	lin := &fakeLinearClient{
+		projectIssuesFn: func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+			if slices.Equal(filter.StateNames, []string{"Testing"}) {
+				return []linear.Issue{{ID: "id-1", Identifier: "SAC-601", Title: "Verify fix"}}, nil
+			}
+			return nil, nil
+		},
+		projectTargets: map[string]linear.ProjectTarget{
+			"hatchery-test": {TeamID: "team-1", ProjectID: "proj-1"},
+		},
+	}
+	sb := &fakeSandboxRunner{
+		ensureFn: func(workspaceJobID, repo, dockerfile string) (string, error) {
+			if workspaceJobID != "exp-checkout" || repo != cfg.Repo || dockerfile != "deploy/ci.Dockerfile" {
+				t.Errorf("unexpected EnsureImage args: (%q, %q, %q)", workspaceJobID, repo, dockerfile)
+			}
+			return wantImage, nil
+		},
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "exploratory-checkout":
+				if strings.Contains(call.req.Command, "go mod download") {
+					t.Errorf("exploratory-checkout must defer setup_command when dockerfile is set, got:\n%s", call.req.Command)
+				}
+				return microvm.Result{ID: "exp-checkout", State: "completed", Stdout: "HEAD_SHA=abc123\n"}, nil
+			case "exploratory-setup":
+				if call.req.Image != wantImage || !strings.Contains(call.req.Command, "go mod download") || call.req.ResumeFrom != "exp-checkout" {
+					t.Errorf("unexpected exploratory-setup request: %+v", call.req)
+				}
+				return microvm.Result{ID: "exp-setup", State: "completed", Stdout: "HEAD_SHA=abc123\n"}, nil
+			case "verify-testing":
+				return microvm.Result{
+					ID:     "exp-verify",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"results":[{"issue_id":"SAC-601","status":"verified","summary":"ok","evidence":"pass"}]}`}),
+				}, nil
+			case "exploratory-clean":
+				return microvm.Result{ID: "exp-clean", State: "completed", Stdout: "HEAD_SHA=abc123\n"}, nil
+			case "explore":
+				return microvm.Result{
+					ID:    "exp-explore",
+					State: "completed",
+					Stdout: mustJSON(t, agyJSONOutput{
+						Status: "SUCCESS",
+						Response: mustJSON(t, exploratoryReport{
+							Summary:     "found 1 bug",
+							AreasTested: []string{"cli"},
+							Bugs: []exploratoryCandidateBug{{
+								Title:      "Crash on empty config",
+								Severity:   "high",
+								Area:       "cli",
+								ReproSteps: "run with empty file",
+								Expected:   "error",
+								Actual:     "panic",
+								Evidence:   "trace",
+							}},
+						}),
+					}),
+				}, nil
+			default:
+				t.Fatalf("unexpected exploratory stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox:  sb,
+		linear:   lin,
+		prompts:  mustTestPrompts(t),
+		projects: map[string]linear.ProjectConfig{"hatchery-test": cfg},
+		triggerBugFlow: func(_ context.Context, payload linear.TriggerPayload) (string, error) {
+			triggered = append(triggered, payload)
+			return "bug-run-1", nil
+		},
+	}
+
+	state, err := runTestExploratoryDAG(&fakeDurableContext{}, exploratoryFlowInput{}, rt)
+	if err != nil {
+		t.Fatalf("runTestExploratoryDAG: %v", err)
+	}
+	if len(state.Projects) != 1 || state.Projects[0].RootfsImage != wantImage {
+		t.Fatalf("unexpected exploratory project state: %+v", state.Projects)
+	}
+	if len(sb.ensureCalls) != 1 {
+		t.Fatalf("expected 1 EnsureImage call, got %+v", sb.ensureCalls)
+	}
+	for _, call := range sb.calls {
+		switch call.stage {
+		case "exploratory-checkout":
+			if call.req.Image != "" {
+				t.Errorf("exploratory-checkout Image=%q, want empty", call.req.Image)
+			}
+		case "exploratory-setup", "verify-testing", "exploratory-clean", "explore":
+			if call.req.Image != wantImage {
+				t.Errorf("stage %s Image=%q, want %s", call.stage, call.req.Image, wantImage)
+			}
+		}
+	}
+	if len(triggered) != 1 || triggered[0].Dockerfile != "deploy/ci.Dockerfile" {
+		t.Fatalf("expected bug-flow trigger to propagate Dockerfile, got %+v", triggered)
+	}
+
+	// macOS exploratory project skips EnsureImage.
+	macCfg := cfg
+	macCfg.CodeRunner = "macos"
+	macSB := &fakeSandboxRunner{
+		ensureFn: func(_, _, _ string) (string, error) {
+			t.Fatal("EnsureImage must not be called for macOS exploratory project")
+			return "", nil
+		},
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			if call.req.Image != "" {
+				t.Errorf("macOS stage %s received Image=%q, want empty", call.stage, call.req.Image)
+			}
+			return microvm.Result{ID: "mac-ws", State: "completed", Stdout: "HEAD_SHA=mac1\n"}, nil
+		},
+	}
+	ps := exploratoryProjectState{Project: "ios-app", Repo: macCfg.Repo, BaseBranch: "main", CodeRunner: "macos"}
+	if _, err := checkoutExploratoryWorkspace(&fakeDurableContext{}, devFlowRuntime{macosSandbox: macSB}, "ios-app", macCfg, &ps); err != nil {
+		t.Fatalf("macOS checkoutExploratoryWorkspace: %v", err)
+	}
+	if ps.RootfsImage != "" || len(macSB.ensureCalls) != 0 {
+		t.Fatalf("unexpected macOS exploratory state: img=%q ensureCalls=%d", ps.RootfsImage, len(macSB.ensureCalls))
+	}
+}

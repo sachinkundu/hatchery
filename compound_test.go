@@ -757,3 +757,131 @@ func TestCompoundFlowMacOSProjectRunsOnHomedesktopSandbox(t *testing.T) {
 		t.Fatal("expected error when openPRForCompoundTarget has nil sandbox")
 	}
 }
+
+func TestCompoundFlow_ProjectRootfsImagePropagation(t *testing.T) {
+	const wantImage = "sachin-hatchery-test-9999888877776666.ext4"
+
+	now := time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC)
+	projects := testCompoundProjectRegistry()
+	cfg := projects["hatchery-test"]
+	cfg.Dockerfile = "deploy/ci.Dockerfile"
+	projects["hatchery-test"] = cfg
+
+	baseTar := makeTestTarGzB64(t, map[string]string{"AGENTS.md": "# base\n"})
+	candTar := makeTestTarGzB64(t, map[string]string{"AGENTS.md": "# base\n- improved\n"})
+
+	evalCalls := 0
+	sb := &fakeSandboxRunner{
+		ensureFn: func(workspaceJobID, repo, dockerfile string) (string, error) {
+			if workspaceJobID != "cmp-checkout" || repo != cfg.Repo || dockerfile != "deploy/ci.Dockerfile" {
+				t.Errorf("unexpected EnsureImage args: (%q, %q, %q)", workspaceJobID, repo, dockerfile)
+			}
+			return wantImage, nil
+		},
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "compound-checkout":
+				return microvm.Result{ID: "cmp-checkout", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=true\nHEAD_SHA=base01\n"}, nil
+			case "compound-retry-prep":
+				return microvm.Result{ID: "cmp-retry", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=true\n"}, nil
+			case "propose-compound":
+				return microvm.Result{
+					ID:    fmt.Sprintf("cmp-propose-%d", call.cycle),
+					State: "completed",
+					Stdout: mustJSON(t, agyJSONOutput{
+						Status:   "SUCCESS",
+						Response: `{"summary":"Tighten rule","target_layer":"AGENTS.md","changed_files":["AGENTS.md"],"rationale":"avoid repeated lint error"}`,
+					}),
+				}, nil
+			case "compound-inspect":
+				return microvm.Result{
+					ID:    fmt.Sprintf("cmp-inspect-%d", call.cycle),
+					State: "completed",
+					Stdout: strings.Join([]string{
+						"CHANGED_FILES_START",
+						"AGENTS.md",
+						"CHANGED_FILES_END",
+						"AGENTS_MD_NET_DELTA=1",
+						"BASELINE_TAR_B64=" + baseTar,
+						"CANDIDATE_TAR_B64=" + candTar,
+						fmt.Sprintf("HEAD_SHA=cmp%d", call.cycle),
+					}, "\n"),
+				}, nil
+			case "compound-push":
+				return microvm.Result{ID: "cmp-push", State: "completed", Stdout: "HEAD_SHA=cmp2\n"}, nil
+			default:
+				t.Fatalf("unexpected compound stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	fp := &fakeForgeProvider{}
+	rt := devFlowRuntime{
+		sandbox:       sb,
+		forge:         func(_, _ string) (forge.Provider, error) { return fp, nil },
+		prompts:       mustTestPrompts(t),
+		projects:      projects,
+		langfuseMiner: &fakeLangfuseMiner{digests: []langfuse.FrictionDigest{testActionableDigest(cfg.Repo, now)}},
+		nowFn:         func() time.Time { return now },
+		evalGate: func(_ context.Context, _ harborEvalGateRequest) (harborEvalGateResponse, error) {
+			evalCalls++
+			bPass := true
+			bRew := 1.0
+			if evalCalls == 1 {
+				// Fail attempt 1 so attempt 2 exercises compound-retry-prep with target.RootfsImage.
+				cRew := 0.0
+				return harborEvalGateResponse{
+					Scorecard: harborScorecard{
+						Tasks: []harborScorecardTaskRow{{
+							TaskID:          "tier-a-check",
+							Tier:            "A",
+							BaselinePassed:  &bPass,
+							BaselineReward:  &bRew,
+							CandidatePassed: false,
+							CandidateReward: &cRew,
+						}},
+					},
+					ScorecardMD: "## Retry needed",
+				}, nil
+			}
+			cRew := 1.0
+			return harborEvalGateResponse{
+				Scorecard: harborScorecard{
+					Tasks: []harborScorecardTaskRow{{
+						TaskID:          "tier-a-check",
+						Tier:            "A",
+						BaselinePassed:  &bPass,
+						BaselineReward:  &bRew,
+						CandidatePassed: true,
+						CandidateReward: &cRew,
+					}},
+				},
+				ScorecardMD: "## Pass",
+			}, nil
+		},
+	}
+
+	state, err := runTestCompoundDAG(&fakeDurableContext{}, compoundFlowInput{}, rt)
+	if err != nil {
+		t.Fatalf("runTestCompoundDAG: %v", err)
+	}
+	if len(state.Targets) != 1 || state.Targets[0].RootfsImage != wantImage || !state.Targets[0].EvalPassed {
+		t.Fatalf("unexpected compound target state: %+v", state.Targets)
+	}
+	if len(sb.ensureCalls) != 1 {
+		t.Fatalf("expected 1 EnsureImage call, got %+v", sb.ensureCalls)
+	}
+	for _, call := range sb.calls {
+		switch call.stage {
+		case "compound-checkout":
+			if call.req.Image != "" {
+				t.Errorf("compound-checkout Image=%q, want empty", call.req.Image)
+			}
+		case "propose-compound", "compound-inspect", "compound-retry-prep", "compound-push":
+			if call.req.Image != wantImage {
+				t.Errorf("stage %s cycle %d Image=%q, want %s", call.stage, call.cycle, call.req.Image, wantImage)
+			}
+		}
+	}
+}

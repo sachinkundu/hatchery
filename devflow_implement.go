@@ -39,6 +39,9 @@ func handleApplyChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hat
 	if err := pushImplementationPatch(ctx, codeRT, &state); err != nil {
 		return state, err
 	}
+	if err := refreshProjectRootfsImage(ctx, codeRT, &state); err != nil {
+		return state, fmt.Errorf("apply-change: %w", err)
+	}
 	return state, nil
 }
 
@@ -79,6 +82,7 @@ func pushImplementationPatch(ctx hatchet.Context, codeRT devFlowRuntime, state *
 	pushRes, err := codeRT.sandbox.RunStep(ctx, "push-pr", cycle, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.codeWorkspaceID(),
+		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {

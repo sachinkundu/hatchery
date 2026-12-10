@@ -35,16 +35,33 @@ type sandboxRunner interface {
 	ReadLog(ctx context.Context, jobID, name string) (string, error)
 }
 
+type sandboxImageEnsurer interface {
+	EnsureImage(ctx context.Context, workspaceJobID, repo, dockerfile string) (string, error)
+}
+
 type httpSandboxRunner struct {
 	client *http.Client
+	image  string
+}
+
+func (r httpSandboxRunner) withImage(image string) httpSandboxRunner {
+	r.image = strings.TrimSpace(image)
+	return r
 }
 
 func (r httpSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycle int, req microvm.Request) (microvm.Result, error) {
+	if req.Image == "" && r.image != "" {
+		req.Image = r.image
+	}
 	return executeSandboxStep(ctx, r.client, stage, cycle, req)
 }
 
 func (r httpSandboxRunner) ReadLog(ctx context.Context, jobID, name string) (string, error) {
 	return fetchSandboxLog(ctx, r.client, jobID, name, microvm.MaxLogBytes)
+}
+
+func (r httpSandboxRunner) EnsureImage(ctx context.Context, workspaceJobID, repo, dockerfile string) (string, error) {
+	return ensureSandboxImage(ctx, r.client, workspaceJobID, repo, dockerfile)
 }
 
 type hatchetMacSandboxRunner struct {
@@ -135,6 +152,7 @@ type agyStepSpec struct {
 	Prompt        string
 	JSONSchema    string
 	ResumeFrom    string
+	Image         string
 	RestoreState  string
 	IssueID       string
 	Repo          string
@@ -620,6 +638,9 @@ func runAgyStepWithAuthEscalation(
 		if spec.Repo == "" {
 			spec.Repo = state.Repo
 		}
+		if spec.Image == "" {
+			spec.Image = state.effectiveRootfsImage()
+		}
 	}
 	if spec.PromptSHA256 == "" {
 		spec.PromptSHA256 = rt.promptTemplateSHA256(spec.PromptName, spec.Prompt)
@@ -671,6 +692,7 @@ func executeAgyAttempt(
 	req := microvm.Request{
 		Command:     cmd,
 		ResumeFrom:  spec.ResumeFrom,
+		Image:       spec.Image,
 		Model:       spec.Model,
 		Credentials: []string{microvm.CredentialAgy},
 	}

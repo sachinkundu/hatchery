@@ -16,6 +16,15 @@
     }
   },
   "projects": {
+    "hatchery": {
+      "host": "local-forgejo",
+      "repo": "sachin/hatchery",
+      "env": "prod",
+      "base_branch": "main",
+      "trigger_states": ["Ready", "Todo"],
+      "dockerfile": "deploy/ci.Dockerfile",
+      "verify_command": "make check"
+    },
     "hatchery-test": {
       "host": "local-forgejo",
       "repo": "sachin/hatchery-test",

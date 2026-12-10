@@ -78,6 +78,10 @@ func runCodeReviewAndReviseLoop(
 		if err := pushImplementationPatch(ctx, codeRT, state); err != nil {
 			return err
 		}
+		if err := refreshProjectRootfsImage(ctx, codeRT, state); err != nil {
+			return fmt.Errorf("code-review: %w", err)
+		}
+		codeRT = codeRT.withProjectImage(state.effectiveRootfsImage())
 	}
 }
 
