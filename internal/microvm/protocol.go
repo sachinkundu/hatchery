@@ -21,7 +21,8 @@ const (
 	MacMaxLogBytes           = 32 << 20
 	DefaultLogReadChunkBytes = 2 << 20
 	MaxArchiveBytes          = 128 << 20
-	WorkspaceBytes           = 2 << 30
+	LegacyWorkspaceBytes     = 2 << 30
+	WorkspaceBytes           = 8 << 30
 	PreviewBytes             = 4096
 	MaxRequestBytes          = 2 << 20
 	InputOffset              = MaxRequestBytes + 512
@@ -50,6 +51,12 @@ const (
 )
 
 func ValidJobID(id string) bool { return jobIDPattern.MatchString(id) }
+
+// ValidWorkspaceSize reports whether size matches the current 8 GiB or legacy
+// 2 GiB workspace.ext4 disk size.
+func ValidWorkspaceSize(size int64) bool {
+	return size == WorkspaceBytes || size == LegacyWorkspaceBytes
+}
 
 // ValidImageName reports whether name is a safe custom rootfs image filename.
 func ValidImageName(name string) bool {

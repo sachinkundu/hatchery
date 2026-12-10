@@ -23,6 +23,8 @@ import (
 	"hatchery/internal/rootfs"
 )
 
+// minimumFreeBytes enforces a 12 GiB admission floor so a single 8 GiB sparse
+// workspace.ext4 can fill completely while leaving ~4 GiB of host headroom.
 const minimumFreeBytes = 12 << 30
 
 type jobRecord struct {
@@ -149,7 +151,7 @@ func (s *jobServer) validateStartResources(request microvm.Request) (string, map
 	}
 	if request.ResumeFrom != "" {
 		saved, err := os.Stat(filepath.Join(jobsDir, request.ResumeFrom, "workspace.ext4"))
-		if err != nil || !saved.Mode().IsRegular() || saved.Size() != microvm.WorkspaceBytes {
+		if err != nil || !saved.Mode().IsRegular() || !microvm.ValidWorkspaceSize(saved.Size()) {
 			return "", nil, errWorkspace
 		}
 	}
@@ -426,6 +428,20 @@ func (s *jobServer) recover() error {
 	return nil
 }
 
+func warnWorkspaceTemplateSize(dir string, warnf func(format string, args ...any)) {
+	if warnf == nil {
+		warnf = log.Printf
+	}
+	template := filepath.Join(dir, "workspace.ext4")
+	info, err := os.Stat(template)
+	if err != nil {
+		return
+	}
+	if !info.Mode().IsRegular() || info.Size() != microvm.WorkspaceBytes {
+		warnf("warning: workspace template %s has size %d bytes (expected %d bytes / 8 GiB); regenerate and atomically replace workspace.ext4 while idle (see deploy/firecracker.md)", template, info.Size(), microvm.WorkspaceBytes)
+	}
+}
+
 func readRecord(dir string) (jobRecord, error) {
 	var record jobRecord
 	payload, err := os.ReadFile(filepath.Join(dir, "job.json")) //nolint:gosec // dir is jobsDir + validated JobID
@@ -459,7 +475,7 @@ func writeRecord(dir string, record jobRecord) error {
 func describeArtifacts(result microvm.Result) microvm.Result {
 	result.Stdout, result.StdoutBytes = tail(filepath.Join(result.ArtifactDir, "stdout.log"))
 	result.Stderr, result.StderrBytes = tail(filepath.Join(result.ArtifactDir, "stderr.log"))
-	if f, err := os.Stat(filepath.Join(result.ArtifactDir, "workspace.ext4")); err == nil && f.Size() == microvm.WorkspaceBytes {
+	if f, err := os.Stat(filepath.Join(result.ArtifactDir, "workspace.ext4")); err == nil && f.Mode().IsRegular() && microvm.ValidWorkspaceSize(f.Size()) {
 		result.Workspace = "workspace.ext4"
 	}
 	if _, err := os.Stat(filepath.Join(result.ArtifactDir, "workspace.tar.gz")); err == nil {

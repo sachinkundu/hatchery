@@ -131,13 +131,13 @@ Secrets never pass through Hatchet payloads, `job.json`, `rootfs.ext4`, `/work` 
 
 | Setting | Current default |
 | --- | --- |
-| VM capacity | One VM, 2 vCPUs, 4 GiB RAM, and a 2 GiB workspace disk |
+| VM capacity | One VM, 2 vCPUs, 4 GiB RAM, and an 8 GiB sparse workspace disk (legacy 2 GiB saved workspaces remain resumable) |
 | Runner service | 2 CPUs, 5 GiB RAM, and zero swap |
 | Runner deadline | 24 hours from admission, including setup, execution, and export. The smoke timeout fixture uses 30 seconds. |
 | Hatchet sandbox task deadlines | 48 hours to schedule and 48 hours 5 minutes to execute, including any wait for the local VM slot |
 | Guest heartbeat | Sent every 2 seconds. The runner stops the VM after 60 seconds without a new heartbeat. |
 | Transfer and logs | 256 MiB input bundle, 128 MiB compressed workspace export, first 8 MiB per log stream on Firecracker (32 MiB via 2 MiB `ios-read-log` chunks on macOS), and a 4 KiB preview per stream |
-| Artifact retention | Stored until an operator removes them. Admission requires at least 12 GiB of free space. |
+| Artifact retention | Stored until an operator removes them (each retained sparse `workspace.ext4` can grow up to 8 GiB worst-case). Admission requires at least 12 GiB of free space (~4 GiB headroom beyond a full 8 GiB workspace). |
 
 The heartbeat measures whether the guest supervisor is responsive, including when a command is quiet. The runtime deadline bounds how long a responsive VM can hold the slot.
 

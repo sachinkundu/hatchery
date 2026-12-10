@@ -7,17 +7,17 @@
 | Setting | Default |
 | --- | --- |
 | Concurrent VMs | 1 |
-| Guest resources | 2 vCPUs, 4 GiB RAM, 2 GiB workspace disk |
+| Guest resources | 2 vCPUs, 4 GiB RAM, 8 GiB sparse workspace disk |
 | Guest networking | `eth0` (`10.200.0.2/30`) via `hatchery-tap0` (`10.200.0.1/30`), NAT masquerade outbound, DNS via `10.200.0.1:53`, host/LAN/Docker/Tailscale blocked |
 | Runner service resources | 2 CPUs, 6 GiB RAM, 256 tasks, zero swap |
 | VM lifetime | 24 hours including setup, boot, execution, and export |
 | Guest heartbeat | Every 2 seconds, with a 60-second watchdog |
 | Logs | First 8 MiB per stream, saved incrementally on the server |
-| Workspace transfer | 256 MiB input bundle, 128 MiB compressed output archive, 2 GiB saved workspace disk |
+| Workspace transfer | 256 MiB input bundle, 128 MiB compressed output archive, 8 GiB sparse saved workspace disk (legacy 2 GiB saved workspaces remain resumable) |
 
 The guest supervisor sends heartbeats while a command runs, including periods with silent output. It syncs the workspace every 10 seconds and at completion. A worker restart leaves the VM running, and a reassigned Hatchet task reconnects using the same run ID. The runner cleans up the VM and jail after the job finishes or is cancelled. A runner or host restart ends the live process. The runner marks the job interrupted at startup and keeps saved workspace files and logs for recovery.
 
-Hatchet allows up to 48 hours for scheduling and allows time for a running task to wait for the local VM slot. The runner starts its 24-hour clock once it accepts the job. Hatchet receives the job ID, exit status, byte counts, short text previews, and artifact location. The saved logs retain the original bytes, including binary output. Job artifacts stay on homedesktop until an operator removes them. The runner rejects new jobs when disk space falls below 12 GiB.
+Hatchet allows up to 48 hours for scheduling and allows time for a running task to wait for the local VM slot. The runner starts its 24-hour clock once it accepts the job. Hatchet receives the job ID, exit status, byte counts, short text previews, and artifact location. The saved logs retain the original bytes, including binary output. Job artifacts stay on homedesktop until an operator removes them (each retained sparse `workspace.ext4` is up to 8 GiB worst-case). The runner rejects new jobs when disk space falls below 12 GiB (leaving ~4 GiB host headroom even if a single 8 GiB workspace fills completely).
 
 ## Install
 
@@ -46,7 +46,7 @@ SUMS
 go test ./...
 go vet ./...
 deploy/build-guest.sh "$stage/rootfs.ext4"
-truncate -s 2G "$stage/workspace.ext4"
+truncate -s 8G "$stage/workspace.ext4"
 mkfs.ext4 -q -F -m 0 "$stage/workspace.ext4"
 CGO_ENABLED=0 go build -trimpath -o "$stage/hatchery-runner" ./cmd/hatchery-runner
 go build -trimpath -o "$stage/hatchery" .
@@ -82,6 +82,23 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now hatchery-net.service hatchery-runner.socket
 sudo systemctl restart hatchery-runner.service hatchery.service
 ```
+
+### Upgrading an existing 2 GiB workspace template
+
+Hosts provisioned before the 8 GiB workspace change still carry a 2 GiB `/var/lib/hatchery-firecracker/workspace.ext4` template (`hatchery-runner` logs a startup warning if the template is not 8 GiB). Confirm the runner is idle (`GET /status` -> `"busy": false`), rebuild the sparse 8 GiB template, swap it atomically, and restart the runner:
+
+```bash
+stage=$(mktemp -d)
+truncate -s 8G "$stage/workspace.ext4"
+mkfs.ext4 -q -F -m 0 "$stage/workspace.ext4"
+sudo cp --sparse=always "$stage/workspace.ext4" /var/lib/hatchery-firecracker/workspace.next
+sudo chmod 0444 /var/lib/hatchery-firecracker/workspace.next
+sudo mv -T /var/lib/hatchery-firecracker/workspace.next /var/lib/hatchery-firecracker/workspace.ext4
+rm -rf "$stage"
+sudo systemctl restart hatchery-runner.service
+```
+
+Existing saved 2 GiB job workspaces remain valid for `resume_from` and artifact inspection.
 
 ## Run a workspace job
 

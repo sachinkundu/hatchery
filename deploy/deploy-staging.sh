@@ -28,7 +28,7 @@ Environment overrides:
   HATCHERY_SRC_DIR        Source git repo (default: /opt/hatchery/src)
   HATCHERY_STAGING_DIR    Staging target dir (default: /opt/hatchery-staging)
   HATCHERY_SYSTEMCTL      systemctl binary (default: systemctl)
-  HATCHERY_GO             go binary (default: go)
+  HATCHERY_GO             go binary (default: go from PATH, else /usr/local/go/bin/go)
   HATCHERY_LOCK_FILE      flock path (default: /var/lock/hatchery-deploy.lock)
   HATCHERY_NO_FETCH       Set to 1 to skip git fetch (default: 0)
   HATCHERY_SETTLE_SECONDS Seconds to wait after restart before is-active check (default: 2)
@@ -63,6 +63,25 @@ resolve_cmd_path() {
   else
     printf '%s' "$cmd"
   fi
+}
+
+resolve_go_bin() {
+  if [[ -n "${HATCHERY_GO:-}" ]]; then
+    resolve_cmd_path "$HATCHERY_GO"
+    return 0
+  fi
+  local found
+  if found="$(command -v go 2>/dev/null)"; then
+    resolve_cmd_path "$found"
+    return 0
+  fi
+  local fallback
+  fallback="$(resolve_cmd_path "${HATCHERY_GO_FALLBACK:-/usr/local/go/bin/go}")"
+  if [[ -f "$fallback" && -x "$fallback" ]]; then
+    printf '%s' "$fallback"
+    return 0
+  fi
+  printf '%s' "go"
 }
 
 canonical_path() {
@@ -128,7 +147,7 @@ done
 SRC_DIR_RAW="${HATCHERY_SRC_DIR:-/opt/hatchery/src}"
 STAGING_DIR_RAW="${HATCHERY_STAGING_DIR:-/opt/hatchery-staging}"
 SYSTEMCTL_BIN="$(resolve_cmd_path "${HATCHERY_SYSTEMCTL:-systemctl}")"
-GO_BIN="$(resolve_cmd_path "${HATCHERY_GO:-go}")"
+GO_BIN="$(resolve_go_bin)"
 LOCK_FILE="$(resolve_abs_path "${HATCHERY_LOCK_FILE:-/var/lock/hatchery-deploy.lock}")"
 NO_FETCH="${HATCHERY_NO_FETCH:-0}"
 SETTLE_SECONDS="${HATCHERY_SETTLE_SECONDS:-2}"
