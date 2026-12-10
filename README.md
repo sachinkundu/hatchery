@@ -79,7 +79,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.hatchery.ios-worker.
 
 Follow [`docs/project-onboarding.md`](docs/project-onboarding.md) for the six-layer repository, CI/SonarQube, Forgejo webhook, Linear state, macOS Simulator `lockf` queue, and `/etc/hatchery/projects.json` onboarding runbook and zero-job smoke-test checklist.
 
-For Staging/Prod Hatchet tenant isolation, drain-gated promotion, per-project Firecracker `Dockerfile` rootfs overlays, and self-hosting Hatchery, see [`docs/staging-and-self-hosting.md`](docs/staging-and-self-hosting.md).
+For Staging/Prod Hatchet tenant isolation, Continuous Deployment to Staging (`hatchery-cd`, `rollback-staging.sh`, `verify-staging-e2e.sh`), drain-gated promotion, per-project Firecracker `Dockerfile` rootfs overlays, and self-hosting Hatchery, see [`docs/staging-and-self-hosting.md`](docs/staging-and-self-hosting.md).
 
 For the planned iOS-only Mobbin-grounded UI/UX designer workflow, visual `[Proposal]`/`[Design]` mockup PRs, and animated `.webp` SwiftUI motion verification (with non-iOS UI design skipped for now), see [`docs/ui-ux-mobbin-flow.md`](docs/ui-ux-mobbin-flow.md).
 
