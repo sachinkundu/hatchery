@@ -117,7 +117,8 @@ func runProposeAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devF
 	}
 	in := raw.withDefaults()
 	state.ensureOpenSpecDefaults()
-	rt = rt.withProjectImage(state.effectiveRootfsImage())
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
+	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
 
 	bootRes, err := rt.sandbox.RunStep(ctx, "openspec-bootstrap", 1, microvm.Request{
 		Command:     buildBootstrapOpenSpecCommand(state.BaseBranch, state.ProposalBranch, state.ChangeID),
@@ -140,7 +141,8 @@ func runDesignAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFl
 	}
 	in := raw.withDefaults()
 	state.ensureOpenSpecDefaults()
-	rt = rt.withProjectImage(state.effectiveRootfsImage())
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
+	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 		return state, fmt.Errorf("design-and-review: move issue to Planning: %w", err)
@@ -167,7 +169,8 @@ func runSpecsAndTasks(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlow
 	}
 	in := raw.withDefaults()
 	state.ensureOpenSpecDefaults()
-	rt = rt.withProjectImage(state.effectiveRootfsImage())
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
+	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 		return state, fmt.Errorf("specs-and-tasks: move issue to Planning: %w", err)
@@ -208,6 +211,8 @@ func executeArtifactPRStage(
 	state devFlowState,
 	cfg artifactStageConfig,
 ) (devFlowState, error) {
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
+	rt = rt.withLinearFor(state.SkipLinear)
 	provider, err := rt.forge(state.GitProvider, state.GitRemote)
 	if err != nil {
 		return state, fmt.Errorf("%s: init forge provider: %w", cfg.kind, err)
@@ -492,6 +497,7 @@ func observeArtifactPRSurface(
 	cfg artifactStageConfig,
 	botUser string,
 ) (devFlowState, error) {
+	rt = rt.withLinearFor(in.SkipLinear || state.SkipLinear)
 	seenReviews := make(map[int64]bool)
 	seenComments := make(map[int64]bool)
 	prNumber := cfg.getPRNumber(state)
@@ -538,6 +544,7 @@ func handleArtifactPRFeedbackRound(
 	cfg artifactStageConfig,
 	decision prSurfaceDecision,
 ) error {
+	rt = rt.withLinearFor(in.SkipLinear || state.SkipLinear)
 	round := cfg.incFeedback(state)
 	prNumber := cfg.getPRNumber(*state)
 	state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:feedback:%d:%s", cfg.kind, round, decision.Summary))

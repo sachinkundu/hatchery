@@ -45,7 +45,8 @@ func handlePlanDemo(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		return devFlowState{}, err
 	}
 	state.ensureOpenSpecDefaults()
-	rt = rt.withProjectImage(state.effectiveRootfsImage())
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
+	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
 
 	if err := runPlanDemoLoop(ctx, rt, in, &state); err != nil {
 		return state, err
