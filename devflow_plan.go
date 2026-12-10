@@ -1,10 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
@@ -619,6 +621,9 @@ func observeArtifactPRSurface(
 			_ = rt.moveLinear(ctx, state.IssueID, "Canceled", "", "")
 			return state, fmt.Errorf("dev-flow aborted: %s PR #%d closed without merging", cfg.kind, prNumber)
 		case prActionApproved:
+			if cfg.kind == "proposal" {
+				state.ProposalHumanNotes = extractHumanApprovalNotes(activity, botUser)
+			}
 			if err := completeApprovedArtifactPR(ctx, rt, provider, &state, cfg, prNumber, activity.PR.Merged, decision.Summary); err != nil {
 				return state, err
 			}
@@ -653,6 +658,107 @@ func completeApprovedArtifactPR(
 	}
 	ctx.Log(fmt.Sprintf("[%s-review] %s; advancing workflow", cfg.kind, summary))
 	return nil
+}
+
+type humanApprovalNote struct {
+	at   time.Time
+	kind int // 0 = comment, 1 = approval review
+	id   int64
+	text string
+}
+
+// extractHumanApprovalNotes collects non-empty human approval review bodies (including
+// any non-bot inline review comments) and non-bot PR conversation comments in
+// chronological order so downstream design-and-review honors direction selection
+// expressed during Proposal PR approval.
+func extractHumanApprovalNotes(activity forge.PRActivity, botUsername string) string {
+	notes := make([]humanApprovalNote, 0, len(activity.Reviews)+len(activity.Comments))
+	for _, r := range activity.Reviews {
+		if r.Dismissed || r.State != forge.ReviewStateApproved || isSameUser(r.Author, botUsername) {
+			continue
+		}
+		if text := formatApprovalReviewNote(r, botUsername); text != "" {
+			notes = append(notes, humanApprovalNote{
+				at:   r.SubmittedAt,
+				kind: 1,
+				id:   r.ID,
+				text: text,
+			})
+		}
+	}
+	for _, c := range activity.Comments {
+		if isSameUser(c.Author, botUsername) {
+			continue
+		}
+		body := strings.TrimSpace(c.Body)
+		if body == "" {
+			continue
+		}
+		notes = append(notes, humanApprovalNote{
+			at:   c.CreatedAt,
+			kind: 0,
+			id:   c.ID,
+			text: fmt.Sprintf("@%s (comment): %s", fallbackAuthor(c.Author), body),
+		})
+	}
+	if len(notes) == 0 {
+		return ""
+	}
+	slices.SortStableFunc(notes, func(a, b humanApprovalNote) int {
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.kind, b.kind); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	parts := make([]string, 0, len(notes))
+	for _, n := range notes {
+		parts = append(parts, n.text)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func formatApprovalReviewNote(r forge.PRReview, botUsername string) string {
+	body := strings.TrimSpace(r.Body)
+	var inline []string
+	for _, ic := range r.Comments {
+		if isSameUser(ic.Author, botUsername) {
+			continue
+		}
+		icBody := strings.TrimSpace(ic.Body)
+		if icBody == "" {
+			continue
+		}
+		loc := strings.TrimSpace(ic.Path)
+		line := ic.Line
+		if line == 0 {
+			line = ic.OriginalLine
+		}
+		if loc != "" && line > 0 {
+			loc = fmt.Sprintf("%s:%d", loc, line)
+		}
+		if loc != "" {
+			inline = append(inline, fmt.Sprintf("- `%s`: %s", loc, icBody))
+		} else {
+			inline = append(inline, fmt.Sprintf("- %s", icBody))
+		}
+	}
+	if body == "" && len(inline) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "@%s (approval):", fallbackAuthor(r.Author))
+	if body != "" {
+		b.WriteByte(' ')
+		b.WriteString(body)
+	}
+	for _, line := range inline {
+		b.WriteByte('\n')
+		b.WriteString(line)
+	}
+	return b.String()
 }
 
 func handleArtifactPRFeedbackRound(

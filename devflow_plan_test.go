@@ -736,3 +736,334 @@ func TestDesignApprovalSnapshotsApprovedBundle_AutoApproveAndHumanApprove(t *tes
 		}
 	})
 }
+
+func TestProposerAndReviewerPromptData_IOSUIDesign(t *testing.T) {
+	t.Run("iOS Mobbin enabled populates and clones UI design fields", func(t *testing.T) {
+		state := devFlowState{
+			IssueID:    "SAC-413",
+			Title:      "iOS Explore Mockups",
+			Repo:       "sachin/polestr",
+			BaseBranch: "main",
+			CodeRunner: "macos",
+			UIDesign: linear.UIDesignConfig{
+				Enabled:           true,
+				Platform:          "ios",
+				Provider:          "mobbin",
+				DesignSystemPath:  "docs/design-system.md",
+				ScreensPath:       "docs/screens.md",
+				MobbinCollections: []string{"Polestr References", "iOS Sheets"},
+				MockupViewport:    "402x874",
+			},
+		}
+
+		propData := state.proposerPromptData("Check empty state")
+		if !propData.IOSUIDesignEnabled {
+			t.Fatal("ProposerData.IOSUIDesignEnabled = false, want true")
+		}
+		if propData.DesignSystemPath != "docs/design-system.md" || propData.ScreensPath != "docs/screens.md" || propData.MockupViewport != "402x874" {
+			t.Fatalf("unexpected ProposerData UI fields: %+v", propData)
+		}
+		if !slices.Equal(propData.MobbinCollections, []string{"Polestr References", "iOS Sheets"}) {
+			t.Fatalf("ProposerData.MobbinCollections = %v", propData.MobbinCollections)
+		}
+		propData.MobbinCollections[0] = "mutated"
+		if state.UIDesign.MobbinCollections[0] != "Polestr References" {
+			t.Fatal("proposerPromptData did not clone MobbinCollections")
+		}
+
+		revData := state.proposalReviewerPromptData()
+		if !revData.IOSUIDesignEnabled {
+			t.Fatal("ProposalReviewerData.IOSUIDesignEnabled = false, want true")
+		}
+		if revData.DesignSystemPath != "docs/design-system.md" || revData.ScreensPath != "docs/screens.md" || revData.MockupViewport != "402x874" {
+			t.Fatalf("unexpected ProposalReviewerData UI fields: %+v", revData)
+		}
+		if !slices.Equal(revData.MobbinCollections, []string{"Polestr References", "iOS Sheets"}) {
+			t.Fatalf("ProposalReviewerData.MobbinCollections = %v", revData.MobbinCollections)
+		}
+		revData.MobbinCollections[0] = "mutated"
+		if state.UIDesign.MobbinCollections[0] != "Polestr References" {
+			t.Fatal("proposalReviewerPromptData did not clone MobbinCollections")
+		}
+	})
+
+	t.Run("non-iOS disabled keeps IOSUIDesignEnabled false with default viewport", func(t *testing.T) {
+		state := devFlowState{
+			IssueID:    "SAC-413",
+			Title:      "Go service slice",
+			Repo:       "sachin/hatchery-test",
+			BaseBranch: "main",
+		}
+		propData := state.proposerPromptData("")
+		revData := state.proposalReviewerPromptData()
+		if propData.IOSUIDesignEnabled || revData.IOSUIDesignEnabled {
+			t.Fatalf("expected IOSUIDesignEnabled=false, got prop=%v rev=%v", propData.IOSUIDesignEnabled, revData.IOSUIDesignEnabled)
+		}
+		if propData.MockupViewport != linear.DefaultMockupViewport || revData.MockupViewport != linear.DefaultMockupViewport {
+			t.Fatalf("expected default viewport %q, got prop=%q rev=%q", linear.DefaultMockupViewport, propData.MockupViewport, revData.MockupViewport)
+		}
+	})
+}
+
+func TestExtractHumanApprovalNotes(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 16, 0, 0, 0, time.UTC)
+
+	t.Run("captures approval review body, inline comments, and human comments while ignoring bot and non-approval reviews", func(t *testing.T) {
+		activity := forge.PRActivity{
+			Reviews: []forge.PRReview{
+				{
+					ID:          1,
+					Author:      "sachin",
+					State:       forge.ReviewStateRequestChanges,
+					Body:        "Earlier change request already addressed",
+					SubmittedAt: t0,
+				},
+				{
+					ID:          2,
+					Author:      "sachin",
+					State:       forge.ReviewStateApproved,
+					Body:        "Dismissed approval should be ignored",
+					Dismissed:   true,
+					SubmittedAt: t0.Add(time.Minute),
+				},
+				{
+					ID:          3,
+					Author:      "Hatchery-Bot",
+					State:       forge.ReviewStateApproved,
+					Body:        "Bot approval should be ignored",
+					SubmittedAt: t0.Add(2 * time.Minute),
+				},
+				{
+					ID:          4,
+					Author:      "sachin",
+					State:       forge.ReviewStateApproved,
+					Body:        "Approved — go with Option B, pin bar to bottom",
+					SubmittedAt: t0.Add(4 * time.Minute),
+					Comments: []forge.PRReviewComment{
+						{ID: 10, Author: "sachin", Path: "openspec/changes/sac-413/proposal.md", Line: 22, Body: "Keep compact chip height"},
+						{ID: 11, Author: "hatchery-bot", Path: "openspec/changes/sac-413/proposal.md", Line: 25, Body: "Bot inline note"},
+					},
+				},
+			},
+			Comments: []forge.PRComment{
+				{ID: 20, Author: "hatchery-bot", Body: "Updated OpenSpec proposal (round 1)", CreatedAt: t0.Add(2 * time.Minute)},
+				{ID: 21, Author: "sachin", Body: "Option B feels clearest on small screens.", CreatedAt: t0.Add(3 * time.Minute)},
+				{ID: 22, Author: "sachin", Body: "   ", CreatedAt: t0.Add(5 * time.Minute)},
+			},
+		}
+
+		got := extractHumanApprovalNotes(activity, "hatchery-bot")
+		for _, want := range []string{
+			"@sachin (comment): Option B feels clearest on small screens.",
+			"@sachin (approval): Approved — go with Option B, pin bar to bottom",
+			"- `openspec/changes/sac-413/proposal.md:22`: Keep compact chip height",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("extractHumanApprovalNotes missing %q\ngot:\n%s", want, got)
+			}
+		}
+		for _, unwanted := range []string{
+			"Earlier change request",
+			"Dismissed approval",
+			"Bot approval",
+			"Updated OpenSpec proposal",
+			"Bot inline note",
+		} {
+			if strings.Contains(got, unwanted) {
+				t.Errorf("extractHumanApprovalNotes unexpectedly contains %q\ngot:\n%s", unwanted, got)
+			}
+		}
+		commentIdx := strings.Index(got, "Option B feels clearest")
+		approvalIdx := strings.Index(got, "Approved — go with Option B")
+		if commentIdx < 0 || approvalIdx < 0 || commentIdx >= approvalIdx {
+			t.Errorf("expected chronological ordering (comment before approval), got:\n%s", got)
+		}
+	})
+
+	t.Run("returns empty string for commentless approval with only bot comments", func(t *testing.T) {
+		activity := forge.PRActivity{
+			Reviews: []forge.PRReview{
+				{ID: 1, Author: "sachin", State: forge.ReviewStateApproved, Body: "  \n ", SubmittedAt: t0},
+			},
+			Comments: []forge.PRComment{
+				{ID: 2, Author: "hatchery-bot", Body: "Ready for review", CreatedAt: t0},
+			},
+		}
+		if got := extractHumanApprovalNotes(activity, "hatchery-bot"); got != "" {
+			t.Fatalf("extractHumanApprovalNotes = %q, want empty string", got)
+		}
+	})
+}
+
+func TestObserveArtifactPRSurface_ProposalHumanNotesCapture(t *testing.T) {
+	t0 := time.Date(2026, 12, 10, 17, 0, 0, 0, time.UTC)
+
+	newTestSandbox := func() *fakeSandboxRunner {
+		return &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "openspec-bootstrap", "design-sync-base":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base\n"}, nil
+				case "propose", "design":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "ok"})}, nil
+				case "proposal-review", "design-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Approved"}`})}, nil
+				case "push-proposal", "push-design":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=head1\n"}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+	}
+
+	t.Run("Proposal PR approval captures human review body and human comment while ignoring bot comment", func(t *testing.T) {
+		fg := &fakeForgeProvider{
+			prResp: forge.PullRequest{Number: 81, HTMLURL: "https://forgejo.local/sachin/polestr/pulls/81", State: "open"},
+			activitySteps: []forge.PRActivity{
+				{
+					PR: forge.PullRequest{Number: 81, State: "open", HeadSHA: "head1"},
+					Comments: []forge.PRComment{
+						{ID: 1, Author: "hatchery-bot", Body: "Bot status update", CreatedAt: t0},
+						{ID: 2, Author: "sachin", Body: "Prefer Option B hierarchy", CreatedAt: t0.Add(10 * time.Second)},
+					},
+					Reviews: []forge.PRReview{
+						{ID: 3, Author: "sachin", State: forge.ReviewStateApproved, Body: "Approved — go with Option B, pin bar to bottom", SubmittedAt: t0.Add(time.Minute)},
+					},
+				},
+			},
+		}
+		rt := devFlowRuntime{
+			sandbox: newTestSandbox(),
+			linear:  &fakeLinearClient{},
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-413",
+				Title:          "iOS Explore Approval Notes",
+				Repo:           "sachin/polestr",
+				GitProvider:    "forgejo",
+				GitRemote:      "https://forgejo.local/sachin/polestr.git",
+				BaseBranch:     "main",
+				WorkspaceJobID: "job-intake-1",
+			},
+		}
+
+		state, err := handleProposeAndReview(ctx, devFlowInput{
+			IssueID:       "SAC-413",
+			BotUsername:   "hatchery-bot",
+			WaitForHuman:  true,
+			MaxPlanCycles: 1,
+		}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleProposeAndReview: %v", err)
+		}
+		if !strings.Contains(state.ProposalHumanNotes, "Approved — go with Option B, pin bar to bottom") {
+			t.Fatalf("ProposalHumanNotes missing approval body: %q", state.ProposalHumanNotes)
+		}
+		if !strings.Contains(state.ProposalHumanNotes, "Prefer Option B hierarchy") {
+			t.Fatalf("ProposalHumanNotes missing human comment: %q", state.ProposalHumanNotes)
+		}
+		if strings.Contains(state.ProposalHumanNotes, "Bot status update") {
+			t.Fatalf("ProposalHumanNotes should ignore bot comments: %q", state.ProposalHumanNotes)
+		}
+	})
+
+	t.Run("Proposal PR commentless approval leaves ProposalHumanNotes empty", func(t *testing.T) {
+		fg := &fakeForgeProvider{
+			prResp: forge.PullRequest{Number: 82, HTMLURL: "https://forgejo.local/sachin/polestr/pulls/82", State: "open"},
+			activitySteps: []forge.PRActivity{
+				{
+					PR: forge.PullRequest{Number: 82, State: "open", HeadSHA: "head1"},
+					Comments: []forge.PRComment{
+						{ID: 1, Author: "hatchery-bot", Body: "Bot comment only", CreatedAt: t0},
+					},
+					Reviews: []forge.PRReview{
+						{ID: 2, Author: "sachin", State: forge.ReviewStateApproved, Body: "", SubmittedAt: t0.Add(time.Minute)},
+					},
+				},
+			},
+		}
+		rt := devFlowRuntime{
+			sandbox: newTestSandbox(),
+			linear:  &fakeLinearClient{},
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-413",
+				Title:          "Commentless Proposal Approval",
+				Repo:           "sachin/polestr",
+				GitProvider:    "forgejo",
+				GitRemote:      "https://forgejo.local/sachin/polestr.git",
+				BaseBranch:     "main",
+				WorkspaceJobID: "job-intake-1",
+			},
+		}
+
+		state, err := handleProposeAndReview(ctx, devFlowInput{
+			IssueID:       "SAC-413",
+			BotUsername:   "hatchery-bot",
+			WaitForHuman:  true,
+			MaxPlanCycles: 1,
+		}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleProposeAndReview: %v", err)
+		}
+		if state.ProposalHumanNotes != "" {
+			t.Fatalf("expected empty ProposalHumanNotes on commentless approval, got %q", state.ProposalHumanNotes)
+		}
+	})
+
+	t.Run("Design PR approval leaves ProposalHumanNotes empty", func(t *testing.T) {
+		fg := &fakeForgeProvider{
+			prResp: forge.PullRequest{Number: 83, HTMLURL: "https://forgejo.local/sachin/polestr/pulls/83", State: "open"},
+			activitySteps: []forge.PRActivity{
+				{
+					PR: forge.PullRequest{Number: 83, State: "open", HeadSHA: "head1"},
+					Comments: []forge.PRComment{
+						{ID: 1, Author: "sachin", Body: "Design comment should not populate ProposalHumanNotes", CreatedAt: t0},
+					},
+					Reviews: []forge.PRReview{
+						{ID: 2, Author: "sachin", State: forge.ReviewStateApproved, Body: "Design approved!", SubmittedAt: t0.Add(time.Minute)},
+					},
+				},
+			},
+		}
+		rt := devFlowRuntime{
+			sandbox: newTestSandbox(),
+			linear:  &fakeLinearClient{},
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-413",
+				Title:          "Design PR Approval",
+				Repo:           "sachin/polestr",
+				GitProvider:    "forgejo",
+				GitRemote:      "https://forgejo.local/sachin/polestr.git",
+				BaseBranch:     "main",
+				WorkspaceJobID: "job-prop-1",
+			},
+		}
+
+		state, err := handleDesignAndReview(ctx, devFlowInput{
+			IssueID:       "SAC-413",
+			BotUsername:   "hatchery-bot",
+			WaitForHuman:  true,
+			MaxPlanCycles: 1,
+		}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleDesignAndReview: %v", err)
+		}
+		if state.ProposalHumanNotes != "" {
+			t.Fatalf("Design PR approval should leave ProposalHumanNotes empty, got %q", state.ProposalHumanNotes)
+		}
+	})
+}

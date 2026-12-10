@@ -8,8 +8,8 @@ Templates are executed with `missingkey=error` and provide the helper function `
 
 | File | Workflow / Stage | Role | Variables |
 | :--- | :--- | :--- | :--- |
-| `proposer.tmpl` | `dev-flow` (`propose-and-review`) | OpenSpec Proposer (Explore + `proposal.md`) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ProposalBranch`, `ChangeID`, `ChangeDir`, `CodeRunner`, `VerifyCommand`, `Feedback` |
-| `proposal_reviewer.tmpl` | `dev-flow` (`propose-and-review`) | Proposal Reviewer | `IssueID`, `Title`, `IssueDescription`, `BaseBranch`, `ChangeID`, `ChangeDir` |
+| `proposer.tmpl` | `dev-flow` (`propose-and-review`) | OpenSpec Proposer (Explore + `proposal.md`; iOS Mobbin research & 2–3 concept mockups when `IOSUIDesignEnabled`) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ProposalBranch`, `ChangeID`, `ChangeDir`, `CodeRunner`, `VerifyCommand`, `Feedback`, `IOSUIDesignEnabled`, `DesignSystemPath`, `ScreensPath`, `MobbinCollections`, `MockupViewport` |
+| `proposal_reviewer.tmpl` | `dev-flow` (`propose-and-review`) | Proposal Reviewer (multimodal iOS concept mockup & `ui_impact` audit when `IOSUIDesignEnabled`) | `IssueID`, `Title`, `IssueDescription`, `BaseBranch`, `ChangeID`, `ChangeDir`, `IOSUIDesignEnabled`, `DesignSystemPath`, `ScreensPath`, `MobbinCollections`, `MockupViewport` |
 | `designer.tmpl` | `dev-flow` (`design-and-review`) | OpenSpec Designer (`design.md` from repo architecture) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `DesignBranch`, `ChangeID`, `ChangeDir`, `CodeRunner`, `VerifyCommand`, `Feedback` |
 | `design_reviewer.tmpl` | `dev-flow` (`design-and-review`) | Design Reviewer | `IssueID`, `Title`, `IssueDescription`, `BaseBranch`, `ChangeID`, `ChangeDir` |
 | `spec_tasks.tmpl` | `dev-flow` (`specs-and-tasks`) | Spec & Task Generator (`specs/**` + `tasks.md`) | `IssueID`, `Title`, `IssueDescription`, `Repo`, `BaseBranch`, `ChangeID`, `ChangeDir`, `CodeRunner`, `VerifyCommand`, `Feedback` |

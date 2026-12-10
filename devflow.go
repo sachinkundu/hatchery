@@ -562,6 +562,7 @@ type devFlowState struct {
 	ProposalPRURL            string                `json:"proposal_pr_url,omitempty"`
 	ProposalCycles           int                   `json:"proposal_cycles,omitempty"`
 	ProposalFeedbackCycles   int                   `json:"proposal_feedback_cycles,omitempty"`
+	ProposalHumanNotes       string                `json:"proposal_human_notes,omitempty"`
 	DesignBranch             string                `json:"design_branch,omitempty"`
 	DesignPRNumber           int                   `json:"design_pr_number,omitempty"`
 	DesignPRURL              string                `json:"design_pr_url,omitempty"`

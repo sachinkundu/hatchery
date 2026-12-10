@@ -97,27 +97,37 @@ func (n Name) Filename() string {
 
 // ProposerData holds variables for proposer.tmpl (explore & write proposal.md).
 type ProposerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	Repo             string
-	BaseBranch       string
-	ProposalBranch   string
-	ChangeID         string
-	ChangeDir        string
-	CodeRunner       string
-	VerifyCommand    string
-	Feedback         string
+	IssueID            string
+	Title              string
+	IssueDescription   string
+	Repo               string
+	BaseBranch         string
+	ProposalBranch     string
+	ChangeID           string
+	ChangeDir          string
+	CodeRunner         string
+	VerifyCommand      string
+	Feedback           string
+	IOSUIDesignEnabled bool
+	DesignSystemPath   string
+	ScreensPath        string
+	MobbinCollections  []string
+	MockupViewport     string
 }
 
 // ProposalReviewerData holds variables for proposal_reviewer.tmpl.
 type ProposalReviewerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	BaseBranch       string
-	ChangeID         string
-	ChangeDir        string
+	IssueID            string
+	Title              string
+	IssueDescription   string
+	BaseBranch         string
+	ChangeID           string
+	ChangeDir          string
+	IOSUIDesignEnabled bool
+	DesignSystemPath   string
+	ScreensPath        string
+	MobbinCollections  []string
+	MockupViewport     string
 }
 
 // DesignerData holds variables for designer.tmpl (write design.md from repo architecture).
