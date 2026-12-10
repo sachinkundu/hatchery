@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ const (
 	humanEventKey                = "linear:human:response"
 	devFlowOpenWIPPRNode         = "open-wip-pr"
 	maxApprovedDesignBundleBytes = 8 << 20
+	defaultIOSPlanningImage      = "ios-planning.ext4"
 )
 
 type linearClient interface {
@@ -640,6 +642,16 @@ func (s devFlowState) effectiveRootfsImage() string {
 		return ""
 	}
 	return strings.TrimSpace(s.RootfsImage)
+}
+
+func (s devFlowState) planningRootfsImage() string {
+	if img := s.effectiveRootfsImage(); img != "" {
+		return img
+	}
+	if s.HasIOSMobbinUIDesign() {
+		return cmp.Or(strings.TrimSpace(os.Getenv("HATCHERY_IOS_PLANNING_IMAGE")), defaultIOSPlanningImage)
+	}
+	return ""
 }
 
 func ensureIntakeRootfsImage(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState) error {

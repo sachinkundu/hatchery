@@ -119,12 +119,12 @@ func runProposeAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devF
 	in := raw.withDefaults()
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
-	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
+	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.planningRootfsImage())
 
 	bootRes, err := rt.sandbox.RunStep(ctx, "openspec-bootstrap", 1, microvm.Request{
 		Command:     buildBootstrapOpenSpecCommand(state.BaseBranch, state.ProposalBranch, state.ChangeID),
 		ResumeFrom:  state.WorkspaceJobID,
-		Image:       state.effectiveRootfsImage(),
+		Image:       state.planningRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -143,7 +143,7 @@ func runDesignAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFl
 	in := raw.withDefaults()
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
-	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
+	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.planningRootfsImage())
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 		return state, fmt.Errorf("design-and-review: move issue to Planning: %w", err)
@@ -153,7 +153,7 @@ func runDesignAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFl
 	syncRes, err := rt.sandbox.RunStep(ctx, "design-sync-base", 1, microvm.Request{
 		Command:     buildSyncOpenSpecBranchCommand(state.BaseBranch, state.DesignBranch),
 		ResumeFrom:  state.WorkspaceJobID,
-		Image:       state.effectiveRootfsImage(),
+		Image:       state.planningRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -171,7 +171,7 @@ func runSpecsAndTasks(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlow
 	in := raw.withDefaults()
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
-	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
+	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.planningRootfsImage())
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 		return state, fmt.Errorf("specs-and-tasks: move issue to Planning: %w", err)
@@ -181,7 +181,7 @@ func runSpecsAndTasks(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlow
 	syncRes, err := rt.sandbox.RunStep(ctx, "specs-sync-base", 1, microvm.Request{
 		Command:     buildSyncOpenSpecBranchCommand(state.BaseBranch, state.Branch),
 		ResumeFrom:  state.WorkspaceJobID,
-		Image:       state.effectiveRootfsImage(),
+		Image:       state.planningRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -287,6 +287,7 @@ func runProposalReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in dev
 			PromptName:   prompts.Proposer,
 			Prompt:       genPrompt,
 			ResumeFrom:   state.WorkspaceJobID,
+			Image:        state.planningRootfsImage(),
 			RestoreState: "Planning",
 		})
 		if err != nil {
@@ -334,6 +335,7 @@ func runDesignReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFl
 			PromptName:   prompts.Designer,
 			Prompt:       genPrompt,
 			ResumeFrom:   state.WorkspaceJobID,
+			Image:        state.planningRootfsImage(),
 			RestoreState: "Planning",
 		})
 		if err != nil {
@@ -383,6 +385,7 @@ func runSpecsTasksReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in d
 			PromptName:   prompts.SpecTasks,
 			Prompt:       genPrompt,
 			ResumeFrom:   state.WorkspaceJobID,
+			Image:        state.planningRootfsImage(),
 			RestoreState: "Planning",
 		})
 		if err != nil {
@@ -423,7 +426,7 @@ func runOpenSpecStrictValidation(ctx hatchet.Context, rt devFlowRuntime, state *
 	valRes, runErr := rt.sandbox.RunStep(ctx, "openspec-validate", state.SpecTasksCycles, microvm.Request{
 		Command:    buildValidateOpenSpecCommand(state.ChangeID, state.ChangeDir),
 		ResumeFrom: state.WorkspaceJobID,
-		Image:      state.effectiveRootfsImage(),
+		Image:      state.planningRootfsImage(),
 	})
 	if valRes.ID != "" && runErr == nil {
 		state.WorkspaceJobID = valRes.ID
@@ -457,6 +460,7 @@ func executePlanningReviewer(
 		Prompt:       promptText,
 		JSONSchema:   reviewVerdictSchema,
 		ResumeFrom:   state.WorkspaceJobID,
+		Image:        state.planningRootfsImage(),
 		RestoreState: "Planning",
 	})
 	if err != nil {
@@ -493,7 +497,7 @@ func pushArtifactFiles(ctx hatchet.Context, rt devFlowRuntime, state *devFlowSta
 	pushRes, err := rt.sandbox.RunStep(ctx, stage, cycle, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.WorkspaceJobID,
-		Image:       state.effectiveRootfsImage(),
+		Image:       state.planningRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
@@ -525,7 +529,7 @@ func publishArtifactDesignBundle(
 		return false, nil
 	}
 	spec := designVisualBundleSpec(cfg.kind)
-	bundle, newJobID, found, err := extractVisualBundle(ctx, rt, state.WorkspaceJobID, state.effectiveRootfsImage(), spec, cycle)
+	bundle, newJobID, found, err := extractVisualBundle(ctx, rt, state.WorkspaceJobID, state.planningRootfsImage(), spec, cycle)
 	if newJobID != "" {
 		state.WorkspaceJobID = newJobID
 	}
@@ -565,7 +569,7 @@ func snapshotApprovedDesignBundle(ctx hatchet.Context, rt devFlowRuntime, state 
 	}
 	spec := designVisualBundleSpec("design")
 	spec.StageName = "snapshot-approved-design"
-	bundle, newJobID, found, err := extractVisualBundle(ctx, rt, state.WorkspaceJobID, state.effectiveRootfsImage(), spec, 1)
+	bundle, newJobID, found, err := extractVisualBundle(ctx, rt, state.WorkspaceJobID, state.planningRootfsImage(), spec, 1)
 	if newJobID != "" {
 		state.WorkspaceJobID = newJobID
 	}

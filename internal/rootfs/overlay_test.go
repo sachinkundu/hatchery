@@ -544,3 +544,112 @@ func TestApplyOverlay_MobbinPluginOptionalTree(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyOverlay_OptionalMockupHarness(t *testing.T) {
+	t.Run("installs hatchery-mockup and mockup-kit when present", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, false)
+		if err := os.WriteFile(filepath.Join(harness, "hatchery-mockup"), []byte("bin-mockup"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		kitDir := filepath.Join(harness, "mockup-kit", "nested")
+		if err := os.MkdirAll(kitDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(harness, "mockup-kit", "iphone-frame.css"), []byte(":root{}\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(kitDir, "sf-icons.svg"), []byte("<svg/>\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		stageRoot := filepath.Join(t.TempDir(), "stage")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+			t.Fatalf("ApplyOverlay: %v", err)
+		}
+
+		binPath := filepath.Join(stageRoot, "usr/bin/hatchery-mockup")
+		binInfo, err := os.Stat(binPath)
+		if err != nil {
+			t.Fatalf("stat hatchery-mockup: %v", err)
+		}
+		if binInfo.Mode().Perm() != 0755 {
+			t.Errorf("hatchery-mockup perm = %04o, want 0755", binInfo.Mode().Perm())
+		}
+		gotBin, _ := os.ReadFile(binPath)
+		if string(gotBin) != "bin-mockup" {
+			t.Errorf("hatchery-mockup content = %q, want %q", gotBin, "bin-mockup")
+		}
+
+		cssPath := filepath.Join(stageRoot, "usr/share/hatchery/mockup-kit/iphone-frame.css")
+		cssInfo, err := os.Stat(cssPath)
+		if err != nil {
+			t.Fatalf("stat iphone-frame.css: %v", err)
+		}
+		if cssInfo.Mode().Perm() != 0644 {
+			t.Errorf("iphone-frame.css perm = %04o, want 0644", cssInfo.Mode().Perm())
+		}
+
+		nestedDirInfo, err := os.Stat(filepath.Join(stageRoot, "usr/share/hatchery/mockup-kit/nested"))
+		if err != nil {
+			t.Fatalf("stat nested dir: %v", err)
+		}
+		if nestedDirInfo.Mode().Perm() != 0755 {
+			t.Errorf("nested dir perm = %04o, want 0755", nestedDirInfo.Mode().Perm())
+		}
+
+		svgPath := filepath.Join(stageRoot, "usr/share/hatchery/mockup-kit/nested/sf-icons.svg")
+		svgInfo, err := os.Stat(svgPath)
+		if err != nil {
+			t.Fatalf("stat sf-icons.svg: %v", err)
+		}
+		if svgInfo.Mode().Perm() != 0644 {
+			t.Errorf("sf-icons.svg perm = %04o, want 0644", svgInfo.Mode().Perm())
+		}
+	})
+
+	t.Run("skips cleanly when absent", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, false)
+		stageRoot := filepath.Join(t.TempDir(), "stage")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+			t.Fatalf("ApplyOverlay: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(stageRoot, "usr/bin/hatchery-mockup")); !os.IsNotExist(err) {
+			t.Errorf("expected hatchery-mockup absent, got err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(stageRoot, "usr/share/hatchery/mockup-kit")); !os.IsNotExist(err) {
+			t.Errorf("expected mockup-kit absent, got err=%v", err)
+		}
+	})
+
+	t.Run("rejects invalid file types fail-closed", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, false)
+		if err := os.MkdirAll(filepath.Join(harness, "hatchery-mockup"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		stageRoot := filepath.Join(t.TempDir(), "stage-bad-bin")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err == nil {
+			t.Fatal("expected error when hatchery-mockup is a directory")
+		}
+
+		harness2, caFile2 := setupTestHarness(t, false, false)
+		if err := os.WriteFile(filepath.Join(harness2, "mockup-kit"), []byte("not-a-dir"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stageRoot2 := filepath.Join(t.TempDir(), "stage-bad-kit")
+		if err := os.MkdirAll(stageRoot2, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyOverlay(stageRoot2, OverlayConfig{HarnessDir: harness2, CABundlePath: caFile2}); err == nil {
+			t.Fatal("expected error when mockup-kit is a regular file")
+		}
+	})
+}

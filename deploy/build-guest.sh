@@ -334,6 +334,9 @@ export_harness() {
     install -m 0755 "$root/usr/bin/termshot" "$dst_dir/termshot.next"
     mv -f "$dst_dir/termshot.next" "$dst_dir/termshot"
 
+    install -m 0755 "$root/usr/bin/hatchery-mockup" "$dst_dir/hatchery-mockup.next"
+    mv -f "$dst_dir/hatchery-mockup.next" "$dst_dir/hatchery-mockup"
+
     install -m 0755 "$root/bin/busybox" "$dst_dir/busybox.next"
     mv -f "$dst_dir/busybox.next" "$dst_dir/busybox"
 
@@ -356,6 +359,16 @@ export_harness() {
         rm -rf -- "$dst_dir/mobbin-plugin"
         mv "$dst_dir/mobbin-plugin.next" "$dst_dir/mobbin-plugin"
     fi
+
+    if [[ -d "$root/usr/share/hatchery/mockup-kit" ]]; then
+        rm -rf -- "$dst_dir/mockup-kit.next"
+        mkdir -p "$dst_dir/mockup-kit.next"
+        cp -a "$root/usr/share/hatchery/mockup-kit/." "$dst_dir/mockup-kit.next/"
+        find "$dst_dir/mockup-kit.next" -type d -exec chmod 0755 {} +
+        find "$dst_dir/mockup-kit.next" -type f -exec chmod 0644 {} +
+        rm -rf -- "$dst_dir/mockup-kit"
+        mv "$dst_dir/mockup-kit.next" "$dst_dir/mockup-kit"
+    fi
 }
 
 # Install agy CLI (static musl build by default, or HATCHERY_AGY override).
@@ -371,8 +384,16 @@ install_openspec
 install_mobbin_plugin
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/usr/bin/termshot" ./cmd/hatchery-termshot
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$root/usr/bin/hatchery-mockup" ./cmd/hatchery-mockup
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/init" ./cmd/hatchery-guest
-chmod 0755 "$root/usr/bin/termshot" "$root/init"
+chmod 0755 "$root/usr/bin/termshot" "$root/usr/bin/hatchery-mockup" "$root/init"
+
+if [[ -d deploy/mockup-kit ]]; then
+    mkdir -p "$root/usr/share/hatchery/mockup-kit"
+    cp -a deploy/mockup-kit/. "$root/usr/share/hatchery/mockup-kit/"
+    find "$root/usr/share/hatchery/mockup-kit" -type d -exec chmod 0755 {} +
+    find "$root/usr/share/hatchery/mockup-kit" -type f -exec chmod 0644 {} +
+fi
 
 if [[ -n "$harness_dir" ]]; then
     export_harness "$harness_dir"

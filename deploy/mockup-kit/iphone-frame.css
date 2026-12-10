@@ -1,0 +1,376 @@
+/*
+ * Hatchery Offline iOS Mockup Kit — iPhone 16 (393x852) Frame & Board Helpers
+ * Installed at /usr/share/hatchery/mockup-kit/iphone-frame.css
+ * Strictly offline: zero external URLs or CDN imports.
+ */
+
+:root {
+  /* iPhone 16 logical viewport & safe-area custom properties */
+  --iphone-width: 393px;
+  --iphone-height: 852px;
+  --safe-area-top: 59px;
+  --safe-area-bottom: 34px;
+  --safe-area-left: 0px;
+  --safe-area-right: 0px;
+  --dynamic-island-width: 126px;
+  --dynamic-island-height: 37px;
+  --dynamic-island-top: 11px;
+  --iphone-bezel-padding: 12px;
+  --iphone-bezel-radius: 56px;
+  --iphone-screen-radius: 47px;
+  --home-indicator-width: 134px;
+  --home-indicator-height: 5px;
+  --home-indicator-bottom: 8px;
+
+  /* Typography (SF-metric-compatible offline Linux & macOS stack) */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* Default Light Appearance Semantic Tokens (overridable by project design-system.md) */
+  --bg-board: #f2f2f7;
+  --bg-primary: #ffffff;
+  --bg-secondary: #f2f2f7;
+  --bg-tertiary: #ffffff;
+  --bg-grouped: #f2f2f7;
+  --bg-elevated: #ffffff;
+  --label-primary: #1c1c1e;
+  --label-secondary: rgba(60, 60, 67, 0.6);
+  --label-tertiary: rgba(60, 60, 67, 0.3);
+  --separator: rgba(60, 60, 67, 0.2);
+  --fill-primary: rgba(120, 120, 128, 0.2);
+  --fill-secondary: rgba(120, 120, 128, 0.16);
+  --fill-tertiary: rgba(118, 118, 128, 0.12);
+  --accent: #007aff;
+  --semantic-green: #34c759;
+  --semantic-orange: #ff9500;
+  --semantic-red: #ff3b30;
+  --semantic-yellow: #ffcc00;
+  --device-bezel: #1c1c1e;
+  --device-border: rgba(255, 255, 255, 0.14);
+  --device-shadow: 0 24px 56px rgba(0, 0, 0, 0.18), 0 4px 14px rgba(0, 0, 0, 0.1);
+  --status-bar-color: #000000;
+  --home-indicator-color: rgba(0, 0, 0, 0.85);
+}
+
+[data-theme="dark"],
+.theme-dark {
+  --bg-board: #09090b;
+  --bg-primary: #000000;
+  --bg-secondary: #1c1c1e;
+  --bg-tertiary: #2c2c2e;
+  --bg-grouped: #000000;
+  --bg-elevated: #1c1c1e;
+  --label-primary: #ffffff;
+  --label-secondary: rgba(235, 235, 245, 0.6);
+  --label-tertiary: rgba(235, 235, 245, 0.3);
+  --separator: rgba(84, 84, 88, 0.65);
+  --fill-primary: rgba(120, 120, 128, 0.36);
+  --fill-secondary: rgba(120, 120, 128, 0.32);
+  --fill-tertiary: rgba(118, 118, 128, 0.24);
+  --accent: #0a84ff;
+  --semantic-green: #30d158;
+  --semantic-orange: #ff9f0a;
+  --semantic-red: #ff453a;
+  --semantic-yellow: #ffd60a;
+  --device-bezel: #242426;
+  --device-border: rgba(255, 255, 255, 0.16);
+  --device-shadow: 0 28px 64px rgba(0, 0, 0, 0.55), 0 4px 16px rgba(0, 0, 0, 0.35);
+  --status-bar-color: #ffffff;
+  --home-indicator-color: rgba(255, 255, 255, 0.85);
+}
+
+[data-theme="light"],
+.theme-light {
+  --bg-board: #f2f2f7;
+  --bg-primary: #ffffff;
+  --bg-secondary: #f2f2f7;
+  --bg-tertiary: #ffffff;
+  --bg-grouped: #f2f2f7;
+  --bg-elevated: #ffffff;
+  --label-primary: #1c1c1e;
+  --label-secondary: rgba(60, 60, 67, 0.6);
+  --label-tertiary: rgba(60, 60, 67, 0.3);
+  --separator: rgba(60, 60, 67, 0.2);
+  --fill-primary: rgba(120, 120, 128, 0.2);
+  --fill-secondary: rgba(120, 120, 128, 0.16);
+  --fill-tertiary: rgba(118, 118, 128, 0.12);
+  --accent: #007aff;
+  --semantic-green: #34c759;
+  --semantic-orange: #ff9500;
+  --semantic-red: #ff3b30;
+  --semantic-yellow: #ffcc00;
+  --status-bar-color: #000000;
+  --home-indicator-color: rgba(0, 0, 0, 0.85);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  color: var(--label-primary);
+  background: var(--bg-board);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Optional outer hardware bezel for multi-up boards */
+.iphone-bezel {
+  display: inline-flex;
+  padding: var(--iphone-bezel-padding);
+  border-radius: var(--iphone-bezel-radius);
+  background: var(--device-bezel);
+  border: 1px solid var(--device-border);
+  box-shadow: var(--device-shadow);
+}
+
+/* iPhone 16 393x852 logical viewport */
+.iphone-frame {
+  position: relative;
+  width: var(--iphone-width);
+  height: var(--iphone-height);
+  overflow: hidden;
+  border-radius: var(--iphone-screen-radius);
+  background: var(--bg-primary);
+  color: var(--label-primary);
+  display: flex;
+  flex-direction: column;
+  isolation: isolate;
+}
+
+/* Edge-to-edge mode when rendering a single 393x852 viewport without bezel */
+.iphone-frame--flush {
+  border-radius: 0;
+}
+
+/* Dynamic Island pill */
+.dynamic-island {
+  position: absolute;
+  top: var(--dynamic-island-top);
+  left: 50%;
+  transform: translateX(-50%);
+  width: var(--dynamic-island-width);
+  height: var(--dynamic-island-height);
+  border-radius: 9999px;
+  background: #000000;
+  z-index: 30;
+  pointer-events: none;
+}
+
+/* iOS Status Bar (59px top safe-area zone) */
+.status-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--safe-area-top);
+  padding: 16px 26px 0;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--status-bar-color);
+  z-index: 20;
+  pointer-events: none;
+}
+
+.status-bar__time {
+  min-width: 54px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-bar__indicators {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 74px;
+  justify-content: flex-end;
+}
+
+.status-bar__battery {
+  position: relative;
+  width: 24px;
+  height: 12px;
+  border-radius: 3.5px;
+  border: 1.5px solid currentColor;
+  padding: 1.5px;
+  display: inline-flex;
+  align-items: center;
+}
+
+.status-bar__battery::before {
+  content: "";
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 1.5px;
+  background: currentColor;
+}
+
+.status-bar__battery::after {
+  content: "";
+  position: absolute;
+  right: -3.5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2px;
+  height: 4.5px;
+  border-radius: 0 1px 1px 0;
+  background: currentColor;
+  opacity: 0.6;
+}
+
+/* Safe-area padded app content container */
+.iphone-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding:
+    var(--safe-area-top)
+    var(--safe-area-right)
+    var(--safe-area-bottom)
+    var(--safe-area-left);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* Home Indicator bar */
+.home-indicator {
+  position: absolute;
+  left: 50%;
+  bottom: var(--home-indicator-bottom);
+  transform: translateX(-50%);
+  width: var(--home-indicator-width);
+  height: var(--home-indicator-height);
+  border-radius: 9999px;
+  background: var(--home-indicator-color);
+  z-index: 30;
+  pointer-events: none;
+}
+
+/* Multi-up comparison & state board grid helpers */
+.mockup-board {
+  min-height: 100vh;
+  padding: 36px 40px 44px;
+  background: var(--bg-board);
+  color: var(--label-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.mockup-board__header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  border-bottom: 1px solid var(--separator);
+  padding-bottom: 16px;
+}
+
+.mockup-board__title {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+
+.mockup-board__subtitle {
+  margin: 6px 0 0;
+  font-size: 14px;
+  color: var(--label-secondary);
+}
+
+.mockup-board__grid {
+  display: grid;
+  gap: 32px;
+  justify-content: center;
+  align-items: start;
+}
+
+.mockup-board--2up .mockup-board__grid {
+  grid-template-columns: repeat(2, max-content);
+}
+
+.mockup-board--3up .mockup-board__grid {
+  grid-template-columns: repeat(3, max-content);
+}
+
+.mockup-column {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.mockup-column__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--label-primary);
+}
+
+.mockup-column__caption {
+  max-width: 393px;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: center;
+  color: var(--label-secondary);
+}
+
+.mockup-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  background: var(--fill-secondary);
+  color: var(--label-secondary);
+}
+
+.mockup-badge--recommended {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+/* SF-equivalent SVG sprite icon helpers */
+.sf-icon {
+  display: inline-block;
+  width: 20px;
+  height: 20px;
+  vertical-align: middle;
+  flex-shrink: 0;
+  color: currentColor;
+}
+
+.sf-icon--sm {
+  width: 16px;
+  height: 16px;
+}
+
+.sf-icon--md {
+  width: 20px;
+  height: 20px;
+}
+
+.sf-icon--lg {
+  width: 24px;
+  height: 24px;
+}
