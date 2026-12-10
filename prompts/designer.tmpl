@@ -22,3 +22,27 @@ Generate or revise the technical design artifact `{{ .ChangeDir }}/design.md`:
 2. Run `openspec instructions design --change {{ .ChangeID }} --json` (if `openspec` is installed) to load project context and design rules.
 3. Write or update `{{ .ChangeDir }}/design.md` covering **Context**, **Goals / Non-Goals**, **Decisions** (with rationale and alternatives considered), **Risks / Trade-offs**, and **Migration Plan** (if applicable). Resolve design choices concretely against the codebase rather than leaving blocking open questions.
 4. Do NOT modify `proposal.md`, create `specs/` or `tasks.md`, or edit application source code in this step. Summarize your key architectural decisions.
+{{- if .IOSUIDesignEnabled }}
+
+iOS UI/UX Design, Mockups & SwiftUI Motion/Delight Specification:
+Check `ui_impact` in `{{ .ChangeDir }}/.openspec.yaml` first. If `ui_impact: false` (pure SwiftData/persistence, networking, parser, or headless Swift domain logic), skip Mobbin MCP calls, mockup rendering, and UI/UX delight sections completely with zero overhead and do NOT create `.hatchery/design/design/`.
+
+If `ui_impact` is not `false`, execute the full iOS UI/UX design & motion workflow:
+1. Lock and honor the approved direction in `{{ .ChangeDir }}/proposal.md`{{- if .ProposalHumanNotes }} AND the human proposal approval notes below{{- end }}. Read {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system guide{{ end }}{{- if .ScreensPath }} and `{{ .ScreensPath }}`{{- end }} first to freeze semantic color, typography, spacing, corner-radius, elevation tokens, shared SwiftUI components, and baseline screens.
+{{- if .ProposalHumanNotes }}
+
+   Human proposal approval notes to honor:
+   {{ .ProposalHumanNotes }}
+{{- end }}
+2. Run targeted **iOS-filtered** Mobbin lookups for micro-states (empty state, skeleton/loading, error recovery, progressive disclosure, sheets/transitions): read the Mobbin `best-practices` and `search` skills first, inspect curated iOS Mobbin collections first via `list_collections` and `get_collection_contents`{{- if .MobbinCollections }} (configured collections: `{{ .MobbinCollections }}`){{- end }}, then run iOS-filtered `search_flows` and `search_screens` queries (never desktop web `search_sections`).
+3. Render high-fidelity iPhone design-token boards strictly in the repo's {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}design-system{{ end }} tokens using offline HTML/CSS (zero external `http://`/`https://` imports) and `/usr/share/hatchery/mockup-kit/` helpers (`iphone-frame.css`, `sf-icons.svg`) into `.hatchery/design/design/assets/` via `hatchery-mockup render --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`:
+   - **Complete iOS Screen States:** Default, Active/Focused/Expanded, inviting & actionable Empty State (never a bare placeholder), Loading/Skeleton choreography, Error/Offline recovery, and Dark/Light semantic appearance parity (e.g. `hatchery-mockup render --in <board.html> --out .hatchery/design/design/assets/<slug>.png --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`).
+   - **Animated Spring Motion Storyboard:** At least one looping animated `.webp` (`*-motion.webp`, e.g. `hatchery-mockup render --in <motion.html> --out .hatchery/design/design/assets/<slug>-motion.webp --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }} --duration-ms 2400 --fps 24`) previewing the signature SwiftUI transition, sheet detent, or micro-interaction.
+   - Validate all generated boards, motion previews, and relative links before finishing: `hatchery-mockup validate --dir .hatchery/design/design`.
+4. Write `.hatchery/design/design/walkthrough.md` for inline `[Design]` PR presentation (embedding static `.png` boards and looping `*-motion.webp` previews via relative `![Caption](assets/...)` links). Remember: `.hatchery/` is git-excluded and binary mockup files (and HTML sources under `.hatchery/`) must NEVER be committed to Git.
+5. Include a dedicated `## iOS UI/UX, SwiftUI Motion & Tactile Delight Specification` section in `{{ .ChangeDir }}/design.md` covering:
+   - **Design-Token Mapping:** Exact semantic color, typography, spacing, corner-radius, and elevation tokens from {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system guide{{ end }} (forbidding raw ad-hoc hex values or magic spacing numbers).
+   - **SwiftUI Motion & Transition Choreography:** Exact SwiftUI springs (`.snappy(duration: 0.28, extraBounce: 0.08)`, `.smooth`, `.interactiveSpring`), shared-element / hero transitions (`matchedGeometryEffect`, `.navigationTransition(.zoom(...))`), `.contentTransition(.numericText())`, `.symbolEffect(...)`, `.presentationDetents` + `.presentationCornerRadius`, and staggered list reveals — kept crisp (`150–320ms`) and never blocking user input.
+   - **Tactile & iOS HIG Craft:** Press-scale `ButtonStyle` feedback, iOS haptics (`sensoryFeedback(.impact/.selection/.success, trigger:)`), keyboard & safe-area choreography, Dynamic Type / long-text truncation rules, and `@Environment(\.accessibilityReduceMotion)` + VoiceOver graceful fallback.
+   - **Grounded Precedent Table:** Named iOS products + `mobbin_url` references backing each UX and motion move (no vague puffery).
+{{- end }}

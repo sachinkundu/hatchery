@@ -1463,57 +1463,81 @@ func (s devFlowState) proposalReviewerPromptData() prompts.ProposalReviewerData 
 func (s devFlowState) designerPromptData(feedback string) prompts.DesignerData {
 	s.ensureOpenSpecDefaults()
 	return prompts.DesignerData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		Repo:             s.Repo,
-		BaseBranch:       s.BaseBranch,
-		DesignBranch:     s.DesignBranch,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
-		CodeRunner:       s.CodeRunner,
-		VerifyCommand:    s.VerifyCommand,
-		Feedback:         feedback,
+		IssueID:            s.IssueID,
+		Title:              s.Title,
+		IssueDescription:   s.IssueDescription,
+		Repo:               s.Repo,
+		BaseBranch:         s.BaseBranch,
+		DesignBranch:       s.DesignBranch,
+		ChangeID:           s.ChangeID,
+		ChangeDir:          s.ChangeDir,
+		CodeRunner:         s.CodeRunner,
+		VerifyCommand:      s.VerifyCommand,
+		Feedback:           feedback,
+		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		DesignSystemPath:   s.UIDesign.DesignSystemPath,
+		ScreensPath:        s.UIDesign.ScreensPath,
+		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
+		MockupViewport:     s.UIDesign.EffectiveViewport(),
+		ProposalHumanNotes: s.ProposalHumanNotes,
 	}
 }
 
 func (s devFlowState) designReviewerPromptData() prompts.DesignReviewerData {
 	s.ensureOpenSpecDefaults()
 	return prompts.DesignReviewerData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		BaseBranch:       s.BaseBranch,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
+		IssueID:            s.IssueID,
+		Title:              s.Title,
+		IssueDescription:   s.IssueDescription,
+		BaseBranch:         s.BaseBranch,
+		ChangeID:           s.ChangeID,
+		ChangeDir:          s.ChangeDir,
+		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		DesignSystemPath:   s.UIDesign.DesignSystemPath,
+		ScreensPath:        s.UIDesign.ScreensPath,
+		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
+		MockupViewport:     s.UIDesign.EffectiveViewport(),
+		ProposalHumanNotes: s.ProposalHumanNotes,
 	}
 }
 
 func (s devFlowState) specTasksPromptData(feedback string) prompts.SpecTasksData {
 	s.ensureOpenSpecDefaults()
 	return prompts.SpecTasksData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		Repo:             s.Repo,
-		BaseBranch:       s.BaseBranch,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
-		CodeRunner:       s.CodeRunner,
-		VerifyCommand:    s.VerifyCommand,
-		Feedback:         feedback,
+		IssueID:            s.IssueID,
+		Title:              s.Title,
+		IssueDescription:   s.IssueDescription,
+		Repo:               s.Repo,
+		BaseBranch:         s.BaseBranch,
+		ChangeID:           s.ChangeID,
+		ChangeDir:          s.ChangeDir,
+		CodeRunner:         s.CodeRunner,
+		VerifyCommand:      s.VerifyCommand,
+		Feedback:           feedback,
+		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		DesignSystemPath:   s.UIDesign.DesignSystemPath,
+		ScreensPath:        s.UIDesign.ScreensPath,
+		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
+		MockupViewport:     s.UIDesign.EffectiveViewport(),
+		ProposalHumanNotes: s.ProposalHumanNotes,
 	}
 }
 
 func (s devFlowState) specTasksReviewerPromptData() prompts.SpecTasksReviewerData {
 	s.ensureOpenSpecDefaults()
 	return prompts.SpecTasksReviewerData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		BaseBranch:       s.BaseBranch,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
+		IssueID:            s.IssueID,
+		Title:              s.Title,
+		IssueDescription:   s.IssueDescription,
+		BaseBranch:         s.BaseBranch,
+		ChangeID:           s.ChangeID,
+		ChangeDir:          s.ChangeDir,
+		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		DesignSystemPath:   s.UIDesign.DesignSystemPath,
+		ScreensPath:        s.UIDesign.ScreensPath,
+		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
+		MockupViewport:     s.UIDesign.EffectiveViewport(),
+		ProposalHumanNotes: s.ProposalHumanNotes,
 	}
 }
 

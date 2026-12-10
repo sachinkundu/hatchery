@@ -257,6 +257,14 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		if err != nil || !strings.Contains(rev, "design.md") {
 			t.Fatalf("DesignReviewer = (%q, %v)", rev, err)
 		}
+		for _, forbidden := range []string{"Mobbin", "mobbin", "hatchery-mockup", "ui_impact", ".hatchery/design/design", "*-motion.webp", "sensoryFeedback", "accessibilityReduceMotion"} {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("non-iOS designer prompt unexpectedly contains %q\ngot:\n%s", forbidden, out)
+			}
+			if strings.Contains(rev, forbidden) {
+				t.Errorf("non-iOS design_reviewer prompt unexpectedly contains %q\ngot:\n%s", forbidden, rev)
+			}
+		}
 	})
 
 	t.Run("spec_tasks & spec_tasks_reviewer", func(t *testing.T) {
@@ -281,6 +289,14 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		})
 		if err != nil || !strings.Contains(rev, "tasks.md") {
 			t.Fatalf("SpecTasksReviewer = (%q, %v)", rev, err)
+		}
+		for _, forbidden := range []string{"Mobbin", "mobbin", "ui_impact", "SwiftUI Motion", "sensoryFeedback", "accessibilityReduceMotion"} {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("non-iOS spec_tasks prompt unexpectedly contains %q\ngot:\n%s", forbidden, out)
+			}
+			if strings.Contains(rev, forbidden) {
+				t.Errorf("non-iOS spec_tasks_reviewer prompt unexpectedly contains %q\ngot:\n%s", forbidden, rev)
+			}
 		}
 	})
 
@@ -1040,4 +1056,394 @@ func TestJSONSchemas(t *testing.T) {
 			t.Fatalf("target_layer enum = %v, want %v", s.Properties["target_layer"].Enum, wantLayers)
 		}
 	})
+}
+
+func assertContainsAll(t *testing.T, label, got string, wants []string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(got, want) {
+			t.Errorf("%s missing %q\ngot:\n%s", label, want, got)
+		}
+	}
+}
+
+func assertContainsNone(t *testing.T, label, got string, forbidden []string) {
+	t.Helper()
+	for _, bad := range forbidden {
+		if strings.Contains(got, bad) {
+			t.Errorf("%s unexpectedly contains %q\ngot:\n%s", label, bad, got)
+		}
+	}
+}
+
+func TestIOSUIDesign_DesignerAndDesignReviewerTemplates(t *testing.T) {
+	promptsDir := filepath.Join("..", "..", "prompts")
+	r, err := NewDirRenderer(promptsDir)
+	if err != nil {
+		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
+	}
+
+	forbiddenWhenDisabled := []string{
+		"Mobbin",
+		"mobbin",
+		"hatchery-mockup",
+		"ui_impact",
+		"Should Not Leak",
+		"docs/design-system.md",
+		"docs/screens.md",
+		"393x852",
+		".hatchery/design/design",
+		"*-motion.webp",
+		"SwiftUI Motion",
+		"sensoryFeedback",
+		"accessibilityReduceMotion",
+		"Go with Option B",
+	}
+
+	t.Run("disabled omits all iOS UI/UX and ProposalHumanNotes blocks", func(t *testing.T) {
+		desDisabled, err := r.Render(Designer, DesignerData{
+			IssueID:            "SAC-414",
+			Title:              "Non-iOS backend service",
+			Repo:               "sachin/hatchery-test",
+			BaseBranch:         "main",
+			DesignBranch:       "hatchery/sac-414-design",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			CodeRunner:         "firecracker",
+			IOSUIDesignEnabled: false,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Should Not Leak"},
+			MockupViewport:     "393x852",
+			ProposalHumanNotes: "@sachin (approval): Go with Option B",
+		})
+		if err != nil {
+			t.Fatalf("Render(Designer disabled) error: %v", err)
+		}
+		assertContainsNone(t, "disabled Designer", desDisabled, forbiddenWhenDisabled)
+
+		revDisabled, err := r.Render(DesignReviewer, DesignReviewerData{
+			IssueID:            "SAC-414",
+			Title:              "Non-iOS backend service",
+			BaseBranch:         "main",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			IOSUIDesignEnabled: false,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Should Not Leak"},
+			MockupViewport:     "393x852",
+			ProposalHumanNotes: "@sachin (approval): Go with Option B",
+		})
+		if err != nil {
+			t.Fatalf("Render(DesignReviewer disabled) error: %v", err)
+		}
+		assertContainsNone(t, "disabled DesignReviewer", revDisabled, forbiddenWhenDisabled)
+	})
+
+	t.Run("enabled renders full iOS states, motion spec, review criteria and ProposalHumanNotes", func(t *testing.T) {
+		notes := "@sachin (approval): Go with Option B — pin quick-log pill above keyboard"
+		desEnabled, err := r.Render(Designer, DesignerData{
+			IssueID:            "SAC-414",
+			Title:              "Habit Streak Detail Sheet",
+			IssueDescription:   "Add interactive streak sheet with haptics",
+			Repo:               "sachin/polestr",
+			BaseBranch:         "main",
+			DesignBranch:       "hatchery/sac-414-design",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			CodeRunner:         "macos",
+			VerifyCommand:      "swift test",
+			IOSUIDesignEnabled: true,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Polestr UI & Motion References", "iOS Sheets"},
+			MockupViewport:     "402x874",
+			ProposalHumanNotes: notes,
+		})
+		if err != nil {
+			t.Fatalf("Render(Designer enabled) error: %v", err)
+		}
+		assertContainsAll(t, "enabled Designer", desEnabled, []string{
+			"openspec/changes/sac-414/.openspec.yaml",
+			"ui_impact: false",
+			"`docs/design-system.md`",
+			"`docs/screens.md`",
+			notes,
+			"list_collections",
+			"get_collection_contents",
+			"`[Polestr UI & Motion References iOS Sheets]`",
+			"search_flows",
+			"search_screens",
+			"search_sections",
+			"/usr/share/hatchery/mockup-kit/",
+			"hatchery-mockup render --viewport 402x874",
+			".hatchery/design/design/assets/",
+			"Default, Active/Focused/Expanded",
+			"Empty State",
+			"Loading/Skeleton",
+			"Error/Offline",
+			"Dark/Light",
+			"*-motion.webp",
+			"hatchery-mockup validate --dir .hatchery/design/design",
+			".hatchery/design/design/walkthrough.md",
+			"NEVER be committed to Git",
+			"## iOS UI/UX, SwiftUI Motion & Tactile Delight Specification",
+			".snappy(duration: 0.28, extraBounce: 0.08)",
+			".smooth",
+			".interactiveSpring",
+			"matchedGeometryEffect",
+			".navigationTransition(.zoom(...))",
+			".contentTransition(.numericText())",
+			".symbolEffect(...)",
+			".presentationDetents",
+			".presentationCornerRadius",
+			"150–320ms",
+			"ButtonStyle",
+			"sensoryFeedback(.impact/.selection/.success, trigger:)",
+			"@Environment(\\.accessibilityReduceMotion)",
+			"VoiceOver",
+			"mobbin_url",
+		})
+
+		revEnabled, err := r.Render(DesignReviewer, DesignReviewerData{
+			IssueID:            "SAC-414",
+			Title:              "Habit Streak Detail Sheet",
+			BaseBranch:         "main",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			IOSUIDesignEnabled: true,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Polestr UI & Motion References"},
+			MockupViewport:     "402x874",
+			ProposalHumanNotes: notes,
+		})
+		if err != nil {
+			t.Fatalf("Render(DesignReviewer enabled) error: %v", err)
+		}
+		assertContainsAll(t, "enabled DesignReviewer", revEnabled, []string{
+			"Staff iOS Design System & UX Delight Guardian",
+			"ui_impact: false",
+			"read_file",
+			".hatchery/design/design/assets/*",
+			".hatchery/design/design/walkthrough.md",
+			"`docs/design-system.md`",
+			"`docs/screens.md`",
+			"`402x874`",
+			"`[Polestr UI & Motion References]`",
+			notes,
+			"## iOS UI/UX, SwiftUI Motion & Tactile Delight Specification",
+			"*-motion.webp",
+			">400ms",
+			"@Environment(\\.accessibilityReduceMotion)",
+			"ProposalHumanNotes",
+			".hatchery/",
+		})
+	})
+
+	t.Run("minimal enabled uses 393x852 fallback and omits empty optional blocks", func(t *testing.T) {
+		desMin, err := r.Render(Designer, DesignerData{
+			IssueID:            "SAC-414",
+			Title:              "Minimal iOS Design",
+			Repo:               "sachin/hatchery-ios-test",
+			BaseBranch:         "main",
+			DesignBranch:       "hatchery/sac-414-design",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			IOSUIDesignEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("Render(Designer minimal enabled) error: %v", err)
+		}
+		assertContainsAll(t, "minimal enabled Designer", desMin, []string{"--viewport 393x852"})
+		assertContainsNone(t, "minimal enabled Designer", desMin, []string{"configured collections:", "Human proposal approval notes"})
+
+		revMin, err := r.Render(DesignReviewer, DesignReviewerData{
+			IssueID:            "SAC-414",
+			Title:              "Minimal iOS Design",
+			BaseBranch:         "main",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			IOSUIDesignEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("Render(DesignReviewer minimal enabled) error: %v", err)
+		}
+		assertContainsAll(t, "minimal enabled DesignReviewer", revMin, []string{"`393x852`"})
+		assertContainsNone(t, "minimal enabled DesignReviewer", revMin, []string{"configured curated Mobbin collections:", "Human proposal approval notes"})
+	})
+
+	if err := r.Validate(); err != nil {
+		t.Fatalf("Renderer.Validate() failed: %v", err)
+	}
+}
+
+func TestIOSUIDesign_SpecTasksAndReviewerTemplates(t *testing.T) {
+	promptsDir := filepath.Join("..", "..", "prompts")
+	r, err := NewDirRenderer(promptsDir)
+	if err != nil {
+		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
+	}
+
+	forbiddenWhenDisabled := []string{
+		"Mobbin",
+		"mobbin",
+		"ui_impact",
+		"Should Not Leak",
+		"docs/design-system.md",
+		"docs/screens.md",
+		"393x852",
+		"SwiftUI Motion",
+		"sensoryFeedback",
+		"accessibilityReduceMotion",
+		"Keep Option B compact chip height",
+	}
+
+	t.Run("disabled omits all iOS UI/UX and ProposalHumanNotes blocks", func(t *testing.T) {
+		stDisabled, err := r.Render(SpecTasks, SpecTasksData{
+			IssueID:            "SAC-414",
+			Title:              "Non-iOS backend service",
+			Repo:               "sachin/hatchery-test",
+			BaseBranch:         "main",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			CodeRunner:         "firecracker",
+			IOSUIDesignEnabled: false,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Should Not Leak"},
+			MockupViewport:     "393x852",
+			ProposalHumanNotes: "@sachin (approval): Keep Option B compact chip height",
+		})
+		if err != nil {
+			t.Fatalf("Render(SpecTasks disabled) error: %v", err)
+		}
+		assertContainsNone(t, "disabled SpecTasks", stDisabled, forbiddenWhenDisabled)
+
+		revDisabled, err := r.Render(SpecTasksReviewer, SpecTasksReviewerData{
+			IssueID:            "SAC-414",
+			Title:              "Non-iOS backend service",
+			BaseBranch:         "main",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			IOSUIDesignEnabled: false,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Should Not Leak"},
+			MockupViewport:     "393x852",
+			ProposalHumanNotes: "@sachin (approval): Keep Option B compact chip height",
+		})
+		if err != nil {
+			t.Fatalf("Render(SpecTasksReviewer disabled) error: %v", err)
+		}
+		assertContainsNone(t, "disabled SpecTasksReviewer", revDisabled, forbiddenWhenDisabled)
+	})
+
+	t.Run("enabled enforces non-droppable iOS states, tokens, motion, haptics and ProposalHumanNotes", func(t *testing.T) {
+		notes := "@sachin (approval): Keep Option B compact chip height"
+		stEnabled, err := r.Render(SpecTasks, SpecTasksData{
+			IssueID:            "SAC-414",
+			Title:              "Habit Streak Detail Sheet",
+			Repo:               "sachin/polestr",
+			BaseBranch:         "main",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			CodeRunner:         "macos",
+			VerifyCommand:      "swift test",
+			IOSUIDesignEnabled: true,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Polestr UI & Motion References"},
+			MockupViewport:     "402x874",
+			ProposalHumanNotes: notes,
+		})
+		if err != nil {
+			t.Fatalf("Render(SpecTasks enabled) error: %v", err)
+		}
+		assertContainsAll(t, "enabled SpecTasks", stEnabled, []string{
+			"openspec/changes/sac-414/.openspec.yaml",
+			"ui_impact: false",
+			"## iOS UI/UX, SwiftUI Motion & Tactile Delight Specification",
+			"`docs/design-system.md`",
+			"`docs/screens.md`",
+			"`402x874`",
+			"`[Polestr UI & Motion References]`",
+			notes,
+			"design-token invariant",
+			"SwiftUI transition/spring",
+			"sensoryFeedback",
+			"@Environment(\\.accessibilityReduceMotion)",
+			"openspec/changes/sac-414/specs/<capability>/spec.md",
+			"- [ ] X.Y",
+			"openspec/changes/sac-414/tasks.md",
+		})
+
+		revEnabled, err := r.Render(SpecTasksReviewer, SpecTasksReviewerData{
+			IssueID:            "SAC-414",
+			Title:              "Habit Streak Detail Sheet",
+			BaseBranch:         "main",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			IOSUIDesignEnabled: true,
+			DesignSystemPath:   "docs/design-system.md",
+			ScreensPath:        "docs/screens.md",
+			MobbinCollections:  []string{"Polestr UI & Motion References"},
+			MockupViewport:     "402x874",
+			ProposalHumanNotes: notes,
+		})
+		if err != nil {
+			t.Fatalf("Render(SpecTasksReviewer enabled) error: %v", err)
+		}
+		assertContainsAll(t, "enabled SpecTasksReviewer", revEnabled, []string{
+			"openspec/changes/sac-414/.openspec.yaml",
+			"ui_impact: false",
+			"## iOS UI/UX, SwiftUI Motion & Tactile Delight Specification",
+			"`docs/design-system.md`",
+			"`docs/screens.md`",
+			"`402x874`",
+			"`[Polestr UI & Motion References]`",
+			notes,
+			"Return `\"revise\"`",
+			"design-token invariant",
+			"sensoryFeedback",
+			"@Environment(\\.accessibilityReduceMotion)",
+			"- [ ] X.Y",
+		})
+	})
+
+	t.Run("minimal enabled uses 393x852 fallback and omits empty optional blocks", func(t *testing.T) {
+		stMin, err := r.Render(SpecTasks, SpecTasksData{
+			IssueID:            "SAC-414",
+			Title:              "Minimal iOS Specs",
+			Repo:               "sachin/hatchery-ios-test",
+			BaseBranch:         "main",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			IOSUIDesignEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("Render(SpecTasks minimal enabled) error: %v", err)
+		}
+		assertContainsAll(t, "minimal enabled SpecTasks", stMin, []string{"`393x852`"})
+		assertContainsNone(t, "minimal enabled SpecTasks", stMin, []string{"curated Mobbin collections:", "Human proposal approval notes"})
+
+		revMin, err := r.Render(SpecTasksReviewer, SpecTasksReviewerData{
+			IssueID:            "SAC-414",
+			Title:              "Minimal iOS Specs",
+			BaseBranch:         "main",
+			ChangeID:           "sac-414",
+			ChangeDir:          "openspec/changes/sac-414",
+			IOSUIDesignEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("Render(SpecTasksReviewer minimal enabled) error: %v", err)
+		}
+		assertContainsAll(t, "minimal enabled SpecTasksReviewer", revMin, []string{"`393x852`"})
+		assertContainsNone(t, "minimal enabled SpecTasksReviewer", revMin, []string{"curated Mobbin collections:", "Human proposal approval notes"})
+	})
+
+	if err := r.Validate(); err != nil {
+		t.Fatalf("Renderer.Validate() failed: %v", err)
+	}
 }
