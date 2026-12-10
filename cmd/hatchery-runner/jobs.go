@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"hatchery/internal/microvm"
+	"hatchery/internal/rootfs"
 )
 
 const minimumFreeBytes = 12 << 30
@@ -34,6 +35,7 @@ type jobServer struct {
 	credentialsDir string
 	runVMFn        func(ctx context.Context, result *microvm.Result, request microvm.Request, bundle string, secrets map[string]string) error
 	checkSpaceFn   func() error
+	imageBuilder   *rootfs.Builder
 
 	mu          sync.Mutex
 	activeID    string

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -11,20 +12,24 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
+
+	"hatchery/internal/rootfs"
 )
 
 const defaultStateDir = "/var/lib/hatchery-firecracker"
 
 var (
-	stateDir  = defaultStateDir
-	jailBase  = stateDir + "/jails"
-	jailDir   = jailBase + "/firecracker"
-	jobsDir   = stateDir + "/jobs"
-	inboxDir  = stateDir + "/inbox"
-	imagesDir = stateDir + "/images"
-	libexec   = "/usr/local/libexec/hatchery"
+	stateDir   = defaultStateDir
+	jailBase   = stateDir + "/jails"
+	jailDir    = jailBase + "/firecracker"
+	jobsDir    = stateDir + "/jobs"
+	inboxDir   = stateDir + "/inbox"
+	imagesDir  = stateDir + "/images"
+	harnessDir = stateDir + "/harness"
+	libexec    = "/usr/local/libexec/hatchery"
 )
 
 func imagesPath() string {
@@ -34,10 +39,27 @@ func imagesPath() string {
 	return imagesDir
 }
 
+func harnessPath() string {
+	if stateDir != defaultStateDir {
+		return filepath.Join(stateDir, "harness")
+	}
+	return harnessDir
+}
+
 func main() {
+	if hasBuildImageFlag(os.Args[1:]) {
+		if err := runBuildImageCLI(context.Background(), os.Args[1:], os.Stdout, nil); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if err := serve(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func hasBuildImageFlag(args []string) bool {
+	return slices.Contains(args, "--build-image") || slices.Contains(args, "-build-image")
 }
 
 func serve() error {
@@ -69,6 +91,9 @@ func serve() error {
 			return err
 		}
 	}
+	if err := rootfs.SweepStaleTempEntries(imagesPath(), 2*time.Hour, nil); err != nil {
+		return fmt.Errorf("sweep stale rootfs build artifacts: %w", err)
+	}
 	jobs := &jobServer{vmmUID: uid, vmmGID: gid}
 	if err := jobs.recover(); err != nil {
 		return fmt.Errorf("recover job records: %w", err)
@@ -76,6 +101,7 @@ func serve() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", jobs.runnerStatus)
+	mux.HandleFunc("POST /images/ensure", jobs.ensureImage)
 	mux.HandleFunc("PUT /jobs/{id}", jobs.submit)
 	mux.HandleFunc("GET /jobs/{id}", jobs.status)
 	mux.HandleFunc("POST /jobs/{id}/cancel", jobs.cancel)

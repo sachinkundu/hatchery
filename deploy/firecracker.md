@@ -9,7 +9,7 @@
 | Concurrent VMs | 1 |
 | Guest resources | 2 vCPUs, 4 GiB RAM, 2 GiB workspace disk |
 | Guest networking | `eth0` (`10.200.0.2/30`) via `hatchery-tap0` (`10.200.0.1/30`), NAT masquerade outbound, DNS via `10.200.0.1:53`, host/LAN/Docker/Tailscale blocked |
-| Runner service resources | 2 CPUs, 5 GiB RAM, zero swap |
+| Runner service resources | 2 CPUs, 6 GiB RAM, 256 tasks, zero swap |
 | VM lifetime | 24 hours including setup, boot, execution, and export |
 | Guest heartbeat | Every 2 seconds, with a 60-second watchdog |
 | Logs | First 8 MiB per stream, saved incrementally on the server |
@@ -150,6 +150,30 @@ sudo curl --fail --silent --show-error --unix-socket /run/hatchery-runner.sock \
   http://runner/status
 # {"status":"ok","busy":false,"active_job_id":"","active_image":""}
 ```
+
+### Per-project Dockerfile rootfs builder & LRU cache
+
+`hatchery-runner` builds content-addressed `<repo-slug>-<hash16>.ext4` rootfs images from a project's Dockerfile (`.hatchery/Dockerfile` by convention, or an explicit relative path such as `deploy/ci.Dockerfile`), overlaying Hatchery's 4-binary guest harness (`init`, `agy`, `openspec` + `openspec-skills/`, `termshot`, plus optional `busybox`), `/etc/hatchery/image.env`, UID/GID `1000` `hatchery`, host CA bundle, and `/etc/resolv.conf`.
+
+1. **Stage the 4-binary guest harness on `homedesktop`** (requires Docker daemon for project builds and `e2fsprogs`/`mkfs.ext4`):
+
+```bash
+sudo deploy/build-guest.sh --export-harness /var/lib/hatchery-firecracker/harness
+```
+
+2. **Pre-warm or build a project rootfs from a trusted local checkout:**
+
+```bash
+sudo deploy/build-project-rootfs.sh \
+  --repo sachin/hatchery \
+  --context /opt/hatchery/src \
+  --dockerfile deploy/ci.Dockerfile
+```
+
+3. **On-demand build via `POST /images/ensure` over `/run/hatchery-runner.sock`:**
+   - Accepts `{"job_id":"<uuid>","repo":"owner/repo","dockerfile":"deploy/ci.Dockerfile"}` (omitting `dockerfile` auto-detects `.hatchery/Dockerfile` and returns `{"image":"","cache_hit":false}` if absent; specifying a missing explicit `dockerfile` fails closed with HTTP `400`).
+   - **Cache & LRU eviction:** Cached images (`0444`) live in `/var/lib/hatchery-firecracker/images/`. Cache hits touch `mtime` and return immediately with zero Docker/mkfs calls; concurrent builds for the same image serialize via a single-flight lock; LRU pruning protects the active VM image and in-flight builds and fails with HTTP `507` if free disk space cannot meet the `16 GiB` build target. Stale `.stage-*`/`.ctx-*`/`.next` scratch entries are swept on runner startup.
+   - **Trust & network boundary:** `POST /images/ensure` is exposed only on the local Unix socket and runs Docker builds via the host Docker daemon. Callers must only supply a `job_id` produced by a trusted clean checkout of the repository's base branch (never an archive mutated by untrusted agent code). To isolate build `RUN` steps onto an egress-firewalled Docker network (BuildKit does not allow custom networks via `docker build --network`), create a dedicated Buildx `docker-container` builder attached to that network (`docker buildx create --name hatchery-builder --driver docker-container --driver-opt network=<egress-filtered-net>`) and configure `HATCHERY_DOCKER_BUILDER=hatchery-builder` (or `--docker-builder hatchery-builder`), which runs `docker buildx build --builder hatchery-builder --load`.
 
 ## Verify
 

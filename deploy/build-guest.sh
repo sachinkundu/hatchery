@@ -2,10 +2,52 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-image=$(realpath -m "${1:?usage: deploy/build-guest.sh /path/to/new-rootfs.ext4}")
-if [[ -e "$image" ]]; then
-    echo "image already exists: $image" >&2
+
+usage() {
+    echo "usage: deploy/build-guest.sh [--export-harness /path/to/harness-dir] [/path/to/new-rootfs.ext4]" >&2
     exit 1
+}
+
+harness_dir="${HATCHERY_EXPORT_HARNESS_DIR:-}"
+image=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --export-harness)
+            [[ $# -ge 2 ]] || usage
+            harness_dir="$2"
+            shift 2
+            ;;
+        --export-harness=*)
+            harness_dir="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            ;;
+        -*)
+            echo "unknown option: $1" >&2
+            usage
+            ;;
+        *)
+            [[ -z "$image" ]] || usage
+            image="$1"
+            shift
+            ;;
+    esac
+done
+
+if [[ -z "$image" && -z "$harness_dir" ]]; then
+    usage
+fi
+if [[ -n "$image" ]]; then
+    image=$(realpath -m "$image")
+    if [[ -e "$image" ]]; then
+        echo "image already exists: $image" >&2
+        exit 1
+    fi
+fi
+if [[ -n "$harness_dir" ]]; then
+    harness_dir=$(realpath -m "$harness_dir")
 fi
 
 stage=$(mktemp -d)
@@ -74,41 +116,48 @@ install_agy() {
 }
 
 install -m 0755 "${HATCHERY_BUSYBOX:-/bin/busybox}" "$root/bin/busybox"
-"$root/bin/busybox" --list | while read -r applet; do
-    [[ "$applet" == busybox ]] || ln -s busybox "$root/bin/$applet"
-done
+if [[ -n "$image" ]]; then
+    "$root/bin/busybox" --list | while read -r applet; do
+        [[ "$applet" == busybox ]] || ln -s busybox "$root/bin/$applet"
+    done
 
-install -m 0644 "${HATCHERY_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}" \
-    "$root/etc/ssl/certs/ca-certificates.crt"
-printf 'nameserver %s\n' "${HATCHERY_DNS_SERVER:-10.200.0.1}" > "$root/etc/resolv.conf"
-printf '127.0.0.1 localhost\n' > "$root/etc/hosts"
-printf 'hosts: files dns\n' > "$root/etc/nsswitch.conf"
-printf 'root:x:0:0:root:/root:/bin/sh\nhatchery:x:1000:1000:hatchery:/work/.hatchery:/bin/sh\n' > "$root/etc/passwd"
-printf 'root:x:0:\nhatchery:x:1000:\n' > "$root/etc/group"
-chmod 0644 "$root/etc/resolv.conf" "$root/etc/hosts" "$root/etc/nsswitch.conf" "$root/etc/passwd" "$root/etc/group"
+    install -m 0644 "${HATCHERY_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}" \
+        "$root/etc/ssl/certs/ca-certificates.crt"
+    printf 'nameserver %s\n' "${HATCHERY_DNS_SERVER:-10.200.0.1}" > "$root/etc/resolv.conf"
+    printf '127.0.0.1 localhost\n' > "$root/etc/hosts"
+    printf 'hosts: files dns\n' > "$root/etc/nsswitch.conf"
+    printf 'root:x:0:0:root:/root:/bin/sh\nhatchery:x:1000:1000:hatchery:/work/.hatchery:/bin/sh\n' > "$root/etc/passwd"
+    printf 'root:x:0:\nhatchery:x:1000:\n' > "$root/etc/group"
+    chmod 0644 "$root/etc/resolv.conf" "$root/etc/hosts" "$root/etc/nsswitch.conf" "$root/etc/passwd" "$root/etc/group"
 
-# Install git and its HTTPS remote helpers along with required shared libraries.
-git_bin="${HATCHERY_GIT:-/usr/bin/git}"
-git_core="${HATCHERY_GIT_CORE:-/usr/lib/git-core}"
-install -m 0755 "$git_bin" "$root/usr/bin/git"
-copy_elf_deps "$git_bin"
-if [[ -x "$git_core/git-remote-http" ]]; then
-    install -m 0755 "$git_core/git-remote-http" "$root/usr/lib/git-core/git-remote-http"
-    ln -sf git-remote-http "$root/usr/lib/git-core/git-remote-https"
-    copy_elf_deps "$git_core/git-remote-http"
-fi
-if [[ -x "$git_core/git-http-fetch" ]]; then
-    install -m 0755 "$git_core/git-http-fetch" "$root/usr/lib/git-core/git-http-fetch"
-    copy_elf_deps "$git_core/git-http-fetch"
-fi
-if [[ -d /usr/share/git-core/templates ]]; then
-    cp -a /usr/share/git-core/templates "$root/usr/share/git-core/templates"
-fi
-for nss_lib in /usr/lib/x86_64-linux-gnu/libnss_files.so.2 /usr/lib/x86_64-linux-gnu/libnss_dns.so.2 /usr/lib/x86_64-linux-gnu/libresolv.so.2; do
-    if [[ -e "$nss_lib" ]]; then
-        copy_file_to_root "$nss_lib"
+    # Install git and its HTTPS remote helpers along with required shared libraries.
+    git_bin="${HATCHERY_GIT:-/usr/bin/git}"
+    git_core="${HATCHERY_GIT_CORE:-/usr/lib/git-core}"
+    install -m 0755 "$git_bin" "$root/usr/bin/git"
+    copy_elf_deps "$git_bin"
+    if [[ -x "$git_core/git-remote-http" ]]; then
+        install -m 0755 "$git_core/git-remote-http" "$root/usr/lib/git-core/git-remote-http"
+        ln -sf git-remote-http "$root/usr/lib/git-core/git-remote-https"
+        copy_elf_deps "$git_core/git-remote-http"
     fi
-done
+    if [[ -x "$git_core/git-http-fetch" ]]; then
+        install -m 0755 "$git_core/git-http-fetch" "$root/usr/lib/git-core/git-http-fetch"
+        copy_elf_deps "$git_core/git-http-fetch"
+    fi
+    if [[ -d /usr/share/git-core/templates ]]; then
+        cp -a /usr/share/git-core/templates "$root/usr/share/git-core/templates"
+    fi
+    for nss_lib in /usr/lib/x86_64-linux-gnu/libnss_files.so.2 /usr/lib/x86_64-linux-gnu/libnss_dns.so.2 /usr/lib/x86_64-linux-gnu/libresolv.so.2; do
+        if [[ -e "$nss_lib" ]]; then
+            copy_file_to_root "$nss_lib"
+        fi
+    done
+
+    # Install bash (required by agy CLI's shell tool) and its shared libraries.
+    bash_bin="${HATCHERY_BASH:-/bin/bash}"
+    install -m 0755 "$bash_bin" "$root/bin/bash"
+    copy_elf_deps "$bash_bin"
+fi
 
 install_openspec() {
     local dst="$root/usr/bin/openspec"
@@ -119,12 +168,14 @@ install_openspec() {
         curl -fsSL -o "$stage/install-openspec.sh" "$installer_url"
         OPENSPEC_INSTALL_DIR="$root/usr/bin" sh "$stage/install-openspec.sh"
     fi
-    copy_elf_deps "$dst"
-    for cpp_lib in /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /usr/lib/x86_64-linux-gnu/libgcc_s.so.1; do
-        if [[ -e "$cpp_lib" ]]; then
-            copy_file_to_root "$cpp_lib"
-        fi
-    done
+    if [[ -n "$image" ]]; then
+        copy_elf_deps "$dst"
+        for cpp_lib in /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /usr/lib/x86_64-linux-gnu/libgcc_s.so.1; do
+            if [[ -e "$cpp_lib" ]]; then
+                copy_file_to_root "$cpp_lib"
+            fi
+        done
+    fi
 
     local seed_home="$stage/openspec-home"
     local seed_proj="$stage/openspec-seed"
@@ -159,10 +210,36 @@ JSON
     done
 }
 
-# Install bash (required by agy CLI's shell tool) and its shared libraries.
-bash_bin="${HATCHERY_BASH:-/bin/bash}"
-install -m 0755 "$bash_bin" "$root/bin/bash"
-copy_elf_deps "$bash_bin"
+export_harness() {
+    local dst_dir="$1"
+    mkdir -p "$dst_dir"
+    chmod 0755 "$dst_dir"
+
+    install -m 0755 "$root/init" "$dst_dir/init.next"
+    mv -f "$dst_dir/init.next" "$dst_dir/init"
+
+    install -m 0755 "$root/usr/bin/agy" "$dst_dir/agy.next"
+    mv -f "$dst_dir/agy.next" "$dst_dir/agy"
+
+    install -m 0755 "$root/usr/bin/openspec" "$dst_dir/openspec.next"
+    mv -f "$dst_dir/openspec.next" "$dst_dir/openspec"
+
+    install -m 0755 "$root/usr/bin/termshot" "$dst_dir/termshot.next"
+    mv -f "$dst_dir/termshot.next" "$dst_dir/termshot"
+
+    install -m 0755 "$root/bin/busybox" "$dst_dir/busybox.next"
+    mv -f "$dst_dir/busybox.next" "$dst_dir/busybox"
+
+    if [[ -d "$root/usr/share/hatchery/openspec-skills" ]]; then
+        rm -rf -- "$dst_dir/openspec-skills.next"
+        mkdir -p "$dst_dir/openspec-skills.next"
+        cp -a "$root/usr/share/hatchery/openspec-skills/." "$dst_dir/openspec-skills.next/"
+        find "$dst_dir/openspec-skills.next" -type d -exec chmod 0755 {} +
+        find "$dst_dir/openspec-skills.next" -type f -exec chmod 0644 {} +
+        rm -rf -- "$dst_dir/openspec-skills"
+        mv "$dst_dir/openspec-skills.next" "$dst_dir/openspec-skills"
+    fi
+}
 
 # Install agy CLI (static musl build by default, or HATCHERY_AGY override).
 install_agy
@@ -170,12 +247,20 @@ install_agy
 # Install OpenSpec CLI standalone binary and pre-generated agent skills.
 install_openspec
 
-go_root=$(go env GOROOT)
-cp -a "$go_root" "$root/go"
-chmod 0755 "$root" "$root/go"
-chmod 1777 "$root/tmp"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/usr/bin/termshot" ./cmd/hatchery-termshot
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/init" ./cmd/hatchery-guest
-truncate -s "${HATCHERY_ROOTFS_SIZE:-1536M}" "$stage/rootfs.ext4"
-mkfs.ext4 -q -F -d "$root" "$stage/rootfs.ext4"
-mv --no-clobber "$stage/rootfs.ext4" "$image"
+chmod 0755 "$root/usr/bin/termshot" "$root/init"
+
+if [[ -n "$harness_dir" ]]; then
+    export_harness "$harness_dir"
+fi
+
+if [[ -n "$image" ]]; then
+    go_root=$(go env GOROOT)
+    cp -a "$go_root" "$root/go"
+    chmod 0755 "$root" "$root/go"
+    chmod 1777 "$root/tmp"
+    truncate -s "${HATCHERY_ROOTFS_SIZE:-1536M}" "$stage/rootfs.ext4"
+    mkfs.ext4 -q -F -d "$root" "$stage/rootfs.ext4"
+    mv --no-clobber "$stage/rootfs.ext4" "$image"
+fi
