@@ -3964,3 +3964,108 @@ func TestMeliousAuthErrorDetectionVsAgyOAuthEscalation(t *testing.T) {
 		}
 	})
 }
+
+func TestParseReviewVerdictInvalidJSONEscapesAndOpenCodeContract(t *testing.T) {
+	t.Run("prose with unmatched quote followed by verdict line with invalid and valid escapes", func(t *testing.T) {
+		raw := "All three review passes completed; summarizing the \"synthesis before emitting JSON:\n" +
+			`{"verdict":"approve","summary":"Looks good\nChecked \"strict\" rules \\ kept \u003cok\u003e","findings":[{"category":"testing","severity":"low","path":"math_test.go","line":42,"title":"Regex note","message":"Quoted go test -run positive_\[0,10\]_lo-1 with pattern \d+ and path \users\foo plus \"quoted\" and \\literal\nline2 \u003ctag\u003e"}]}`
+		verdict, err := parseReviewVerdict(raw)
+		if err != nil {
+			t.Fatalf("parseReviewVerdict failed: %v", err)
+		}
+		if verdict.Verdict != "approve" {
+			t.Fatalf("verdict = %q, want approve", verdict.Verdict)
+		}
+		wantSummary := "Looks good\nChecked \"strict\" rules \\ kept <ok>"
+		if verdict.Summary != wantSummary {
+			t.Fatalf("summary = %q, want %q", verdict.Summary, wantSummary)
+		}
+		if len(verdict.Findings) != 1 {
+			t.Fatalf("len(findings) = %d, want 1", len(verdict.Findings))
+		}
+		wantMsg := "Quoted go test -run positive_\\[0,10\\]_lo-1 with pattern \\d+ and path \\users\foo plus \"quoted\" and \\literal\nline2 <tag>"
+		if verdict.Findings[0].Message != wantMsg {
+			t.Fatalf("finding message = %q, want %q", verdict.Findings[0].Message, wantMsg)
+		}
+	})
+
+	t.Run("multi-line pretty-printed embedded JSON with invalid regex escapes surrounded by prose", func(t *testing.T) {
+		raw := "Reviewer notes with an unmatched \" quote and {non-json brace} before the object:\n" +
+			"{\n" +
+			"  \"verdict\": \"revise\",\n" +
+			"  \"summary\": \"Tighten regex \\s+ and \\w+ checks\",\n" +
+			"  \"findings\": [\n" +
+			"    {\n" +
+			"      \"category\": \"correctness\",\n" +
+			"      \"severity\": \"medium\",\n" +
+			"      \"path\": \"parser.go\",\n" +
+			"      \"line\": 18,\n" +
+			"      \"message\": \"Handle positive_\\[0,10\\]_lo-1 and \\$var\\.\"\n" +
+			"    }\n" +
+			"  ]\n" +
+			"}\n" +
+			"Trailing commentary after the JSON object.\n"
+
+		verdict, err := parseReviewVerdict(raw)
+		if err != nil {
+			t.Fatalf("parseReviewVerdict embedded failed: %v", err)
+		}
+		if verdict.Verdict != "revise" {
+			t.Fatalf("verdict = %q, want revise", verdict.Verdict)
+		}
+		if verdict.Summary != `Tighten regex \s+ and \w+ checks` {
+			t.Fatalf("summary = %q", verdict.Summary)
+		}
+		if len(verdict.Findings) != 1 || verdict.Findings[0].Message != `Handle positive_\[0,10\]_lo-1 and \$var\.` {
+			t.Fatalf("unexpected findings: %+v", verdict.Findings)
+		}
+	})
+
+	t.Run("fenced json block with invalid escapes", func(t *testing.T) {
+		directFenced := "```json\n" +
+			"{\n" +
+			"  \"verdict\": \"approve\",\n" +
+			"  \"summary\": \"Regex positive_\\[0,10\\]_lo-1 and \\d+ verified\"\n" +
+			"}\n" +
+			"```"
+		verdict, err := parseReviewVerdict(directFenced)
+		if err != nil {
+			t.Fatalf("parseReviewVerdict direct fenced failed: %v", err)
+		}
+		if verdict.Verdict != "approve" || verdict.Summary != `Regex positive_\[0,10\]_lo-1 and \d+ verified` {
+			t.Fatalf("unexpected direct fenced verdict: %+v", verdict)
+		}
+
+		proseFenced := "Here is my \"verdict:\n```json\n" +
+			"{\"verdict\":\"revise\",\"summary\":\"Fix \\+ and \\' escapes in \\u12zz\"}\n" +
+			"```\nDone."
+		verdict, err = parseReviewVerdict(proseFenced)
+		if err != nil {
+			t.Fatalf("parseReviewVerdict prose fenced failed: %v", err)
+		}
+		if verdict.Verdict != "revise" || verdict.Summary != `Fix \+ and \' escapes in \u12zz` {
+			t.Fatalf("unexpected prose fenced verdict: %+v", verdict)
+		}
+	})
+
+	t.Run("repairInvalidJSONStringEscapes handles edge cases", func(t *testing.T) {
+		valid := `{"a":"\"\\\/\b\f\n\r\t\u003c\\["}`
+		if got := repairInvalidJSONStringEscapes(valid); got != valid {
+			t.Fatalf("valid JSON modified: got %q, want %q", got, valid)
+		}
+		if got := repairInvalidJSONStringEscapes(`{"a":"trailing\`); got != `{"a":"trailing\\` {
+			t.Fatalf("trailing backslash = %q", got)
+		}
+		if got := repairInvalidJSONStringEscapes(`{"a":"short\u12"}`); got != `{"a":"short\\u12"}` {
+			t.Fatalf("short unicode escape = %q", got)
+		}
+	})
+
+	t.Run("appendOpenCodeJSONContract instructs double-escaping backslashes", func(t *testing.T) {
+		got := appendOpenCodeJSONContract("Review the diff.", reviewVerdictSchema)
+		wantLine := "Escape every literal backslash inside JSON string values as \\\\ (for example, write \\\\[ and \\\\d, never \\[ or \\d)."
+		if !strings.Contains(got, wantLine) {
+			t.Fatalf("expected OpenCode contract to contain %q, got:\n%s", wantLine, got)
+		}
+	})
+}
