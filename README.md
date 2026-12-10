@@ -80,6 +80,8 @@ Follow [`docs/project-onboarding.md`](docs/project-onboarding.md) for the six-la
 
 For Staging/Prod Hatchet tenant isolation, drain-gated promotion, per-project Firecracker `Dockerfile` rootfs overlays, and self-hosting Hatchery, see [`docs/staging-and-self-hosting.md`](docs/staging-and-self-hosting.md).
 
+For the planned Mobbin-grounded UI/UX designer workflow, visual `[Proposal]`/`[Design]` mockup PRs, and animated `.webp` motion verification, see [`docs/ui-ux-mobbin-flow.md`](docs/ui-ux-mobbin-flow.md).
+
 ## Development & Testing
 
 ```bash
