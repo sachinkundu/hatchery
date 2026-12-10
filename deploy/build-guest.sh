@@ -263,6 +263,57 @@ JSON
     done
 }
 
+install_mobbin_plugin() {
+    local dst="$root/usr/share/hatchery/mobbin-plugin"
+    local src_dir=""
+    if [[ -n "${HATCHERY_MOBBIN_PLUGIN_DIR:-}" ]]; then
+        if [[ ! -d "$HATCHERY_MOBBIN_PLUGIN_DIR" ]]; then
+            echo "HATCHERY_MOBBIN_PLUGIN_DIR does not exist: $HATCHERY_MOBBIN_PLUGIN_DIR" >&2
+            exit 1
+        fi
+        src_dir="$HATCHERY_MOBBIN_PLUGIN_DIR"
+    else
+        local commit="29833bd81a9d40dc35b95f5a591b4561787f040a"
+        local url="https://github.com/mobbin/skills/archive/${commit}.tar.gz"
+        local expected_sha256="499a75845b61a779acd884aeb170719afd9ebc6f1c256969f265c6fba939bd3a"
+        local archive="$stage/mobbin-skills.tar.gz"
+        curl -fsSL -o "$archive" "$url"
+        if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c - >/dev/null
+        else
+            printf '%s  %s\n' "$expected_sha256" "$archive" | shasum -a 256 -c - >/dev/null
+        fi
+        mkdir -p "$stage/mobbin-unpack"
+        tar -xzf "$archive" -C "$stage/mobbin-unpack"
+        src_dir="$stage/mobbin-unpack/skills-${commit}"
+        if [[ ! -d "$src_dir" ]]; then
+            echo "expected unpacked directory not found: $src_dir" >&2
+            exit 1
+        fi
+    fi
+
+    for required_file in plugin.json mcp_config.json; do
+        if [[ ! -f "$src_dir/$required_file" ]]; then
+            echo "mobbin plugin source missing $required_file: $src_dir" >&2
+            exit 1
+        fi
+    done
+
+    rm -rf -- "$dst"
+    mkdir -p "$dst/skills"
+    install -m 0644 "$src_dir/plugin.json" "$dst/plugin.json"
+    install -m 0644 "$src_dir/mcp_config.json" "$dst/mcp_config.json"
+    for skill in best-practices search redesign-screen plain-writing; do
+        if [[ ! -d "$src_dir/skills/$skill" ]]; then
+            echo "mobbin plugin source missing skill directory skills/$skill: $src_dir" >&2
+            exit 1
+        fi
+        cp -a "$src_dir/skills/$skill" "$dst/skills/$skill"
+    done
+    find "$dst" -type d -exec chmod 0755 {} +
+    find "$dst" -type f -exec chmod 0644 {} +
+}
+
 export_harness() {
     local dst_dir="$1"
     mkdir -p "$dst_dir"
@@ -295,6 +346,16 @@ export_harness() {
         rm -rf -- "$dst_dir/openspec-skills"
         mv "$dst_dir/openspec-skills.next" "$dst_dir/openspec-skills"
     fi
+
+    if [[ -d "$root/usr/share/hatchery/mobbin-plugin" ]]; then
+        rm -rf -- "$dst_dir/mobbin-plugin.next"
+        mkdir -p "$dst_dir/mobbin-plugin.next"
+        cp -a "$root/usr/share/hatchery/mobbin-plugin/." "$dst_dir/mobbin-plugin.next/"
+        find "$dst_dir/mobbin-plugin.next" -type d -exec chmod 0755 {} +
+        find "$dst_dir/mobbin-plugin.next" -type f -exec chmod 0644 {} +
+        rm -rf -- "$dst_dir/mobbin-plugin"
+        mv "$dst_dir/mobbin-plugin.next" "$dst_dir/mobbin-plugin"
+    fi
 }
 
 # Install agy CLI (static musl build by default, or HATCHERY_AGY override).
@@ -305,6 +366,9 @@ install_opencode
 
 # Install OpenSpec CLI standalone binary and pre-generated agent skills.
 install_openspec
+
+# Install pinned Mobbin plugin metadata and skills bundle.
+install_mobbin_plugin
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/usr/bin/termshot" ./cmd/hatchery-termshot
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/init" ./cmd/hatchery-guest

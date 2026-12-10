@@ -37,6 +37,11 @@ const (
 		"On macOS/iOS workers, update the `hatchery-melious` credential in macOS Keychain:\n" +
 		"```bash\nsecurity add-generic-password -s hatchery-melious -a \"$USER\" -w '<key>' -U\n```\n\n" +
 		"Then reply `/resume auth` on this issue to retry from the last saved workspace (or `/abort auth` to stop)."
+
+	mobbinAuthEscalationComment = "Sandboxed `agy` invocation failed due to missing, expired, or rotated Mobbin MCP OAuth credentials.\n\n" +
+		"If Mobbin is disconnected in Antigravity, click **Reconnect** on Mobbin in the Antigravity Plugins Manager, then sync the token from macOS:\n" +
+		"```bash\n./deploy/sync-mobbin-oauth.sh\n```\n\n" +
+		"Then reply `/resume auth` on this issue to retry from the last saved workspace (or `/abort auth` to stop)."
 )
 
 var stageToModelRole = map[string]string{
@@ -1033,6 +1038,87 @@ func hasHTTPAuthStatusCode(lower string) bool {
 	return false
 }
 
+type stepAuthFailure uint8
+
+const (
+	stepAuthFailureNone stepAuthFailure = iota
+	stepAuthFailureRunner
+	stepAuthFailureMobbin
+)
+
+func shouldAttachMobbinCredential(state *devFlowState, stage, runner string) bool {
+	if state == nil || !state.HasIOSMobbinUIDesign() {
+		return false
+	}
+	if cmp.Or(strings.TrimSpace(runner), models.RunnerAgy) != models.RunnerAgy {
+		return false
+	}
+	switch strings.TrimSpace(stage) {
+	case "propose", "design", "pr-feedback":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMobbinAuthFailure(
+	creds []string,
+	res microvm.Result,
+	stdout, stderr string,
+	parsed agyJSONOutput,
+	runErr error,
+) bool {
+	if !slices.Contains(creds, microvm.CredentialMobbin) {
+		return false
+	}
+	if runErr != nil {
+		lowerErr := strings.ToLower(runErr.Error())
+		if isSandboxPreconditionFailed(runErr) && strings.Contains(lowerErr, "mobbin") {
+			return true
+		}
+		if strings.Contains(lowerErr, "mobbin credential not found") || hasMobbinAuthText(lowerErr) {
+			return true
+		}
+	}
+	return slices.ContainsFunc([]string{stdout, stderr, res.Error, parsed.Error, parsed.Response}, hasMobbinAuthText)
+}
+
+func hasMobbinAuthText(msg string) bool {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ReplaceAll(strings.ToLower(trimmed), "\u2019", "'")
+	for _, needle := range []string{
+		"mobbin mcp isn't working",
+		"mobbin mcp isn't connected",
+		"refresh_token_already_used",
+		"invalid refresh token",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	if !strings.Contains(lower, "api.mobbin.com/mcp") {
+		return false
+	}
+	for _, authNeedle := range []string{
+		"oauth2: cannot fetch token",
+		"401",
+		"403",
+		"unauthorized",
+	} {
+		if strings.Contains(lower, authNeedle) {
+			return true
+		}
+	}
+	return false
+}
+
+func mobbinAuthFailureError(stage string) error {
+	return fmt.Errorf("mobbin MCP %s authentication failed (reconnect Mobbin in Antigravity if needed and run ./deploy/sync-mobbin-oauth.sh)", stage)
+}
+
 func isStepAuthFailure(runner string, res microvm.Result, stdout, stderr string, runErr error) bool {
 	if runner == models.RunnerOpenCode {
 		return isMeliousAuthFailure(res, stdout, stderr, runErr)
@@ -1061,6 +1147,20 @@ func authEscalationMessage(runner string) string {
 	return authEscalationComment
 }
 
+func stepAuthFailureError(authFailure stepAuthFailure, runner, stage string) error {
+	if authFailure == stepAuthFailureMobbin {
+		return mobbinAuthFailureError(stage)
+	}
+	return authFailureError(runner, stage)
+}
+
+func stepAuthEscalationComment(authFailure stepAuthFailure, runner string) string {
+	if authFailure == stepAuthFailureMobbin {
+		return mobbinAuthEscalationComment
+	}
+	return authEscalationMessage(runner)
+}
+
 func runAgyStepWithAuthEscalation(
 	ctx hatchet.DurableContext,
 	rt devFlowRuntime,
@@ -1068,17 +1168,7 @@ func runAgyStepWithAuthEscalation(
 	state *devFlowState,
 	spec agyStepSpec,
 ) (microvm.Result, agyJSONOutput, error) {
-	if state != nil {
-		if spec.IssueID == "" {
-			spec.IssueID = state.IssueID
-		}
-		if spec.Repo == "" {
-			spec.Repo = state.Repo
-		}
-		if spec.Image == "" {
-			spec.Image = state.effectiveRootfsImage()
-		}
-	}
+	spec = applyStateDefaultsToStepSpec(state, spec)
 	if spec.PromptSHA256 == "" {
 		spec.PromptSHA256 = rt.promptTemplateSHA256(spec.PromptName, spec.Prompt)
 	}
@@ -1086,20 +1176,39 @@ func runAgyStepWithAuthEscalation(
 	if err != nil {
 		return microvm.Result{}, agyJSONOutput{}, err
 	}
+	if shouldAttachMobbinCredential(state, spec.Stage, prep.Runner) && !slices.Contains(spec.Credentials, microvm.CredentialMobbin) {
+		spec.Credentials = slices.Concat(spec.Credentials, []string{microvm.CredentialMobbin})
+	}
 
 	for attempt := 0; ; attempt++ {
-		res, parsed, authFailed, err := executeAgentAttempt(ctx, rt, spec, prep, attempt)
-		if authFailed {
-			if !in.WaitForHuman {
-				return res, parsed, authFailureError(prep.Runner, spec.Stage)
-			}
-			if escErr := escalateAuthGateWithComment(ctx, rt, in, state, spec.RestoreState, authEscalationMessage(prep.Runner)); escErr != nil {
-				return res, parsed, escErr
-			}
-			continue
+		res, parsed, authFailure, err := executeAgentAttemptWithAuth(ctx, rt, spec, prep, attempt)
+		if authFailure == stepAuthFailureNone {
+			return res, parsed, err
 		}
-		return res, parsed, err
+		if !in.WaitForHuman {
+			return res, parsed, stepAuthFailureError(authFailure, prep.Runner, spec.Stage)
+		}
+		comment := stepAuthEscalationComment(authFailure, prep.Runner)
+		if escErr := escalateAuthGateWithComment(ctx, rt, in, state, spec.RestoreState, comment); escErr != nil {
+			return res, parsed, escErr
+		}
 	}
+}
+
+func applyStateDefaultsToStepSpec(state *devFlowState, spec agyStepSpec) agyStepSpec {
+	if state == nil {
+		return spec
+	}
+	if spec.IssueID == "" {
+		spec.IssueID = state.IssueID
+	}
+	if spec.Repo == "" {
+		spec.Repo = state.Repo
+	}
+	if spec.Image == "" {
+		spec.Image = state.effectiveRootfsImage()
+	}
+	return spec
 }
 
 func runExploratoryAgyStep(
@@ -1117,8 +1226,11 @@ func runExploratoryAgyStep(
 	if err != nil {
 		return microvm.Result{}, agyJSONOutput{}, err
 	}
-	res, parsed, authFailed, err := executeAgentAttempt(ctx, rt, spec, prep, 0)
-	if authFailed {
+	res, parsed, authFailure, err := executeAgentAttemptWithAuth(ctx, rt, spec, prep, 0)
+	if authFailure == stepAuthFailureMobbin {
+		return res, parsed, mobbinAuthFailureError(spec.Stage)
+	}
+	if authFailure != stepAuthFailureNone {
 		return res, parsed, authFailureError(prep.Runner, spec.Stage)
 	}
 	return res, parsed, err
@@ -1148,6 +1260,17 @@ func executeAgentAttempt(
 	prep preparedAgentStep,
 	attempt int,
 ) (microvm.Result, agyJSONOutput, bool, error) {
+	res, parsed, authFailure, err := executeAgentAttemptWithAuth(ctx, rt, spec, prep, attempt)
+	return res, parsed, authFailure != stepAuthFailureNone, err
+}
+
+func executeAgentAttemptWithAuth(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	spec agyStepSpec,
+	prep preparedAgentStep,
+	attempt int,
+) (microvm.Result, agyJSONOutput, stepAuthFailure, error) {
 	stage := spec.Stage
 	if attempt > 0 {
 		stage = fmt.Sprintf("%s-a%d", spec.Stage, attempt)
@@ -1166,30 +1289,9 @@ func executeAgentAttempt(
 	endTime := time.Now().UTC()
 
 	parsed, parseErr := parseAgyOutput(stdout)
-	var (
-		finalErr   error
-		outParsed  agyJSONOutput
-		authFailed bool
+	outParsed, authFailure, finalErr := classifyAgentAttemptOutcome(
+		runnerLabel, spec.Stage, req.Credentials, res, stdout, stderr, parsed, runErr, parseErr,
 	)
-
-	switch {
-	case runErr != nil && isStepAuthFailure(runnerLabel, res, stdout, stderr, runErr):
-		authFailed = true
-		finalErr = runErr
-	case runErr != nil:
-		finalErr = fmt.Errorf("%s %s step failed: %w", runnerLabel, spec.Stage, runErr)
-	case parseErr != nil:
-		finalErr = fmt.Errorf("%s %s output: %w", runnerLabel, spec.Stage, parseErr)
-	case strings.EqualFold(parsed.Status, "ERROR") && isStepAuthErrorMessage(runnerLabel, parsed.Error):
-		authFailed = true
-		outParsed = parsed
-		finalErr = errors.New(parsed.Error)
-	case strings.EqualFold(parsed.Status, "ERROR"):
-		outParsed = parsed
-		finalErr = fmt.Errorf("%s %s returned error: %s", runnerLabel, spec.Stage, parsed.Error)
-	default:
-		outParsed = parsed
-	}
 
 	telemetrySpec := spec
 	if prep.Model != "" {
@@ -1207,10 +1309,40 @@ func executeAgentAttempt(
 		AttemptErr: finalErr,
 	})
 
-	if authFailed {
-		return res, outParsed, true, nil
+	if authFailure != stepAuthFailureNone {
+		return res, outParsed, authFailure, nil
 	}
-	return res, outParsed, false, finalErr
+	return res, outParsed, stepAuthFailureNone, finalErr
+}
+
+func classifyAgentAttemptOutcome(
+	runnerLabel, stage string,
+	creds []string,
+	res microvm.Result,
+	stdout, stderr string,
+	parsed agyJSONOutput,
+	runErr, parseErr error,
+) (agyJSONOutput, stepAuthFailure, error) {
+	switch {
+	case isMobbinAuthFailure(creds, res, stdout, stderr, parsed, runErr):
+		err := runErr
+		if err == nil {
+			err = mobbinAuthFailureError(stage)
+		}
+		return parsed, stepAuthFailureMobbin, err
+	case runErr != nil && isStepAuthFailure(runnerLabel, res, stdout, stderr, runErr):
+		return agyJSONOutput{}, stepAuthFailureRunner, runErr
+	case runErr != nil:
+		return agyJSONOutput{}, stepAuthFailureNone, fmt.Errorf("%s %s step failed: %w", runnerLabel, stage, runErr)
+	case parseErr != nil:
+		return agyJSONOutput{}, stepAuthFailureNone, fmt.Errorf("%s %s output: %w", runnerLabel, stage, parseErr)
+	case strings.EqualFold(parsed.Status, "ERROR") && isStepAuthErrorMessage(runnerLabel, parsed.Error):
+		return parsed, stepAuthFailureRunner, errors.New(parsed.Error)
+	case strings.EqualFold(parsed.Status, "ERROR"):
+		return parsed, stepAuthFailureNone, fmt.Errorf("%s %s returned error: %s", runnerLabel, stage, parsed.Error)
+	default:
+		return parsed, stepAuthFailureNone, nil
+	}
 }
 
 func escalateAuthGate(
