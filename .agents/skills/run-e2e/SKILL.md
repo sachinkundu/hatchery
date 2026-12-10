@@ -5,14 +5,14 @@ description: >-
   unified 12-node Demo-Driven OpenSpec `dev-flow` DAG (`dev`, default), the 4-stage
   closed-loop `exploratory-flow` + 8-node autonomous `bug-flow` pipeline
   (`bug` / `exploratory`), or `both` — across Linux Firecracker (`hatchery-test`),
-  macOS/iOS (`ios` -> `hatchery-ios-test` via `com.hatchery.ios-worker`), or
+  macOS/iOS (`ios` -> `hatchery-ios-test` via `com.hatchery.ios-worker-staging`), or
   `all` (Linux then iOS). Use whenever the user invokes `/run-e2e` or asks to
   run a live end-to-end test of Hatchery.
 ---
 
 # Run Hatchery Live End-to-End Test (`/run-e2e`)
 
-Executes live end-to-end verification across Linear, Hatchet (`homedesktop`), Firecracker (`software-factory-worker`), macOS/iOS (`software-factory-worker-ios` via `com.hatchery.ios-worker`), and Forgejo/GitHub, monitoring runs with `schedule` timers and reporting all generated runs, PRs, CI checks, and Linear verification outcomes.
+Executes live end-to-end verification across Linear, Hatchet (`homedesktop`), Firecracker (`software-factory-worker`), macOS/iOS (`software-factory-worker-ios` via `com.hatchery.ios-worker-staging` for Staging / `com.hatchery.ios-worker` for Prod), and Forgejo/GitHub, monitoring runs with `schedule` timers and reporting all generated runs, PRs, CI checks, and Linear verification outcomes.
 
 ## Invocation, Chains, Flows & Steering
 
@@ -47,16 +47,17 @@ Executes live end-to-end verification across Linear, Hatchet (`homedesktop`), Fi
 ## 1. Pre-Flight Check
 
 1. **Linux services on `homedesktop`:**
-   `hatchery-test` and `hatchery-ios-test` run on the **Staging** Hatchet tenant (`ce03329f-4576-4d68-bdef-60f5befa97f0`, `hatchery-staging.service`, `HATCHERY_PROMPTS_DIR=/opt/hatchery-staging/prompts`), whereas Production projects (`polestr`, `hatchery`) run on `hatchery.service` (`707d0855-80ab-4e1f-a156-f1c4546cbf52`, `HATCHERY_PROMPTS_DIR=/opt/hatchery/prompts`).
+   `hatchery-test` and `hatchery-ios-test` run on the **Staging** Hatchet tenant (`ce03329f-4576-4d68-bdef-60f5befa97f0`, `hatchery-staging.service`, `HATCHERY_PROMPTS_DIR=/opt/hatchery-staging/prompts`), whereas Production projects (`polestr`) run on `hatchery.service` (`707d0855-80ab-4e1f-a156-f1c4546cbf52`, `HATCHERY_PROMPTS_DIR=/opt/hatchery/prompts`).
    ```bash
    ssh homedesktop 'systemctl is-active hatchery-staging.service hatchery.service hatchery-linear.service hatchery-runner.service'
    ```
    *(If `prompts/*.tmpl` changed since the last deploy, ensure `hatchery-cd` deployed to `/opt/hatchery-staging/prompts/` for Staging — or sync `/opt/hatchery/src/prompts/` → `/opt/hatchery/prompts/` for Production when promoting. For an autonomous zero-Linear-touch Staging canary, use `sudo /opt/hatchery/src/deploy/verify-staging-e2e.sh --timeout 3600` with `wait_for_human: false` and `skip_linear: true`.)*
 2. **macOS/iOS worker (required for `ios` or `all`):**
-   Rebuild `/Users/sachin/.local/bin/hatchery-macos` from `./cmd/hatchery-macos`, kickstart the LaunchAgent, and verify `software-factory-worker-ios` reports `ACTIVE` in Hatchet (`list_workers` MCP or `hatchet worker list -p default -o json`):
+   Rebuild `/Users/sachin/.local/bin/hatchery-macos` from `./cmd/hatchery-macos`, kickstart the LaunchAgent (`com.hatchery.ios-worker-staging` for Staging `hatchery-ios-test` and `com.hatchery.ios-worker` for Prod), and verify `software-factory-worker-ios` reports `ACTIVE` in Hatchet (`hatchet worker list -p staging -o json` for Staging or `list_workers` MCP / `hatchet worker list -p default -o json` for Prod):
    ```bash
    go build -trimpath -o /Users/sachin/.local/bin/hatchery-macos ./cmd/hatchery-macos
    go build -trimpath -o /Users/sachin/.local/bin/termshot ./cmd/hatchery-termshot
+   launchctl kickstart -k "gui/$(id -u)/com.hatchery.ios-worker-staging"
    launchctl kickstart -k "gui/$(id -u)/com.hatchery.ios-worker"
    ```
 3. **Linear statuses & Forgejo access:**
@@ -111,7 +112,7 @@ Agent and sandbox steps typically take 30–120 seconds per node. Always wait us
 ## 5. Final Report to User
 
 Present a concise walkthrough per executed chain and flow:
-- **Links table**: Linear issue(s) (with final state `Done`), Hatchet run URLs (Staging tenant `https://homedesktop.tailde98db.ts.net:8450/tenants/ce03329f-4576-4d68-bdef-60f5befa97f0/runs/<run-id>` for `hatchery-test`/`hatchery-ios-test`, or Production tenant `https://homedesktop.tailde98db.ts.net:8450/tenants/707d0855-80ab-4e1f-a156-f1c4546cbf52/runs/<run-id>` for `polestr`/`hatchery`), PR URLs (`[Proposal]`, `[Design]`, Code PR / `[Bug]` PR), and target `main` merge SHAs.
+- **Links table**: Linear issue(s) (with final state `Done`), Hatchet run URLs (Staging tenant `https://homedesktop.tailde98db.ts.net:8450/tenants/ce03329f-4576-4d68-bdef-60f5befa97f0/runs/<run-id>` for `hatchery-test`/`hatchery-ios-test`, or Production tenant `https://homedesktop.tailde98db.ts.net:8450/tenants/707d0855-80ab-4e1f-a156-f1c4546cbf52/runs/<run-id>` for `polestr`), PR URLs (`[Proposal]`, `[Design]`, Code PR / `[Bug]` PR), and target `main` merge SHAs.
 - **Verification highlights**:
   - For `dev`: key `proposal.md`, `design.md`, synced `openspec/specs/**`, checked-off `tasks.md`, automated `code-review` findings, CI outcome, and `conclude` summary.
   - For `bug`: planted commit SHA, `exploratory-flow` Run 1 `verify:zero-issues` + 2x repro evidence, `bug-flow` cycles (`impl_cycles`, `ci_cycles`, `auto_merged`), `exploratory-flow` Run 2 `Testing -> Done` verification + `bugs=0` confirmation, and (if run) `already_fixed` short-circuit verification.
