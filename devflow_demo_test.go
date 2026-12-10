@@ -634,3 +634,140 @@ func TestDemoVerifyMeliousFlashOpenCodeDispatch(t *testing.T) {
 		t.Fatalf("expected modality error for text-only model on demo-verify, got: %v", err)
 	}
 }
+
+func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
+	if maxDemoAssets != 6 {
+		t.Fatalf("maxDemoAssets = %d, want 6", maxDemoAssets)
+	}
+
+	// Verify prefix stripping for demo, proposal, design, and relative asset paths.
+	cases := []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{raw: "./assets/board.png", want: "board.png", ok: true},
+		{raw: ".hatchery/demo/assets/cli.png", want: "cli.png", ok: true},
+		{raw: ".hatchery/design/proposal/assets/explore-a.png", want: "explore-a.png", ok: true},
+		{raw: ".hatchery/design/design/assets/sheet-motion.webp", want: "sheet-motion.webp", ok: true},
+		{raw: "./.hatchery/design/design/assets/icon.svg", want: "icon.svg", ok: true},
+		{raw: "assets/flow.mov", want: "flow.mov", ok: true},
+		{raw: "https://mobbin.com/screens/123.png", want: "", ok: false},
+		{raw: "http://example.com/a.webp", want: "", ok: false},
+		{raw: "data:image/png;base64,abc", want: "", ok: false},
+		{raw: "../escape.png", want: "", ok: false},
+		{raw: "assets/nested/dir.png", want: "", ok: false},
+		{raw: "assets/notes.txt", want: "", ok: false},
+	}
+	for _, tc := range cases {
+		got, ok := extractLocalVisualAssetName(tc.raw)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("extractLocalVisualAssetName(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	// Verify buildVisualBundleCommand + real shell execution for proposal walkthrough.md + 6 assets.
+	spec := designVisualBundleSpec("proposal")
+	bundleCmd := buildVisualBundleCommand(spec)
+	workDir := t.TempDir()
+	assetsDir := filepath.Join(workDir, ".hatchery", "design", "proposal", "assets")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	walkthrough := strings.Join([]string{
+		"## Proposal Exploration",
+		"![Option A](.hatchery/design/proposal/assets/01-option-a.png)",
+		"![Option B](assets/02-option-b.jpg)",
+		"![Option C](./assets/03-option-c.jpeg)",
+		"![Icons](assets/04-icons.svg)",
+		"![State Loop](assets/05-state.gif)",
+		"![Spring Motion](.hatchery/design/proposal/assets/06-spring-motion.webp)",
+		"![Reference](https://mobbin.com/screens/ios-home.png)",
+	}, "\n\n")
+	if err := os.WriteFile(filepath.Join(workDir, ".hatchery", "design", "proposal", "walkthrough.md"), []byte(walkthrough), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		"01-option-a.png",
+		"02-option-b.jpg",
+		"03-option-c.jpeg",
+		"04-icons.svg",
+		"05-state.gif",
+		"06-spring-motion.webp",
+		"07-overflow.png",
+	} {
+		if err := os.WriteFile(filepath.Join(assetsDir, name), []byte("bytes-"+name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cmd := exec.Command("/bin/sh", "-c", bundleCmd)
+	cmd.Dir = workDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sh buildVisualBundleCommand failed: %v\n%s", err, string(out))
+	}
+	b64 := parsePrefixedMarker(string(out), spec.MarkerPrefix)
+	if b64 == "" {
+		t.Fatalf("missing %s marker in output:\n%s", spec.MarkerPrefix, string(out))
+	}
+	bundle, err := unpackVisualBundle(b64, spec.MarkdownFile)
+	if err != nil {
+		t.Fatalf("unpackVisualBundle: %v", err)
+	}
+	if len(bundle.Assets) != 6 {
+		t.Fatalf("expected 6 assets (capped at maxDemoAssets), got %d: %+v", len(bundle.Assets), bundle.Assets)
+	}
+
+	// Verify uploadAndRewriteVisualAssets keeps inline image syntax for .png/.jpg/.jpeg/.svg/.gif/.webp and converts videos.
+	fg := &fakeForgeProvider{}
+	rewritten, err := uploadAndRewriteVisualAssets(&fakeDurableContext{}, fg, "sachin/hatchery-ios-test", "forgejo", 33, demoBundle{
+		DemoMarkdown: walkthrough + "\n\n![Video Clip](assets/clip.mp4)\n\n![WebM Clip](assets/clip.webm)\n\n![MOV Clip](assets/clip.mov)",
+		Assets: []forge.AttachmentInput{
+			{Name: "01-option-a.png", Data: []byte("1")},
+			{Name: "02-option-b.jpg", Data: []byte("2")},
+			{Name: "03-option-c.jpeg", Data: []byte("3")},
+			{Name: "04-icons.svg", Data: []byte("4")},
+			{Name: "05-state.gif", Data: []byte("5")},
+			{Name: "06-spring-motion.webp", Data: []byte("6")},
+			{Name: "clip.mp4", Data: []byte("7")},
+			{Name: "clip.webm", Data: []byte("8")},
+			{Name: "clip.mov", Data: []byte("9")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("uploadAndRewriteVisualAssets: %v", err)
+	}
+	for _, want := range []string{
+		"![Option A](https://forgejo.local/attachments/01-option-a.png)",
+		"![Option B](https://forgejo.local/attachments/02-option-b.jpg)",
+		"![Option C](https://forgejo.local/attachments/03-option-c.jpeg)",
+		"![Icons](https://forgejo.local/attachments/04-icons.svg)",
+		"![State Loop](https://forgejo.local/attachments/05-state.gif)",
+		"![Spring Motion](https://forgejo.local/attachments/06-spring-motion.webp)",
+		"![Reference](https://mobbin.com/screens/ios-home.png)",
+		"[Video Clip](https://forgejo.local/attachments/clip.mp4)",
+		"[WebM Clip](https://forgejo.local/attachments/clip.webm)",
+		"[MOV Clip](https://forgejo.local/attachments/clip.mov)",
+	} {
+		if !strings.Contains(rewritten, want) {
+			t.Errorf("rewritten markdown missing %q:\n%s", want, rewritten)
+		}
+	}
+	for _, forbidden := range []string{"![Video Clip]", "![WebM Clip]", "![MOV Clip]"} {
+		if strings.Contains(rewritten, forbidden) {
+			t.Errorf("video asset should not remain inline image %q:\n%s", forbidden, rewritten)
+		}
+	}
+
+	// Verify empty bundle directory emits VISUAL_BUNDLE_EMPTY=true.
+	emptyCmd := exec.Command("/bin/sh", "-c", bundleCmd)
+	emptyCmd.Dir = t.TempDir()
+	emptyOut, err := emptyCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("empty visual bundle command failed: %v\n%s", err, string(emptyOut))
+	}
+	if !parseBoolMarker(string(emptyOut), "VISUAL_BUNDLE_EMPTY=") {
+		t.Fatalf("expected VISUAL_BUNDLE_EMPTY=true, got:\n%s", string(emptyOut))
+	}
+}

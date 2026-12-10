@@ -223,7 +223,8 @@ func executeArtifactPRStage(
 		return state, err
 	}
 
-	if _, _, err := pushArtifactFiles(ctx, rt, &state, cfg, 0); err != nil {
+	pushRes, err := pushArtifactFiles(ctx, rt, &state, cfg, 0)
+	if err != nil {
 		return state, fmt.Errorf("%s: push branch %s: %w", cfg.kind, cfg.branch, err)
 	}
 
@@ -240,6 +241,12 @@ func executeArtifactPRStage(
 	}
 	cfg.setPR(&state, pr.Number, pr.HTMLURL)
 	state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:%s", cfg.kind, pr.HTMLURL))
+
+	if pushRes.hasVisualBundle {
+		if _, err := publishArtifactDesignBundle(ctx, rt, provider, &state, cfg, lastVerdict, 1); err != nil {
+			return state, fmt.Errorf("%s: publish visual bundle to PR #%d: %w", cfg.kind, pr.Number, err)
+		}
+	}
 
 	comment := formatArtifactReviewComment(state, cfg, pr, lastVerdict)
 	if err := rt.moveLinear(ctx, state.IssueID, "Plan Review", "Hatchery Planner", comment); err != nil {
@@ -458,13 +465,21 @@ func executePlanningReviewer(
 	return verdict, revRes, nil
 }
 
-func pushArtifactFiles(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState, cfg artifactStageConfig, round int) (string, bool, error) {
+type artifactPushResult struct {
+	headSHA         string
+	pushedNewCommit bool
+	hasVisualBundle bool
+}
+
+func pushArtifactFiles(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState, cfg artifactStageConfig, round int) (artifactPushResult, error) {
 	prevSHA := state.HeadSHA
 	msg := fmt.Sprintf("docs(%s): add OpenSpec %s for %s", state.IssueID, cfg.kind, state.Title)
 	if round > 0 {
 		msg = fmt.Sprintf("docs(%s): revise OpenSpec %s (round %d)", state.IssueID, cfg.kind, round)
 	}
-	pushCmd := buildPushArtifactBranchCommand(state.BaseBranch, cfg.branch, cfg.allowedPaths, msg, round)
+	walkthroughPath := designVisualBundleSpec(cfg.kind).markdownPath()
+	pushCmd := buildPushArtifactBranchCommand(state.BaseBranch, cfg.branch, cfg.allowedPaths, msg, round) +
+		"\n" + fmt.Sprintf(`if [ -s %s ]; then printf 'HAS_VISUAL_BUNDLE=true\n'; fi`, shellQuote(walkthroughPath))
 	stage := "push-" + cfg.kind
 	cycle := 1
 	if round > 0 {
@@ -478,14 +493,56 @@ func pushArtifactFiles(ctx hatchet.Context, rt devFlowRuntime, state *devFlowSta
 		Credentials: []string{state.gitCredential()},
 	})
 	if err != nil {
-		return "", false, err
+		return artifactPushResult{}, err
 	}
 	state.WorkspaceJobID = pushRes.ID
 	sha := parseHeadSHA(pushRes.Stdout)
 	if sha != "" {
 		state.HeadSHA = sha
 	}
-	return state.HeadSHA, sha != "" && sha != prevSHA, nil
+	return artifactPushResult{
+		headSHA:         state.HeadSHA,
+		pushedNewCommit: sha != "" && sha != prevSHA,
+		hasVisualBundle: parseBoolMarker(pushRes.Stdout, "HAS_VISUAL_BUNDLE="),
+	}, nil
+}
+
+func publishArtifactDesignBundle(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	provider forge.Provider,
+	state *devFlowState,
+	cfg artifactStageConfig,
+	lastVerdict reviewVerdict,
+	cycle int,
+) (bool, error) {
+	prNumber := cfg.getPRNumber(*state)
+	if provider == nil || rt.sandbox == nil || prNumber <= 0 {
+		return false, nil
+	}
+	spec := designVisualBundleSpec(cfg.kind)
+	bundle, newJobID, found, err := extractVisualBundle(ctx, rt, state.WorkspaceJobID, state.effectiveRootfsImage(), spec, cycle)
+	if newJobID != "" {
+		state.WorkspaceJobID = newJobID
+	}
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+
+	rewritten, err := uploadAndRewriteVisualAssets(ctx, provider, state.Repo, state.GitProvider, prNumber, bundle)
+	if err != nil {
+		return false, err
+	}
+
+	body := buildArtifactPRBodyWithVisuals(*state, cfg, lastVerdict, rewritten)
+	if _, err := provider.UpdatePRBody(ctx, state.Repo, prNumber, body); err != nil {
+		return false, fmt.Errorf("update PR #%d body: %w", prNumber, err)
+	}
+	state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:visuals-published", cfg.kind))
+	return true, nil
 }
 
 func observeArtifactPRSurface(
@@ -560,15 +617,27 @@ func handleArtifactPRFeedbackRound(
 		return err
 	}
 
-	headSHA, pushedNewCommit, err := pushArtifactFiles(ctx, rt, state, cfg, round)
+	pushRes, err := pushArtifactFiles(ctx, rt, state, cfg, round)
 	if err != nil {
 		return fmt.Errorf("%s-review: push revised %s (round %d): %w", cfg.kind, cfg.kind, round, err)
 	}
-	if pushedNewCommit {
+	if pushRes.pushedNewCommit {
 		state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:feedback-push:%d", cfg.kind, round))
 	}
 
-	reply := formatArtifactPRFeedbackReply(cfg.label, round, decision.Summary, lastVerdict, cfg.artifactFile, headSHA, pushedNewCommit)
+	visualsRefreshed := false
+	if pushRes.hasVisualBundle {
+		var pubErr error
+		visualsRefreshed, pubErr = publishArtifactDesignBundle(ctx, rt, provider, state, cfg, lastVerdict, round+1)
+		if pubErr != nil {
+			return fmt.Errorf("%s-review: refresh PR #%d visual bundle: %w", cfg.kind, prNumber, pubErr)
+		}
+	}
+
+	reply := formatArtifactPRFeedbackReply(cfg.label, round, decision.Summary, lastVerdict, cfg.artifactFile, pushRes.headSHA, pushRes.pushedNewCommit)
+	if visualsRefreshed {
+		reply += "\n\nThe visual mockups in the PR description have been refreshed."
+	}
 	if _, err := provider.CreatePRComment(ctx, state.Repo, prNumber, reply); err != nil {
 		return fmt.Errorf("%s-review: post reply comment on PR #%d: %w", cfg.kind, prNumber, err)
 	}
@@ -581,6 +650,10 @@ func handleArtifactPRFeedbackRound(
 }
 
 func buildArtifactPRBody(state devFlowState, cfg artifactStageConfig, lastVerdict reviewVerdict) string {
+	return buildArtifactPRBodyWithVisuals(state, cfg, lastVerdict, "")
+}
+
+func buildArtifactPRBodyWithVisuals(state devFlowState, cfg artifactStageConfig, lastVerdict reviewVerdict, visualWalkthrough string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "OpenSpec **%s** (`%s`) for **%s**", cfg.label, cfg.artifactFile, state.IssueID)
 	if state.IssueURL != "" {
@@ -590,6 +663,11 @@ func buildArtifactPRBody(state devFlowState, cfg artifactStageConfig, lastVerdic
 		fmt.Fprintf(&b, " — Proposal PR: %s", state.ProposalPRURL)
 	}
 	b.WriteString(".\n")
+	if trimmed := strings.TrimSpace(visualWalkthrough); trimmed != "" {
+		b.WriteString("\n")
+		b.WriteString(trimmed)
+		b.WriteString("\n")
+	}
 	if lastVerdict.Summary != "" {
 		fmt.Fprintf(&b, "\n### %s Reviewer (%s)\n\n%s\n", cfg.label, lastVerdict.Verdict, lastVerdict.Summary)
 	}

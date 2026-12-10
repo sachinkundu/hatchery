@@ -17,7 +17,7 @@ import (
 
 const (
 	hatcheryAttachmentPrefix = "hatchery-demo-"
-	maxForgejoPRAttachments  = 5
+	maxForgejoPRAttachments  = 6
 )
 
 // ReplacePRAttachments removes prior Hatchery demo attachments on PR #number

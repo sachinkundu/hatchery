@@ -21,14 +21,18 @@ import (
 )
 
 const (
-	demoDirPath          = ".hatchery/demo"
-	demoScriptPath       = ".hatchery/demo/run.sh"
-	demoMarkdownPath     = ".hatchery/demo/demo.md"
-	demoAssetsDirPath    = ".hatchery/demo/assets"
-	maxDemoBundleBytes   = 16 << 20
-	maxDemoAssetBytes    = 8 << 20
-	maxDemoMarkdownBytes = 512 << 10
-	maxDemoAssets        = 5
+	demoDirPath            = ".hatchery/demo"
+	demoScriptPath         = ".hatchery/demo/run.sh"
+	demoMarkdownPath       = ".hatchery/demo/demo.md"
+	demoAssetsDirPath      = ".hatchery/demo/assets"
+	designBundleBaseDir    = ".hatchery/design"
+	designWalkthroughFile  = "walkthrough.md"
+	demoBundleMarkerPrefix = "DEMO_BUNDLE_B64="
+	visualBundleMarker     = "VISUAL_BUNDLE_B64="
+	maxDemoBundleBytes     = 16 << 20
+	maxDemoAssetBytes      = 8 << 20
+	maxDemoMarkdownBytes   = 512 << 10
+	maxDemoAssets          = 6
 )
 
 var (
@@ -221,37 +225,102 @@ type demoBundle struct {
 	Assets       []forge.AttachmentInput
 }
 
+type visualBundleSpec struct {
+	StageName    string // e.g. "demo-bundle", "proposal-design-bundle", "design-design-bundle"
+	BundleDir    string // ".hatchery/demo", ".hatchery/design/proposal", ".hatchery/design/design"
+	MarkdownFile string // "demo.md" or "walkthrough.md"
+	MarkerPrefix string // "DEMO_BUNDLE_B64=" or "VISUAL_BUNDLE_B64="
+}
+
+func demoVisualBundleSpec() visualBundleSpec {
+	return visualBundleSpec{
+		StageName:    "demo-bundle",
+		BundleDir:    demoDirPath,
+		MarkdownFile: "demo.md",
+		MarkerPrefix: demoBundleMarkerPrefix,
+	}
+}
+
+func designVisualBundleSpec(kind string) visualBundleSpec {
+	return visualBundleSpec{
+		StageName:    kind + "-design-bundle",
+		BundleDir:    path.Join(designBundleBaseDir, kind),
+		MarkdownFile: designWalkthroughFile,
+		MarkerPrefix: visualBundleMarker,
+	}
+}
+
+func (s visualBundleSpec) effectiveMarkdownFile() string {
+	if trimmed := strings.TrimSpace(s.MarkdownFile); trimmed != "" {
+		return trimmed
+	}
+	return "demo.md"
+}
+
+func (s visualBundleSpec) effectiveMarkerPrefix() string {
+	if s.MarkerPrefix != "" {
+		return s.MarkerPrefix
+	}
+	return visualBundleMarker
+}
+
+func (s visualBundleSpec) markdownPath() string {
+	return path.Join(strings.TrimRight(strings.TrimSpace(s.BundleDir), "/"), s.effectiveMarkdownFile())
+}
+
+func (s visualBundleSpec) assetsDirPath() string {
+	return path.Join(strings.TrimRight(strings.TrimSpace(s.BundleDir), "/"), "assets")
+}
+
+func extractVisualBundle(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	workspaceJobID string,
+	rootfsImage string,
+	spec visualBundleSpec,
+	cycle int,
+) (demoBundle, string, bool, error) {
+	res, err := rt.sandbox.RunStep(ctx, spec.StageName, max(cycle, 1), microvm.Request{
+		Command:    buildVisualBundleCommand(spec),
+		ResumeFrom: workspaceJobID,
+		Image:      rootfsImage,
+	})
+	if err != nil {
+		return demoBundle{}, "", false, fmt.Errorf("extract %s: %w", spec.StageName, err)
+	}
+	stdout, _ := readFullStepLogs(ctx, rt.sandbox, res)
+	if res.OutputTruncated || (res.StdoutBytes > 0 && int64(len(stdout)) < res.StdoutBytes && strings.Contains(stdout, "[truncated]")) {
+		return demoBundle{}, res.ID, false, fmt.Errorf("%s output truncated (%d of %d bytes available)", spec.StageName, len(stdout), res.StdoutBytes)
+	}
+	b64 := parsePrefixedMarker(stdout, spec.effectiveMarkerPrefix())
+	if b64 == "" {
+		return demoBundle{}, res.ID, false, nil
+	}
+	markdownFile := spec.effectiveMarkdownFile()
+	bundle, err := unpackVisualBundle(b64, markdownFile)
+	if err != nil {
+		return demoBundle{}, res.ID, false, fmt.Errorf("unpack %s: %w", spec.StageName, err)
+	}
+	if strings.TrimSpace(bundle.DemoMarkdown) == "" {
+		return demoBundle{}, res.ID, false, fmt.Errorf("unpacked %s is missing non-empty %s", spec.StageName, markdownFile)
+	}
+	return bundle, res.ID, true, nil
+}
+
 func publishDemoToPR(ctx hatchet.Context, codeRT devFlowRuntime, provider forge.Provider, state *devFlowState) (bool, error) {
 	if provider == nil || codeRT.sandbox == nil || state.PRNumber <= 0 {
 		return false, nil
 	}
 	cycle := max(state.PRFeedbackCycles+1, 1)
-	res, err := codeRT.sandbox.RunStep(ctx, "demo-bundle", cycle, microvm.Request{
-		Command:    buildDemoBundleCommand(),
-		ResumeFrom: state.codeWorkspaceID(),
-		Image:      state.effectiveRootfsImage(),
-	})
+	bundle, newJobID, found, err := extractVisualBundle(ctx, codeRT, state.codeWorkspaceID(), state.effectiveRootfsImage(), demoVisualBundleSpec(), cycle)
+	if newJobID != "" {
+		state.setCodeWorkspaceID(newJobID)
+	}
 	if err != nil {
-		return false, fmt.Errorf("publish-demo: extract demo bundle: %w", err)
+		return false, fmt.Errorf("publish-demo: %w", err)
 	}
-	if res.ID != "" {
-		state.setCodeWorkspaceID(res.ID)
-	}
-	stdout, _ := readFullStepLogs(ctx, codeRT.sandbox, res)
-	if res.OutputTruncated || (res.StdoutBytes > 0 && int64(len(stdout)) < res.StdoutBytes && strings.Contains(stdout, "[truncated]")) {
-		return false, fmt.Errorf("publish-demo: demo-bundle output truncated (%d of %d bytes available)", len(stdout), res.StdoutBytes)
-	}
-	b64 := parsePrefixedMarker(stdout, "DEMO_BUNDLE_B64=")
-	if b64 == "" {
+	if !found {
 		return false, nil
-	}
-
-	bundle, err := unpackDemoBundle(b64)
-	if err != nil {
-		return false, fmt.Errorf("publish-demo: unpack demo bundle: %w", err)
-	}
-	if strings.TrimSpace(bundle.DemoMarkdown) == "" {
-		return false, errors.New("publish-demo: unpacked demo bundle is missing non-empty demo.md")
 	}
 
 	rewritten, err := uploadAndRewriteDemoAssets(ctx, provider, *state, bundle)
@@ -267,17 +336,17 @@ func publishDemoToPR(ctx hatchet.Context, codeRT devFlowRuntime, provider forge.
 	return true, nil
 }
 
-func uploadAndRewriteDemoAssets(ctx hatchet.Context, provider forge.Provider, state devFlowState, bundle demoBundle) (string, error) {
+func uploadAndRewriteVisualAssets(ctx hatchet.Context, provider forge.Provider, repo, gitProvider string, prNumber int, bundle demoBundle) (string, error) {
 	if len(bundle.Assets) == 0 {
 		return bundle.DemoMarkdown, nil
 	}
-	uploaded, err := provider.ReplacePRAttachments(ctx, state.Repo, state.PRNumber, bundle.Assets)
+	uploaded, err := provider.ReplacePRAttachments(ctx, repo, prNumber, bundle.Assets)
 	if errors.Is(err, forge.ErrAttachmentsUnsupported) {
-		ctx.Log(fmt.Sprintf("[publish-demo] provider %q does not support PR binary attachments; omitting local media links", state.GitProvider))
+		ctx.Log(fmt.Sprintf("[publish-visual] provider %q does not support PR binary attachments; omitting local media links", gitProvider))
 		return stripUnresolvedLocalMediaLinks(bundle.DemoMarkdown), nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("publish-demo: upload PR #%d attachments: %w", state.PRNumber, err)
+		return "", fmt.Errorf("upload PR #%d attachments: %w", prNumber, err)
 	}
 	urlByName := make(map[string]string, len(uploaded))
 	for _, att := range uploaded {
@@ -288,7 +357,19 @@ func uploadAndRewriteDemoAssets(ctx hatchet.Context, provider forge.Provider, st
 	return rewriteDemoAssetLinks(bundle.DemoMarkdown, urlByName), nil
 }
 
-func unpackDemoBundle(b64 string) (demoBundle, error) {
+func uploadAndRewriteDemoAssets(ctx hatchet.Context, provider forge.Provider, state devFlowState, bundle demoBundle) (string, error) {
+	rewritten, err := uploadAndRewriteVisualAssets(ctx, provider, state.Repo, state.GitProvider, state.PRNumber, bundle)
+	if err != nil {
+		return "", fmt.Errorf("publish-demo: %w", err)
+	}
+	return rewritten, nil
+}
+
+func unpackVisualBundle(b64, markdownFile string) (demoBundle, error) {
+	targetMarkdown, ok := cleanDemoArchivePath(markdownFile)
+	if !ok {
+		targetMarkdown = "demo.md"
+	}
 	rawArchive, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
 	if err != nil {
 		return demoBundle{}, fmt.Errorf("decode base64 archive: %w", err)
@@ -313,22 +394,26 @@ func unpackDemoBundle(b64 string) (demoBundle, error) {
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		if err := collectDemoTarEntry(tr, hdr.Name, &bundle, &totalBytes); err != nil {
+		if err := collectVisualTarEntry(tr, hdr.Name, targetMarkdown, &bundle, &totalBytes); err != nil {
 			return demoBundle{}, err
 		}
 	}
 	return bundle, nil
 }
 
-func collectDemoTarEntry(tr *tar.Reader, rawName string, bundle *demoBundle, totalBytes *int64) error {
+func unpackDemoBundle(b64 string) (demoBundle, error) {
+	return unpackVisualBundle(b64, "demo.md")
+}
+
+func collectVisualTarEntry(tr *tar.Reader, rawName, markdownFile string, bundle *demoBundle, totalBytes *int64) error {
 	clean, ok := cleanDemoArchivePath(rawName)
 	if !ok {
 		return nil
 	}
-	if clean == "demo.md" {
+	if clean == markdownFile {
 		data, err := readBoundedEntry(tr, maxDemoMarkdownBytes, totalBytes)
 		if err != nil {
-			return fmt.Errorf("read demo.md: %w", err)
+			return fmt.Errorf("read %s: %w", markdownFile, err)
 		}
 		bundle.DemoMarkdown = strings.TrimSpace(string(data))
 		return nil
@@ -395,7 +480,7 @@ func rewriteDemoAssetLinks(markdown string, urlByName map[string]string) string 
 			return match
 		}
 		bang, alt, target := parts[1], parts[2], parts[3]
-		assetName, ok := extractLocalDemoAssetName(target)
+		assetName, ok := extractLocalVisualAssetName(target)
 		if !ok {
 			return match
 		}
@@ -421,7 +506,7 @@ func stripUnresolvedLocalMediaLinks(markdown string) string {
 			return match
 		}
 		_, alt, target := parts[1], parts[2], parts[3]
-		assetName, ok := extractLocalDemoAssetName(target)
+		assetName, ok := extractLocalVisualAssetName(target)
 		if !ok {
 			return match
 		}
@@ -433,14 +518,20 @@ func stripUnresolvedLocalMediaLinks(markdown string) string {
 	})
 }
 
-func extractLocalDemoAssetName(rawTarget string) (string, bool) {
+func extractLocalVisualAssetName(rawTarget string) (string, bool) {
 	trimmed := strings.TrimSpace(rawTarget)
 	lower := strings.ToLower(trimmed)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") {
 		return "", false
 	}
 	trimmed = strings.TrimPrefix(trimmed, "./")
-	trimmed = strings.TrimPrefix(trimmed, ".hatchery/demo/")
+	for _, prefix := range []string{
+		".hatchery/demo/",
+		".hatchery/design/proposal/",
+		".hatchery/design/design/",
+	} {
+		trimmed = strings.TrimPrefix(trimmed, prefix)
+	}
 	trimmed = strings.TrimPrefix(trimmed, "assets/")
 	cleaned := path.Clean(trimmed)
 	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.Contains(cleaned, "/") || !isSupportedDemoMediaExt(cleaned) {
@@ -518,16 +609,27 @@ func buildOptionalDemoReplayCommand() string {
 	}, "\n")
 }
 
-func buildDemoBundleCommand() string {
+func buildVisualBundleCommand(spec visualBundleSpec) string {
+	bundleDir := strings.TrimRight(strings.TrimSpace(spec.BundleDir), "/")
+	markdownFile := spec.effectiveMarkdownFile()
+	markerPrefix := spec.effectiveMarkerPrefix()
+	emptyMarker := "VISUAL_BUNDLE_EMPTY=true"
+	if markerPrefix == demoBundleMarkerPrefix {
+		emptyMarker = "DEMO_BUNDLE_EMPTY=true"
+	}
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf(`if [ ! -s %s ]; then printf 'DEMO_BUNDLE_EMPTY=true\n'; exit 0; fi`, shellQuote(demoMarkdownPath)),
-		`tmp_tar="${TMPDIR:-/tmp}/hatchery-demo-bundle-$$.tar.gz"`,
+		fmt.Sprintf(`if [ ! -s %s ]; then printf '%%s\n' %s; exit 0; fi`, shellQuote(spec.markdownPath()), shellQuote(emptyMarker)),
+		`tmp_tar="${TMPDIR:-/tmp}/hatchery-visual-bundle-$$.tar.gz"`,
 		`trap 'rm -f "$tmp_tar"' EXIT`,
-		`set -- demo.md`,
-		fmt.Sprintf(`if [ -d %s ]; then set -- "$@" assets; fi`, shellQuote(demoAssetsDirPath)),
-		fmt.Sprintf(`COPYFILE_DISABLE=1 tar -czf "$tmp_tar" -C %s "$@"`, shellQuote(demoDirPath)),
-		`printf 'DEMO_BUNDLE_B64=%s\n' "$(base64 < "$tmp_tar" | tr -d '\n')"`,
+		fmt.Sprintf(`set -- %s`, shellQuote(markdownFile)),
+		fmt.Sprintf(`if [ -d %s ]; then set -- "$@" assets; fi`, shellQuote(spec.assetsDirPath())),
+		fmt.Sprintf(`COPYFILE_DISABLE=1 tar -czf "$tmp_tar" -C %s "$@"`, shellQuote(bundleDir)),
+		fmt.Sprintf(`printf '%%s%%s\n' %s "$(base64 < "$tmp_tar" | tr -d '\n')"`, shellQuote(markerPrefix)),
 	}
 	return strings.Join(lines, "\n")
+}
+
+func buildDemoBundleCommand() string {
+	return buildVisualBundleCommand(demoVisualBundleSpec())
 }
