@@ -454,3 +454,93 @@ func TestExtractTarGzFileAndSymlinkLoop(t *testing.T) {
 		t.Error("expected error for symlink loop")
 	}
 }
+
+func TestApplyOverlay_MobbinPluginOptionalTree(t *testing.T) {
+	t.Run("installs mobbin-plugin tree with UID 1000 readable perms when present", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, true)
+		mobbinRoot := filepath.Join(harness, "mobbin-plugin")
+		for _, skill := range []string{"best-practices", "search", "redesign-screen", "plain-writing"} {
+			skillDir := filepath.Join(mobbinRoot, "skills", skill)
+			if err := os.MkdirAll(skillDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# "+skill+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(mobbinRoot, "plugin.json"), []byte(`{"name":"mobbin"}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mobbinRoot, "mcp_config.json"), []byte(`{"mcpServers":{"mobbin":{"serverUrl":"https://api.mobbin.com/mcp"}}}`+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		stageRoot := filepath.Join(t.TempDir(), "stage-mobbin")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+			t.Fatalf("ApplyOverlay: %v", err)
+		}
+
+		dstRoot := filepath.Join(stageRoot, "usr/share/hatchery/mobbin-plugin")
+		rootInfo, err := os.Stat(dstRoot)
+		if err != nil {
+			t.Fatalf("stat mobbin-plugin root: %v", err)
+		}
+		if rootInfo.Mode().Perm() != 0755 {
+			t.Errorf("mobbin-plugin root perm = %04o, want 0755", rootInfo.Mode().Perm())
+		}
+
+		for _, rel := range []string{
+			"plugin.json",
+			"mcp_config.json",
+			"skills/best-practices/SKILL.md",
+			"skills/search/SKILL.md",
+			"skills/redesign-screen/SKILL.md",
+			"skills/plain-writing/SKILL.md",
+		} {
+			full := filepath.Join(dstRoot, filepath.FromSlash(rel))
+			info, err := os.Stat(full)
+			if err != nil {
+				t.Fatalf("stat %s: %v", rel, err)
+			}
+			if info.Mode().Perm() != 0644 {
+				t.Errorf("%s perm = %04o, want 0644", rel, info.Mode().Perm())
+			}
+		}
+		// Coexists cleanly with openspec-skills.
+		if _, err := os.Stat(filepath.Join(stageRoot, "usr/share/hatchery/openspec-skills/openspec-propose/SKILL.md")); err != nil {
+			t.Fatalf("openspec-skills missing alongside mobbin-plugin: %v", err)
+		}
+	})
+
+	t.Run("clean no-op when mobbin-plugin absent", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, false)
+		stageRoot := filepath.Join(t.TempDir(), "stage-no-mobbin")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+			t.Fatalf("ApplyOverlay without mobbin-plugin: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(stageRoot, "usr/share/hatchery/mobbin-plugin")); !os.IsNotExist(err) {
+			t.Fatalf("expected mobbin-plugin to be absent, got err=%v", err)
+		}
+	})
+
+	t.Run("rejects non-directory mobbin-plugin in harness", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, false)
+		if err := os.WriteFile(filepath.Join(harness, "mobbin-plugin"), []byte("not-a-dir"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		stageRoot := filepath.Join(t.TempDir(), "stage-bad-mobbin")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile})
+		if err == nil || !strings.Contains(err.Error(), "mobbin-plugin in harness directory must be a directory") {
+			t.Fatalf("expected directory error for mobbin-plugin file, got %v", err)
+		}
+	})
+}

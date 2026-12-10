@@ -48,8 +48,9 @@ type OverlayConfig struct {
 }
 
 // ApplyOverlay installs the 5 Hatchery guest harness binaries, optional
-// openspec-skills and busybox, runtime mountpoint directories, OCI image.env,
-// UID/GID 1000 hatchery account entries, CA bundle, resolv.conf, and hosts.
+// openspec-skills, mobbin-plugin, and busybox, runtime mountpoint directories,
+// OCI image.env, UID/GID 1000 hatchery account entries, CA bundle, resolv.conf,
+// and hosts.
 func ApplyOverlay(stageRoot string, cfg OverlayConfig) error {
 	if strings.TrimSpace(cfg.HarnessDir) == "" {
 		return errors.New("harness directory is required")
@@ -125,23 +126,33 @@ func installHarnessBinaries(stageRoot, harnessDir string) error {
 }
 
 func installOptionalSkills(stageRoot, harnessDir string) error {
-	srcDir := filepath.Join(harnessDir, "openspec-skills")
+	if err := installOptionalHarnessTree(stageRoot, harnessDir, "openspec-skills", "usr/share/hatchery/openspec-skills"); err != nil {
+		return err
+	}
+	return installOptionalHarnessTree(stageRoot, harnessDir, "mobbin-plugin", "usr/share/hatchery/mobbin-plugin")
+}
+
+func installOptionalHarnessTree(stageRoot, harnessDir, srcSubdir, dstRel string) error {
+	srcDir := filepath.Join(harnessDir, srcSubdir)
 	info, err := os.Stat(srcDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("stat openspec-skills: %w", err)
+		return fmt.Errorf("stat %s: %w", srcSubdir, err)
 	}
 	if !info.IsDir() {
-		return errors.New("openspec-skills in harness directory must be a directory")
+		return fmt.Errorf("%s in harness directory must be a directory", srcSubdir)
 	}
-	dstRoot, err := resolveSafePath(stageRoot, "usr/share/hatchery/openspec-skills")
+	dstRoot, err := resolveSafePath(stageRoot, dstRel)
 	if err != nil {
-		return fmt.Errorf("resolve openspec-skills target: %w", err)
+		return fmt.Errorf("resolve %s target: %w", srcSubdir, err)
 	}
-	if err := os.MkdirAll(dstRoot, 0755); err != nil { //nolint:gosec // guest skills directory must be readable by UID 1000
-		return fmt.Errorf("create openspec-skills dir: %w", err)
+	if err := os.MkdirAll(dstRoot, 0755); err != nil { //nolint:gosec // guest harness tree must be readable by UID 1000
+		return fmt.Errorf("create %s dir: %w", srcSubdir, err)
+	}
+	if err := os.Chmod(dstRoot, 0755); err != nil { //nolint:gosec // guest harness tree must be traversable by UID 1000
+		return fmt.Errorf("chmod %s dir: %w", srcSubdir, err)
 	}
 	return filepath.WalkDir(srcDir, func(srcPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -156,10 +167,10 @@ func installOptionalSkills(stageRoot, harnessDir string) error {
 		}
 		dstPath := filepath.Join(dstRoot, rel)
 		if d.IsDir() {
-			if err := os.MkdirAll(dstPath, 0755); err != nil { //nolint:gosec // guest skills subdir must be readable by UID 1000
+			if err := os.MkdirAll(dstPath, 0755); err != nil { //nolint:gosec // guest harness subdir must be readable by UID 1000
 				return err
 			}
-			return os.Chmod(dstPath, 0755) //nolint:gosec // guest skills directories must be traversable by UID 1000
+			return os.Chmod(dstPath, 0755) //nolint:gosec // guest harness directories must be traversable by UID 1000
 		}
 		if !d.Type().IsRegular() {
 			return nil
