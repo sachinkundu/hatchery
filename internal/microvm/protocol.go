@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -75,6 +77,57 @@ func ValidCredential(name string) bool {
 		name == CredentialMobbin
 }
 
+// ValidGitFallbackRef reports whether ref is a safe Git branch/ref name for
+// cross-worker resume fallback clones without option injection or traversal.
+func ValidGitFallbackRef(ref string) bool {
+	if ref == "" || ref == "." {
+		return false
+	}
+	if strings.HasPrefix(ref, "-") || strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".lock") {
+		return false
+	}
+	if strings.Contains(ref, "..") || strings.Contains(ref, "@{") || strings.Contains(ref, "//") {
+		return false
+	}
+	if strings.ContainsAny(ref, `~^:?*[\`) {
+		return false
+	}
+	return !hasSpaceOrControlRune(ref)
+}
+
+func hasSpaceOrControlRune(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidGitRemoteURL reports whether raw is an HTTP(S) Git remote URL with a
+// non-empty host and no whitespace, control characters, or embedded userinfo.
+func ValidGitRemoteURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.User != nil || u.Hostname() == "" {
+		return false
+	}
+	return true
+}
+
 // StepJobID constructs a per-step sandbox job ID of the form
 // "<workflow-run-id>-<stage>-<cycle>" for multi-step workflows.
 func StepJobID(workflowRunID, stage string, cycle int) (string, error) {
@@ -112,18 +165,22 @@ type StepInput struct {
 	Bundle     string `json:"bundle,omitempty"`
 	ResumeFrom string `json:"resume_from,omitempty"`
 	// Image selects an optional custom Firecracker rootfs image (.ext4); ignored by macOS runners.
-	Image        string   `json:"image,omitempty"`
-	Stage        string   `json:"stage,omitempty"`
-	Cycle        int      `json:"cycle,omitempty"`
-	Model        string   `json:"model,omitempty"`
-	Credentials  []string `json:"credentials,omitempty"`
-	WorkingDir   string   `json:"working_dir,omitempty"`
-	CacheKey     string   `json:"cache_key,omitempty"`
-	DeveloperDir string   `json:"developer_dir,omitempty"`
-	ParentRunID  string   `json:"parent_run_id,omitempty"`
-	IssueID      string   `json:"issue_id,omitempty"`
-	Repo         string   `json:"repo,omitempty"`
-	Phase        string   `json:"phase,omitempty"`
+	Image         string   `json:"image,omitempty"`
+	Stage         string   `json:"stage,omitempty"`
+	Cycle         int      `json:"cycle,omitempty"`
+	Model         string   `json:"model,omitempty"`
+	Credentials   []string `json:"credentials,omitempty"`
+	WorkingDir    string   `json:"working_dir,omitempty"`
+	CacheKey      string   `json:"cache_key,omitempty"`
+	DeveloperDir  string   `json:"developer_dir,omitempty"`
+	ParentRunID   string   `json:"parent_run_id,omitempty"`
+	IssueID       string   `json:"issue_id,omitempty"`
+	Repo          string   `json:"repo,omitempty"`
+	Phase         string   `json:"phase,omitempty"`
+	GitRemote     string   `json:"git_remote,omitempty"`
+	GitBranch     string   `json:"git_branch,omitempty"`
+	GitBaseBranch string   `json:"git_base_branch,omitempty"`
+	GitCredential string   `json:"git_credential,omitempty"`
 }
 
 // LogReadInput identifies a saved log stream for a completed or running job.
@@ -244,6 +301,8 @@ type Result struct {
 	Archive         string     `json:"archive,omitempty"`
 	ArchiveError    string     `json:"archive_error,omitempty"`
 	XcodeVersion    string     `json:"xcode_version,omitempty"`
+	WorkerID        string     `json:"worker_id,omitempty"`
+	WorkerTier      string     `json:"worker_tier,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
 	FinishedAt      *time.Time `json:"finished_at,omitempty"`
 }

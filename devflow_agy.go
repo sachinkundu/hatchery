@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
@@ -121,13 +122,60 @@ func (r httpSandboxRunner) EnsureImage(ctx context.Context, workspaceJobID, repo
 	return ensureSandboxImage(ctx, r.client, workspaceJobID, repo, dockerfile)
 }
 
+type macJobWorkerRegistry struct {
+	mu    sync.RWMutex
+	byJob map[string]string
+}
+
+func newMacJobWorkerRegistry() *macJobWorkerRegistry {
+	return &macJobWorkerRegistry{
+		byJob: make(map[string]string),
+	}
+}
+
+func (reg *macJobWorkerRegistry) Record(jobID, workerID string) {
+	if reg == nil {
+		return
+	}
+	jobID = strings.TrimSpace(jobID)
+	workerID = strings.TrimSpace(workerID)
+	if jobID == "" || workerID == "" {
+		return
+	}
+	reg.mu.Lock()
+	if reg.byJob == nil {
+		reg.byJob = make(map[string]string)
+	}
+	reg.byJob[jobID] = workerID
+	reg.mu.Unlock()
+}
+
+func (reg *macJobWorkerRegistry) Lookup(jobID string) string {
+	if reg == nil {
+		return ""
+	}
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return ""
+	}
+	reg.mu.RLock()
+	workerID := reg.byJob[jobID]
+	reg.mu.RUnlock()
+	return workerID
+}
+
 type hatchetMacSandboxRunner struct {
-	client       *hatchet.Client
-	cacheKey     string
-	developerDir string
-	issueID      string
-	repo         string
-	phase        string
+	client        *hatchet.Client
+	workers       *macJobWorkerRegistry
+	cacheKey      string
+	developerDir  string
+	issueID       string
+	repo          string
+	phase         string
+	gitRemote     string
+	gitBranch     string
+	gitBaseBranch string
+	gitCredential string
 }
 
 func (r hatchetMacSandboxRunner) withProjectContext(cacheKey, developerDir string) hatchetMacSandboxRunner {
@@ -136,23 +184,80 @@ func (r hatchetMacSandboxRunner) withProjectContext(cacheKey, developerDir strin
 	return r
 }
 
-func (r hatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycle int, req microvm.Request) (microvm.Result, error) {
-	input := microvm.StepInput{
-		Command:      req.Command,
-		Bundle:       req.Bundle,
-		ResumeFrom:   req.ResumeFrom,
-		Stage:        stage,
-		Cycle:        cycle,
-		Model:        req.Model,
-		Credentials:  req.Credentials,
-		CacheKey:     r.cacheKey,
-		DeveloperDir: r.developerDir,
-		ParentRunID:  safeWorkflowRunID(ctx, ""),
-		IssueID:      r.issueID,
-		Repo:         cmp.Or(r.repo, r.cacheKey),
-		Phase:        cmp.Or(r.phase, phaseForStage("", stage)),
+func (r hatchetMacSandboxRunner) withGitFallback(remote, branch, baseBranch, credential string) hatchetMacSandboxRunner {
+	r.gitRemote = strings.TrimSpace(remote)
+	r.gitBranch = strings.TrimSpace(branch)
+	r.gitBaseBranch = strings.TrimSpace(baseBranch)
+	r.gitCredential = strings.TrimSpace(credential)
+	return r
+}
+
+func (r hatchetMacSandboxRunner) workerForJob(jobID string) string {
+	if r.workers == nil {
+		return ""
 	}
-	wr, err := r.client.Run(ctx, "ios-sandbox-job", input)
+	return r.workers.Lookup(jobID)
+}
+
+func (r hatchetMacSandboxRunner) recordJobWorker(jobID, workerID string) {
+	if r.workers == nil {
+		return
+	}
+	r.workers.Record(jobID, workerID)
+}
+
+func (r hatchetMacSandboxRunner) desiredSandboxLabels(resumeFrom string) map[string]*hatchet.DesiredWorkerLabel {
+	if resumeFrom != "" {
+		if w := r.workerForJob(resumeFrom); w != "" {
+			return map[string]*hatchet.DesiredWorkerLabel{
+				"worker_id": {Value: w, Required: false, Weight: 200},
+				"tier":      {Value: "local", Required: false, Weight: 50},
+			}
+		}
+	}
+	return map[string]*hatchet.DesiredWorkerLabel{
+		"tier": {Value: "local", Required: false, Weight: 100},
+	}
+}
+
+func (r hatchetMacSandboxRunner) desiredReadLogLabels(jobID string) map[string]*hatchet.DesiredWorkerLabel {
+	if w := r.workerForJob(jobID); w != "" {
+		return map[string]*hatchet.DesiredWorkerLabel{
+			"worker_id": {Value: w, Required: true, Weight: 100},
+		}
+	}
+	return nil
+}
+
+func (r hatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycle int, req microvm.Request) (microvm.Result, error) {
+	if r.workers == nil {
+		r.workers = newMacJobWorkerRegistry()
+	}
+	input := microvm.StepInput{
+		Command:       req.Command,
+		Bundle:        req.Bundle,
+		ResumeFrom:    req.ResumeFrom,
+		Stage:         stage,
+		Cycle:         cycle,
+		Model:         req.Model,
+		Credentials:   req.Credentials,
+		CacheKey:      r.cacheKey,
+		DeveloperDir:  r.developerDir,
+		ParentRunID:   safeWorkflowRunID(ctx, ""),
+		IssueID:       r.issueID,
+		Repo:          cmp.Or(r.repo, r.cacheKey),
+		Phase:         cmp.Or(r.phase, phaseForStage("", stage)),
+		GitRemote:     r.gitRemote,
+		GitBranch:     r.gitBranch,
+		GitBaseBranch: r.gitBaseBranch,
+		GitCredential: r.gitCredential,
+	}
+	wr, err := r.client.Run(
+		ctx,
+		"ios-sandbox-job",
+		input,
+		hatchet.WithDesiredWorkerLabels(r.desiredSandboxLabels(req.ResumeFrom)),
+	)
 	if err != nil {
 		return microvm.Result{}, err
 	}
@@ -160,12 +265,19 @@ func (r hatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycl
 	if err := wr.TaskOutput("ios-sandbox-job").Into(&res); err != nil {
 		return microvm.Result{}, fmt.Errorf("decode ios-sandbox-job result: %w", err)
 	}
+	if res.ID != "" && res.WorkerID != "" {
+		r.recordJobWorker(res.ID, res.WorkerID)
+	}
 	return res, nil
 }
 
 func (r hatchetMacSandboxRunner) ReadLog(ctx context.Context, jobID, name string) (string, error) {
 	return readChunkedMacLog(ctx, func(ctx context.Context, input microvm.LogReadInput) (microvm.LogReadResult, error) {
-		wr, err := r.client.Run(ctx, "ios-read-log", input)
+		var opts []hatchet.RunOptFunc
+		if labels := r.desiredReadLogLabels(input.JobID); len(labels) > 0 {
+			opts = append(opts, hatchet.WithDesiredWorkerLabels(labels))
+		}
+		wr, err := r.client.Run(ctx, "ios-read-log", input, opts...)
 		if err != nil {
 			return microvm.LogReadResult{}, err
 		}

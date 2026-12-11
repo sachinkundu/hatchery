@@ -1,0 +1,14 @@
+# Optional systemd drop-in to enable on-demand NoMac cloud macOS failover on Staging.
+# Install to: /etc/systemd/system/hatchery-staging.service.d/mac-cloud.conf
+# Prerequisites: provision root-only (0600) /etc/hatchery/nomac-api-key and
+# /etc/hatchery/tailscale-ephemeral-authkey (tagged tag:hatchery-cloud-ios).
+[Service]
+Environment=HATCHERY_MAC_CLOUD_PROVIDER=nomac
+Environment=HATCHERY_NOMAC_DRIVE=hatchery-ios
+Environment=HATCHERY_IOS_CLOUD_HATCHET_URL=https://homedesktop.tailde98db.ts.net:8450
+Environment=HATCHERY_IOS_CLOUD_HATCHET_GRPC=homedesktop.tailde98db.ts.net:8451
+LoadCredential=nomac-api-key:/etc/hatchery/nomac-api-key
+LoadCredential=tailscale-ephemeral-authkey:/etc/hatchery/tailscale-ephemeral-authkey
+LoadCredential=hatchet-ios-cloud-token:/etc/hatchery/hatchet-staging-token
+LoadCredential=melious-api-key:/etc/hatchery/melious-api-key
+LoadCredential=forgejo-user:/etc/hatchery/forgejo-user

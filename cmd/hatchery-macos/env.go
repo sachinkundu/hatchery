@@ -22,6 +22,8 @@ import (
 )
 
 const (
+	agyKeychainService                = "gemini"
+	agyKeychainAccount                = "antigravity"
 	forgejoBotKeychainService         = "hatchery-forgejo"
 	forgejoBotKeychainAccount         = "hatchery-bot"
 	forgejoFallbackService            = "forgejo"
@@ -46,6 +48,17 @@ var readKeychainSecret = func(service, account string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+// upsertKeychainSecret writes or updates a macOS Keychain generic password item
+// and is overridable in unit tests.
+var upsertKeychainSecret = func(service, account, secret string) error {
+	cmd := exec.Command("/usr/bin/security", "add-generic-password", "-s", service, "-a", account, "-w", secret, "-A", "-U") //nolint:gosec // fixed /usr/bin/security binary updating configured keychain item
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := microvm.RedactString(strings.TrimSpace(string(out)), []string{secret})
+		return fmt.Errorf("upsert keychain secret (service=%s account=%s): %w (%s)", service, account, err, msg)
+	}
+	return nil
 }
 
 // findKeychainAccounts lists generic password account names for a macOS
@@ -111,8 +124,7 @@ func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir string) ([]stri
 func applyMacCredential(env []string, secrets map[string]string, cred, runtimeDir string) ([]string, error) {
 	switch cred {
 	case microvm.CredentialAgy:
-		// macOS agy authenticates directly via the user's macOS Keychain.
-		return env, nil
+		return applyHeadlessAgyCredential(env, secrets, runtimeDir)
 	case microvm.CredentialMelious:
 		key, err := loadMeliousCredential()
 		if err != nil {
@@ -126,15 +138,7 @@ func applyMacCredential(env []string, secrets map[string]string, cred, runtimeDi
 		env = setEnvVar(env, "MELIOUS_API_KEY", key)
 		return setEnvVar(env, "OPENCODE_CONFIG", cfgPath), nil
 	case microvm.CredentialMobbin:
-		raw, decoded, err := loadMobbinCredential()
-		if err != nil {
-			return nil, err
-		}
-		secrets["MOBBIN_OAUTH_TOKEN"] = decoded
-		if raw != "" && raw != decoded {
-			secrets["MOBBIN_OAUTH_TOKEN_RAW"] = raw
-		}
-		return env, nil
+		return applyMobbinCredential(env, secrets)
 	case microvm.CredentialForgejo:
 		user, token, err := loadForgejoCredential()
 		if err != nil {
@@ -168,6 +172,114 @@ func applyMacCredential(env []string, secrets map[string]string, cred, runtimeDi
 	default:
 		return env, nil
 	}
+}
+
+func applyMobbinCredential(env []string, secrets map[string]string) ([]string, error) {
+	raw, decoded, err := loadMobbinCredential()
+	if err != nil {
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("HATCHERY_IOS_WORKER_TIER")), workerTierCloud) {
+			// Cloud failover workers do not share hatchery-runner's single-use rotating
+			// Mobbin refresh token; pr-feedback uses materialized .hatchery/design/approved/.
+			return env, nil
+		}
+		return nil, err
+	}
+	secrets["MOBBIN_OAUTH_TOKEN"] = decoded
+	if raw != "" && raw != decoded {
+		secrets["MOBBIN_OAUTH_TOKEN_RAW"] = raw
+	}
+	return env, nil
+}
+
+func applyHeadlessAgyCredential(env []string, secrets map[string]string, runtimeDir string) ([]string, error) {
+	raw, err := loadHeadlessAgyOAuthToken()
+	if err != nil {
+		return nil, err
+	}
+	if raw == "" {
+		// Normal local MacBook LaunchAgent: authenticate via existing macOS Keychain with zero writes.
+		return env, nil
+	}
+	decodedJSON, err := decodeHeadlessAgyToken(raw)
+	if err != nil {
+		return nil, err
+	}
+	secrets["AGY_OAUTH_TOKEN"] = decodedJSON
+	if raw != decodedJSON {
+		secrets["AGY_OAUTH_TOKEN_RAW"] = raw
+	}
+
+	runtimeTokenPath := filepath.Join(runtimeDir, "antigravity-oauth-token")
+	if err := os.WriteFile(runtimeTokenPath, []byte(decodedJSON), 0600); err != nil {
+		return nil, fmt.Errorf("write ephemeral agy oauth token: %w", err)
+	}
+
+	if shouldSeedHeadlessAgyKeychain() {
+		if err := seedHeadlessAgyAuth(decodedJSON); err != nil {
+			return nil, err
+		}
+	}
+	return setEnvVar(env, "AGY_OAUTH_TOKEN", decodedJSON), nil
+}
+
+func loadHeadlessAgyOAuthToken() (string, error) {
+	if raw := strings.TrimSpace(os.Getenv("HATCHERY_AGY_OAUTH_TOKEN")); raw != "" {
+		return raw, nil
+	}
+	if tokenFile := strings.TrimSpace(os.Getenv("HATCHERY_AGY_OAUTH_TOKEN_FILE")); tokenFile != "" {
+		data, err := os.ReadFile(filepath.Clean(tokenFile)) //nolint:gosec // operator-configured agy oauth token file path
+		if err != nil {
+			return "", fmt.Errorf("read HATCHERY_AGY_OAUTH_TOKEN_FILE: %w", err)
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+	return "", nil
+}
+
+func decodeHeadlessAgyToken(raw string) (string, error) {
+	val := strings.TrimSpace(raw)
+	if b64, ok := strings.CutPrefix(val, "go-keyring-base64:"); ok {
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(b64)
+			if err != nil {
+				return "", fmt.Errorf("decode headless agy oauth token: %w", err)
+			}
+		}
+		val = strings.TrimSpace(string(decoded))
+	}
+	if val == "" {
+		return "", errors.New("empty headless agy oauth token")
+	}
+	return val, nil
+}
+
+func shouldSeedHeadlessAgyKeychain() bool {
+	if strings.TrimSpace(os.Getenv("HATCHERY_SEED_HEADLESS_AGY_KEYCHAIN")) == "1" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("HATCHERY_IOS_WORKER_TIER")), workerTierCloud)
+}
+
+func seedHeadlessAgyAuth(decodedJSON string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve home dir for headless agy token: %w", err)
+	}
+	cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(cliDir, 0700); err != nil {
+		return fmt.Errorf("create agy cli dir: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(cliDir, "antigravity-oauth-token"), []byte(decodedJSON), 0600); err != nil {
+		return fmt.Errorf("write headless agy cli token: %w", err)
+	}
+	if existing, err := readKeychainSecret(agyKeychainService, agyKeychainAccount); err != nil || strings.TrimSpace(existing) == "" {
+		encoded := "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(decodedJSON))
+		if err := upsertKeychainSecret(agyKeychainService, agyKeychainAccount, encoded); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func loadForgejoCredential() (string, string, error) {
@@ -461,6 +573,7 @@ func ensureLocalBinPath(env []string) []string {
 		return env
 	}
 	required := []string{
+		filepath.Join(home, "drive", "bin"),
 		filepath.Join(home, ".local", "bin"),
 		filepath.Join(home, ".opencode", "bin"),
 	}

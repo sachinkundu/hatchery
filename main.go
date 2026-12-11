@@ -84,6 +84,9 @@ func runWorker(ctx context.Context) error {
 		return fmt.Errorf("create Hatchet worker: %w", err)
 	}
 	worker.Use(instrumentor.Middleware())
+	if err := startMacCloudScaler(ctx, client); err != nil {
+		return fmt.Errorf("start mac cloud failover scaler: %w", err)
+	}
 	if err := worker.StartBlocking(ctx); err != nil {
 		return fmt.Errorf("run Hatchet worker: %w", err)
 	}
@@ -212,7 +215,7 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 	cockpitPub := newHatchetCockpitPublisher(client)
 	rt := devFlowRuntime{
 		sandbox:        httpSandboxRunner{client: sandbox, publisher: cockpitPub},
-		macosSandbox:   hatchetMacSandboxRunner{client: client},
+		macosSandbox:   hatchetMacSandboxRunner{client: client, workers: newMacJobWorkerRegistry()},
 		prompts:        promptStore,
 		tracer:         tracer,
 		cockpit:        cockpitPub,

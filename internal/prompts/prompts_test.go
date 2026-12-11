@@ -1591,6 +1591,7 @@ func TestIOSUIDesign_DemoPlannerImplementerPRFeedbackAndVerifierTemplates(t *tes
 			`xcrun simctl io "$UDID" recordVideo`,
 			"ffmpeg",
 			"-vcodec libwebp -loop 0",
+			"img2webp",
 			".hatchery/demo/assets/<slug>-motion.webp",
 			"![Caption](assets/<slug>-motion.webp)",
 		})
@@ -1727,6 +1728,7 @@ func TestIOSUIDesign_DemoPlannerImplementerPRFeedbackAndVerifierTemplates(t *tes
 			"/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock",
 			`xcrun simctl io "$UDID" recordVideo`,
 			"ffmpeg -vcodec libwebp -loop 0",
+			"img2webp",
 		})
 
 		fb, err := r.Render(PRFeedback, PRFeedbackData{

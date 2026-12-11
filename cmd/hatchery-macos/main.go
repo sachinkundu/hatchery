@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -32,6 +33,8 @@ import (
 
 const (
 	workerName              = "software-factory-worker-ios"
+	workerTierLocal         = "local"
+	workerTierCloud         = "cloud"
 	defaultServerURL        = "https://homedesktop.tailde98db.ts.net:8450"
 	defaultGRPCHostPort     = "homedesktop.tailde98db.ts.net:8451"
 	defaultTLSStrategy      = "tls"
@@ -108,8 +111,67 @@ func decodeKeychainToken(raw string) (string, error) {
 	return token, nil
 }
 
+func resolveWorkerIdentity() (tier, workerID string, err error) {
+	rawTier := strings.ToLower(strings.TrimSpace(os.Getenv("HATCHERY_IOS_WORKER_TIER")))
+	switch rawTier {
+	case "", workerTierLocal:
+		tier = workerTierLocal
+	case workerTierCloud:
+		tier = workerTierCloud
+	default:
+		return "", "", fmt.Errorf("unsupported HATCHERY_IOS_WORKER_TIER %q (want %q or %q)", rawTier, workerTierLocal, workerTierCloud)
+	}
+	if customID := strings.TrimSpace(os.Getenv("HATCHERY_IOS_WORKER_ID")); customID != "" {
+		return tier, customID, nil
+	}
+	host, hostErr := os.Hostname()
+	if hostErr != nil {
+		host = ""
+	}
+	sanitizedHost := sanitizeWorkerHost(host)
+	return tier, fmt.Sprintf("%s-%s", tier, sanitizedHost), nil
+}
+
+func sanitizeWorkerHost(raw string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	for _, r := range trimmed {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
+			b.WriteRune(r)
+		case r == '.' || r == ' ':
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-_")
+	if out == "" {
+		return "mac"
+	}
+	return out
+}
+
+func resolveMaxConcurrentRuns() (int32, error) {
+	raw := strings.TrimSpace(os.Getenv("HATCHERY_IOS_MAX_CONCURRENT_RUNS"))
+	if raw == "" {
+		return 1, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > 8 {
+		return 0, fmt.Errorf("invalid HATCHERY_IOS_MAX_CONCURRENT_RUNS %q (want integer in 1..8)", raw)
+	}
+	return int32(n), nil //nolint:gosec // n verified in 1..8 above
+}
+
 func runWorker(ctx context.Context) error {
 	if err := configureHatchetEnv(); err != nil {
+		return err
+	}
+	tier, workerID, err := resolveWorkerIdentity()
+	if err != nil {
+		return err
+	}
+	maxRuns, err := resolveMaxConcurrentRuns()
+	if err != nil {
 		return err
 	}
 
@@ -130,7 +192,6 @@ func runWorker(ctx context.Context) error {
 		}
 	}()
 
-	maxRuns := int32(1)
 	strategy := hatchet.GroupRoundRobin
 	iosConcurrency := hatchet.WithConcurrency(&hatchet.Concurrency{
 		Expression:    "'macos-ios'",
@@ -143,7 +204,7 @@ func runWorker(ctx context.Context) error {
 		if err := validateStepInput(input); err != nil {
 			return microvm.Result{}, err
 		}
-		return runIOSCommand(ctx, input, streamPub)
+		return runIOSCommand(ctx, input, streamPub, workerID, tier)
 	}, hatchet.WithScheduleTimeout(iosScheduleTimeout),
 		hatchet.WithExecutionTimeout(iosExecutionTimeout),
 		iosConcurrency,
@@ -159,12 +220,19 @@ func runWorker(ctx context.Context) error {
 		hatchet.WithExecutionTimeout(30*time.Second),
 	)
 
-	worker, err := client.NewWorker(workerName, hatchet.WithWorkflows(sandbox, readLog))
+	worker, err := client.NewWorker(
+		workerName,
+		hatchet.WithWorkflows(sandbox, readLog),
+		hatchet.WithLabels(map[string]any{
+			"tier":      tier,
+			"worker_id": workerID,
+		}),
+	)
 	if err != nil {
 		return fmt.Errorf("create Hatchet worker: %w", err)
 	}
 	worker.Use(instrumentor.Middleware())
-	log.Printf("starting %s against %q", workerName, os.Getenv("HATCHET_CLIENT_SERVER_URL")) //nolint:gosec // quoted server URL from local worker environment
+	log.Printf("starting %s (tier=%s worker_id=%s max_runs=%d) against %q", workerName, tier, workerID, maxRuns, os.Getenv("HATCHET_CLIENT_SERVER_URL")) //nolint:gosec // quoted server URL and validated worker metadata
 	if err := worker.StartBlocking(ctx); err != nil {
 		return fmt.Errorf("run Hatchet worker: %w", err)
 	}
@@ -184,14 +252,14 @@ func detectXcodeVersion(env []string) string {
 	return strings.Join(lines, " / ")
 }
 
-func runIOSCommand(ctx hatchet.Context, input microvm.StepInput, pub macStreamPublisher) (microvm.Result, error) {
+func runIOSCommand(ctx hatchet.Context, input microvm.StepInput, pub macStreamPublisher, workerID, workerTier string) (microvm.Result, error) {
 	base, err := jobsBaseDir()
 	if err != nil {
 		return microvm.Result{}, err
 	}
 	jobID := ctx.WorkflowRunId()
 	jobDir := filepath.Join(base, jobID)
-	workDir, err := prepareWorkspace(base, jobID, input.ResumeFrom, input.WorkingDir)
+	workDir, err := prepareStepWorkspace(ctx, base, jobID, input)
 	if err != nil {
 		return microvm.Result{}, err
 	}
@@ -213,7 +281,7 @@ func runIOSCommand(ctx hatchet.Context, input microvm.StepInput, pub macStreamPu
 	if stage == "" {
 		stage = "run"
 	}
-	ctx.Log(fmt.Sprintf("Running macOS/iOS job %s (stage=%s) in %s (artifacts at %s)", jobID, stage, workDir, jobDir))
+	ctx.Log(fmt.Sprintf("Running macOS/iOS job %s (stage=%s worker=%s tier=%s) in %s (artifacts at %s)", jobID, stage, workerID, workerTier, workDir, jobDir))
 	return executeMacCommand(ctx, macExecSpec{
 		JobID:       jobID,
 		JobDir:      jobDir,
@@ -227,6 +295,8 @@ func runIOSCommand(ctx hatchet.Context, input microvm.StepInput, pub macStreamPu
 		Repo:        strings.TrimSpace(input.Repo),
 		Phase:       strings.TrimSpace(input.Phase),
 		Model:       strings.TrimSpace(input.Model),
+		WorkerID:    workerID,
+		WorkerTier:  workerTier,
 		Publisher:   pub,
 	})
 }
@@ -264,6 +334,8 @@ type macExecSpec struct {
 	Repo        string
 	Phase       string
 	Model       string
+	WorkerID    string
+	WorkerTier  string
 	Publisher   macStreamPublisher
 }
 
@@ -325,6 +397,8 @@ func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, e
 		ArtifactDir:     spec.JobDir,
 		Workspace:       spec.WorkDir,
 		XcodeVersion:    detectXcodeVersion(spec.Env),
+		WorkerID:        spec.WorkerID,
+		WorkerTier:      spec.WorkerTier,
 		CreatedAt:       createdAt,
 		FinishedAt:      &finishedAt,
 	}

@@ -543,3 +543,111 @@ func TestValidCredentialAndOpenCodeMeliousConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestValidGitFallbackRef(t *testing.T) {
+	cases := []struct {
+		ref  string
+		want bool
+	}{
+		{"main", true},
+		{"feat/sac-451-cloud-macos-failover", true},
+		{"hatchery/sac-123-proposal", true},
+		{"release/v1.2.3_rc1", true},
+		{"", false},
+		{"-leading-dash", false},
+		{"--upload-pack=sh", false},
+		{"/leading-slash", false},
+		{"trailing-slash/", false},
+		{"double//slash", false},
+		{"branch with space", false},
+		{"branch\twith\ttab", false},
+		{"branch\nnewline", false},
+		{"branch\x00nul", false},
+		{"branch\x7fdel", false},
+		{"a..b", false},
+		{"main@{1}", false},
+		{"heads/main.lock", false},
+		{`feat\backslash`, false},
+		{"feat~1", false},
+		{"feat^2", false},
+		{"feat:colon", false},
+		{"feat?glob", false},
+		{"feat*star", false},
+		{"feat[0]", false},
+		{".", false},
+	}
+	for _, tc := range cases {
+		if got := ValidGitFallbackRef(tc.ref); got != tc.want {
+			t.Errorf("ValidGitFallbackRef(%q) = %v, want %v", tc.ref, got, tc.want)
+		}
+	}
+}
+
+func TestValidGitRemoteURL(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"https://homedesktop.tailde98db.ts.net/sachin/polestr.git", true},
+		{"http://100.117.123.66:3000/sachin/hatchery-ios-test.git", true},
+		{"https://github.com/sachinkundu/hatchery.git", true},
+		{"", false},
+		{"ssh://git@github.com/sachinkundu/hatchery.git", false},
+		{"file:///tmp/repo.git", false},
+		{"git@github.com:sachinkundu/hatchery.git", false},
+		{"https://user:pass@github.com/sachinkundu/hatchery.git", false},
+		{"https://token@github.com/sachinkundu/hatchery.git", false},
+		{"https://", false},
+		{"https:///only-path", false},
+		{"https://example.com/repo.git ", false},
+		{" https://example.com/repo.git", false},
+		{"https://example.com/repo with space.git", false},
+		{"https://example.com/repo\n.git", false},
+	}
+	for _, tc := range cases {
+		if got := ValidGitRemoteURL(tc.raw); got != tc.want {
+			t.Errorf("ValidGitRemoteURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestStepInputAndResultCloudFieldsJSON(t *testing.T) {
+	in := StepInput{
+		Command:       "echo ok",
+		ResumeFrom:    "550e8400-e29b-41d4-a716-446655440000",
+		GitRemote:     "https://homedesktop.tailde98db.ts.net/sachin/polestr.git",
+		GitBranch:     "hatchery/sac-451",
+		GitBaseBranch: "main",
+		GitCredential: CredentialForgejo,
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal StepInput: %v", err)
+	}
+	var gotIn StepInput
+	if err := json.Unmarshal(raw, &gotIn); err != nil {
+		t.Fatalf("unmarshal StepInput: %v", err)
+	}
+	if gotIn.GitRemote != in.GitRemote || gotIn.GitBranch != in.GitBranch ||
+		gotIn.GitBaseBranch != in.GitBaseBranch || gotIn.GitCredential != in.GitCredential {
+		t.Fatalf("round-trip StepInput = %+v, want %+v", gotIn, in)
+	}
+
+	res := Result{
+		ID:         "550e8400-e29b-41d4-a716-446655440000",
+		State:      "completed",
+		WorkerID:   "cloud-nomac-abc123",
+		WorkerTier: "cloud",
+	}
+	rawRes, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal Result: %v", err)
+	}
+	var gotRes Result
+	if err := json.Unmarshal(rawRes, &gotRes); err != nil {
+		t.Fatalf("unmarshal Result: %v", err)
+	}
+	if gotRes.WorkerID != res.WorkerID || gotRes.WorkerTier != res.WorkerTier {
+		t.Fatalf("round-trip Result = %+v, want %+v", gotRes, res)
+	}
+}

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,9 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"hatchery/internal/microvm"
 )
+
+const gitFallbackCloneTimeout = 5 * time.Minute
 
 func appSupportDir() (string, error) {
 	if override := strings.TrimSpace(os.Getenv("HATCHERY_IOS_DATA_DIR")); override != "" {
@@ -80,7 +84,14 @@ func sanitizeCacheKey(raw string) string {
 }
 
 func prepareWorkspace(baseDir, jobID, resumeFrom, workingDir string) (string, error) {
-	if resumeFrom != "" && workingDir != "" {
+	return prepareStepWorkspace(context.Background(), baseDir, jobID, microvm.StepInput{
+		ResumeFrom: resumeFrom,
+		WorkingDir: workingDir,
+	})
+}
+
+func prepareStepWorkspace(ctx context.Context, baseDir, jobID string, input microvm.StepInput) (string, error) {
+	if input.ResumeFrom != "" && input.WorkingDir != "" {
 		return "", errors.New("resume_from and working_dir are mutually exclusive")
 	}
 	jobDir := filepath.Join(baseDir, jobID)
@@ -88,24 +99,140 @@ func prepareWorkspace(baseDir, jobID, resumeFrom, workingDir string) (string, er
 	if err := os.MkdirAll(workDir, 0750); err != nil {
 		return "", err
 	}
-	if resumeFrom != "" {
-		if !microvm.ValidJobID(resumeFrom) {
-			return "", fmt.Errorf("invalid resume_from job ID %q", resumeFrom)
-		}
-		src := filepath.Join(baseDir, resumeFrom, "workspace")
-		info, err := os.Stat(src)
-		if err != nil || !info.IsDir() {
-			return "", fmt.Errorf("resume_from workspace not found for job %s", resumeFrom)
-		}
-		if err := cloneDirectory(src, workDir); err != nil {
-			return "", fmt.Errorf("clone workspace from %s: %w", resumeFrom, err)
+	if input.ResumeFrom != "" {
+		if err := resumeOrFallbackWorkspace(ctx, baseDir, workDir, input); err != nil {
+			return "", err
 		}
 		return workDir, nil
 	}
-	if workingDir != "" {
-		return validateWorkingDir(workingDir)
+	if input.WorkingDir != "" {
+		return validateWorkingDir(input.WorkingDir)
 	}
 	return workDir, nil
+}
+
+func resumeOrFallbackWorkspace(ctx context.Context, baseDir, workDir string, input microvm.StepInput) error {
+	if !microvm.ValidJobID(input.ResumeFrom) {
+		return fmt.Errorf("invalid resume_from job ID %q", input.ResumeFrom)
+	}
+	src := filepath.Join(baseDir, input.ResumeFrom, "workspace")
+	if info, err := os.Stat(src); err == nil && info.IsDir() {
+		if err := cloneDirectory(src, workDir); err != nil {
+			return fmt.Errorf("clone workspace from %s: %w", input.ResumeFrom, err)
+		}
+		return nil
+	}
+	if strings.TrimSpace(input.GitRemote) == "" {
+		return fmt.Errorf("resume_from workspace not found for job %s", input.ResumeFrom)
+	}
+	return cloneFallbackWorkspace(ctx, workDir, input)
+}
+
+type gitFallbackSpec struct {
+	remote     string
+	branch     string
+	baseBranch string
+	cred       string
+}
+
+func parseGitFallbackSpec(input microvm.StepInput) (gitFallbackSpec, error) {
+	spec := gitFallbackSpec{
+		remote:     strings.TrimSpace(input.GitRemote),
+		branch:     strings.TrimSpace(input.GitBranch),
+		baseBranch: strings.TrimSpace(input.GitBaseBranch),
+		cred:       strings.TrimSpace(input.GitCredential),
+	}
+	if !microvm.ValidGitRemoteURL(spec.remote) {
+		return gitFallbackSpec{}, fmt.Errorf("invalid git_remote URL for resume fallback")
+	}
+	if !microvm.ValidGitFallbackRef(spec.branch) {
+		return gitFallbackSpec{}, fmt.Errorf("invalid git_branch %q for resume fallback", spec.branch)
+	}
+	if spec.baseBranch != "" && !microvm.ValidGitFallbackRef(spec.baseBranch) {
+		return gitFallbackSpec{}, fmt.Errorf("invalid git_base_branch %q for resume fallback", spec.baseBranch)
+	}
+	if spec.cred != "" && spec.cred != microvm.CredentialForgejo && spec.cred != microvm.CredentialGitHub {
+		return gitFallbackSpec{}, fmt.Errorf("unsupported git_credential %q for resume fallback", spec.cred)
+	}
+	return spec, nil
+}
+
+func cloneFallbackWorkspace(ctx context.Context, workDir string, input microvm.StepInput) error {
+	spec, err := parseGitFallbackSpec(input)
+	if err != nil {
+		return err
+	}
+
+	authDir, err := os.MkdirTemp("", "hatchery-ios-fallback-git-*")
+	if err != nil {
+		return fmt.Errorf("create ephemeral git fallback auth dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(authDir) }()
+
+	env := setEnvVar(ensureLocalBinPath(os.Environ()), "GIT_TERMINAL_PROMPT", "0")
+	secrets := make(map[string]string)
+	if spec.cred != "" {
+		env, err = applyMacCredential(env, secrets, spec.cred, authDir)
+		if err != nil {
+			return fmt.Errorf("prepare git fallback credential %q: %w", spec.cred, err)
+		}
+	}
+	redact := microvm.RedactValues(secrets)
+
+	cloneCtx, cancel := context.WithTimeout(ctx, gitFallbackCloneTimeout)
+	defer cancel()
+
+	branchErr := runFallbackGitClone(cloneCtx, env, spec.remote, spec.branch, workDir, redact)
+	if branchErr == nil {
+		return nil
+	}
+	if spec.baseBranch == "" || spec.baseBranch == spec.branch {
+		return branchErr
+	}
+	return cloneFallbackFromBase(cloneCtx, env, spec, workDir, redact, branchErr)
+}
+
+func cloneFallbackFromBase(
+	ctx context.Context,
+	env []string,
+	spec gitFallbackSpec,
+	workDir string,
+	redact []string,
+	branchErr error,
+) error {
+	if err := resetFallbackWorkDir(workDir); err != nil {
+		return err
+	}
+	if baseErr := runFallbackGitClone(ctx, env, spec.remote, spec.baseBranch, workDir, redact); baseErr != nil {
+		return fmt.Errorf("git fallback clone branch %s (%w); base %s (%w)", spec.branch, branchErr, spec.baseBranch, baseErr)
+	}
+	checkoutCmd := exec.CommandContext(ctx, "git", "-C", workDir, "checkout", "-b", spec.branch) //nolint:gosec // branch and workDir validated above
+	checkoutCmd.Env = env
+	if out, err := checkoutCmd.CombinedOutput(); err != nil {
+		msg := microvm.RedactString(strings.TrimSpace(string(out)), redact)
+		return fmt.Errorf("git fallback checkout -b %s: %w (%s)", spec.branch, err, msg)
+	}
+	return nil
+}
+
+func runFallbackGitClone(ctx context.Context, env []string, remote, branch, workDir string, redact []string) error {
+	cmd := exec.CommandContext(ctx, "git", "clone", "--branch", branch, "--single-branch", "--", remote, workDir) //nolint:gosec // remote and branch strictly validated by ValidGitRemoteURL and ValidGitFallbackRef
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := microvm.RedactString(strings.TrimSpace(string(out)), redact)
+		return fmt.Errorf("git clone branch %s: %w (%s)", branch, err, msg)
+	}
+	return nil
+}
+
+func resetFallbackWorkDir(workDir string) error {
+	if err := os.RemoveAll(workDir); err != nil {
+		return fmt.Errorf("clean fallback workspace: %w", err)
+	}
+	if err := os.MkdirAll(workDir, 0750); err != nil {
+		return fmt.Errorf("recreate fallback workspace: %w", err)
+	}
+	return nil
 }
 
 // cloneDirectory copies src contents into dst using APFS copy-on-write (cp -cR)

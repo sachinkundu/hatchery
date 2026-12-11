@@ -453,7 +453,8 @@ func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, err
 	}
 	codeRT := rt
 	if mac, ok := rt.macosSandbox.(hatchetMacSandboxRunner); ok {
-		mac = mac.withProjectContext(state.Repo, state.DeveloperDir)
+		mac = mac.withProjectContext(state.Repo, state.DeveloperDir).
+			withGitFallback(state.GitRemote, state.Branch, state.BaseBranch, state.gitCredential())
 		mac.issueID = state.IssueID
 		mac.repo = state.Repo
 		codeRT.sandbox = mac

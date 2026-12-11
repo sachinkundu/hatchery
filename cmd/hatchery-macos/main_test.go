@@ -8,7 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -337,28 +340,29 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 		}
 	})
 
-	t.Run("ensureLocalBinPath ensures both .local/bin and .opencode/bin", func(t *testing.T) {
+	t.Run("ensureLocalBinPath ensures drive/bin, .local/bin, and .opencode/bin", func(t *testing.T) {
 		home, err := os.UserHomeDir()
 		if err != nil || home == "" {
 			t.Skip("no user home dir")
 		}
+		driveBin := filepath.Join(home, "drive", "bin")
 		localBin := filepath.Join(home, ".local", "bin")
 		opencodeBin := filepath.Join(home, ".opencode", "bin")
 
 		got1 := ensureLocalBinPath([]string{"PATH=/usr/bin:/bin"})
-		if got1[0] != "PATH="+localBin+":"+opencodeBin+":/usr/bin:/bin" {
+		if got1[0] != "PATH="+driveBin+":"+localBin+":"+opencodeBin+":/usr/bin:/bin" {
 			t.Errorf("neither present: got %q", got1[0])
 		}
 		got2 := ensureLocalBinPath([]string{"PATH=" + localBin + ":/usr/bin"})
-		if got2[0] != "PATH="+opencodeBin+":"+localBin+":/usr/bin" {
+		if got2[0] != "PATH="+driveBin+":"+opencodeBin+":"+localBin+":/usr/bin" {
 			t.Errorf("only localBin present: got %q", got2[0])
 		}
-		got3 := ensureLocalBinPath([]string{"PATH=" + localBin + ":" + opencodeBin + ":/usr/bin"})
-		if got3[0] != "PATH="+localBin+":"+opencodeBin+":/usr/bin" {
-			t.Errorf("both present mutated PATH: got %q", got3[0])
+		got3 := ensureLocalBinPath([]string{"PATH=" + driveBin + ":" + localBin + ":" + opencodeBin + ":/usr/bin"})
+		if got3[0] != "PATH="+driveBin+":"+localBin+":"+opencodeBin+":/usr/bin" {
+			t.Errorf("all present mutated PATH: got %q", got3[0])
 		}
 		got4 := ensureLocalBinPath([]string{"FOO=bar"})
-		if len(got4) != 2 || !strings.HasPrefix(got4[1], "PATH="+localBin+":"+opencodeBin+":") {
+		if len(got4) != 2 || !strings.HasPrefix(got4[1], "PATH="+driveBin+":"+localBin+":"+opencodeBin+":") {
 			t.Errorf("absent PATH: got %v", got4)
 		}
 	})
@@ -500,6 +504,20 @@ func TestPrepareJobEnvMobbinCredential(t *testing.T) {
 			if !strings.Contains(err.Error(), hint) {
 				t.Fatalf("error %q missing actionable hint %q", err.Error(), hint)
 			}
+		}
+	})
+
+	t.Run("missing mobbin on cloud tier skips gracefully without error", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_WORKER_TIER", workerTierCloud)
+		t.Setenv("HATCHERY_MOBBIN_OAUTH_TOKEN", "")
+		findKeychainAccounts = func(string) ([]string, error) { return nil, errors.New("none") }
+		readKeychainSecret = func(_, _ string) (string, error) { return "", errors.New("not found") }
+		_, _, err := prepareJobEnv(microvm.StepInput{
+			Command:     "echo ok",
+			Credentials: []string{microvm.CredentialMobbin},
+		}, t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatalf("expected cloud tier to skip missing mobbin credential gracefully, got %v", err)
 		}
 	})
 
@@ -717,5 +735,368 @@ func TestExecuteMacCommandLiveStreamTap(t *testing.T) {
 	}
 	if !strings.Contains(failCtx.allLogs(), "[cockpit] publish") {
 		t.Fatalf("expected non-fatal cockpit publish warning, got:\n%s", failCtx.allLogs())
+	}
+}
+
+func TestResolveWorkerIdentity(t *testing.T) {
+	t.Run("default local tier with sanitized hostname", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_WORKER_TIER", "")
+		t.Setenv("HATCHERY_IOS_WORKER_ID", "")
+		tier, id, err := resolveWorkerIdentity()
+		if err != nil {
+			t.Fatalf("resolveWorkerIdentity error = %v", err)
+		}
+		if tier != workerTierLocal {
+			t.Fatalf("tier = %q, want %q", tier, workerTierLocal)
+		}
+		if !strings.HasPrefix(id, "local-") || len(id) <= len("local-") {
+			t.Fatalf("workerID = %q, want local-<host>", id)
+		}
+	})
+
+	t.Run("cloud tier and custom worker ID", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_WORKER_TIER", "CLOUD")
+		t.Setenv("HATCHERY_IOS_WORKER_ID", "cloud-nomac-sess123")
+		tier, id, err := resolveWorkerIdentity()
+		if err != nil {
+			t.Fatalf("resolveWorkerIdentity error = %v", err)
+		}
+		if tier != workerTierCloud || id != "cloud-nomac-sess123" {
+			t.Fatalf("got (%q, %q), want (%q, %q)", tier, id, workerTierCloud, "cloud-nomac-sess123")
+		}
+	})
+
+	t.Run("invalid tier fails closed", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_WORKER_TIER", "hybrid")
+		t.Setenv("HATCHERY_IOS_WORKER_ID", "")
+		if _, _, err := resolveWorkerIdentity(); err == nil {
+			t.Fatal("expected error for unknown tier")
+		}
+	})
+}
+
+func TestResolveMaxConcurrentRuns(t *testing.T) {
+	t.Run("default 1", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_MAX_CONCURRENT_RUNS", "")
+		got, err := resolveMaxConcurrentRuns()
+		if err != nil || got != 1 {
+			t.Fatalf("got (%d, %v), want (1, nil)", got, err)
+		}
+	})
+	t.Run("valid 4", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_MAX_CONCURRENT_RUNS", "4")
+		got, err := resolveMaxConcurrentRuns()
+		if err != nil || got != 4 {
+			t.Fatalf("got (%d, %v), want (4, nil)", got, err)
+		}
+	})
+	for _, bad := range []string{"0", "-1", "9", "abc"} {
+		t.Run("invalid "+bad, func(t *testing.T) {
+			t.Setenv("HATCHERY_IOS_MAX_CONCURRENT_RUNS", bad)
+			if _, err := resolveMaxConcurrentRuns(); err == nil {
+				t.Fatalf("expected error for %q", bad)
+			}
+		})
+	}
+}
+
+func TestEnsureLocalBinPathIncludesDriveBinFirst(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	env := ensureLocalBinPath([]string{"PATH=/usr/bin:/bin"})
+	var pathVal string
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			pathVal = v
+		}
+	}
+	parts := strings.Split(pathVal, string(os.PathListSeparator))
+	wantPrefix := []string{
+		filepath.Join(home, "drive", "bin"),
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".opencode", "bin"),
+	}
+	if len(parts) < len(wantPrefix) {
+		t.Fatalf("PATH parts = %v, want prefix %v", parts, wantPrefix)
+	}
+	for i, want := range wantPrefix {
+		if parts[i] != want {
+			t.Fatalf("PATH[%d] = %q, want %q (full=%q)", i, parts[i], want, pathVal)
+		}
+	}
+}
+
+func TestApplyHeadlessAgyCredential(t *testing.T) {
+	origRead := readKeychainSecret
+	origUpsert := upsertKeychainSecret
+	t.Cleanup(func() {
+		readKeychainSecret = origRead
+		upsertKeychainSecret = origUpsert
+	})
+
+	t.Run("unset headless token performs zero keychain writes", func(t *testing.T) {
+		t.Setenv("HATCHERY_AGY_OAUTH_TOKEN", "")
+		t.Setenv("HATCHERY_AGY_OAUTH_TOKEN_FILE", "")
+		t.Setenv("HATCHERY_IOS_WORKER_TIER", "local")
+		t.Setenv("HATCHERY_SEED_HEADLESS_AGY_KEYCHAIN", "")
+
+		var upsertCalls int
+		upsertKeychainSecret = func(_, _, _ string) error {
+			upsertCalls++
+			return nil
+		}
+
+		runtimeDir := t.TempDir()
+		env, redact, err := prepareJobEnv(microvm.StepInput{
+			Command:     "echo hi",
+			Credentials: []string{microvm.CredentialAgy},
+		}, t.TempDir(), runtimeDir)
+		if err != nil {
+			t.Fatalf("prepareJobEnv error = %v", err)
+		}
+		if upsertCalls != 0 {
+			t.Fatalf("upsertKeychainSecret called %d times, want 0", upsertCalls)
+		}
+		if len(redact) != 0 {
+			t.Fatalf("redact = %v, want empty", redact)
+		}
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "AGY_OAUTH_TOKEN=") {
+				t.Fatalf("unexpected AGY_OAUTH_TOKEN set in local mode: %q", kv)
+			}
+		}
+	})
+
+	t.Run("cloud tier seeds file, keychain, env, and redacts nested tokens", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("HATCHERY_IOS_WORKER_TIER", "cloud")
+		t.Setenv("HATCHERY_SEED_HEADLESS_AGY_KEYCHAIN", "")
+
+		const (
+			accessTok  = "ya29.headless-access-token-secret"
+			refreshTok = "1//headless-refresh-token-secret"
+		)
+		oauthJSON := `{"token":{"access_token":"` + accessTok + `","refresh_token":"` + refreshTok + `"}}`
+		tokenFile := filepath.Join(t.TempDir(), "agy-oauth-token")
+		if err := os.WriteFile(tokenFile, []byte(oauthJSON+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HATCHERY_AGY_OAUTH_TOKEN", "")
+		t.Setenv("HATCHERY_AGY_OAUTH_TOKEN_FILE", tokenFile)
+
+		var seededService, seededAccount, seededSecret string
+		var upsertCalls int
+		readKeychainSecret = func(service, account string) (string, error) {
+			if service == agyKeychainService && account == agyKeychainAccount {
+				return "", errors.New("item not found")
+			}
+			return "", errors.New("unexpected keychain lookup")
+		}
+		upsertKeychainSecret = func(service, account, secret string) error {
+			upsertCalls++
+			seededService, seededAccount, seededSecret = service, account, secret
+			return nil
+		}
+
+		runtimeDir := t.TempDir()
+		env, redact, err := prepareJobEnv(microvm.StepInput{
+			Command:     "echo hi",
+			Credentials: []string{microvm.CredentialAgy},
+		}, t.TempDir(), runtimeDir)
+		if err != nil {
+			t.Fatalf("prepareJobEnv error = %v", err)
+		}
+		if upsertCalls != 1 {
+			t.Fatalf("upsertKeychainSecret calls = %d, want 1", upsertCalls)
+		}
+		wantEncoded := "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(oauthJSON))
+		if seededService != "gemini" || seededAccount != "antigravity" || seededSecret != wantEncoded {
+			t.Fatalf("keychain seed = (%q, %q, %q), want (gemini, antigravity, %q)", seededService, seededAccount, seededSecret, wantEncoded)
+		}
+		gotRuntime, err := os.ReadFile(filepath.Join(runtimeDir, "antigravity-oauth-token"))
+		if err != nil || string(gotRuntime) != oauthJSON {
+			t.Fatalf("runtime token file = (%q, %v), want %q", string(gotRuntime), err, oauthJSON)
+		}
+		gotHome, err := os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
+		if err != nil || string(gotHome) != oauthJSON {
+			t.Fatalf("home cli token file = (%q, %v), want %q", string(gotHome), err, oauthJSON)
+		}
+		if !slices.Contains(env, "AGY_OAUTH_TOKEN="+oauthJSON) {
+			t.Fatalf("AGY_OAUTH_TOKEN not set in env")
+		}
+		for _, wantRedact := range []string{oauthJSON, accessTok, refreshTok} {
+			if !slices.Contains(redact, wantRedact) {
+				t.Fatalf("redact list missing %q (got %v)", wantRedact, redact)
+			}
+		}
+
+		// When Keychain already contains an item, upsertKeychainSecret must not be called again.
+		readKeychainSecret = func(_, _ string) (string, error) { return wantEncoded, nil }
+		upsertCalls = 0
+		if _, _, err := prepareJobEnv(microvm.StepInput{
+			Command:     "echo hi",
+			Credentials: []string{microvm.CredentialAgy},
+		}, t.TempDir(), t.TempDir()); err != nil {
+			t.Fatalf("second prepareJobEnv error = %v", err)
+		}
+		if upsertCalls != 0 {
+			t.Fatalf("upsertKeychainSecret called %d times when keychain already populated, want 0", upsertCalls)
+		}
+	})
+}
+
+func initTestBareGitHTTPServer(t *testing.T, branches map[string]string) *httptest.Server {
+	t.Helper()
+	root := t.TempDir()
+	bareDir := filepath.Join(root, "repo.git")
+	workSeed := filepath.Join(root, "seed")
+
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Hatchery Test",
+			"GIT_AUTHOR_EMAIL=test@hatchery.local",
+			"GIT_COMMITTER_NAME=Hatchery Test",
+			"GIT_COMMITTER_EMAIL=test@hatchery.local",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	runGit(root, "init", "--bare", bareDir)
+	runGit(root, "clone", bareDir, workSeed)
+	runGit(workSeed, "checkout", "-b", "main")
+	if err := os.WriteFile(filepath.Join(workSeed, "state.txt"), []byte("base-main"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workSeed, "add", "state.txt")
+	runGit(workSeed, "commit", "-m", "initial main")
+	runGit(workSeed, "push", "-u", "origin", "main")
+
+	for br, content := range branches {
+		if br == "main" {
+			continue
+		}
+		runGit(workSeed, "checkout", "-B", br, "main")
+		if err := os.WriteFile(filepath.Join(workSeed, "state.txt"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(workSeed, "add", "state.txt")
+		runGit(workSeed, "commit", "-m", "commit on "+br)
+		runGit(workSeed, "push", "-u", "origin", br)
+	}
+	runGit(bareDir, "update-server-info")
+
+	srv := httptest.NewServer(http.FileServer(http.Dir(root)))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestPrepareStepWorkspaceGitFallback(t *testing.T) {
+	srv := initTestBareGitHTTPServer(t, map[string]string{
+		"feat/sac-451": "pushed-feature-branch",
+	})
+	remoteURL := srv.URL + "/repo.git"
+	const missingJob = "22222222-3333-4444-5555-666666666666-implement-1"
+	const forgejoSecret = "fg-secret-fallback-only-token"
+	t.Setenv("HATCHERY_FORGEJO_TOKEN", forgejoSecret)
+	t.Setenv("HATCHERY_FORGEJO_USER", "hatchery-bot")
+
+	t.Run("clones pushed GitBranch when ResumeFrom dir missing on worker", func(t *testing.T) {
+		base := t.TempDir()
+		input := microvm.StepInput{
+			Command:       "echo review",
+			ResumeFrom:    missingJob,
+			GitRemote:     remoteURL,
+			GitBranch:     "feat/sac-451",
+			GitBaseBranch: "main",
+			GitCredential: microvm.CredentialForgejo,
+			Credentials:   []string{microvm.CredentialAgy}, // read-only stage: no git credential!
+		}
+		workDir, err := prepareStepWorkspace(context.Background(), base, "33333333-3333-4444-5555-666666666666-review-1", input)
+		if err != nil {
+			t.Fatalf("prepareStepWorkspace error = %v", err)
+		}
+		data, err := os.ReadFile(filepath.Join(workDir, "state.txt"))
+		if err != nil {
+			t.Fatalf("read cloned file: %v", err)
+		}
+		if string(data) != "pushed-feature-branch" {
+			t.Fatalf("state.txt = %q, want pushed-feature-branch", string(data))
+		}
+
+		// Verify read-only job env does NOT leak GIT_TOKEN or FORGEJO_TOKEN.
+		t.Setenv("HATCHERY_AGY_OAUTH_TOKEN", "")
+		t.Setenv("HATCHERY_AGY_OAUTH_TOKEN_FILE", "")
+		jobEnv, _, err := prepareJobEnv(input, t.TempDir(), t.TempDir())
+		if err != nil {
+			t.Fatalf("prepareJobEnv error = %v", err)
+		}
+		for _, kv := range jobEnv {
+			if strings.HasPrefix(kv, "GIT_TOKEN=") || strings.HasPrefix(kv, "FORGEJO_TOKEN=") || strings.HasPrefix(kv, "GIT_ASKPASS=") {
+				t.Fatalf("read-only job env leaked git credential var: %q", kv)
+			}
+		}
+	})
+
+	t.Run("falls back to GitBaseBranch and creates GitBranch when branch is unpushed", func(t *testing.T) {
+		base := t.TempDir()
+		input := microvm.StepInput{
+			Command:       "echo impl",
+			ResumeFrom:    missingJob,
+			GitRemote:     remoteURL,
+			GitBranch:     "feat/unpushed-branch",
+			GitBaseBranch: "main",
+			GitCredential: microvm.CredentialForgejo,
+		}
+		workDir, err := prepareStepWorkspace(context.Background(), base, "44444444-3333-4444-5555-666666666666-implement-1", input)
+		if err != nil {
+			t.Fatalf("prepareStepWorkspace fallback error = %v", err)
+		}
+		data, err := os.ReadFile(filepath.Join(workDir, "state.txt"))
+		if err != nil || string(data) != "base-main" {
+			t.Fatalf("state.txt = (%q, %v), want base-main", string(data), err)
+		}
+		out, err := exec.Command("git", "-C", workDir, "branch", "--show-current").Output()
+		if err != nil {
+			t.Fatalf("git branch --show-current: %v", err)
+		}
+		if got := strings.TrimSpace(string(out)); got != "feat/unpushed-branch" {
+			t.Fatalf("checked out branch = %q, want feat/unpushed-branch", got)
+		}
+	})
+
+	t.Run("returns missing workspace error when GitRemote omitted", func(t *testing.T) {
+		_, err := prepareStepWorkspace(context.Background(), t.TempDir(), "55555555-3333-4444-5555-666666666666", microvm.StepInput{
+			Command:    "echo ok",
+			ResumeFrom: missingJob,
+		})
+		if err == nil || !strings.Contains(err.Error(), "resume_from workspace not found") {
+			t.Fatalf("err = %v, want resume_from workspace not found", err)
+		}
+	})
+}
+
+func TestExecuteMacCommandPopulatesWorkerMetadata(t *testing.T) {
+	hctx := &fakeMacHatchetContext{ctx: context.Background(), runID: "worker-meta-job"}
+	res, err := executeMacCommand(hctx, macExecSpec{
+		JobID:      "worker-meta-job",
+		JobDir:     t.TempDir(),
+		WorkDir:    t.TempDir(),
+		Stage:      "implement",
+		Command:    "echo hello",
+		WorkerID:   "cloud-nomac-abc",
+		WorkerTier: workerTierCloud,
+	})
+	if err != nil {
+		t.Fatalf("executeMacCommand error = %v", err)
+	}
+	if res.WorkerID != "cloud-nomac-abc" || res.WorkerTier != workerTierCloud {
+		t.Fatalf("result worker metadata = (%q, %q), want (cloud-nomac-abc, cloud)", res.WorkerID, res.WorkerTier)
 	}
 }

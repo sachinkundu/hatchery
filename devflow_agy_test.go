@@ -534,3 +534,81 @@ func TestRunAgyStepWithAuthEscalation_MobbinEscalationAndRecovery(t *testing.T) 
 		}
 	})
 }
+
+func TestHatchetMacSandboxRunnerDesiredLabelsAndGitFallback(t *testing.T) {
+	reg := newMacJobWorkerRegistry()
+	runner := hatchetMacSandboxRunner{workers: reg}
+
+	t.Run("fresh step prefers local tier with weight 100", func(t *testing.T) {
+		labels := runner.desiredSandboxLabels("")
+		if len(labels) != 1 {
+			t.Fatalf("labels len = %d, want 1 (%+v)", len(labels), labels)
+		}
+		tier := labels["tier"]
+		if tier == nil || tier.Value != "local" || tier.Required || tier.Weight != 100 {
+			t.Fatalf("tier label = %+v, want {Value:local Required:false Weight:100}", tier)
+		}
+	})
+
+	t.Run("resumed step prefers previous worker with soft weight 200 and local tier 50", func(t *testing.T) {
+		reg.Record("job-prev-1", "cloud-nomac-abc123")
+		labels := runner.desiredSandboxLabels("job-prev-1")
+		if len(labels) != 2 {
+			t.Fatalf("labels len = %d, want 2 (%+v)", len(labels), labels)
+		}
+		wid := labels["worker_id"]
+		tier := labels["tier"]
+		if wid == nil || wid.Value != "cloud-nomac-abc123" || wid.Required || wid.Weight != 200 {
+			t.Fatalf("worker_id label = %+v, want {Value:cloud-nomac-abc123 Required:false Weight:200}", wid)
+		}
+		if tier == nil || tier.Value != "local" || tier.Required || tier.Weight != 50 {
+			t.Fatalf("tier label = %+v, want {Value:local Required:false Weight:50}", tier)
+		}
+	})
+
+	t.Run("read-log requires exact worker_id when recorded and nil otherwise", func(t *testing.T) {
+		if got := runner.desiredReadLogLabels("unknown-job"); got != nil {
+			t.Fatalf("desiredReadLogLabels(unknown) = %+v, want nil", got)
+		}
+		labels := runner.desiredReadLogLabels("job-prev-1")
+		if len(labels) != 1 {
+			t.Fatalf("read-log labels len = %d, want 1 (%+v)", len(labels), labels)
+		}
+		wid := labels["worker_id"]
+		if wid == nil || wid.Value != "cloud-nomac-abc123" || !wid.Required || wid.Weight != 100 {
+			t.Fatalf("read-log worker_id = %+v, want {Value:cloud-nomac-abc123 Required:true Weight:100}", wid)
+		}
+	})
+
+	t.Run("withCodeRunner wires Git fallback fields onto hatchetMacSandboxRunner", func(t *testing.T) {
+		rt := devFlowRuntime{
+			macosSandbox: hatchetMacSandboxRunner{workers: reg},
+		}
+		state := devFlowState{
+			IssueID:      "SAC-451",
+			Repo:         "sachin/hatchery-ios-test",
+			CodeRunner:   "macos",
+			DeveloperDir: "/Applications/Xcode.app/Contents/Developer",
+			GitProvider:  "forgejo",
+			GitRemote:    "https://homedesktop.tailde98db.ts.net/sachin/hatchery-ios-test.git",
+			Branch:       "hatchery/sac-451",
+			BaseBranch:   "main",
+		}
+		codeRT, err := rt.withCodeRunner(state)
+		if err != nil {
+			t.Fatalf("withCodeRunner error = %v", err)
+		}
+		mac, ok := codeRT.sandbox.(hatchetMacSandboxRunner)
+		if !ok {
+			t.Fatalf("codeRT.sandbox type = %T, want hatchetMacSandboxRunner", codeRT.sandbox)
+		}
+		if mac.gitRemote != state.GitRemote ||
+			mac.gitBranch != state.Branch ||
+			mac.gitBaseBranch != state.BaseBranch ||
+			mac.gitCredential != microvm.CredentialForgejo ||
+			mac.workers != reg {
+			t.Fatalf("wired mac runner = %+v, want remote=%q branch=%q base=%q cred=%q shared registry",
+				mac, state.GitRemote, state.Branch, state.BaseBranch, microvm.CredentialForgejo)
+		}
+	})
+}
