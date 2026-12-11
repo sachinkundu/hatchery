@@ -27,7 +27,8 @@ const (
 	floorMetaTimeout         = 750 * time.Millisecond
 	recentEventsMetaTimeout  = 1500 * time.Millisecond
 	recentEventsReadTimeout  = 2 * time.Second
-	maxRecentFoldEvents      = 200
+	maxRecentFoldEvents      = 500
+	maxLiveActivityEntries   = 200
 )
 
 // StreamRecord represents one durable stream event with its resume cursor.
@@ -525,6 +526,7 @@ func foldStreamEvents(detail *cockpit.RunDetail, records []StreamRecord, now tim
 	if detail == nil || len(records) == 0 {
 		return
 	}
+	stepTokens := make(map[string]int)
 	for _, rec := range records {
 		if cursor := strings.TrimSpace(rec.Cursor); cursor != "" {
 			detail.LatestCursor = cursor
@@ -534,9 +536,44 @@ func foldStreamEvents(detail *cockpit.RunDetail, records []StreamRecord, now tim
 			continue
 		}
 		applyEnvelopeToRunDetail(detail, env, now)
+		recordStepTokens(stepTokens, env)
 	}
+	reconcileFoldedTotals(detail, stepTokens)
 	if detail.LiveActivity == nil {
 		detail.LiveActivity = []cockpit.ActivityEntry{}
+	}
+}
+
+func recordStepTokens(stepTokens map[string]int, env cockpit.StreamEnvelope) {
+	if env.Type != cockpit.EventCostUpdate || env.CostUpdate == nil {
+		return
+	}
+	if stepID := strings.TrimSpace(env.CostUpdate.StepID); stepID != "" && env.CostUpdate.TotalTokens > stepTokens[stepID] {
+		stepTokens[stepID] = env.CostUpdate.TotalTokens
+	}
+}
+
+func reconcileFoldedTotals(detail *cockpit.RunDetail, stepTokens map[string]int) {
+	var sum float64
+	for _, phase := range detail.Phases {
+		for _, step := range phase.Steps {
+			if step.CostUSD > 0 {
+				sum += step.CostUSD
+			}
+		}
+	}
+	if summedCost := math.Round(sum*100) / 100; summedCost > detail.TotalCostUSD {
+		detail.TotalCostUSD = summedCost
+	}
+	var summedTokens int
+	for _, tok := range stepTokens {
+		if tok > 0 {
+			summedTokens += tok
+		}
+	}
+	if summedTokens > detail.TotalTokens {
+		detail.TotalTokens = summedTokens
+		detail.TotalTokensLabel = cockpit.FormatTokensCompact(detail.TotalTokens)
 	}
 }
 
@@ -573,8 +610,8 @@ func applyActivityEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope
 		ExitCode:  env.Activity.ExitCode,
 	}
 	detail.LiveActivity = append(detail.LiveActivity, entry)
-	if len(detail.LiveActivity) > maxRecentFoldEvents {
-		detail.LiveActivity = detail.LiveActivity[len(detail.LiveActivity)-maxRecentFoldEvents:]
+	if len(detail.LiveActivity) > maxLiveActivityEntries {
+		detail.LiveActivity = detail.LiveActivity[len(detail.LiveActivity)-maxLiveActivityEntries:]
 	}
 }
 

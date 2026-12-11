@@ -323,6 +323,44 @@
     return Math.round(Number(value) * 100) / 100;
   }
 
+  function sumStepsCost(steps) {
+    if (!Array.isArray(steps)) {
+      return 0;
+    }
+    let total = 0;
+    for (const step of steps) {
+      const cost = Number(step?.cost_usd);
+      if (Number.isFinite(cost) && cost > 0) {
+        total += cost;
+      }
+    }
+    return total;
+  }
+
+  function sumPhaseStepCosts(phases) {
+    if (!Array.isArray(phases)) {
+      return 0;
+    }
+    let total = 0;
+    for (const phase of phases) {
+      total += sumStepsCost(phase?.steps);
+    }
+    return roundCents(total);
+  }
+
+  function reconcileRolledCost(nextDetail, prevTotalCost, changed, costIncreased) {
+    const rolledCost = sumPhaseStepCosts(nextDetail.phases);
+    const currentTotal = Number(nextDetail.total_cost_usd) || 0;
+    if (rolledCost > currentTotal) {
+      nextDetail.total_cost_usd = rolledCost;
+      return {
+        changed: true,
+        costIncreased: costIncreased || rolledCost > prevTotalCost,
+      };
+    }
+    return { changed, costIncreased };
+  }
+
   function cloneDetail(detail) {
     const phases = Array.isArray(detail.phases)
       ? detail.phases.map((phase) => ({
@@ -545,17 +583,20 @@
       return { detail, completedStepIds: [], costIncreased: false, changed: false };
     }
     const nextDetail = cloneDetail(detail);
+    const prevTotalCost = Number(detail.total_cost_usd) || 0;
     if (cursor) {
       nextDetail.latest_cursor = String(cursor);
     }
 
     if (envelope.type === 'cost_update') {
       const res = applyCostUpdateToDetail(nextDetail, envelope);
-      return { detail: nextDetail, completedStepIds: [], costIncreased: res.costIncreased, changed: res.changed };
+      const rolled = reconcileRolledCost(nextDetail, prevTotalCost, res.changed, res.costIncreased);
+      return { detail: nextDetail, completedStepIds: [], costIncreased: rolled.costIncreased, changed: rolled.changed };
     }
     if (envelope.type === 'ledger_step') {
       const res = applyLedgerStepToDetail(nextDetail, envelope);
-      return { detail: nextDetail, completedStepIds: res.completedStepIds, costIncreased: false, changed: res.changed };
+      const rolled = reconcileRolledCost(nextDetail, prevTotalCost, res.changed, false);
+      return { detail: nextDetail, completedStepIds: res.completedStepIds, costIncreased: rolled.costIncreased, changed: rolled.changed };
     }
     if (envelope.type === 'phase_transition') {
       const res = applyPhaseTransitionToDetail(nextDetail, envelope);
@@ -563,7 +604,8 @@
     }
     if (envelope.type === 'adversary_findings') {
       const res = applyAdversaryFindingsToDetail(nextDetail, envelope);
-      return { detail: nextDetail, completedStepIds: res.completedStepIds, costIncreased: false, changed: res.changed };
+      const rolled = reconcileRolledCost(nextDetail, prevTotalCost, res.changed, false);
+      return { detail: nextDetail, completedStepIds: res.completedStepIds, costIncreased: rolled.costIncreased, changed: rolled.changed };
     }
     return { detail: nextDetail, completedStepIds: [], costIncreased: false, changed: false };
   }
@@ -1356,6 +1398,7 @@
     buildRunStreamURL,
     formatCompactTokens,
     normalizeStepState,
+    sumPhaseStepCosts,
     applyEnvelopeToDetail,
   };
 

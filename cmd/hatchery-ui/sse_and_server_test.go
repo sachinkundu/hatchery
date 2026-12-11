@@ -932,3 +932,183 @@ func TestLatestRunPublishTime_HatchetAndDemo(t *testing.T) {
 		t.Errorf("expected ok=false for unknown demo run")
 	}
 }
+
+func TestFoldStreamEvents_MultiSandboxStepCostAndTokenRollup(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	mustJSON := func(v any) []byte {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return b
+	}
+
+	detail := cockpit.RunDetail{
+		ActivePhase: "proposal",
+		Phases: []cockpit.PhaseDetail{
+			{Key: "proposal", Label: "Proposal", Status: "done"},
+			{Key: "design", Label: "Design", Status: "done"},
+			{Key: "implement", Label: "Implement", Status: "active"},
+		},
+	}
+
+	records := []StreamRecord{
+		{
+			Cursor: "1",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventLedgerStep,
+				Phase:     "proposal",
+				Timestamp: now.Add(-10 * time.Minute),
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:   "proposal",
+					StepID:  "propose-draft",
+					Title:   "Draft proposal.md",
+					State:   "done",
+					Model:   "ultra/gemini-4-carbon-high",
+					CostUSD: 0.12,
+				},
+			}),
+		},
+		{
+			Cursor: "2",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventCostUpdate,
+				Phase:     "proposal",
+				Timestamp: now.Add(-9 * time.Minute),
+				CostUpdate: &cockpit.CostUpdatePayload{
+					Phase:       "proposal",
+					StepID:      "propose-draft",
+					Model:       "ultra/gemini-4-carbon-high",
+					StepCostUSD: 0.14,
+					TotalTokens: 32000,
+				},
+			}),
+		},
+		{
+			Cursor: "3",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventLedgerStep,
+				Phase:     "design",
+				Timestamp: now.Add(-6 * time.Minute),
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:   "design",
+					StepID:  "design-draft",
+					Title:   "Draft design.md",
+					State:   "done",
+					Model:   "ultra/gemini-4-carbon-high",
+					CostUSD: 0.21,
+				},
+			}),
+		},
+		{
+			Cursor: "4",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventCostUpdate,
+				Phase:     "design",
+				Timestamp: now.Add(-5 * time.Minute),
+				CostUpdate: &cockpit.CostUpdatePayload{
+					Phase:       "design",
+					StepID:      "design-draft",
+					Model:       "ultra/gemini-4-carbon-high",
+					StepCostUSD: 0.21,
+					TotalTokens: 45000,
+				},
+			}),
+		},
+		// Higher update for the same StepID must replace rather than double-count tokens.
+		{
+			Cursor: "5",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventCostUpdate,
+				Phase:     "design",
+				Timestamp: now.Add(-4 * time.Minute),
+				CostUpdate: &cockpit.CostUpdatePayload{
+					Phase:       "design",
+					StepID:      "design-draft",
+					Model:       "ultra/gemini-4-carbon-high",
+					StepCostUSD: 0.25,
+					TotalTokens: 58000,
+				},
+			}),
+		},
+		{
+			Cursor: "6",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventAdversaryFindings,
+				Phase:     "design",
+				Timestamp: now.Add(-3 * time.Minute),
+				AdversaryFindings: &cockpit.AdversaryFindingsPayload{
+					Phase:   "design",
+					StepID:  "design-review",
+					Model:   "melious/glm-5.3",
+					Verdict: "approve",
+					CostUSD: 0.09,
+					Summary: "Approved",
+				},
+			}),
+		},
+		{
+			Cursor: "7",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventLedgerStep,
+				Phase:     "implement",
+				Timestamp: now.Add(-2 * time.Minute),
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:  "implement",
+					StepID: "apply-change",
+					Title:  "Implement tasks",
+					State:  "active",
+				},
+			}),
+		},
+		{
+			Cursor: "8",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventCostUpdate,
+				Phase:     "implement",
+				Timestamp: now.Add(-1 * time.Minute),
+				CostUpdate: &cockpit.CostUpdatePayload{
+					Phase:       "implement",
+					StepID:      "apply-change",
+					Model:       "ultra/gemini-4-neon-high",
+					StepCostUSD: 0.37,
+					TotalTokens: 70000,
+				},
+			}),
+		},
+	}
+
+	// Add 230 activity events to confirm LiveActivity stays capped at 200 while folding retains all 500-window costs.
+	for i := range 230 {
+		records = append(records, StreamRecord{
+			Cursor: fmt.Sprintf("%d", 9+i),
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventActivity,
+				Timestamp: now.Add(-time.Duration(230-i) * time.Second),
+				Activity: &cockpit.ActivityItem{
+					Kind:    trajectory.SemanticFocus,
+					Summary: fmt.Sprintf("step activity %d", i),
+				},
+			}),
+		})
+	}
+
+	foldStreamEvents(&detail, records, now)
+
+	// Summed step costs: 0.14 + 0.25 + 0.09 + 0.37 = 0.85
+	if detail.TotalCostUSD != 0.85 {
+		t.Errorf("TotalCostUSD = %.2f, want 0.85", detail.TotalCostUSD)
+	}
+	// Summed distinct step max tokens: 32000 + 58000 + 70000 = 160000
+	if detail.TotalTokens != 160000 || detail.TotalTokensLabel != "160K TOK" {
+		t.Errorf("TotalTokens = %d (%q), want 160000 (\"160K TOK\")", detail.TotalTokens, detail.TotalTokensLabel)
+	}
+	if len(detail.LiveActivity) != maxLiveActivityEntries {
+		t.Errorf("len(LiveActivity) = %d, want %d", len(detail.LiveActivity), maxLiveActivityEntries)
+	}
+	if detail.LiveActivity[0].Summary != "step activity 30" || detail.LiveActivity[len(detail.LiveActivity)-1].Summary != "step activity 229" {
+		t.Errorf("LiveActivity window = [%q .. %q], want newest 200 entries", detail.LiveActivity[0].Summary, detail.LiveActivity[len(detail.LiveActivity)-1].Summary)
+	}
+}

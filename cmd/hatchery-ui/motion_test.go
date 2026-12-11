@@ -321,6 +321,70 @@ const phaseRes = m.applyEnvelopeToDetail(
 assert.equal(phaseRes.detail.active_phase, 'specs');
 assert.equal(phaseRes.detail.phases[1].status, 'active');
 
+// 7b. Multi-sandbox step cost rollup when total_cost_usd is 0 or omitted
+const multiStepDetail = {
+  run_id: 'run-multi-sandbox',
+  active_phase: 'proposal',
+  total_cost_usd: 0,
+  total_tokens: 0,
+  total_tokens_label: '0 TOK',
+  phases: [
+    { key: 'proposal', label: 'Proposal', status: 'done', steps: [] },
+    { key: 'design', label: 'Design', status: 'active', steps: [] },
+  ],
+};
+const rollupStep1 = m.applyEnvelopeToDetail(
+  multiStepDetail,
+  {
+    type: 'ledger_step',
+    phase: 'proposal',
+    ledger_step: { phase: 'proposal', step_id: 'prop-1', title: 'Proposal', state: 'done', cost_usd: 0.14 },
+  },
+  '20'
+);
+assert.equal(rollupStep1.changed, true);
+assert.equal(rollupStep1.costIncreased, true);
+assert.equal(rollupStep1.detail.total_cost_usd, 0.14);
+
+const rollupStep2 = m.applyEnvelopeToDetail(
+  rollupStep1.detail,
+  {
+    type: 'ledger_step',
+    phase: 'design',
+    ledger_step: { phase: 'design', step_id: 'des-1', title: 'Design', state: 'active', cost_usd: 0 },
+  },
+  '21'
+);
+assert.equal(rollupStep2.costIncreased, false);
+assert.equal(rollupStep2.detail.total_cost_usd, 0.14);
+
+const rollupCost2 = m.applyEnvelopeToDetail(
+  rollupStep2.detail,
+  {
+    type: 'cost_update',
+    phase: 'design',
+    cost_update: { phase: 'design', step_id: 'des-1', step_cost_usd: 0.25, total_cost_usd: 0, total_tokens: 48000 },
+  },
+  '22'
+);
+assert.equal(rollupCost2.changed, true);
+assert.equal(rollupCost2.costIncreased, true);
+assert.equal(rollupCost2.detail.total_cost_usd, 0.39);
+assert.equal(m.sumPhaseStepCosts(rollupCost2.detail.phases), 0.39);
+
+const rollupAdv = m.applyEnvelopeToDetail(
+  rollupCost2.detail,
+  {
+    type: 'adversary_findings',
+    phase: 'design',
+    adversary_findings: { phase: 'design', step_id: 'des-adv', model: 'melious/glm-5.3', cost_usd: 0.08, summary: 'Clean' },
+  },
+  '23'
+);
+assert.equal(rollupAdv.changed, true);
+assert.equal(rollupAdv.costIncreased, true);
+assert.equal(rollupAdv.detail.total_cost_usd, 0.47);
+
 // 8. Live SSE wiring, cursor reconnect & clean teardown using mock EventSource
 delete require.cache[require.resolve(modPath)];
 const openedSockets = [];
