@@ -6,7 +6,7 @@ context: |
   - Hatchet DAG & state compatibility: Hatchet persists durable checkpoints and reads upstream outputs by DAG task name (ctx.ParentOutput). Renaming or removing a DAG task node or making an incompatible state-struct change breaks in-flight Prod runs and MUST be rolled out via automatic hatchery-cd Staging deployment via hatchery-cd-sync.timer -> deploy/verify-staging-e2e.sh on hatchery-test + com.hatchery.ios-worker-staging -> drain-gated deploy/promote-prod.sh (0 active Prod runs). Keep bug-flow, exploratory-flow, and compound-flow separate from dev-flow changes unless explicitly scoped.
   - Self-hosting & security boundaries: Firecracker VMs run isolated with no host/LAN/Docker/Tailscale network access and no access to /etc/hatchery or /opt/hatchery. Never log, echo, or pass secrets/tokens on CLI argv, and never commit high-entropy fake tokens or JWT literals in tests (gitleaks CI gate).
   - Strict Go quality & complexity limits (.golangci.yml): funlen <= 100 lines / 60 statements (ignoring comments), gocognit <= 20, gocyclo <= 15, nestif <= 5, plus gosec, errorlint, bodyclose, modernize, revive, and nolintlint (require specific linter + explanation). Keep production functions small and decomposed; cross-compile cleanly for both linux and darwin.
-  - Clean-replay .hatchery/ invariant: .hatchery/ is gitignored. Any .hatchery/demo/run.sh must run hermetic verification (e.g., targeted Go tests, CLI outputs, or dry-run traces), render visual proof screenshots via termshot into .hatchery/demo/assets/, and leave git status --porcelain completely clean outside .hatchery/.
+  - Clean-replay .hatchery/ invariant: .hatchery/ is gitignored. Any .hatchery/demo/run.sh must run hermetic verification (e.g., targeted Go tests, CLI outputs, or dry-run traces), render visual proof assets into .hatchery/demo/assets/ (via termshot for CLI/API/non-UI targets, or sips -Z 1280 .png stills plus /usr/bin/lockf-serialized xcrun simctl io recordVideo animated .webp recordings for macOS iOS Simulator UI targets), and leave git status --porcelain completely clean outside .hatchery/.
   - Single-command local verification gate: make check runs fmt-check, lint (linux+darwin), vet (linux+darwin), build (linux+darwin), test (-race + cross-OS test-compile), tidy-check, and eval-check (when uv is present). Run make security (govulncheck) whenever dependencies change.
 
 rules:
@@ -34,7 +34,7 @@ operations:
     guidance:
       - Implement incrementally while honoring `.golangci.yml` complexity limits (`funlen <= 100/60`, `gocognit <= 20`, `gocyclo <= 15`, `nestif <= 5`, `gosec`, `errorlint`, `bodyclose`, `modernize`, `revive`, `nolintlint`) instead of suppressing lint warnings.
       - Use clearly synthetic, low-entropy placeholder values (e.g., `"test-token"`, `"example-secret"`) in unit tests so `gitleaks` never flags test fixtures.
-      - Ensure `.hatchery/demo/run.sh` produces crisp visual proof with `termshot` and leaves `git status --porcelain` completely clean outside `.hatchery/`.
+      - Ensure `.hatchery/demo/run.sh` produces crisp visual proof (`termshot` for CLI/API/non-UI targets, or `sips -Z 1280` `.png` stills plus `/usr/bin/lockf`-serialized `simctl io recordVideo` animated `.webp` recordings for macOS iOS UI targets) and leaves `git status --porcelain` completely clean outside `.hatchery/`.
       - Run `make check` (and `make security` if `go.mod`/`go.sum` changed) before finishing, and keep `openspec/changes/<change-id>/` active (do not run `openspec archive` during apply).
   archive:
     guidance:
