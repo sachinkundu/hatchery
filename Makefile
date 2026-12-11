@@ -13,7 +13,7 @@ help:
 	@echo "  make build-ui     Compile the Factory Cockpit UI binary (./cmd/hatchery-ui)"
 	@echo "  make test         Run unit tests with race detector and coverage, plus cross-OS test compilation"
 	@echo "  make tidy-check   Verify go.mod and go.sum are tidy"
-	@echo "  make security     Run govulncheck for reachable Go dependency vulnerabilities"
+	@echo "  make security     Run govulncheck, gitleaks, and trivy fs (when installed) for local CI parity"
 	@echo "  make eval-check   Run ruff and pytest (>=85% coverage) on evals/ when uv is installed"
 
 fmt:
@@ -49,6 +49,8 @@ tidy-check:
 
 security:
 	@if command -v govulncheck >/dev/null 2>&1; then govulncheck ./...; else go run golang.org/x/vuln/cmd/govulncheck@latest ./...; fi
+	@if command -v gitleaks >/dev/null 2>&1; then gitleaks git --verbose .; else echo "gitleaks not found; skipping local secret scan (runs in Forgejo CI)"; fi
+	@if command -v trivy >/dev/null 2>&1; then trivy fs --scanners vuln,misconfig,secret --severity HIGH,CRITICAL --exit-code 1 .; else echo "trivy not found; skipping local trivy fs scan (runs in Forgejo CI)"; fi
 
 eval-check:
 	@if command -v uv >/dev/null 2>&1; then \

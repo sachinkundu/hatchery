@@ -102,8 +102,8 @@ Every green commit on `sachin/hatchery` `main` is continuously deployed to `hatc
 
 - **Privileged CD daemon (`cmd/hatchery-cd`):** Socket-activated systemd unit (`deploy/hatchery-cd.socket` at `/run/hatchery-cd.sock`, mode `0660`, group `hatchery-vm`, paired with `deploy/hatchery-cd.service` running `/usr/local/libexec/hatchery/hatchery-cd`). Serializes deploy/rollback operations via an internal mutex, verifies Forgejo CI on `origin/main` via `internal/forge`, and never deploys a red or pending commit:
   - `GET /status`: returns `staging_version`, `staging_prev_version`, `rolled_back_sha`, and `prod_version`.
-  - `POST /deploy-staging` (`{"min_sha":"<optional-40-hex>","force":bool}`): fetches `origin/main`, verifies `min_sha` is an ancestor of `origin/main` (`409 Conflict` if not yet landed), waits up to 20m for Forgejo CI `success` (`502 Bad Gateway` fail-closed otherwise), skips if already deployed unless `force: true`, and executes `deploy/deploy-staging.sh --ref <sha>`.
-  - `POST /sync-main`: non-blocking poll of `origin/main`; returns `already_deployed`, `pinned_rollback` (when `/opt/hatchery-staging/.rolled-back-sha` matches `origin/main`), `pending_ci`, `skipped_failed_ci`, or `deployed`.
+  - `POST /deploy-staging` (`{"min_sha":"<optional-40-hex>","force":bool}`): fetches `origin/main`, verifies `min_sha` is an ancestor of `origin/main` (`409 Conflict` if not yet landed), checks whether `git diff --name-only <staging_version_sha>..<main_sha>` only touches CI-ignored Markdown/OpenSpec paths (`**/*.md`, `openspec/**` — never skipping CI for `prompts/**`, `evals/**`, `docs/architecture/*.json`, `Makefile`, `deploy/**`, or code) so docs-only `main` commits return `200 OK` (`already_deployed: true, skipped_docs_only: true`) without waiting on skipped CI or rebuilding binaries, otherwise waits up to 20m for Forgejo CI `success` (`502 Bad Gateway` fail-closed otherwise), skips if already deployed unless `force: true`, and executes `deploy/deploy-staging.sh --ref <sha>`.
+  - `POST /sync-main`: non-blocking poll of `origin/main`; returns `already_deployed`, `pinned_rollback` (when `/opt/hatchery-staging/.rolled-back-sha` matches `origin/main`), `docs_only` (when every changed path since Staging's `VERSION` SHA matches `**/*.md` or `openspec/**`), `pending_ci`, `skipped_failed_ci`, or `deployed`.
   - `POST /rollback-staging`: executes `deploy/rollback-staging.sh` and returns restored `version` and `rolled_back_sha`.
 - **`Done`-on-Staging workflow gate (`staging_cd: true`):** Projects configured with `"staging_cd": true` in `/etc/hatchery/projects.json` (intended exclusively for the `hatchery` repository managed by `hatchery-cd`) invoke `POST /deploy-staging` over `/run/hatchery-cd.sock` inside `conclude` (`dev-flow` before moving Linear to **`Done`**, and non-short-circuited `bug-flow` before moving Linear to **`Testing`**) from the Production worker (`HATCHERY_ENV != staging`). If `main` CI fails, the commit is pinned rolled back in `.rolled-back-sha` (`409 Conflict`), or Staging deploy fails, `conclude` fails closed so the issue is never marked `Done`/`Testing` before the change is live on Staging. Completion reports record the deployed Staging `VERSION`.
 - **Background sync for direct/manual merges:** `deploy/hatchery-cd-sync.timer` + `deploy/hatchery-cd-sync.service` call `POST /sync-main` every 60 seconds, and `hatchery-linear.service` (with `SupplementaryGroups=hatchery-vm`) sends a best-effort async `POST /sync-main` nudge whenever a `pull_request` `merged` webhook arrives for a `staging_cd: true` repository. Once CI is verified, `hatchery-cd` detaches deploy/rollback script execution from the caller HTTP context so a short nudge timeout cannot abort a Staging deploy mid-build.
@@ -113,6 +113,28 @@ Every green commit on `sachin/hatchery` `main` is continuously deployed to `hatc
   sudo install -m 0644 deploy/hatchery-cd.{socket,service} deploy/hatchery-cd-sync.{service,timer} /etc/systemd/system/
   sudo systemctl daemon-reload && sudo systemctl enable --now hatchery-cd.socket hatchery-cd-sync.timer
   ```
+
+### Persistent Forgejo Runner Cache Volumes (`homedesktop`)
+
+The Coolify-managed Forgejo Actions Linux runner (`runner-zpbzldozjstv655rzf9ofbxd`) runs job containers inside its dedicated DinD sidecar (`docker-zpbzldozjstv655rzf9ofbxd`, persisted on `zpbzldozjstv655rzf9ofbxd_dind-data`). Because the runner entrypoint rewrites `container.options` with `sed` on every container start to keep `--add-host=forgejo:<ip>` current, persistent CI caches are configured via `container.valid_volumes` in `/data/config.yml` (on persistent `zpbzldozjstv655rzf9ofbxd_runner-data`) and mounted declaratively by workflows via `jobs.<id>.container.volumes`:
+
+| DinD Named Volume | Container Mount Path | Used By |
+| :--- | :--- | :--- |
+| `ci-gocache` | `/root/.cache/go-build` | `go build`, `go test -race`, `go vet` |
+| `ci-gomod` | `/go/pkg/mod` | Go module downloads, `govulncheck` |
+| `ci-golangci` | `/root/.cache/golangci-lint` | `golangci-lint` (Linux & Darwin) |
+| `ci-trivy` | `/root/.cache/trivy` | `trivy fs` vulnerability DB |
+| `ci-sonar` | `/root/.sonar/cache` | `sonar-scanner` plugins & analyzer cache |
+
+To provision or restore these volumes after a fresh Coolify/DinD rebuild:
+
+```bash
+for v in ci-gocache ci-gomod ci-golangci ci-trivy ci-sonar; do
+  docker exec docker-zpbzldozjstv655rzf9ofbxd docker volume create "$v"
+done
+# Ensure /data/config.yml inside runner-zpbzldozjstv655rzf9ofbxd lists all 5 under container.valid_volumes,
+# then restart runner-zpbzldozjstv655rzf9ofbxd.
+```
 
 ### `deploy/deploy-staging.sh` (Safe Anytime)
 

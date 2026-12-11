@@ -167,6 +167,7 @@ type deployStagingResponse struct {
 	SHA             string `json:"sha"`
 	Version         string `json:"version"`
 	AlreadyDeployed bool   `json:"already_deployed"`
+	SkippedDocsOnly bool   `json:"skipped_docs_only,omitempty"`
 }
 
 type syncMainResponse struct {
@@ -225,40 +226,33 @@ func (s *cdServer) handleDeployStaging(w http.ResponseWriter, r *http.Request) {
 	defer s.deployMu.Unlock()
 	_ = rc.SetWriteDeadline(time.Now().Add(deployWriteDeadline))
 
-	if s.ci == nil {
-		writeError(w, http.StatusBadGateway, "Forgejo CI checker is not configured")
-		return
-	}
-
-	mainSHA, err := s.fetchMainSHA(r.Context())
-	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-
-	if req.MinSHA != "" {
-		if err := s.verifyAncestor(r.Context(), req.MinSHA, mainSHA); err != nil {
-			writeError(w, http.StatusConflict, err.Error())
-			return
-		}
-	}
-
-	if !req.Force && readFirstLine(filepath.Join(s.stagingDir, ".rolled-back-sha")) == mainSHA {
-		writeError(w, http.StatusConflict, fmt.Sprintf("refusing to redeploy rolled-back commit %s (pass force=true to override)", mainSHA))
-		return
-	}
-
-	ciStatus, err := s.ci.WaitForCI(r.Context(), s.repo, mainSHA, s.effectiveWaitCIOpts())
-	if err != nil {
-		writeError(w, http.StatusBadGateway, fmt.Sprintf("wait for Forgejo CI on %s: %v", mainSHA, err))
-		return
-	}
-	if ciStatus.State != forge.CIStateSuccess {
-		writeError(w, http.StatusBadGateway, formatFailedCISummary(mainSHA, ciStatus))
+	mainSHA, statusCode, errMsg := s.prepareDeployStaging(r.Context(), req)
+	if statusCode != 0 {
+		writeError(w, statusCode, errMsg)
 		return
 	}
 
 	curVer := readFirstLine(filepath.Join(s.stagingDir, "VERSION"))
+	docsOnly := s.isDocsOnlyCommit(r.Context(), curVer, mainSHA)
+	if docsOnly && !req.Force {
+		log.Printf("skipped docs-only staging deploy sha=%s (staging already running %s)", mainSHA, extractVersionSHA(curVer))
+		writeJSON(w, http.StatusOK, deployStagingResponse{
+			Status:          "ok",
+			SHA:             mainSHA,
+			Version:         curVer,
+			AlreadyDeployed: true,
+			SkippedDocsOnly: true,
+		})
+		return
+	}
+
+	if !docsOnly {
+		if msg, ok := s.waitForDeployCI(r.Context(), mainSHA); !ok {
+			writeError(w, http.StatusBadGateway, msg)
+			return
+		}
+	}
+
 	if !req.Force && versionHasSHA(curVer, mainSHA) {
 		writeJSON(w, http.StatusOK, deployStagingResponse{
 			Status:          "ok",
@@ -333,6 +327,18 @@ func (s *cdServer) handleSyncMain(w http.ResponseWriter, r *http.Request) {
 			Action: "noop",
 			Reason: "pinned_rollback",
 			SHA:    mainSHA,
+		})
+		return
+	}
+
+	if curSHA := extractVersionSHA(curVer); curSHA != "" && s.isDocsOnlySince(r.Context(), curSHA, mainSHA) {
+		log.Printf("sync-main skipped docs-only sha=%s (staging already running %s)", mainSHA, curSHA)
+		writeJSON(w, http.StatusOK, syncMainResponse{
+			Status:  "ok",
+			Action:  "noop",
+			Reason:  "docs_only",
+			SHA:     mainSHA,
+			Version: curVer,
 		})
 		return
 	}
@@ -418,6 +424,41 @@ func (s *cdServer) execRunner() cmdRunner {
 	return execCmdRunner{}
 }
 
+func (s *cdServer) prepareDeployStaging(ctx context.Context, req deployStagingRequest) (string, int, string) {
+	if s.ci == nil {
+		return "", http.StatusBadGateway, "Forgejo CI checker is not configured"
+	}
+	mainSHA, err := s.fetchMainSHA(ctx)
+	if err != nil {
+		return "", http.StatusBadGateway, err.Error()
+	}
+	if req.MinSHA != "" {
+		if err := s.verifyAncestor(ctx, req.MinSHA, mainSHA); err != nil {
+			return "", http.StatusConflict, err.Error()
+		}
+	}
+	if !req.Force && readFirstLine(filepath.Join(s.stagingDir, ".rolled-back-sha")) == mainSHA {
+		return "", http.StatusConflict, fmt.Sprintf("refusing to redeploy rolled-back commit %s (pass force=true to override)", mainSHA)
+	}
+	return mainSHA, 0, ""
+}
+
+func (s *cdServer) isDocsOnlyCommit(ctx context.Context, curVer, mainSHA string) bool {
+	curSHA := extractVersionSHA(curVer)
+	return curSHA != "" && curSHA != mainSHA && s.isDocsOnlySince(ctx, curSHA, mainSHA)
+}
+
+func (s *cdServer) waitForDeployCI(ctx context.Context, mainSHA string) (string, bool) {
+	ciStatus, err := s.ci.WaitForCI(ctx, s.repo, mainSHA, s.effectiveWaitCIOpts())
+	if err != nil {
+		return fmt.Sprintf("wait for Forgejo CI on %s: %v", mainSHA, err), false
+	}
+	if ciStatus.State != forge.CIStateSuccess {
+		return formatFailedCISummary(mainSHA, ciStatus), false
+	}
+	return "", true
+}
+
 func (s *cdServer) effectiveWaitCIOpts() forge.WaitCIOptions {
 	opts := s.waitCIOpts
 	if opts.PollInterval <= 0 {
@@ -457,6 +498,57 @@ func (s *cdServer) verifyAncestor(ctx context.Context, minSHA, mainSHA string) e
 		return fmt.Errorf("min_sha %s is not an ancestor of origin/main (%s)", minSHA, mainSHA)
 	}
 	return nil
+}
+
+// isDocsOnlySince reports whether headSHA is a descendant of baseSHA and every
+// changed path between baseSHA and headSHA matches the non-runtime Markdown or
+// OpenSpec paths ignored by .forgejo/workflows/ci.yml (**/*.md, openspec/**).
+// Any git error, non-ancestor history, empty diff, or runtime path fails closed
+// (returns false) so CI and binary deployment are never skipped unsafely.
+func (s *cdServer) isDocsOnlySince(ctx context.Context, baseSHA, headSHA string) bool {
+	if !hexSHARegexp.MatchString(baseSHA) || !hexSHARegexp.MatchString(headSHA) || baseSHA == headSHA {
+		return false
+	}
+	runner := s.execRunner()
+	if _, err := runner.Run(ctx, "git", "-C", s.srcDir, "merge-base", "--is-ancestor", baseSHA, headSHA); err != nil {
+		return false
+	}
+	out, err := runner.Run(ctx, "git", "-C", s.srcDir, "diff", "--name-only", baseSHA+".."+headSHA)
+	if err != nil {
+		return false
+	}
+	return allDocsOnlyPaths(string(out))
+}
+
+func allDocsOnlyPaths(diffOutput string) bool {
+	var count int
+	for line := range strings.SplitSeq(diffOutput, "\n") {
+		p := strings.TrimSpace(line)
+		if p == "" {
+			continue
+		}
+		count++
+		if !isDocsOnlyPath(p) {
+			return false
+		}
+	}
+	return count > 0
+}
+
+func isDocsOnlyPath(path string) bool {
+	p := strings.TrimPrefix(strings.TrimSpace(path), "./")
+	if p == "" {
+		return false
+	}
+	return strings.HasSuffix(p, ".md") || strings.HasPrefix(p, "openspec/")
+}
+
+func extractVersionSHA(version string) string {
+	sha, _, _ := strings.Cut(strings.TrimSpace(version), " ")
+	if !hexSHARegexp.MatchString(sha) {
+		return ""
+	}
+	return sha
 }
 
 func (s *cdServer) runDeployScript(ctx context.Context, mainSHA string, force bool) (string, error) {
