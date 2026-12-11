@@ -1,0 +1,28 @@
+[Unit]
+Description=Hatchery Factory Cockpit UI (Tailscale Serve -> 127.0.0.1:8110)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+
+[Service]
+DynamicUser=yes
+StateDirectory=hatchery-config
+StateDirectoryMode=0755
+UMask=0022
+WorkingDirectory=/opt/hatchery
+LoadCredential=hatchet-token:/etc/hatchery/hatchet-token
+# Optional staging credentials (if empty, staging view is disabled gracefully).
+LoadCredential=hatchet-staging-token:/etc/hatchery/hatchet-staging-token
+LoadCredential=projects.json:/etc/hatchery/projects.json
+LoadCredential=projects-staging.json:/etc/hatchery/projects-staging.json
+Environment=HATCHET_CLIENT_SERVER_URL=http://127.0.0.1:8091
+Environment=HATCHET_CLIENT_HOST_PORT=127.0.0.1:8092
+Environment=HATCHET_CLIENT_TLS_STRATEGY=none
+Environment=HATCHERY_UI_LISTEN=127.0.0.1:8110
+Environment=HATCHERY_MODELS_FILE=/var/lib/hatchery-config/models.json
+Environment=HATCHERY_UI_ADMINS=sachinkundu@gmail.com
+ExecStart=/opt/hatchery/hatchery-ui
+Restart=always
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

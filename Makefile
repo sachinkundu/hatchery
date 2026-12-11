@@ -1,6 +1,6 @@
 GOLANGCI_LINT_VERSION := 2.15.0
 
-.PHONY: help fmt fmt-check lint vet build test test-compile tidy-check security eval-check check
+.PHONY: help fmt fmt-check lint vet build build-ui test test-compile tidy-check security eval-check check
 
 help:
 	@echo "Available targets:"
@@ -10,6 +10,7 @@ help:
 	@echo "  make lint         Run golangci-lint (lint, complexity, gosec) for linux and darwin"
 	@echo "  make vet          Run go vet for linux and darwin"
 	@echo "  make build        Compile all packages for linux and darwin"
+	@echo "  make build-ui     Compile the Factory Cockpit UI binary (./cmd/hatchery-ui)"
 	@echo "  make test         Run unit tests with race detector and coverage, plus cross-OS test compilation"
 	@echo "  make tidy-check   Verify go.mod and go.sum are tidy"
 	@echo "  make security     Run govulncheck for reachable Go dependency vulnerabilities"
@@ -32,6 +33,9 @@ vet:
 build:
 	GOOS=linux go build ./...
 	GOOS=darwin go build ./...
+
+build-ui:
+	go build ./cmd/hatchery-ui
 
 test-compile:
 	GOOS=linux go test -exec=true -run='^$$' ./...
