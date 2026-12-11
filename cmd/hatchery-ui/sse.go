@@ -1,0 +1,694 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"iter"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+	"github.com/hatchet-dev/hatchet/sdks/go/features"
+
+	"hatchery/internal/cockpit"
+	"hatchery/internal/trajectory"
+)
+
+const (
+	defaultFloorPollInterval = 3 * time.Second
+	defaultHeartbeatInterval = 15 * time.Second
+	sseFrameWriteTimeout     = 10 * time.Second
+	recentEventsMetaTimeout  = 1500 * time.Millisecond
+	recentEventsReadTimeout  = 2 * time.Second
+	maxRecentFoldEvents      = 200
+)
+
+// StreamRecord represents one durable stream event with its resume cursor.
+type StreamRecord struct {
+	Cursor    string
+	Payload   []byte
+	CreatedAt time.Time
+}
+
+// RunStreamSubscriber subscribes to durable run streams and reads retained events.
+type RunStreamSubscriber interface {
+	SubscribeRun(ctx context.Context, env, runID, cursor string) iter.Seq2[StreamRecord, error]
+	RecentRunEvents(ctx context.Context, env, runID string, limit int) ([]StreamRecord, error)
+}
+
+type hatchetStreamsAPI interface {
+	Subscribe(ctx context.Context, topic string, opts ...features.StreamCallOpt) iter.Seq2[features.StreamEvent, error]
+	TopicMetadata(ctx context.Context, topic string, opts ...features.StreamCallOpt) (*features.StreamTopicMetadata, error)
+}
+
+type hatchetStreamSubscriber struct {
+	prod    hatchetStreamsAPI
+	staging hatchetStreamsAPI
+}
+
+func newHatchetStreamSubscriber(prodClient, stagingClient *hatchet.Client) RunStreamSubscriber {
+	var prodAPI, stagingAPI hatchetStreamsAPI
+	if prodClient != nil {
+		prodAPI = prodClient.Streams()
+	}
+	if stagingClient != nil {
+		stagingAPI = stagingClient.Streams()
+	}
+	return &hatchetStreamSubscriber{
+		prod:    prodAPI,
+		staging: stagingAPI,
+	}
+}
+
+func (h *hatchetStreamSubscriber) apiForEnv(env string) (hatchetStreamsAPI, error) {
+	if strings.EqualFold(strings.TrimSpace(env), cockpit.EnvStaging) {
+		if h.staging == nil {
+			return nil, cockpit.ErrStagingNotConfigured
+		}
+		return h.staging, nil
+	}
+	if h.prod == nil {
+		return nil, cockpit.ErrTenantNotConfigured
+	}
+	return h.prod, nil
+}
+
+func (h *hatchetStreamSubscriber) SubscribeRun(
+	ctx context.Context,
+	env, runID, cursor string,
+) iter.Seq2[StreamRecord, error] {
+	return func(yield func(StreamRecord, error) bool) {
+		api, err := h.apiForEnv(env)
+		if err != nil {
+			yield(StreamRecord{}, err)
+			return
+		}
+		topic := cockpit.RunStreamTopic(runID)
+		var opts []features.StreamCallOpt
+		if trimmed := strings.TrimSpace(cursor); trimmed != "" {
+			opts = append(opts, features.WithStreamCursor(trimmed))
+		}
+		for ev, subErr := range api.Subscribe(ctx, topic, opts...) {
+			if subErr != nil {
+				yield(StreamRecord{}, subErr)
+				return
+			}
+			rec := StreamRecord{
+				Cursor:    ev.Cursor,
+				Payload:   ev.Payload,
+				CreatedAt: ev.CreatedAt,
+			}
+			if !yield(rec, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (h *hatchetStreamSubscriber) RecentRunEvents(
+	ctx context.Context,
+	env, runID string,
+	limit int,
+) ([]StreamRecord, error) {
+	api, err := h.apiForEnv(env)
+	if err != nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = maxRecentFoldEvents
+	}
+	topic := cockpit.RunStreamTopic(runID)
+
+	metaCtx, cancelMeta := context.WithTimeout(ctx, recentEventsMetaTimeout)
+	meta, metaErr := api.TopicMetadata(metaCtx, topic)
+	cancelMeta()
+	if metaErr != nil || meta == nil || meta.MessageCount <= 0 || meta.LatestCursor == nil {
+		return nil, nil
+	}
+
+	targetCursor := *meta.LatestCursor
+	readCtx, cancelRead := context.WithTimeout(ctx, recentEventsReadTimeout)
+	defer cancelRead()
+
+	var records []StreamRecord
+	for ev, subErr := range api.Subscribe(readCtx, topic) {
+		if subErr != nil {
+			break
+		}
+		records = appendBoundedRecord(records, StreamRecord{
+			Cursor:    ev.Cursor,
+			Payload:   ev.Payload,
+			CreatedAt: ev.CreatedAt,
+		}, limit)
+		if ev.Cursor == targetCursor {
+			break
+		}
+	}
+	return records, nil
+}
+
+func appendBoundedRecord(records []StreamRecord, rec StreamRecord, limit int) []StreamRecord {
+	records = append(records, rec)
+	if limit > 0 && len(records) > limit {
+		return records[len(records)-limit:]
+	}
+	return records
+}
+
+func (s *cockpitServer) handleStreamFloor(w http.ResponseWriter, r *http.Request) {
+	env, err := parseQueryEnv(r.URL.Query().Get("env"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	filter := cockpit.FloorFilter{
+		Env:     env,
+		Project: strings.TrimSpace(r.URL.Query().Get("project")),
+		Query:   strings.TrimSpace(r.URL.Query().Get("q")),
+	}
+
+	initial, err := s.store.Floor(r.Context(), filter)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	rc := beginSSEResponse(w)
+	if err := writeFloorSSEEvent(w, rc, initial); err != nil {
+		return
+	}
+
+	pollTicker := time.NewTicker(s.effectiveFloorPollInterval())
+	defer pollTicker.Stop()
+	hbTicker := time.NewTicker(s.effectiveHeartbeatInterval())
+	defer hbTicker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-pollTicker.C:
+			snapshot, pollErr := s.store.Floor(r.Context(), filter)
+			if pollErr != nil {
+				continue
+			}
+			if err := writeFloorSSEEvent(w, rc, snapshot); err != nil {
+				return
+			}
+		case <-hbTicker.C:
+			if err := writeHeartbeatSSEEvent(w, rc, env, "", s.now()); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *cockpitServer) handleStreamRun(w http.ResponseWriter, r *http.Request) {
+	env, err := parseQueryEnv(r.URL.Query().Get("env"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	runID := strings.TrimSpace(r.PathValue("id"))
+	if runID == "" {
+		writeJSONError(w, http.StatusBadRequest, "run id is required")
+		return
+	}
+	if env == cockpit.EnvStaging && (s.store == nil || !s.store.HasStaging()) {
+		writeJSONError(w, http.StatusServiceUnavailable, cockpit.ErrStagingNotConfigured.Error())
+		return
+	}
+	if s.streams == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "run event streaming is unavailable")
+		return
+	}
+
+	cursor := resolveStreamCursor(r)
+	rc := beginSSEResponse(w)
+	if err := writeSSEComment(w, rc, "connected"); err != nil {
+		return
+	}
+
+	s.bridgeRunStream(r.Context(), w, rc, env, runID, cursor)
+}
+
+type streamMsg struct {
+	rec StreamRecord
+	err error
+}
+
+func (s *cockpitServer) startRunStreamFeed(
+	ctx context.Context,
+	env, runID, cursor string,
+) (<-chan streamMsg, func()) {
+	subCtx, cancelSub := context.WithCancel(ctx)
+	eventsCh := make(chan streamMsg, 32)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		defer close(eventsCh)
+		for rec, err := range s.streams.SubscribeRun(subCtx, env, runID, cursor) {
+			select {
+			case eventsCh <- streamMsg{rec: rec, err: err}:
+			case <-subCtx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	stop := func() {
+		cancelSub()
+		<-done
+	}
+	return eventsCh, stop
+}
+
+func (s *cockpitServer) bridgeRunStream(
+	ctx context.Context,
+	w http.ResponseWriter,
+	rc *http.ResponseController,
+	env, runID, cursor string,
+) {
+	eventsCh, stop := s.startRunStreamFeed(ctx, env, runID, cursor)
+	defer stop()
+
+	hbTicker := time.NewTicker(s.effectiveHeartbeatInterval())
+	defer hbTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg, ok := <-eventsCh:
+			if !ok {
+				return
+			}
+			if !writeStreamMessage(w, rc, msg) {
+				return
+			}
+		case <-hbTicker.C:
+			if err := writeHeartbeatSSEEvent(w, rc, env, runID, s.now()); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func writeStreamMessage(w http.ResponseWriter, rc *http.ResponseController, msg streamMsg) bool {
+	if msg.err != nil {
+		payload, _ := json.Marshal(map[string]string{"error": "stream closed"})
+		_ = writeSSEFrame(w, rc, "", "error", payload)
+		return false
+	}
+	return writeSSEFrame(w, rc, msg.rec.Cursor, "cockpit", msg.rec.Payload) == nil
+}
+
+func resolveStreamCursor(r *http.Request) string {
+	if lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastEventID != "" {
+		return lastEventID
+	}
+	return strings.TrimSpace(r.URL.Query().Get("cursor"))
+}
+
+func beginSSEResponse(w http.ResponseWriter) *http.ResponseController {
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	return http.NewResponseController(w)
+}
+
+func writeFloorSSEEvent(w http.ResponseWriter, rc *http.ResponseController, floor cockpit.FloorResponse) error {
+	payload, err := json.Marshal(floor)
+	if err != nil {
+		return err
+	}
+	return writeSSEFrame(w, rc, "", "floor", payload)
+}
+
+func writeHeartbeatSSEEvent(
+	w http.ResponseWriter,
+	rc *http.ResponseController,
+	env, runID string,
+	now time.Time,
+) error {
+	body := map[string]any{
+		"env":       env,
+		"timestamp": now.UTC().Format(time.RFC3339Nano),
+	}
+	if runID != "" {
+		body["run_id"] = runID
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	return writeSSEFrame(w, rc, "", "heartbeat", payload)
+}
+
+func writeSSEComment(w http.ResponseWriter, rc *http.ResponseController, comment string) error {
+	setWriteDeadlineSafe(rc, time.Now().Add(sseFrameWriteTimeout))
+	defer setWriteDeadlineSafe(rc, time.Time{})
+
+	clean := strings.ReplaceAll(strings.ReplaceAll(comment, "\r", ""), "\n", " ")
+	if _, err := fmt.Fprintf(w, ": %s\n\n", clean); err != nil {
+		return err
+	}
+	return flushSafe(rc)
+}
+
+func writeSSEFrame(w http.ResponseWriter, rc *http.ResponseController, id, event string, data []byte) error {
+	setWriteDeadlineSafe(rc, time.Now().Add(sseFrameWriteTimeout))
+	defer setWriteDeadlineSafe(rc, time.Time{})
+
+	var buf bytes.Buffer
+	if cleanID := sanitizeSSELine(id); cleanID != "" {
+		buf.WriteString("id: ")
+		buf.WriteString(cleanID)
+		buf.WriteByte('\n')
+	}
+	if cleanEvent := sanitizeSSELine(event); cleanEvent != "" {
+		buf.WriteString("event: ")
+		buf.WriteString(cleanEvent)
+		buf.WriteByte('\n')
+	}
+	buf.WriteString("data: ")
+	buf.Write(compactSSEData(data))
+	buf.WriteString("\n\n")
+
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		return err
+	}
+	return flushSafe(rc)
+}
+
+func sanitizeSSELine(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	return s
+}
+
+func compactSSEData(raw []byte) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return []byte("{}")
+	}
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, trimmed); err == nil {
+		return compacted.Bytes()
+	}
+	cleaned := bytes.ReplaceAll(trimmed, []byte("\r"), nil)
+	return bytes.ReplaceAll(cleaned, []byte("\n"), []byte(" "))
+}
+
+func setWriteDeadlineSafe(rc *http.ResponseController, deadline time.Time) {
+	if rc == nil {
+		return
+	}
+	if err := rc.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return
+	}
+}
+
+func flushSafe(rc *http.ResponseController) error {
+	if rc == nil {
+		return nil
+	}
+	err := rc.Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	return err
+}
+
+func foldStreamEvents(detail *cockpit.RunDetail, records []StreamRecord, now time.Time) {
+	if detail == nil || len(records) == 0 {
+		return
+	}
+	for _, rec := range records {
+		if cursor := strings.TrimSpace(rec.Cursor); cursor != "" {
+			detail.LatestCursor = cursor
+		}
+		var env cockpit.StreamEnvelope
+		if err := json.Unmarshal(rec.Payload, &env); err != nil {
+			continue
+		}
+		applyEnvelopeToRunDetail(detail, env, now)
+	}
+	if detail.LiveActivity == nil {
+		detail.LiveActivity = []cockpit.ActivityEntry{}
+	}
+}
+
+func applyEnvelopeToRunDetail(detail *cockpit.RunDetail, env cockpit.StreamEnvelope, now time.Time) {
+	switch env.Type {
+	case cockpit.EventActivity:
+		applyActivityEnvelope(detail, env)
+	case cockpit.EventHeartbeat:
+		applyHeartbeatEnvelope(detail, env, now)
+	case cockpit.EventCostUpdate:
+		applyCostEnvelope(detail, env)
+	case cockpit.EventLedgerStep:
+		applyLedgerStepEnvelope(detail, env)
+	case cockpit.EventAdversaryFindings:
+		applyAdversaryFindingsEnvelope(detail, env)
+	case cockpit.EventPhaseTransition:
+		applyPhaseTransitionEnvelope(detail, env)
+	}
+}
+
+func applyActivityEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope) {
+	if env.Activity == nil {
+		return
+	}
+	ts := env.Activity.Timestamp
+	if ts.IsZero() {
+		ts = env.Timestamp
+	}
+	entry := cockpit.ActivityEntry{
+		Timestamp: ts,
+		Kind:      string(env.Activity.Kind),
+		Summary:   env.Activity.Summary,
+		Command:   env.Activity.Command,
+		ExitCode:  env.Activity.ExitCode,
+	}
+	detail.LiveActivity = append(detail.LiveActivity, entry)
+	if len(detail.LiveActivity) > maxRecentFoldEvents {
+		detail.LiveActivity = detail.LiveActivity[len(detail.LiveActivity)-maxRecentFoldEvents:]
+	}
+}
+
+func applyHeartbeatEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope, now time.Time) {
+	if env.Heartbeat == nil {
+		return
+	}
+	if state := strings.TrimSpace(string(env.Heartbeat.State)); state != "" {
+		detail.HeartbeatState = state
+	}
+	if env.Heartbeat.IdleSeconds > 0 {
+		detail.HeartbeatAgeSeconds = float64(env.Heartbeat.IdleSeconds)
+	} else if !env.Timestamp.IsZero() && !now.IsZero() {
+		age := now.Sub(env.Timestamp).Seconds()
+		if age < 0 {
+			age = 0
+		}
+		detail.HeartbeatAgeSeconds = math.Round(age*10) / 10
+	}
+}
+
+func applyCostEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope) {
+	if env.CostUpdate == nil {
+		return
+	}
+	cu := env.CostUpdate
+	if cu.TotalCostUSD > detail.TotalCostUSD {
+		detail.TotalCostUSD = math.Round(cu.TotalCostUSD*100) / 100
+	}
+	if cu.TotalTokens > detail.TotalTokens {
+		detail.TotalTokens = cu.TotalTokens
+		detail.TotalTokensLabel = cockpit.FormatTokensCompact(detail.TotalTokens)
+	}
+	if cu.StepID == "" {
+		return
+	}
+	phase := findPhaseByKey(detail.Phases, cmp.Or(cu.Phase, env.Phase, detail.ActivePhase))
+	if phase == nil {
+		return
+	}
+	for i := range phase.Steps {
+		if phase.Steps[i].ID == cu.StepID {
+			if cu.StepCostUSD > 0 {
+				phase.Steps[i].CostUSD = math.Round(cu.StepCostUSD*100) / 100
+			}
+			if cu.Model != "" {
+				phase.Steps[i].Model = cu.Model
+			}
+			return
+		}
+	}
+}
+
+func applyLedgerStepEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope) {
+	if env.LedgerStep == nil {
+		return
+	}
+	ls := env.LedgerStep
+	phase := findPhaseByKey(detail.Phases, cmp.Or(ls.Phase, env.Phase, detail.ActivePhase))
+	if phase == nil {
+		return
+	}
+	stepState := normalizeFoldedStepState(ls.State)
+	stepID := cmp.Or(strings.TrimSpace(ls.StepID), strings.TrimSpace(ls.Title))
+	for i := range phase.Steps {
+		if phase.Steps[i].ID == stepID || (stepID != "" && strings.EqualFold(phase.Steps[i].Title, ls.Title)) {
+			updateLedgerStep(&phase.Steps[i], ls, stepState)
+			return
+		}
+	}
+	phase.Steps = append(phase.Steps, cockpit.LedgerStepView{
+		ID:              stepID,
+		Title:           cockpit.StripRoundClutter(ls.Title),
+		Subtitle:        cockpit.StripRoundClutter(ls.Subtitle),
+		State:           stepState,
+		DurationSeconds: ls.DurationSeconds,
+		Model:           ls.Model,
+		CostUSD:         math.Round(ls.CostUSD*100) / 100,
+	})
+}
+
+func updateLedgerStep(dst *cockpit.LedgerStepView, src *cockpit.LedgerStepPayload, state string) {
+	if title := cockpit.StripRoundClutter(src.Title); title != "" {
+		dst.Title = title
+	}
+	if sub := cockpit.StripRoundClutter(src.Subtitle); sub != "" {
+		dst.Subtitle = sub
+	}
+	if state != "" {
+		dst.State = state
+	}
+	if src.DurationSeconds > 0 {
+		dst.DurationSeconds = src.DurationSeconds
+	}
+	if src.Model != "" {
+		dst.Model = src.Model
+	}
+	if src.CostUSD > 0 {
+		dst.CostUSD = math.Round(src.CostUSD*100) / 100
+	}
+}
+
+func applyAdversaryFindingsEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope) {
+	if env.AdversaryFindings == nil {
+		return
+	}
+	af := env.AdversaryFindings
+	phase := findPhaseByKey(detail.Phases, cmp.Or(af.Phase, env.Phase, detail.ActivePhase))
+	if phase == nil {
+		return
+	}
+	views := convertVerdictFindings(af.Findings)
+	stepID := strings.TrimSpace(af.StepID)
+	for i := range phase.Steps {
+		if stepID != "" && phase.Steps[i].ID == stepID {
+			phase.Steps[i].Findings = views
+			if af.Model != "" {
+				phase.Steps[i].Model = af.Model
+			}
+			if af.CostUSD > 0 {
+				phase.Steps[i].CostUSD = math.Round(af.CostUSD*100) / 100
+			}
+			return
+		}
+	}
+	title := fmt.Sprintf("Adversary Feedback · %d findings addressed", len(views))
+	if len(views) == 0 {
+		title = cmp.Or(cockpit.StripRoundClutter(af.Summary), "Adversary Feedback")
+	}
+	phase.Steps = append(phase.Steps, cockpit.LedgerStepView{
+		ID:       cmp.Or(stepID, "adversary-feedback"),
+		Title:    title,
+		State:    "done",
+		Model:    af.Model,
+		CostUSD:  math.Round(af.CostUSD*100) / 100,
+		Findings: views,
+	})
+}
+
+func applyPhaseTransitionEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope) {
+	if env.PhaseTransition == nil {
+		return
+	}
+	pt := env.PhaseTransition
+	phase := findPhaseByKey(detail.Phases, cmp.Or(pt.Phase, env.Phase))
+	if phase == nil {
+		return
+	}
+	state := normalizeFoldedStepState(pt.State)
+	if state != "" {
+		phase.Status = state
+	}
+	if state == "active" {
+		detail.ActivePhase = phase.Key
+	}
+}
+
+func findPhaseByKey(phases []cockpit.PhaseDetail, key string) *cockpit.PhaseDetail {
+	target := strings.ToLower(strings.TrimSpace(key))
+	if target == "" {
+		return nil
+	}
+	for i := range phases {
+		if strings.EqualFold(phases[i].Key, target) || strings.EqualFold(phases[i].Label, target) {
+			return &phases[i]
+		}
+	}
+	return nil
+}
+
+func normalizeFoldedStepState(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "running", "active", "in_progress":
+		return "active"
+	case "done", "completed", "succeeded":
+		return "done"
+	case "failed", "error":
+		return "failed"
+	case "pending", "queued":
+		return "pending"
+	default:
+		return ""
+	}
+}
+
+func convertVerdictFindings(findings []trajectory.VerdictFinding) []cockpit.AdversaryFindingView {
+	if len(findings) == 0 {
+		return nil
+	}
+	out := make([]cockpit.AdversaryFindingView, 0, len(findings))
+	for _, f := range findings {
+		msg := cockpit.StripRoundClutter(f.Message)
+		if msg == "" {
+			continue
+		}
+		out = append(out, cockpit.AdversaryFindingView{
+			Severity: strings.ToLower(strings.TrimSpace(f.Severity)),
+			Path:     strings.TrimSpace(f.Path),
+			Line:     f.Line,
+			Message:  msg,
+		})
+	}
+	return out
+}
