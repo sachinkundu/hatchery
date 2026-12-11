@@ -1091,16 +1091,8 @@ html.dark .theme-pill-dark {
   padding-right: 12px;
 }
 
-.col-phase {
-  width: 112px;
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
 .col-status {
-  width: 196px;
+  width: 272px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -1240,29 +1232,25 @@ html.dark .theme-pill-dark {
   font-weight: 600;
 }
 
-.phase-stack {
-  font-family: var(--font-mono);
-  font-size: 9px;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
+.status-inline {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
 }
 
-.phase-item--done {
-  color: var(--muted);
-}
-
-.phase-item--active {
-  color: var(--forest-text);
+.status-phase {
+  font-size: 10px;
   font-weight: 700;
+  color: var(--forest-text);
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.floor-row--queued .phase-item--active {
-  color: var(--ink);
-}
-
-.phase-item--pending {
+.status-sep {
   color: var(--muted);
-  opacity: 0.6;
+  flex-shrink: 0;
 }
 
 .status-text {
@@ -1275,6 +1263,22 @@ html.dark .theme-pill-dark {
 
 .status-text--muted {
   color: var(--muted);
+}
+
+.queue-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.queue-next-phase {
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--muted);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
 }
 
 .queue-chip {
@@ -1292,6 +1296,13 @@ html.dark .theme-pill-dark {
   letter-spacing: 0.04em;
 }
 
+.recent-status-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .recent-pill {
   display: inline-block;
   width: fit-content;
@@ -1303,6 +1314,8 @@ html.dark .theme-pill-dark {
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .recent-pill--testing {
@@ -2055,7 +2068,6 @@ details > summary::-webkit-details-marker {
     padding-right: 0;
   }
 
-  .col-phase,
   .col-status {
     width: auto;
     flex: 1 1 auto;

@@ -563,24 +563,24 @@
     );
   }
 
-  function renderPhasePillHTML(phase) {
-    const label = escapeHTML(phase.label || phase.name || '');
-    if (phase.done === true || phase.state === 'done' || phase.completed) {
-      return `<span class="phase-item--done">${label} ✓</span>`;
-    }
-    if (phase.active === true || phase.state === 'active' || phase.current) {
-      return `<span class="phase-item--active">${label}</span>`;
-    }
-    return `<span class="phase-item--pending">${label}</span>`;
+  function isActivePhase(phase) {
+    return Boolean(phase && (phase.active === true || phase.state === 'active' || phase.current === true));
   }
 
-  function renderPhaseStack(item) {
-    const phases = Array.isArray(item.phase_trail) ? item.phase_trail : item.phases;
-    if (Array.isArray(phases) && phases.length > 0) {
-      return phases.map(renderPhasePillHTML).join('');
+  function isDonePhase(phase) {
+    return Boolean(phase && (phase.done === true || phase.state === 'done' || phase.completed === true));
+  }
+
+  function resolveTargetPhaseLabel(item) {
+    const list = Array.isArray(item && item.phase_trail) ? item.phase_trail : item && item.phases;
+    if (!Array.isArray(list) || list.length <= 1) {
+      return '';
     }
-    const single = item.current_phase || item.phase || 'RUNNING';
-    return `<span class="phase-item--active">${escapeHTML(single)}</span>`;
+    const target = list.find(isActivePhase) || list.find((phase) => phase && !isDonePhase(phase));
+    if (!target) {
+      return '';
+    }
+    return String(target.label || target.name || '').trim();
   }
 
   function resolveQueueLabel(item) {
@@ -621,7 +621,12 @@
   }
 
   function renderQueuedCells(item, elapsedText) {
-    const statusHtml = `<span class="queue-chip chip-gold">${escapeHTML(resolveQueueLabel(item))}</span>`;
+    const phaseLabel = resolveTargetPhaseLabel(item);
+    const phaseHtml = phaseLabel
+      ? `<span class="queue-next-phase mono-font">FOR ${escapeHTML(phaseLabel.toUpperCase())}</span>`
+      : '';
+    const statusHtml =
+      `<div class="queue-status-row"><span class="queue-chip chip-gold">${escapeHTML(resolveQueueLabel(item))}</span>${phaseHtml}</div>`;
     let waitText = `Wait: ${elapsedText}`;
     if (item.wait_label) {
       waitText = String(item.wait_label);
@@ -635,9 +640,13 @@
   }
 
   function renderActiveCells(item, elapsedText) {
-    const statusLabel = item.status || item.current_status || item.status_label || 'Running';
+    const statusLabel = String(item.status || item.current_status || item.status_label || 'Running');
+    const phaseLabel = resolveTargetPhaseLabel(item);
     const hb = resolveHeartbeatView(item);
-    const statusHtml = `<span class="status-text">${escapeHTML(statusLabel)}</span>`;
+    const showPhase = Boolean(phaseLabel && !statusLabel.toLowerCase().startsWith(phaseLabel.toLowerCase()));
+    const statusHtml = showPhase
+      ? `<div class="status-inline"><span class="status-phase mono-font">${escapeHTML(phaseLabel.toUpperCase())}</span><span class="status-sep" aria-hidden="true">·</span><span class="status-text">${escapeHTML(statusLabel)}</span></div>`
+      : `<span class="status-text">${escapeHTML(statusLabel)}</span>`;
     const heartbeatHtml =
       `<div class="heartbeat-live tabular" data-heartbeat="${escapeHTML(hb.state)}">` +
         `<span class="${hb.dotClass}" aria-hidden="true"></span>` +
@@ -670,7 +679,6 @@
         '<div class="col-work">' +
           `<div class="row-title">${escapeHTML(item.title || '')}</div>` +
         '</div>' +
-        `<div class="col-phase phase-stack">${renderPhaseStack(item)}</div>` +
         `<div class="col-status">${cells.statusHtml}</div>` +
         `<div class="col-heartbeat">${cells.heartbeatHtml}</div>` +
       '</div>'
@@ -692,13 +700,13 @@
   function resolveRecentOutcome(item) {
     const rowState = String(item.row_state || '').toLowerCase();
     if (rowState === 'testing') {
-      return { label: 'IN TESTING', pillClass: 'recent-pill recent-pill--testing chip-gold' };
+      return { label: 'IN TESTING', pillClass: 'recent-pill--testing chip-gold' };
     }
     if (rowState === 'failed') {
-      return { label: 'FAILED', pillClass: 'recent-pill recent-pill--failed chip-coral' };
+      return { label: 'FAILED', pillClass: 'recent-pill--failed chip-coral' };
     }
     const fallback = item.status_pill || item.status || item.outcome || 'DONE';
-    return { label: String(fallback), pillClass: 'recent-pill recent-pill--done' };
+    return { label: String(fallback), pillClass: 'recent-pill--done' };
   }
 
   function resolveRecentSummary(item) {
@@ -719,6 +727,9 @@
     const outcome = resolveRecentOutcome(item);
     const summary = resolveRecentSummary(item);
     const timing = resolveRecentTiming(item);
+    const summaryHtml = summary
+      ? `<span class="status-text status-text--muted">${escapeHTML(summary)}</span>`
+      : '';
 
     return (
       `<div class="floor-row floor-row--recent${isSelected ? ' is-selected' : ''}" tabindex="0" data-run-id="${escapeHTML(runId)}" data-row-state="recent" data-selected="${isSelected ? 'true' : 'false'}">` +
@@ -730,11 +741,8 @@
         '<div class="col-work">' +
           `<div class="row-title">${escapeHTML(item.title || '')}</div>` +
         '</div>' +
-        '<div class="col-phase">' +
-          `<span class="${outcome.pillClass}">${escapeHTML(outcome.label)}</span>` +
-        '</div>' +
         '<div class="col-status">' +
-          `<span class="status-text status-text--muted">${escapeHTML(summary)}</span>` +
+          `<div class="recent-status-inline"><span class="recent-pill ${outcome.pillClass}">${escapeHTML(outcome.label)}</span>${summaryHtml}</div>` +
         '</div>' +
         `<div class="col-heartbeat heartbeat-muted tabular">${escapeHTML(timing)}</div>` +
       '</div>'
