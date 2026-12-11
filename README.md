@@ -31,8 +31,10 @@ See [architecture.md](architecture.md) for the full design, disk IPC protocol, r
 | `cmd/hatchery-guest` | Linux (VM) | Static Go binary compiled as `/init` (PID 1) inside a minimal read-only ext4 rootfs (BusyBox, Go, `git`, `agy` CLI, `opencode` CLI, `openspec`, `termshot`, CA bundle, plus headless Chromium, `hatchery-mockup`, pinned `mobbin/skills`, and `/usr/share/hatchery/mockup-kit/` in `ios-planning.ext4`). Configures `eth0`, mounts `/work` and RAM-only `/run` `tmpfs` for ephemeral secrets, `opencode.json`, and short-lived Mobbin Bearer MCP configs, runs commands as UID `1000`, redacts secrets from logs, publishes heartbeats/logs over raw virtio block devices, and exports workspace archives. |
 | `cmd/hatchery-macos` | macOS | Persistent `launchd` Hatchet workers (`com.hatchery.ios-worker` for Prod and `com.hatchery.ios-worker-staging` for Staging, `software-factory-worker-ios`) that register `ios-sandbox-job` (with APFS copy-on-write `resume_from` workspace chaining, per-repo caches, Keychain `git-askpass` & `hatchery-melious` credentials + ephemeral `opencode.json` + redaction, and Xcode/Simulator hygiene) and `ios-read-log` (`<= 2 MiB` gRPC-safe chunked log streaming up to `32 MiB` for iOS Simulator visual demo bundles). |
 | `cmd/hatchery-linear` | Linux | Lightweight Go webhook receiver exposing `POST /webhooks/linear` (Tailscale Funnel), `POST /webhooks/forgejo`, and `POST /webhooks/github`; verifies HMAC signatures, filters self-authored bot events, routes `Bug`-labeled issues to `bug-flow` and feature issues to `dev-flow`, and emits `linear:human:response`, `forge:pr:event`, and `forge:ci:status` Hatchet events. |
+| `cmd/hatchery-ui` | Linux / macOS | On-demand Light/Dark Technical Blueprint Factory Cockpit HTTP/SSE server on `127.0.0.1:8110` behind tailnet-only Tailscale Serve (`https://homedesktop.tailde98db.ts.net:8462`), enforcing fail-closed `Tailscale-User-Login` auth, bridging cursor-resumable Hatchet Durable Streams (`cockpit:run:<id>`), and serving `HATCHERY_UI_ADMINS`-gated atomic `/var/lib/hatchery-config/models.json` routing in `Settings → Models`. |
 | `internal/models` | Shared | Hot-reloaded `/var/lib/hatchery-config/models.json` catalog, named profiles (`melious-reviews`, `all-ultra`), `RequiresVision` modality guardrails, and atomic `SaveAtomic` persistence. |
-| `internal/trajectory` | Shared | Unified NDJSON trajectory parser for `agy --output-format stream-json` and `opencode --format json`, secret redaction (including `MELIOUS_API_KEY` / `sk-mel-*`), behavioral summaries, and Harbor `ATIF-v1.6` persistence. |
+| `internal/cockpit` | Shared | Self-contained Factory domain projector, clickable multi-phase ledger mapper, single-slot VM FIFO queue resolver, dual-tenant Prod/Staging reader, and per-model USD cost estimator. |
+| `internal/trajectory` | Shared | Unified NDJSON trajectory parser and incremental `StreamAccumulator` for `agy --output-format stream-json` and `opencode --format json`, secret redaction (including `MELIOUS_API_KEY` / `sk-mel-*`), behavioral summaries, and Harbor `ATIF-v1.6` persistence. |
 | `internal/linear` | Shared | Linear GraphQL API client with `client_credentials` OAuth App (`actor=app`) auth, per-stage `createAsUser` comment personas, `Testing` state bootstrap + project issue queries, project registry loader, and HMAC-SHA256 webhook verification/routing (`ActionTriggerBugFlow` / `ActionTriggerFlow`). |
 | `internal/forge` | Shared | Git-host-agnostic `Provider` interface with Forgejo API v1 and GitHub REST/GraphQL (GitHub App) clients and webhook classifiers for Plan PRs, draft/ready code PRs, PR body updates and attachment replacement, PR reviews/comments, CI status polling, and failing job stdout extraction. |
 | `internal/microvm` | Shared | Block-device framing, progress/heartbeat records, request validation, and size/timeout constants shared between worker, runner, and guest. |
@@ -60,9 +62,9 @@ Firecracker guests boot with **no host directory mounts** and a single virtio-ne
 
 ## Deployment
 
-### Linux host (Hatchet worker + Firecracker runner + Linear webhook bridge)
+### Linux host (Hatchet worker + Firecracker runner + Linear webhook bridge + Factory Cockpit UI)
 
-Follow [`deploy/firecracker.md`](deploy/firecracker.md) to build the guest rootfs (`deploy/build-guest.sh`), warm up the LRU-pinned iOS planning rootfs (`deploy/ios-planning.Dockerfile` → `ios-planning.ext4`), provision Mobbin OAuth via standalone PKCE (`./deploy/sync-mobbin-oauth.sh`, minting a dedicated `Hatchery Runner` session separate from Antigravity Desktop), install Firecracker/jailer, configure TAP/NAT (`hatchery-net.service`), and enable `hatchery-runner.socket`, `hatchery-runner.service`, `hatchery-cd.socket`, `hatchery-cd.service`, `hatchery-cd-sync.timer`, `hatchery.service`, `hatchery-staging.service`, and `hatchery-linear.service` (exposed publicly on `/webhooks/linear` via Tailscale Funnel).
+Follow [`deploy/firecracker.md`](deploy/firecracker.md) to build the guest rootfs (`deploy/build-guest.sh`), warm up the LRU-pinned iOS planning rootfs (`deploy/ios-planning.Dockerfile` → `ios-planning.ext4`), provision Mobbin OAuth via standalone PKCE (`./deploy/sync-mobbin-oauth.sh`, minting a dedicated `Hatchery Runner` session separate from Antigravity Desktop), install Firecracker/jailer, configure TAP/NAT (`hatchery-net.service`), and enable `hatchery-runner.socket`, `hatchery-runner.service`, `hatchery-cd.socket`, `hatchery-cd.service`, `hatchery-cd-sync.timer`, `hatchery.service`, `hatchery-staging.service`, `hatchery-linear.service` (exposed publicly on `/webhooks/linear` via Tailscale Funnel), and `hatchery-ui.service` (exposed exclusively on the tailnet via Tailscale Serve at `https://homedesktop.tailde98db.ts.net:8462` and redeployed zero-drain via `deploy/deploy-ui.sh`).
 
 ### macOS host (iOS worker)
 
@@ -89,7 +91,7 @@ For Staging/Prod Hatchet tenant isolation, Continuous Deployment to Staging (`ha
 
 For the shipped iOS-only Mobbin-grounded UI/UX designer workflow, visual `[Proposal]`/`[Design]` mockup PRs, standalone PKCE Mobbin OAuth (`deploy/sync-mobbin-oauth.sh`), `ios-planning.ext4` + `hatchery-mockup`, out-of-band approved design handoff, and animated `.webp` SwiftUI motion verification (with non-iOS UI design skipped fail-closed), see [`docs/ui-ux-mobbin-flow.md`](docs/ui-ux-mobbin-flow.md).
 
-For the planned on-demand Factory Cockpit UI (`cmd/hatchery-ui` behind tailnet-only Tailscale Serve), live sandbox `stream-json` bridge, and Technical Instrument Motion specification, see [`docs/factory-cockpit.md`](docs/factory-cockpit.md) and the approved Light/Dark reference blueprint [`docs/designs/factory-cockpit/cockpit-blueprint.html`](docs/designs/factory-cockpit/cockpit-blueprint.html).
+For the active on-demand Factory Cockpit UI (`cmd/hatchery-ui` on `127.0.0.1:8110` behind tailnet-only Tailscale Serve at `https://homedesktop.tailde98db.ts.net:8462`, redeployed zero-drain via `deploy/deploy-ui.sh`), live sandbox `stream-json` bridge, `Settings → Models` routing, and Technical Instrument Motion specification, see [`docs/factory-cockpit.md`](docs/factory-cockpit.md) and the approved Light/Dark reference blueprint [`docs/designs/factory-cockpit/cockpit-blueprint.html`](docs/designs/factory-cockpit/cockpit-blueprint.html).
 
 For dual-runner (`agy` + `opencode`) execution, Melious GLM 5.3 / 5.3-Flash routing (`CredentialMelious`), and hot-reloaded `/var/lib/hatchery-config/models.json` configuration, see [`docs/model-routing-and-opencode.md`](docs/model-routing-and-opencode.md).
 
@@ -97,5 +99,6 @@ For dual-runner (`agy` + `opencode`) execution, Melious GLM 5.3 / 5.3-Flash rout
 
 ```bash
 make check      # fmt-check, golangci-lint (linux+darwin, gosec), vet, build, race tests, tidy-check
+make build-ui   # compile ./cmd/hatchery-ui Factory Cockpit binary
 make security   # govulncheck ./...
 ```
