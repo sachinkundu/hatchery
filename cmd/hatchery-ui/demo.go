@@ -740,6 +740,21 @@ func (h *demoStreamHub) RecentRunEvents(_ context.Context, env, runID string, li
 	return out, nil
 }
 
+func (h *demoStreamHub) LatestRunPublishTime(_ context.Context, env, runID string) (time.Time, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	hist := h.histories[demoTopicKey(env, runID)]
+	if len(hist) == 0 {
+		return time.Time{}, false
+	}
+	last := hist[len(hist)-1]
+	if last.CreatedAt.IsZero() {
+		return time.Time{}, false
+	}
+	return last.CreatedAt.UTC(), true
+}
+
 func isActivelyStreamingDemoRun(env, runID string) bool {
 	if strings.EqualFold(env, cockpit.EnvProd) && runID == demoRunSAC345 {
 		return true

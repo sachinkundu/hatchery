@@ -24,6 +24,7 @@ const (
 	defaultFloorPollInterval = 3 * time.Second
 	defaultHeartbeatInterval = 15 * time.Second
 	sseFrameWriteTimeout     = 10 * time.Second
+	floorMetaTimeout         = 750 * time.Millisecond
 	recentEventsMetaTimeout  = 1500 * time.Millisecond
 	recentEventsReadTimeout  = 2 * time.Second
 	maxRecentFoldEvents      = 200
@@ -40,6 +41,10 @@ type StreamRecord struct {
 type RunStreamSubscriber interface {
 	SubscribeRun(ctx context.Context, env, runID, cursor string) iter.Seq2[StreamRecord, error]
 	RecentRunEvents(ctx context.Context, env, runID string, limit int) ([]StreamRecord, error)
+}
+
+type runPublishTimeReader interface {
+	LatestRunPublishTime(ctx context.Context, env, runID string) (time.Time, bool)
 }
 
 type hatchetStreamsAPI interface {
@@ -153,12 +158,94 @@ func (h *hatchetStreamSubscriber) RecentRunEvents(
 	return records, nil
 }
 
+func (h *hatchetStreamSubscriber) LatestRunPublishTime(ctx context.Context, env, runID string) (time.Time, bool) {
+	api, err := h.apiForEnv(env)
+	if err != nil {
+		return time.Time{}, false
+	}
+
+	metaCtx, cancelMeta := context.WithTimeout(ctx, floorMetaTimeout)
+	meta, metaErr := api.TopicMetadata(metaCtx, cockpit.RunStreamTopic(runID))
+	cancelMeta()
+	if metaErr != nil || meta == nil {
+		return time.Time{}, false
+	}
+	if meta.LastPublishedAt != nil && !meta.LastPublishedAt.IsZero() {
+		return meta.LastPublishedAt.UTC(), true
+	}
+	if meta.MessageCount <= 0 {
+		return time.Time{}, false
+	}
+
+	records, recErr := h.RecentRunEvents(ctx, env, runID, 1)
+	if recErr != nil || len(records) == 0 {
+		return time.Time{}, false
+	}
+	newest := records[len(records)-1].CreatedAt
+	if newest.IsZero() {
+		return time.Time{}, false
+	}
+	return newest.UTC(), true
+}
+
 func appendBoundedRecord(records []StreamRecord, rec StreamRecord, limit int) []StreamRecord {
 	records = append(records, rec)
 	if limit > 0 && len(records) > limit {
 		return records[len(records)-limit:]
 	}
 	return records
+}
+
+func (s *cockpitServer) loadFloor(ctx context.Context, filter cockpit.FloorFilter) (cockpit.FloorResponse, error) {
+	resp, err := s.store.Floor(ctx, filter)
+	if err != nil {
+		return cockpit.FloorResponse{}, err
+	}
+	s.hydrateFloorStreamHeartbeats(ctx, filter.Env, &resp)
+	return resp, nil
+}
+
+func (s *cockpitServer) hydrateFloorStreamHeartbeats(ctx context.Context, env string, resp *cockpit.FloorResponse) {
+	if resp == nil || s.streams == nil {
+		return
+	}
+	reader, ok := s.streams.(runPublishTimeReader)
+	if !ok {
+		return
+	}
+	for i := range resp.ActiveQueued {
+		row := &resp.ActiveQueued[i]
+		if row.RowState != "active" {
+			continue
+		}
+		pubAt, found := reader.LatestRunPublishTime(ctx, env, row.RunID)
+		if !found || pubAt.IsZero() {
+			continue
+		}
+		streamAge := max(s.now().Sub(pubAt).Seconds(), 0)
+		if shouldHydrateFloorHeartbeat(*row, streamAge) {
+			row.HeartbeatAgeSeconds = streamAge
+			row.HeartbeatState = classifyFloorHeartbeatState(streamAge)
+		}
+	}
+}
+
+func shouldHydrateFloorHeartbeat(row cockpit.FloorRow, streamAge float64) bool {
+	return row.HeartbeatAgeSeconds <= 0 ||
+		streamAge < row.HeartbeatAgeSeconds ||
+		row.HeartbeatState == string(cockpit.HeartbeatStalled) ||
+		row.HeartbeatState == string(cockpit.HeartbeatThinking)
+}
+
+func classifyFloorHeartbeatState(ageSeconds float64) string {
+	switch {
+	case ageSeconds < 15:
+		return string(cockpit.HeartbeatLive)
+	case ageSeconds <= 60:
+		return string(cockpit.HeartbeatThinking)
+	default:
+		return string(cockpit.HeartbeatStalled)
+	}
 }
 
 func (s *cockpitServer) handleStreamFloor(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +260,7 @@ func (s *cockpitServer) handleStreamFloor(w http.ResponseWriter, r *http.Request
 		Query:   strings.TrimSpace(r.URL.Query().Get("q")),
 	}
 
-	initial, err := s.store.Floor(r.Context(), filter)
+	initial, err := s.loadFloor(r.Context(), filter)
 	if err != nil {
 		writeStoreError(w, err)
 		return
@@ -194,7 +281,7 @@ func (s *cockpitServer) handleStreamFloor(w http.ResponseWriter, r *http.Request
 		case <-r.Context().Done():
 			return
 		case <-pollTicker.C:
-			snapshot, pollErr := s.store.Floor(r.Context(), filter)
+			snapshot, pollErr := s.loadFloor(r.Context(), filter)
 			if pollErr != nil {
 				continue
 			}

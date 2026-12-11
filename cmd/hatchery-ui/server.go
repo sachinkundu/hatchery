@@ -141,7 +141,7 @@ func (s *cockpitServer) handleGetFloor(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	resp, err := s.store.Floor(r.Context(), cockpit.FloorFilter{
+	resp, err := s.loadFloor(r.Context(), cockpit.FloorFilter{
 		Env:     env,
 		Project: strings.TrimSpace(r.URL.Query().Get("project")),
 		Query:   strings.TrimSpace(r.URL.Query().Get("q")),

@@ -753,3 +753,182 @@ func TestEdgeCases_ValidationFoldingAndStreamErrors(t *testing.T) {
 		t.Errorf("unexpected normalizeFoldedStepState behavior")
 	}
 }
+
+type fakePublishTimeSubscriber struct {
+	*fakeRunStreamSubscriber
+	pubTimes map[string]time.Time
+}
+
+func (f *fakePublishTimeSubscriber) LatestRunPublishTime(_ context.Context, env, runID string) (time.Time, bool) {
+	ts, ok := f.pubTimes[env+":"+runID]
+	return ts, ok
+}
+
+func TestFloorStreamHeartbeatHydration(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-150 * time.Second)
+	activeRun := cockpit.RawRun{
+		RunID:     "run-long-active",
+		Workflow:  "dev-flow",
+		Status:    "RUNNING",
+		CreatedAt: started,
+		StartedAt: &started,
+		Input: map[string]any{
+			"issue_id": "SAC-419",
+			"repo":     "sachinkundu/hatchery",
+			"title":    "Long-running design-and-review task",
+		},
+		Tasks: []cockpit.RawTaskRun{
+			{
+				TaskID:    "t-design",
+				TaskName:  "design-and-review",
+				Status:    "RUNNING",
+				CreatedAt: started,
+				StartedAt: &started,
+			},
+		},
+	}
+
+	store := cockpit.NewStore(cockpit.StoreConfig{
+		ProdClient: &fakeTenantClient{
+			runs: []cockpit.RawRun{activeRun},
+			byID: map[string]cockpit.RawRun{activeRun.RunID: activeRun},
+		},
+		ProdProjects: map[string]linear.ProjectConfig{
+			"hatchery": {Repo: "sachinkundu/hatchery", CodeRunner: "firecracker", Env: "prod"},
+		},
+		Now: func() time.Time { return now },
+	})
+
+	// Confirm the raw store projection would falsely report "stalled" at 150s without stream hydration.
+	rawFloor, err := store.Floor(context.Background(), cockpit.FloorFilter{Env: cockpit.EnvProd})
+	if err != nil {
+		t.Fatalf("raw store.Floor: %v", err)
+	}
+	if len(rawFloor.ActiveQueued) != 1 || rawFloor.ActiveQueued[0].HeartbeatState != "stalled" {
+		t.Fatalf("expected raw floor to project stalled, got %+v", rawFloor.ActiveQueued)
+	}
+
+	sub := &fakePublishTimeSubscriber{
+		fakeRunStreamSubscriber: &fakeRunStreamSubscriber{},
+		pubTimes: map[string]time.Time{
+			"prod:run-long-active": now.Add(-2 * time.Second),
+		},
+	}
+	srv := newCockpitServer(cockpitServerOptions{
+		Store:             store,
+		Streams:           sub,
+		Auth:              newAuthenticator(nil, nil, true, false),
+		Now:               func() time.Time { return now },
+		FloorPollInterval: 50 * time.Millisecond,
+		HeartbeatInterval: 10 * time.Second,
+	})
+	h := srv.handler()
+
+	// 1. GET /api/v1/floor hydrates active heartbeat to "live" with age <= 5s.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/floor?env=prod", http.NoBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/floor = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var floor cockpit.FloorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &floor); err != nil {
+		t.Fatalf("decode /api/v1/floor: %v", err)
+	}
+	if len(floor.ActiveQueued) != 1 {
+		t.Fatalf("ActiveQueued len = %d, want 1", len(floor.ActiveQueued))
+	}
+	row := floor.ActiveQueued[0]
+	if row.HeartbeatState != "live" || row.HeartbeatAgeSeconds > 5 {
+		t.Errorf("GET /api/v1/floor heartbeat = %q (%.1fs), want live (<=5s)", row.HeartbeatState, row.HeartbeatAgeSeconds)
+	}
+
+	// 2. GET /api/v1/stream/floor hydrates active heartbeat to "live" with age <= 5s.
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/stream/floor?env=prod", http.NoBody)
+	if err != nil {
+		t.Fatalf("new floor SSE request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("floor SSE request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("floor SSE status = %d, want 200", resp.StatusCode)
+	}
+	frame := readNextSSEFrame(t, bufio.NewReader(resp.Body))
+	if frame.event != "floor" {
+		t.Fatalf("SSE event = %q, want floor", frame.event)
+	}
+	var sseFloor cockpit.FloorResponse
+	if err := json.Unmarshal([]byte(frame.data), &sseFloor); err != nil {
+		t.Fatalf("decode floor SSE frame: %v", err)
+	}
+	if len(sseFloor.ActiveQueued) != 1 {
+		t.Fatalf("SSE ActiveQueued len = %d, want 1", len(sseFloor.ActiveQueued))
+	}
+	sseRow := sseFloor.ActiveQueued[0]
+	if sseRow.HeartbeatState != "live" || sseRow.HeartbeatAgeSeconds > 5 {
+		t.Errorf("GET /api/v1/stream/floor heartbeat = %q (%.1fs), want live (<=5s)", sseRow.HeartbeatState, sseRow.HeartbeatAgeSeconds)
+	}
+}
+
+func TestLatestRunPublishTime_HatchetAndDemo(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	pubAt := now.Add(-3 * time.Second)
+	latest := "c-2"
+
+	// Direct LastPublishedAt path.
+	apiDirect := &fakeHatchetStreamsAPI{
+		meta: &features.StreamTopicMetadata{
+			Topic:           "cockpit:run:run-direct",
+			MessageCount:    2,
+			LatestCursor:    &latest,
+			LastPublishedAt: &pubAt,
+		},
+	}
+	subDirect := &hatchetStreamSubscriber{prod: apiDirect}
+	gotAt, ok := subDirect.LatestRunPublishTime(context.Background(), cockpit.EnvProd, "run-direct")
+	if !ok || !gotAt.Equal(pubAt) {
+		t.Fatalf("direct LatestRunPublishTime = (%v, %v), want (%v, true)", gotAt, ok, pubAt)
+	}
+
+	// Fallback to RecentRunEvents when LastPublishedAt is nil but MessageCount > 0.
+	fallbackAt := now.Add(-4 * time.Second)
+	apiFallback := &fakeHatchetStreamsAPI{
+		meta: &features.StreamTopicMetadata{
+			Topic:        "cockpit:run:run-fallback",
+			MessageCount: 2,
+			LatestCursor: &latest,
+		},
+		events: []features.StreamEvent{
+			{Cursor: "c-1", Payload: []byte(`{"type":"heartbeat"}`), CreatedAt: now.Add(-20 * time.Second)},
+			{Cursor: "c-2", Payload: []byte(`{"type":"heartbeat"}`), CreatedAt: fallbackAt},
+		},
+	}
+	subFallback := &hatchetStreamSubscriber{prod: apiFallback}
+	gotFallback, ok := subFallback.LatestRunPublishTime(context.Background(), cockpit.EnvProd, "run-fallback")
+	if !ok || !gotFallback.Equal(fallbackAt) {
+		t.Fatalf("fallback LatestRunPublishTime = (%v, %v), want (%v, true)", gotFallback, ok, fallbackAt)
+	}
+
+	// Demo hub returns seeded publish timestamp and false for unknown runs.
+	hub := newDemoStreamHub(func() time.Time { return now }, time.Second)
+	demoAt, ok := hub.LatestRunPublishTime(context.Background(), cockpit.EnvProd, demoRunSAC345)
+	if !ok || !demoAt.Equal(now.Add(-2*time.Second)) {
+		t.Fatalf("demo LatestRunPublishTime = (%v, %v), want (%v, true)", demoAt, ok, now.Add(-2*time.Second))
+	}
+	if _, ok := hub.LatestRunPublishTime(context.Background(), cockpit.EnvProd, "unknown-run"); ok {
+		t.Errorf("expected ok=false for unknown demo run")
+	}
+}

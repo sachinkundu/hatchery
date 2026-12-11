@@ -68,6 +68,7 @@ Hatchet is natively multi-tenant inside the single Coolify deployment on `homede
 
 - **Shared `hatchery-runner.socket` works without modification:** Firecracker job directories are keyed by Hatchet's unique `<workflow-run-id>-<stage>-<cycle>` UUID ([`sandbox.go`](../sandbox.go)). If one tenant is using the VM slot, [`cmd/hatchery-runner/jobs.go`](../cmd/hatchery-runner/jobs.go) returns `409 runner is busy` and `sandboxPoller` queues cleanly (`"Waiting for a sandbox slot on homedesktop"`) until the active microVM finishes.
 - **macOS Simulator serialization:** If an optional `com.hatchery.ios-worker-staging` LaunchAgent is enabled for testing `cmd/hatchery-macos` changes on `hatchery-ios-test`, it shares the existing `/usr/bin/lockf -k` FIFO lock (`/tmp/hatchery-ios-sim.lock`) with Production and Forgejo CI (see [`docs/project-onboarding.md`](project-onboarding.md)).
+- **Staging Durable Streams entitlement:** After provisioning the Staging Hatchet tenant, enable `durable_streams` in Hatchet's `tenant_entitlement` table (`UPDATE tenant_entitlement SET durable_streams = true WHERE tenant_id = '<staging-tenant-id>';`) so live Factory Cockpit SSE streaming and stream-backed floor heartbeats work on Staging.
 
 ### Single-Funnel Multi-Tenant Webhook Routing & Hard Project Lock
 
