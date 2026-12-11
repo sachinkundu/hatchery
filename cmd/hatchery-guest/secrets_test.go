@@ -461,6 +461,32 @@ func TestPrepareRuntimeEnvMeliousAndOpenCodeConfig(t *testing.T) {
 	})
 }
 
+func assertMobbinMCPConfigs(t *testing.T, home, wantAccessToken string) {
+	t.Helper()
+	wantAuth := "Bearer " + wantAccessToken
+	for _, mcpPath := range []string{
+		filepath.Join(home, ".gemini", "config", "mcp_config.json"),
+		filepath.Join(home, ".gemini", "config", "plugins", "mobbin", "mcp_config.json"),
+	} {
+		info, err := os.Stat(mcpPath)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("%s stat = (%v, %v), want 0600", mcpPath, info, err)
+		}
+		var mcpCfg mobbinMCPConfig
+		mcpBytes, err := os.ReadFile(mcpPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", mcpPath, err)
+		}
+		if err := json.Unmarshal(mcpBytes, &mcpCfg); err != nil {
+			t.Fatalf("unmarshal %s: %v", mcpPath, err)
+		}
+		srv := mcpCfg.MCPServers["mobbin"]
+		if srv.URL != mobbinMCPServerURL || srv.ServerURL != mobbinMCPServerURL || srv.Headers["Authorization"] != wantAuth {
+			t.Fatalf("unexpected mcp_config server in %s: %+v (want url=%q serverUrl=%q auth=%q)", mcpPath, srv, mobbinMCPServerURL, mobbinMCPServerURL, wantAuth)
+		}
+	}
+}
+
 func TestMobbinPluginSeedingAndRedaction(t *testing.T) {
 	t.Run("full agy oauth bundle with scoped account_key seeds skills, plugin.json, mcp_config, plugin-secrets, and scope", func(t *testing.T) {
 		home := filepath.Join(t.TempDir(), "home")
@@ -506,21 +532,8 @@ func TestMobbinPluginSeedingAndRedaction(t *testing.T) {
 			t.Fatalf("plugin.json = (%q, %v)", manifestBytes, err)
 		}
 
-		// Verify mcp_config.json has serverUrl only (no Authorization header) and 0600 mode.
-		mcpPath := filepath.Join(home, ".gemini", "config", "plugins", "mobbin", "mcp_config.json")
-		info, err := os.Stat(mcpPath)
-		if err != nil || info.Mode().Perm() != 0600 {
-			t.Fatalf("mcp_config.json stat = (%v, %v), want 0600", info, err)
-		}
-		var mcpCfg mobbinMCPConfig
-		mcpBytes, _ := os.ReadFile(mcpPath)
-		if err := json.Unmarshal(mcpBytes, &mcpCfg); err != nil {
-			t.Fatalf("unmarshal mcp_config.json: %v", err)
-		}
-		srv := mcpCfg.MCPServers["mobbin"]
-		if srv.ServerURL != mobbinMCPServerURL || len(srv.Headers) != 0 {
-			t.Fatalf("unexpected oauth mcp_config server: %+v", srv)
-		}
+		// Verify both global and plugin mcp_config.json have url, serverUrl, Authorization header, and 0600 mode.
+		assertMobbinMCPConfigs(t, home, "mob-access-secret")
 
 		// Verify plugin-secrets.json (0600) maps both base key and scoped account_key.
 		secretsPath := filepath.Join(home, ".config", "antigravity", "plugin-secrets.json")
@@ -584,20 +597,7 @@ func TestMobbinPluginSeedingAndRedaction(t *testing.T) {
 				if err != nil || !strings.Contains(string(manifestBytes), `"name":"mobbin"`) {
 					t.Fatalf("fallback plugin.json = (%q, %v)", manifestBytes, err)
 				}
-				mcpPath := filepath.Join(home, ".gemini", "config", "plugins", "mobbin", "mcp_config.json")
-				info, err := os.Stat(mcpPath)
-				if err != nil || info.Mode().Perm() != 0600 {
-					t.Fatalf("mcp_config.json stat = (%v, %v), want 0600", info, err)
-				}
-				var mcpCfg mobbinMCPConfig
-				mcpBytes, _ := os.ReadFile(mcpPath)
-				if err := json.Unmarshal(mcpBytes, &mcpCfg); err != nil {
-					t.Fatalf("unmarshal mcp_config.json: %v", err)
-				}
-				srv := mcpCfg.MCPServers["mobbin"]
-				if srv.ServerURL != mobbinMCPServerURL || srv.Headers["Authorization"] != "Bearer "+tc.wantToken {
-					t.Fatalf("unexpected bearer mcp_config: %+v", srv)
-				}
+				assertMobbinMCPConfigs(t, home, tc.wantToken)
 				if _, err := os.Stat(filepath.Join(home, ".config", "antigravity", "plugin-secrets.json")); !os.IsNotExist(err) {
 					t.Fatalf("plugin-secrets.json should not be created for bearer mode, stat err = %v", err)
 				}

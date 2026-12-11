@@ -44,6 +44,7 @@ type mobbinMCPConfig struct {
 }
 
 type mobbinMCPServer struct {
+	URL       string            `json:"url,omitempty"`
 	ServerURL string            `json:"serverUrl"`
 	Headers   map[string]string `json:"headers,omitempty"`
 }
@@ -324,8 +325,11 @@ func writeMobbinAuthConfig(homeDir, pluginDir, mobbinToken string) error {
 	trimmed := strings.TrimSpace(mobbinToken)
 	parsed := parseGuestMobbinToken(trimmed)
 
-	server := mobbinMCPServer{ServerURL: mobbinMCPServerURL}
-	if !parsed.isOAuthBundle {
+	server := mobbinMCPServer{
+		URL:       mobbinMCPServerURL,
+		ServerURL: mobbinMCPServerURL,
+	}
+	if parsed.accessToken != "" {
 		server.Headers = map[string]string{
 			"Authorization": "Bearer " + parsed.accessToken,
 		}
@@ -337,12 +341,27 @@ func writeMobbinAuthConfig(homeDir, pluginDir, mobbinToken string) error {
 		return fmt.Errorf("marshal mobbin mcp_config.json: %w", err)
 	}
 	cfgBytes = append(cfgBytes, '\n')
-	mcpConfigPath := filepath.Join(pluginDir, "mcp_config.json")
-	if err := os.WriteFile(mcpConfigPath, cfgBytes, 0600); err != nil {
-		return fmt.Errorf("write mobbin mcp_config.json: %w", err)
+
+	globalCfgDir := filepath.Join(homeDir, ".gemini", "config")
+	if err := os.MkdirAll(globalCfgDir, 0700); err != nil {
+		return fmt.Errorf("create global gemini config dir: %w", err)
 	}
-	if err := chownGuest(mcpConfigPath); err != nil {
-		return fmt.Errorf("chown mobbin mcp_config.json: %w", err)
+	for _, dir := range []string{filepath.Join(homeDir, ".gemini"), globalCfgDir} {
+		if err := chownGuest(dir); err != nil {
+			return fmt.Errorf("chown global gemini config dir %s: %w", dir, err)
+		}
+	}
+
+	for _, mcpConfigPath := range []string{
+		filepath.Join(globalCfgDir, "mcp_config.json"),
+		filepath.Join(pluginDir, "mcp_config.json"),
+	} {
+		if err := os.WriteFile(mcpConfigPath, cfgBytes, 0600); err != nil {
+			return fmt.Errorf("write mobbin mcp_config.json %s: %w", mcpConfigPath, err)
+		}
+		if err := chownGuest(mcpConfigPath); err != nil {
+			return fmt.Errorf("chown mobbin mcp_config.json %s: %w", mcpConfigPath, err)
+		}
 	}
 
 	if parsed.isOAuthBundle {
