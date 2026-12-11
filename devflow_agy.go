@@ -38,8 +38,8 @@ const (
 		"```bash\nsecurity add-generic-password -s hatchery-melious -a \"$USER\" -w '<key>' -U\n```\n\n" +
 		"Then reply `/resume auth` on this issue to retry from the last saved workspace (or `/abort auth` to stop)."
 
-	mobbinAuthEscalationComment = "Sandboxed `agy` invocation failed due to missing, expired, or rotated Mobbin MCP OAuth credentials.\n\n" +
-		"If Mobbin is disconnected in Antigravity, click **Reconnect** on Mobbin in the Antigravity Plugins Manager, then sync the token from macOS:\n" +
+	mobbinAuthEscalationComment = "Sandboxed `agy` invocation failed due to missing, expired, or revoked Mobbin MCP OAuth credentials.\n\n" +
+		"Authorize a dedicated `Hatchery Runner` Mobbin OAuth session on `homedesktop` (separate from Antigravity Desktop so refresh tokens never collide) by running:\n" +
 		"```bash\n./deploy/sync-mobbin-oauth.sh\n```\n\n" +
 		"Then reply `/resume auth` on this issue to retry from the last saved workspace (or `/abort auth` to stop)."
 )
@@ -1188,7 +1188,7 @@ func hasMobbinAuthText(msg string) bool {
 }
 
 func mobbinAuthFailureError(stage string) error {
-	return fmt.Errorf("mobbin MCP %s authentication failed (reconnect Mobbin in Antigravity if needed and run ./deploy/sync-mobbin-oauth.sh)", stage)
+	return fmt.Errorf("mobbin MCP %s authentication failed (run ./deploy/sync-mobbin-oauth.sh to authorize a dedicated Hatchery Runner Mobbin OAuth session on homedesktop)", stage)
 }
 
 func isStepAuthFailure(runner string, res microvm.Result, stdout, stderr string, runErr error) bool {
