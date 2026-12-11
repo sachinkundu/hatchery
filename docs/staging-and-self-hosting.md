@@ -126,6 +126,8 @@ The Coolify-managed Forgejo Actions Linux runner (`runner-zpbzldozjstv655rzf9ofb
 | `ci-trivy` | `/root/.cache/trivy` | `trivy fs` vulnerability DB |
 | `ci-sonar` | `/root/.sonar/cache` | `sonar-scanner` plugins & analyzer cache |
 
+Verified baseline vs. warm-cache CI timings on `sachin/hatchery` (`2026-12-11`): cold cache `4m 12s` (`3m 26s` quality + `44s` security) → warm cache `1m 26s` (`1m 16s` quality + `8s` security, ~3x faster).
+
 To provision or restore these volumes after a fresh Coolify/DinD rebuild:
 
 ```bash
