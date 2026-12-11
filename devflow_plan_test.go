@@ -1,7 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -1066,4 +1072,119 @@ func TestObserveArtifactPRSurface_ProposalHumanNotesCapture(t *testing.T) {
 			t.Fatalf("Design PR approval should leave ProposalHumanNotes empty, got %q", state.ProposalHumanNotes)
 		}
 	})
+}
+
+func TestDesignApprovalSnapshotsApprovedBundle_OutOfBandTrajectoryDir(t *testing.T) {
+	trajDir := t.TempDir()
+	// ~2.2 MiB of incompressible asset bytes so even the gzip archive is > 2 MiB.
+	largePNG := deterministicIncompressibleBytes(4481, 1300*1024)
+	largeWebP := deterministicIncompressibleBytes(4482, 1000*1024)
+	designRawBundle := buildTestDemoBundleB64(t, map[string][]byte{
+		"walkthrough.md":                  []byte("## Approved Multi-MiB Design\n\n![States](assets/states-grid.png)\n\n![Motion](assets/sheet-spring-motion.webp)\n"),
+		"assets/states-grid.png":          largePNG,
+		"assets/sheet-spring-motion.webp": largeWebP,
+	})
+
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "design-sync-base":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base111\n"}, nil
+			case "design":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Drafted design"})}, nil
+			case "design-review":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Approved"}`})}, nil
+			case "push-design":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=dsgn111\nHAS_VISUAL_BUNDLE=true\n"}, nil
+			case "design-design-bundle", "snapshot-approved-design":
+				return microvm.Result{ID: id, State: "completed", Stdout: "VISUAL_BUNDLE_B64=" + designRawBundle + "\n"}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox:       sb,
+		linear:        &fakeLinearClient{},
+		prompts:       mustTestPrompts(t),
+		trajectoryDir: trajDir,
+		forge:         func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+	}
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-448",
+			Title:          "Out-of-band approved design bundle",
+			Repo:           "sachin/hatchery-ios-test",
+			GitProvider:    "forgejo",
+			GitRemote:      "https://forgejo.local/sachin/hatchery-ios-test.git",
+			BaseBranch:     "main",
+			UIDesign:       linear.UIDesignConfig{Enabled: true, Platform: "ios", Provider: "mobbin"},
+			WorkspaceJobID: "job-prop-1",
+		},
+	}
+
+	state, err := handleDesignAndReview(ctx, devFlowInput{
+		IssueID:       "SAC-448",
+		MaxPlanCycles: 1,
+		WaitForHuman:  false,
+	}, nil, rt)
+	if err != nil {
+		t.Fatalf("handleDesignAndReview: %v", err)
+	}
+
+	if !state.HasApprovedDesignMockups {
+		t.Fatal("expected HasApprovedDesignMockups=true")
+	}
+	if state.ApprovedDesignBundleB64 != "" {
+		t.Fatalf("expected ApprovedDesignBundleB64 empty when trajectoryDir is set, got %d bytes", len(state.ApprovedDesignBundleB64))
+	}
+	if !isValidApprovedDesignBundleKey(state.ApprovedDesignBundleKey) {
+		t.Fatalf("expected 64 lowercase hex ApprovedDesignBundleKey, got %q", state.ApprovedDesignBundleKey)
+	}
+
+	encodedState, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("json.Marshal(state): %v", err)
+	}
+	if len(encodedState) >= 4096 {
+		t.Fatalf("marshaled devFlowState too large (%d bytes, want < 4096)", len(encodedState))
+	}
+
+	bundlePath := filepath.Join(trajDir, "design-bundles", state.ApprovedDesignBundleKey+".tar.gz")
+	info, err := os.Stat(bundlePath)
+	if err != nil {
+		t.Fatalf("stat out-of-band bundle %s: %v", bundlePath, err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("bundle file mode = %04o, want 0600", info.Mode().Perm())
+	}
+	rawBytes, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatalf("read out-of-band bundle: %v", err)
+	}
+	if len(rawBytes) < 2<<20 {
+		t.Fatalf("expected multi-megabyte compressed archive on disk, got %d bytes", len(rawBytes))
+	}
+	sum := sha256.Sum256(rawBytes)
+	if got := hex.EncodeToString(sum[:]); got != state.ApprovedDesignBundleKey {
+		t.Fatalf("bundle SHA-256 = %s, want %s", got, state.ApprovedDesignBundleKey)
+	}
+
+	loadedB64, err := loadApprovedDesignBundleB64(trajDir, state)
+	if err != nil {
+		t.Fatalf("loadApprovedDesignBundleB64: %v", err)
+	}
+	unpacked, err := unpackVisualBundle(loadedB64, designWalkthroughFile)
+	if err != nil {
+		t.Fatalf("unpackVisualBundle: %v", err)
+	}
+	if !strings.Contains(unpacked.DemoMarkdown, "## Approved Multi-MiB Design") || len(unpacked.Assets) != 2 {
+		t.Fatalf("unexpected unpacked bundle: md=%q assets=%d", unpacked.DemoMarkdown, len(unpacked.Assets))
+	}
+	if !bytes.Equal(unpacked.Assets[0].Data, largeWebP) || !bytes.Equal(unpacked.Assets[1].Data, largePNG) {
+		t.Fatal("round-tripped out-of-band bundle asset bytes mismatch")
+	}
 }

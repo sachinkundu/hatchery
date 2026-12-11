@@ -402,7 +402,10 @@ func buildCodeCheckoutCommand(cloneURL, branch, authorName, authorEmail, setupCm
 	return strings.Join(lines, "\n")
 }
 
-const approvedDesignDirPath = ".hatchery/design/approved"
+const (
+	approvedDesignDirPath  = ".hatchery/design/approved"
+	approvedDesignPartFile = approvedDesignDirPath + "/.bundle.b64.part"
+)
 
 func buildMaterializeApprovedDesignCommand(cleanBundleB64 string) string {
 	trimmedB64 := strings.TrimSpace(cleanBundleB64)
@@ -417,6 +420,52 @@ func buildMaterializeApprovedDesignCommand(cleanBundleB64 string) string {
 		`base64 -d <<'HATCHERY_APPROVED_DESIGN_EOF' > "$tmp_tar"`,
 		trimmedB64,
 		`HATCHERY_APPROVED_DESIGN_EOF`,
+		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, shellQuote(approvedDesignDirPath)),
+		fmt.Sprintf(`if [ ! -s %s ]; then echo "approved design materialization missing %s" >&2; exit 1; fi`, shellQuote(walkthroughPath), walkthroughPath),
+		`post_status=$(git status --porcelain)`,
+		`if [ "$pre_status" != "$post_status" ]; then echo "approved design materialization modified tracked git status:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildMaterializeApprovedDesignChunkStartCommand(chunk string) string {
+	lines := []string{
+		"set -eu",
+		excludeHatcheryDirLine(),
+		`pre_status=$(git status --porcelain)`,
+		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, shellQuote(approvedDesignDirPath), shellQuote(approvedDesignDirPath)),
+		fmt.Sprintf(`cat <<'HATCHERY_APPROVED_DESIGN_EOF' > %s`, shellQuote(approvedDesignPartFile)),
+		chunk,
+		`HATCHERY_APPROVED_DESIGN_EOF`,
+		`post_status=$(git status --porcelain)`,
+		`if [ "$pre_status" != "$post_status" ]; then echo "approved design materialization modified tracked git status:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildMaterializeApprovedDesignChunkAppendCommand(chunk string) string {
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf(`cat <<'HATCHERY_APPROVED_DESIGN_EOF' >> %s`, shellQuote(approvedDesignPartFile)),
+		chunk,
+		`HATCHERY_APPROVED_DESIGN_EOF`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildMaterializeApprovedDesignChunkFinishCommand(chunk string) string {
+	walkthroughPath := approvedDesignDirPath + "/" + designWalkthroughFile
+	lines := []string{
+		"set -eu",
+		`pre_status=$(git status --porcelain)`,
+		`tmp_tar="${TMPDIR:-/tmp}/hatchery-approved-design-$$.tar.gz"`,
+		fmt.Sprintf(`part_file=%s`, shellQuote(approvedDesignPartFile)),
+		`trap 'rm -f "$tmp_tar" "$part_file"' EXIT`,
+		fmt.Sprintf(`cat <<'HATCHERY_APPROVED_DESIGN_EOF' >> %s`, shellQuote(approvedDesignPartFile)),
+		chunk,
+		`HATCHERY_APPROVED_DESIGN_EOF`,
+		fmt.Sprintf(`tr -d '\r\n' < %s | base64 -d > "$tmp_tar"`, shellQuote(approvedDesignPartFile)),
+		fmt.Sprintf(`rm -f %s`, shellQuote(approvedDesignPartFile)),
 		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, shellQuote(approvedDesignDirPath)),
 		fmt.Sprintf(`if [ ! -s %s ]; then echo "approved design materialization missing %s" >&2; exit 1; fi`, shellQuote(walkthroughPath), walkthroughPath),
 		`post_status=$(git status --porcelain)`,
