@@ -51,7 +51,7 @@ func TestDemoMode_EndToEndSmoke(t *testing.T) {
 	if prodFloor.ActiveQueued[1].IssueID != "SAC-346" || prodFloor.ActiveQueued[1].QueueBadge != "QUEUED #1 · BEHIND SAC-345" {
 		t.Errorf("queued #1 = %+v", prodFloor.ActiveQueued[1])
 	}
-	if prodFloor.ActiveQueued[2].IssueID != "SAC-348" || prodFloor.ActiveQueued[2].QueueBadge != "QUEUED #2 · VERIFYING SAC-341" {
+	if prodFloor.ActiveQueued[2].IssueID != "QA SWEEP" || prodFloor.ActiveQueued[2].QueueBadge != "QUEUED #2 · VERIFYING SAC-341" {
 		t.Errorf("queued #2 = %+v", prodFloor.ActiveQueued[2])
 	}
 	if len(prodFloor.RecentlyMoved) != 1 || prodFloor.RecentlyMoved[0].IssueID != "SAC-341" || prodFloor.RecentlyMoved[0].CurrentStatus != "PR #29 auto-merged" {
@@ -162,6 +162,25 @@ func TestDemoSimulatedEnvelopesAndRunEntrypoint(t *testing.T) {
 	defer cancel()
 	if err := run(ctx, opts); err != nil {
 		t.Fatalf("run(--dev-local --demo): %v", err)
+	}
+}
+
+func TestDemoStreamHub_QueuedRunEmitsZeroSimulatedTicks(t *testing.T) {
+	t.Parallel()
+
+	hub := newDemoStreamHub(func() time.Time { return time.Now().UTC() }, 15*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Millisecond)
+	defer cancel()
+
+	var emitted int
+	for _, err := range hub.SubscribeRun(ctx, cockpit.EnvProd, demoRunSAC346, "") {
+		if err != nil {
+			t.Fatalf("SubscribeRun(%s) error: %v", demoRunSAC346, err)
+		}
+		emitted++
+	}
+	if emitted != 0 {
+		t.Fatalf("queued demo run %s emitted %d simulated ticks, want 0", demoRunSAC346, emitted)
 	}
 }
 

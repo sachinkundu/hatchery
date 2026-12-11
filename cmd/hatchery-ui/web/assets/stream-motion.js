@@ -93,6 +93,9 @@
     if (normalized === 'stalled') {
       return { state: 'stalled', dotClass: 'dot-coral pulse-stalled' };
     }
+    if (normalized === 'queued') {
+      return { state: 'queued', dotClass: 'dot-gold' };
+    }
     return { state: 'idle', dotClass: 'dot-idle' };
   }
 
@@ -724,15 +727,37 @@
     return null;
   }
 
+  function isSelectedRunActivelyExecuting() {
+    if (!currentRunId) {
+      return false;
+    }
+    if (prevFloorStates.has(currentRunId)) {
+      return prevFloorStates.get(currentRunId) === 'active';
+    }
+    return true;
+  }
+
+  function canSyncSheetHeartbeat(hbWrap, pres) {
+    if (!isActiveHeartbeatState(pres.state)) {
+      return false;
+    }
+    const currentSheetState = hbWrap ? String(hbWrap.dataset.heartbeatState || '').toLowerCase() : '';
+    return !(currentSheetState === 'queued' && pres.state === 'idle');
+  }
+
   function syncSheetHeartbeatDOM(state, ageSeconds) {
-    if (typeof document === 'undefined') {
+    if (typeof document === 'undefined' || !isSelectedRunActivelyExecuting()) {
       return;
     }
     const bodyEl = document.getElementById('inspection-sheet-body');
     if (!bodyEl) {
       return;
     }
+    const hbWrap = bodyEl.querySelector('[data-heartbeat-state]');
     const pres = heartbeatPresentation(state);
+    if (!canSyncSheetHeartbeat(hbWrap, pres)) {
+      return;
+    }
     const labelText = formatHeartbeatLabel(pres.state, ageSeconds);
 
     bodyEl.dataset.heartbeatState = pres.state;
@@ -741,7 +766,6 @@
     if (stripEl) {
       stripEl.dataset.heartbeatState = pres.state;
     }
-    const hbWrap = bodyEl.querySelector('[data-heartbeat-state]');
     if (hbWrap) {
       hbWrap.dataset.heartbeatState = pres.state;
     }
@@ -875,6 +899,32 @@
     }
   }
 
+  function shouldStreamRun(runId, detail) {
+    const cleanId = String(runId || '').trim();
+    if (!cleanId) {
+      return false;
+    }
+    if (prevFloorStates.has(cleanId)) {
+      return prevFloorStates.get(cleanId) === 'active';
+    }
+    if (detail && String(detail.run_id || '') === cleanId && detail.run_state) {
+      return String(detail.run_state).toLowerCase() === 'active';
+    }
+    return true;
+  }
+
+  function reconcileSelectedRunStream() {
+    const st = cockpitAPI && typeof cockpitAPI.getState === 'function' ? cockpitAPI.getState() : null;
+    const selectedRunId = st ? String(st.selectedRunId || '').trim() : '';
+    if (selectedRunId && prevFloorStates.get(selectedRunId) === 'active' && currentRunId !== selectedRunId) {
+      connectRunStream(selectedRunId, st.env || currentEnv);
+      return;
+    }
+    if (currentRunId && prevFloorStates.has(currentRunId) && prevFloorStates.get(currentRunId) !== 'active') {
+      disconnectRunStream();
+    }
+  }
+
   function handleFloorSnapshot(floorData, isLiveEvent) {
     if (!floorData || typeof floorData !== 'object') {
       return;
@@ -895,6 +945,7 @@
     seedFloorRowHeartbeats(floorData, nowMs);
     applySlotHandoffClasses(nowMs);
     syncAllFloorRowHeartbeats(nowMs);
+    reconcileSelectedRunStream();
   }
 
   function syncAllFloorRowHeartbeats(nowMs) {
@@ -1176,7 +1227,10 @@
   function connectRunStream(runId, env) {
     const cleanRunId = String(runId || '').trim();
     const cleanEnv = env === 'staging' ? 'staging' : 'prod';
-    if (!cleanRunId) {
+    const currentDetail = cockpitAPI && typeof cockpitAPI.getActiveRunDetail === 'function'
+      ? cockpitAPI.getActiveRunDetail()
+      : null;
+    if (!cleanRunId || !shouldStreamRun(cleanRunId, currentDetail)) {
       disconnectRunStream();
       return;
     }

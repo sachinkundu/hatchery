@@ -120,22 +120,98 @@
     return `${hh}:${mm}:${ss}`;
   }
 
+  function formatWorkflowBadge(workflow) {
+    const cockpit = getCockpit();
+    if (cockpit && typeof cockpit.formatWorkflowBadge === 'function') {
+      return cockpit.formatWorkflowBadge(workflow);
+    }
+    const normalized = String(workflow || '').trim().toLowerCase();
+    return normalized ? normalized.toUpperCase() : '';
+  }
+
+  function findFloorItem(detail) {
+    const cockpit = getCockpit();
+    const runId = String((detail && detail.run_id) || sheetState.runId || '');
+    if (!runId || !cockpit || typeof cockpit.findFloorItemByRunId !== 'function') {
+      return null;
+    }
+    return cockpit.findFloorItemByRunId(runId);
+  }
+
+  function isQueuedFloorItem(floorItem) {
+    if (!floorItem || typeof floorItem !== 'object') {
+      return false;
+    }
+    return (
+      floorItem.row_state === 'queued' ||
+      floorItem.state === 'queued' ||
+      floorItem.is_queued === true ||
+      Number(floorItem.queue_position) > 0
+    );
+  }
+
+  function resolveEffectiveRunState(detail) {
+    const floorItem = findFloorItem(detail);
+    if (isQueuedFloorItem(floorItem)) {
+      return 'queued';
+    }
+    if (floorItem && (floorItem.cta_kind || floorItem.badge)) {
+      return 'needs_you';
+    }
+    const declared = String((detail && detail.run_state) || '').trim().toLowerCase();
+    if (declared) {
+      return declared;
+    }
+    const hb = String((detail && detail.heartbeat_state) || '').toLowerCase();
+    if (hb === 'live' || hb === 'thinking' || hb === 'stalled') {
+      return 'active';
+    }
+    return 'idle';
+  }
+
+  function normalizeNonActiveHeartbeat(effectiveState, floorItem) {
+    if (effectiveState === 'queued') {
+      const queueLabel = floorItem && floorItem.queue_badge ? String(floorItem.queue_badge) : 'QUEUED';
+      return { state: 'queued', dotClass: 'dot-gold', label: queueLabel };
+    }
+    const stateMap = {
+      needs_you: { state: 'idle', dotClass: 'dot-idle', label: 'AWAITING REVIEW' },
+      testing: { state: 'idle', dotClass: 'dot-idle', label: 'IN TESTING' },
+      done: { state: 'idle', dotClass: 'dot-idle', label: 'COMPLETED' },
+      failed: { state: 'idle', dotClass: 'dot-coral', label: 'FAILED' },
+    };
+    return stateMap[effectiveState] || { state: 'idle', dotClass: 'dot-idle', label: 'IDLE' };
+  }
+
   function normalizeHeartbeat(detail) {
-    const state = String((detail && detail.heartbeat_state) || 'idle').toLowerCase();
+    const effectiveState = resolveEffectiveRunState(detail);
+    if (effectiveState !== 'active') {
+      return normalizeNonActiveHeartbeat(effectiveState, findFloorItem(detail));
+    }
+
+    const state = String((detail && detail.heartbeat_state) || 'live').toLowerCase();
     const age = Number(detail && detail.heartbeat_age_seconds);
     const hasAge = Number.isFinite(age) && age > 0;
     const ageSuffix = hasAge ? ` · ${formatDuration(age).toUpperCase()} AGO` : '';
 
-    if (state === 'live') {
-      return { state: 'live', dotClass: 'dot-mint', label: `LIVE${ageSuffix}` };
-    }
     if (state === 'thinking') {
       return { state: 'thinking', dotClass: 'dot-gold', label: `THINKING${ageSuffix}` };
     }
     if (state === 'stalled') {
       return { state: 'stalled', dotClass: 'dot-coral', label: `STALLED${ageSuffix}` };
     }
-    return { state: 'idle', dotClass: 'dot-idle', label: 'IDLE' };
+    return { state: 'live', dotClass: 'dot-mint', label: `LIVE${ageSuffix}` };
+  }
+
+  function resolveOverviewElapsedText(detail) {
+    const effectiveState = resolveEffectiveRunState(detail);
+    if (effectiveState === 'queued') {
+      const floorItem = findFloorItem(detail);
+      if (floorItem && floorItem.wait_seconds !== undefined && floorItem.wait_seconds !== null) {
+        return `Wait: ${formatDuration(floorItem.wait_seconds)}`;
+      }
+    }
+    return formatDuration(detail && detail.elapsed_seconds);
   }
 
   function resolveDefaultPhaseKey(detail) {
@@ -196,8 +272,22 @@
     );
   }
 
-  function renderArtifactStrip(detail) {
+  function renderSheetKickerRow(detail) {
     const issueLabel = String((detail && (detail.issue_id || detail.run_id)) || '');
+    const workflow = String((detail && detail.workflow) || '').trim().toLowerCase();
+    const badgeLabel = formatWorkflowBadge(workflow);
+    const flowBadgeHtml = badgeLabel
+      ? `<span class="flow-badge mono-font" data-workflow="${escapeHTML(workflow)}">${escapeHTML(badgeLabel)}</span>`
+      : '';
+    return (
+      '<div class="sheet-kicker-row">' +
+        `<span class="sheet-issue-id mono-font">${escapeHTML(issueLabel)}</span>` +
+        flowBadgeHtml +
+      '</div>'
+    );
+  }
+
+  function renderArtifactStrip(detail) {
     const artifacts = Array.isArray(detail && detail.artifacts) ? detail.artifacts : [];
     const chips = [];
     for (const artifact of artifacts) {
@@ -206,18 +296,13 @@
         chips.push(html);
       }
     }
-    return (
-      '<div class="sheet-id-strip">' +
-        `<span class="sheet-issue-id mono-font">${escapeHTML(issueLabel)}</span>` +
-        chips.join('') +
-      '</div>'
-    );
+    return `<div class="sheet-id-strip">${chips.join('')}</div>`;
   }
 
   /* Overview Metadata Strip */
   function renderOverviewStrip(detail) {
     const hb = normalizeHeartbeat(detail);
-    const elapsed = formatDuration(detail && detail.elapsed_seconds);
+    const elapsed = resolveOverviewElapsedText(detail);
     const cost = formatUSD(detail && detail.total_cost_usd);
     const tokens = formatCompactTokens(detail && detail.total_tokens, detail && detail.total_tokens_label);
 
@@ -240,8 +325,9 @@
     return (
       '<div class="sheet-header" data-sheet-header>' +
         '<div class="sheet-header-top">' +
-          renderArtifactStrip(detail) +
+          renderSheetKickerRow(detail) +
           `<h2 class="sheet-title display-font">${escapeHTML(title)}</h2>` +
+          renderArtifactStrip(detail) +
         '</div>' +
         renderOverviewStrip(detail) +
       '</div>'
@@ -568,20 +654,59 @@
     );
   }
 
+  function formatSlotLabel(detail, floorItem) {
+    const slot = String((floorItem && floorItem.slot) || (detail && detail.slot) || '').toLowerCase();
+    return slot === 'macos_ios' ? 'macOS/iOS' : 'Linux VM';
+  }
+
+  function resolveActivityPanelMeta(detail, entriesCount) {
+    const effectiveState = resolveEffectiveRunState(detail);
+    if (effectiveState === 'active') {
+      const hb = normalizeHeartbeat(detail);
+      return {
+        title: 'LIVE ACTIVITY',
+        dotClass: hb.dotClass,
+        emptyText: 'Waiting for semantic activity...',
+      };
+    }
+    if (effectiveState === 'queued') {
+      const floorItem = findFloorItem(detail);
+      const slotLabel = formatSlotLabel(detail, floorItem);
+      const queueContext = (floorItem && (floorItem.current_status || floorItem.queue_badge)) || 'Queued';
+      return {
+        title: entriesCount > 0 ? 'PRIOR PHASE ACTIVITY · QUEUED FOR SLOT' : 'ACTIVITY LOG · QUEUED FOR SLOT',
+        dotClass: 'dot-idle',
+        emptyText: `Waiting for ${slotLabel} slot (${queueContext}) — live activity begins once execution claims the slot.`,
+      };
+    }
+    if (effectiveState === 'needs_you') {
+      return {
+        title: 'RECORDED ACTIVITY',
+        dotClass: 'dot-idle',
+        emptyText: 'Paused awaiting review — live activity resumes when execution continues.',
+      };
+    }
+    return {
+      title: 'RECORDED ACTIVITY',
+      dotClass: 'dot-idle',
+      emptyText: 'No recorded semantic activity for this run.',
+    };
+  }
+
   function renderLiveActivityPanel(detail) {
-    const hb = normalizeHeartbeat(detail);
     const entries = Array.isArray(detail && detail.live_activity) ? detail.live_activity : [];
+    const panelMeta = resolveActivityPanelMeta(detail, entries.length);
     const rowsHtml =
       entries.length > 0
         ? entries.map((entry) => renderActivityRowHTML(entry, false)).join('')
-        : '<div class="live-activity-empty" data-live-empty>Waiting for semantic activity...</div>';
+        : `<div class="live-activity-empty" data-live-empty>${escapeHTML(panelMeta.emptyText)}</div>`;
 
     return (
       '<div class="live-activity-panel stream-panel" data-live-activity-panel>' +
         '<div class="live-activity-header stream-border mono-font">' +
           '<span class="live-activity-title">' +
-            `<span class="${hb.dotClass}" data-live-activity-dot aria-hidden="true"></span>` +
-            '<span>LIVE ACTIVITY</span>' +
+            `<span class="${panelMeta.dotClass}" data-live-activity-dot aria-hidden="true"></span>` +
+            `<span data-live-activity-title>${escapeHTML(panelMeta.title)}</span>` +
           '</span>' +
         '</div>' +
         '<div class="live-activity-scroll-wrap">' +
@@ -753,10 +878,14 @@
 
   function updateHeartbeatElements(bodyEl, detail) {
     const hb = normalizeHeartbeat(detail);
+    const entries = Array.isArray(detail && detail.live_activity) ? detail.live_activity : [];
+    const panelMeta = resolveActivityPanelMeta(detail, entries.length);
     const hbWrap = bodyEl.querySelector('[data-heartbeat-state]');
     const hbDot = bodyEl.querySelector('[data-heartbeat-dot]');
     const hbLabel = bodyEl.querySelector('[data-heartbeat-label]');
     const liveDot = bodyEl.querySelector('[data-live-activity-dot]');
+    const liveTitle = bodyEl.querySelector('[data-live-activity-title]');
+    const liveEmpty = bodyEl.querySelector('[data-live-empty]');
 
     if (hbWrap) {
       hbWrap.dataset.heartbeatState = hb.state;
@@ -768,7 +897,13 @@
       hbLabel.textContent = hb.label;
     }
     if (liveDot) {
-      liveDot.className = hb.dotClass;
+      liveDot.className = panelMeta.dotClass;
+    }
+    if (liveTitle) {
+      liveTitle.textContent = panelMeta.title;
+    }
+    if (liveEmpty) {
+      liveEmpty.textContent = panelMeta.emptyText;
     }
   }
 
@@ -786,7 +921,7 @@
   function updateMetricElements(bodyEl, detail, prevCost) {
     const elapsedEl = bodyEl.querySelector('[data-run-elapsed]');
     if (elapsedEl) {
-      elapsedEl.textContent = formatDuration(detail.elapsed_seconds);
+      elapsedEl.textContent = resolveOverviewElapsedText(detail);
     }
 
     const costEl = bodyEl.querySelector('[data-run-cost]');
@@ -818,13 +953,17 @@
   }
 
   function patchHeaderElements(headerEl, nextDetail) {
-    const stripEl = headerEl.querySelector('.sheet-id-strip');
-    if (stripEl) {
-      stripEl.outerHTML = renderArtifactStrip(nextDetail);
+    const kickerEl = headerEl.querySelector('.sheet-kicker-row');
+    if (kickerEl) {
+      kickerEl.outerHTML = renderSheetKickerRow(nextDetail);
     }
     const titleEl = headerEl.querySelector('.sheet-title');
     if (titleEl && nextDetail.title) {
       titleEl.textContent = nextDetail.title;
+    }
+    const stripEl = headerEl.querySelector('.sheet-id-strip');
+    if (stripEl) {
+      stripEl.outerHTML = renderArtifactStrip(nextDetail);
     }
   }
 

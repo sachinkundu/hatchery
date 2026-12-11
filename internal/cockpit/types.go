@@ -90,6 +90,8 @@ type RunDetail struct {
 	IssueID             string          `json:"issue_id"`
 	Repo                string          `json:"repo"`
 	Title               string          `json:"title"`
+	RunState            string          `json:"run_state"`
+	Slot                string          `json:"slot,omitempty"`
 	ActivePhase         string          `json:"active_phase"`
 	HeartbeatState      string          `json:"heartbeat_state"`
 	HeartbeatAgeSeconds float64         `json:"heartbeat_age_seconds"`

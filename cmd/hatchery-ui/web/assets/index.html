@@ -57,6 +57,9 @@
       </div>
     </header>
 
+    <!-- Settings Workspace Mount Point (Models Tab) -->
+    <div id="models-drawer-root"></div>
+
     <!-- Scalable Search & Filter Toolbar (100+ Projects) -->
     <div class="filter-toolbar mono-font">
       <div class="project-combobox" id="project-combobox">
@@ -157,11 +160,11 @@
           <div id="list-active-queued" class="section-rows"></div>
         </section>
 
-        <!-- Recently Moved -->
+        <!-- Recently Completed -->
         <section id="section-recently-moved" class="floor-section floor-section--last" aria-labelledby="heading-recently-moved">
           <div class="section-header mono-font">
             <h2 id="heading-recently-moved" class="section-heading">
-              Recently Moved <span id="count-recently-moved" class="section-count tabular">(0)</span>
+              Recently Completed <span id="count-recently-moved" class="section-count tabular">(0)</span>
             </h2>
           </div>
           <div id="list-recently-moved" class="section-rows"></div>
@@ -196,9 +199,6 @@
 
     </main>
   </div>
-
-  <!-- Admin Model Routing Drawer Mount Point (SAC-445) -->
-  <div id="models-drawer-root"></div>
 
   <script src="./app.js" defer></script>
   <script src="./sheet.js" defer></script>

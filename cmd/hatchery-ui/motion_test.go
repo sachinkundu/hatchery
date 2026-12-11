@@ -444,6 +444,50 @@ assert.equal(openedSockets[4].url, '/api/v1/stream/floor?env=staging');
 registeredMod.teardown();
 assert.equal(openedSockets[4].closed, true);
 
+// 9. Queued run does NOT open run SSE until a queued -> active floor snapshot arrives.
+const queuedSocketsBefore = openedSockets.length;
+let selectedIdForQueueTest = 'run-queued-1';
+const queueFloorInitial = {
+  needs_you: [],
+  active_and_queued: [
+    { run_id: 'run-active-0', row_state: 'active', heartbeat_state: 'live', heartbeat_age_seconds: 1 },
+    { run_id: 'run-queued-1', row_state: 'queued', queue_position: 1 },
+  ],
+  recently_moved: [],
+};
+const queueCockpit = {
+  getState: () => ({ env: 'prod', project: '', query: '', selectedRunId: selectedIdForQueueTest, floor: queueFloorInitial }),
+  onStateChange: () => () => {},
+  renderFloor: () => {},
+  appendLiveActivity: () => true,
+  updateRunDetail: () => true,
+  getActiveRunDetail: () => ({ run_id: selectedIdForQueueTest, run_state: 'queued', latest_cursor: '' }),
+};
+registeredMod.init(queueCockpit);
+// Only the floor stream should be opened; zero run stream for queued run-queued-1.
+assert.equal(openedSockets.length, queuedSocketsBefore + 1);
+assert.equal(openedSockets[queuedSocketsBefore].url, '/api/v1/stream/floor?env=prod');
+
+// Explicitly selecting the queued run again still opens zero run EventSource.
+registeredMod.onSelectRun('run-queued-1', { env: 'prod' });
+assert.equal(openedSockets.length, queuedSocketsBefore + 1);
+
+// Once a floor snapshot promotes run-queued-1 from queued -> active, its run SSE opens automatically.
+const queueFloorPromoted = {
+  needs_you: [],
+  active_and_queued: [
+    { run_id: 'run-queued-1', row_state: 'active', heartbeat_state: 'live', heartbeat_age_seconds: 0 },
+  ],
+  recently_moved: [],
+};
+registeredMod.onFloorUpdate(queueFloorPromoted);
+assert.equal(openedSockets.length, queuedSocketsBefore + 2);
+assert.equal(openedSockets[queuedSocketsBefore + 1].url, '/api/v1/stream/runs/run-queued-1?env=prod');
+
+registeredMod.teardown();
+assert.equal(openedSockets[queuedSocketsBefore].closed, true);
+assert.equal(openedSockets[queuedSocketsBefore + 1].closed, true);
+
 globalThis.setTimeout = origSetTimeout;
 globalThis.clearTimeout = origClearTimeout;
 globalThis.setInterval = origSetInterval;

@@ -76,12 +76,17 @@ func TestModelsDrawerAssets_EmbeddedSyntaxAndDesignContracts(t *testing.T) {
 		"admin-models-slot",
 		"models-drawer-root",
 		"models-drawer-trigger",
+		"SETTINGS",
+		`data-settings-tab="models"`,
+		"← BACK TO FLOOR · ESC",
+		"READ-ONLY",
 		"VISION REQUIRED",
 		"text-only — blocked",
 		"Reload latest v",
-		"ESC / CLOSE",
 		"corner-tl",
+		"corner-tr",
 		"corner-bl",
+		"corner-br",
 	}
 	for _, snippet := range requiredJS {
 		if !strings.Contains(js, snippet) {
@@ -315,6 +320,7 @@ const drawerSource = fs.readFileSync(drawerJsPath, 'utf8');
 
 function createFakeElement(id = '') {
   const listeners = new Map();
+  const classes = new Set();
   let html = '';
   return {
     id,
@@ -322,6 +328,27 @@ function createFakeElement(id = '') {
     value: '',
     scrollTop: 0,
     focused: false,
+    classList: {
+      toggle(name, force) {
+        if (force === undefined) {
+          if (classes.has(name)) {
+            classes.delete(name);
+            return false;
+          }
+          classes.add(name);
+          return true;
+        }
+        if (force) {
+          classes.add(name);
+          return true;
+        }
+        classes.delete(name);
+        return false;
+      },
+      contains(name) {
+        return classes.has(name);
+      },
+    },
     get innerHTML() {
       return html;
     },
@@ -362,6 +389,7 @@ function createFakeElement(id = '') {
 
 function createHarness(userLogin) {
   const elements = new Map();
+  elements.set('cockpit-shell', createFakeElement('cockpit-shell'));
   elements.set('admin-models-slot', createFakeElement('admin-models-slot'));
   elements.set('models-drawer-root', createFakeElement('models-drawer-root'));
 
@@ -370,6 +398,7 @@ function createHarness(userLogin) {
   let currentEnv = 'prod';
   const putRequests = [];
 
+  const shell = elements.get('cockpit-shell');
   const root = elements.get('models-drawer-root');
   const slot = elements.get('admin-models-slot');
 
@@ -485,6 +514,7 @@ function createHarness(userLogin) {
 
   return {
     mod: registered,
+    shell,
     slot,
     root,
     controls,
@@ -502,33 +532,53 @@ function createHarness(userLogin) {
   };
 }
 
-// 1. Non-admin sees nothing and never triggers PUT.
+// 1. Non-admin sees SETTINGS trigger, can inspect Models in strict READ-ONLY mode, and never triggers PUT.
 {
   const h = createHarness('teammate@example.com');
+  h.mod.init(null);
   const data = await h.mod.loadModels('prod');
   assert.equal(data.is_admin, false);
-  assert.equal(h.slot.innerHTML, '', 'non-admin #admin-models-slot must remain empty');
-  assert.equal(h.root.innerHTML, '', 'non-admin #models-drawer-root must remain empty');
+  assert.match(h.slot.innerHTML, /id="models-drawer-trigger"/);
+  assert.match(h.slot.innerHTML, /SETTINGS/);
+  assert.equal(h.root.innerHTML, '', 'settings view remains unmounted before opening');
+
   h.mod.openDrawer();
-  assert.equal(h.root.innerHTML, '', 'non-admin openDrawer must not mount drawer');
-  await h.mod.saveModels();
+  assert.equal(h.shell.classList.contains('is-settings-open'), true);
+  assert.match(h.root.innerHTML, /data-settings-tab="models"/);
+  assert.match(h.root.innerHTML, /← BACK TO FLOOR · ESC/);
+  assert.match(h.root.innerHTML, /READ-ONLY/);
+  assert.match(h.root.innerHTML, /Read-only · Managed by HATCHERY_UI_ADMINS/);
+  assert.doesNotMatch(h.root.innerHTML, /id="models-save-btn"/, 'non-admin must not see save button');
+  assert.match(h.root.innerHTML, /id="models-scope-select"[^>]*disabled/, 'non-admin scope select must be disabled');
+  assert.match(h.root.innerHTML, /data-profile="all-ultra"[^>]*disabled/, 'non-admin preset buttons must be disabled');
+  assert.match(h.root.innerHTML, /data-role-select="planner"[^>]*disabled/, 'non-admin role selects must be disabled');
+
+  const res = await h.mod.saveModels();
+  assert.equal(res, null);
   assert.equal(h.putRequests.length, 0, 'non-admin must never invoke PUT /api/v1/admin/models');
+
+  h.pressEscape();
+  assert.equal(h.root.innerHTML, '', 'Escape closes read-only Settings view');
+  assert.equal(h.shell.classList.contains('is-settings-open'), false);
 }
 
-// 2. Admin workflow: trigger, presets, vision guardrail, PROD/STAGING save, 409 conflict reload, Escape close.
+// 2. Admin workflow: SETTINGS trigger, left nav Models tab, presets, vision guardrail, PROD/STAGING save, 409 conflict reload, Escape close.
 {
   const h = createHarness('admin@example.com');
   h.mod.init(null);
   const initial = await h.mod.loadModels('prod');
   assert.equal(initial.is_admin, true);
   assert.match(h.slot.innerHTML, /id="models-drawer-trigger"/);
-  assert.match(h.slot.innerHTML, /MODELS/);
-  assert.match(h.slot.innerHTML, /ULTRA/);
+  assert.match(h.slot.innerHTML, /SETTINGS/);
 
-  // Open drawer and inspect presets + VISION REQUIRED guardrail.
+  // Open Settings and inspect left menu bar, presets, and VISION REQUIRED guardrail.
   h.mod.openDrawer();
-  assert.match(h.root.innerHTML, /Admin Model Routing/);
+  assert.equal(h.shell.classList.contains('is-settings-open'), true);
+  assert.match(h.root.innerHTML, /data-settings-tab="models"/);
+  assert.match(h.root.innerHTML, /← BACK TO FLOOR · ESC/);
+  assert.match(h.root.innerHTML, /Model Routing/);
   assert.match(h.root.innerHTML, /models\.json · v0/);
+  assert.doesNotMatch(h.root.innerHTML, /models-readonly-badge/);
   assert.match(h.root.innerHTML, /MELIOUS REVIEWS/);
   assert.match(h.root.innerHTML, /ALL ULTRA/);
   assert.match(h.root.innerHTML, /ALL MELIOUS/);
@@ -539,6 +589,7 @@ function createHarness(userLogin) {
   assert.match(verifierBlock, /value="melious\/glm-5\.3"[^>]*disabled/, 'text-only glm-5.3 must be disabled on demo_verifier');
   assert.match(verifierBlock, /\(text-only — blocked\)/);
   assert.match(verifierBlock, /value="melious\/glm-5\.3-flash"(?![^>]*disabled)/, 'vision-capable glm-5.3-flash must remain enabled on demo_verifier');
+  assert.doesNotMatch(verifierBlock, /· \$\d+\.\d+\/\$\d+\.\d+/, 'option labels must not duplicate pricing inside select');
 
   // Client-side guardrail rejects text-only demo_verifier and allows vision-capable model.
   const badGuard = h.mod.validateDraftVisionGuardrail(initial, {
@@ -564,7 +615,7 @@ function createHarness(userLogin) {
   const savedProd = await h.mod.saveModels();
   assert.equal(savedProd.version, 1);
   assert.equal(savedProd.active_profile, 'melious-reviews');
-  assert.match(h.slot.innerHTML, /MELIOUS/, 'header trigger pill must update to MELIOUS');
+  assert.match(h.root.innerHTML, /Profiles &amp; routing · MELIOUS/, 'left nav Models caption must reflect MELIOUS');
   assert.match(h.root.innerHTML, /Saved v1 · Takes effect next run/);
 
   // Switch to STAGING and save all-ultra independently -> v2.
@@ -606,8 +657,9 @@ function createHarness(userLogin) {
   assert.equal(reloaded.version, 3);
   assert.match(h.root.innerHTML, /models\.json · v3/);
 
-  // Pressing Escape closes the drawer cleanly.
+  // Pressing Escape closes the Settings view cleanly.
   h.pressEscape();
-  assert.equal(h.root.innerHTML, '', 'Escape key must close and unmount drawer');
+  assert.equal(h.root.innerHTML, '', 'Escape key must close and unmount Settings view');
+  assert.equal(h.shell.classList.contains('is-settings-open'), false);
 }
 `

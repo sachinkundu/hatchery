@@ -811,3 +811,139 @@ func TestProjectFloor_ProposalGateBugShortCircuitAndCompoundRecent(t *testing.T)
 		t.Errorf("RecentlyMoved[2] = %+v", floor.RecentlyMoved[2])
 	}
 }
+
+func TestProjectRunDetail_RunStateSlotAndExploratoryFallback(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-5 * time.Minute)
+	finished := now.Add(-1 * time.Minute)
+
+	tests := []struct {
+		name        string
+		run         RawRun
+		project     ProjectMeta
+		wantState   string
+		wantSlot    string
+		wantIssueID string
+	}{
+		{
+			name: "active linux run",
+			run: RawRun{
+				RunID:     "r-active",
+				Workflow:  workflowDevFlow,
+				Status:    statusRunning,
+				CreatedAt: started,
+				StartedAt: &started,
+				Input:     map[string]any{"issue_id": "SAC-1", "repo": "hatchery"},
+				Tasks:     []RawTaskRun{{TaskID: "t1", TaskName: "design-and-review", Status: statusRunning, CreatedAt: started}},
+			},
+			project:     ProjectMeta{Name: "hatchery", Repo: "hatchery", CodeRunner: "firecracker"},
+			wantState:   rowStateActive,
+			wantSlot:    SlotLinuxVM,
+			wantIssueID: "SAC-1",
+		},
+		{
+			name: "queued exploratory sweep uses QA SWEEP fallback",
+			run: RawRun{
+				RunID:     "r-queued-qa",
+				Workflow:  workflowExploratoryFlow,
+				Status:    statusQueued,
+				CreatedAt: started,
+				Input:     map[string]any{"repo": "hatchery-test", "code_runner": "firecracker"},
+				Tasks:     []RawTaskRun{{TaskID: "t1", TaskName: "verify-testing", Status: statusQueued, CreatedAt: started}},
+			},
+			wantState:   rowStateQueued,
+			wantSlot:    SlotLinuxVM,
+			wantIssueID: "QA SWEEP",
+		},
+		{
+			name: "needs_you PR approval gate on macos",
+			run: RawRun{
+				RunID:     "r-needs-pr",
+				Workflow:  workflowDevFlow,
+				Status:    statusRunning,
+				CreatedAt: started,
+				Input:     map[string]any{"issue_id": "SAC-2", "repo": "polestr", "code_runner": "macos"},
+				Metadata:  map[string]any{"awaiting_approval": "design", "design_pr_number": 18},
+				Tasks:     []RawTaskRun{{TaskID: "t1", TaskName: "design-and-review", Status: statusRunning, CreatedAt: started}},
+			},
+			wantState:   "needs_you",
+			wantSlot:    SlotMacOSIOS,
+			wantIssueID: "SAC-2",
+		},
+		{
+			name: "needs_you human escalation",
+			run: RawRun{
+				RunID:     "r-needs-human",
+				Workflow:  workflowBugFlow,
+				Status:    statusRunning,
+				CreatedAt: started,
+				Input:     map[string]any{"issue_id": "SAC-3", "repo": "polestr", "code_runner": "macos"},
+				Metadata:  map[string]any{"needs_human": true},
+			},
+			wantState:   "needs_you",
+			wantSlot:    SlotMacOSIOS,
+			wantIssueID: "SAC-3",
+		},
+		{
+			name: "completed bug-flow in testing",
+			run: RawRun{
+				RunID:      "r-testing",
+				Workflow:   workflowBugFlow,
+				Status:     statusCompleted,
+				CreatedAt:  started,
+				FinishedAt: &finished,
+				Input:      map[string]any{"issue_id": "SAC-4", "repo": "hatchery-test"},
+				Output:     map[string]any{"auto_merged": true, "final_state": "Testing"},
+			},
+			wantState:   rowStateTesting,
+			wantSlot:    SlotLinuxVM,
+			wantIssueID: "SAC-4",
+		},
+		{
+			name: "completed dev-flow done",
+			run: RawRun{
+				RunID:      "r-done",
+				Workflow:   workflowDevFlow,
+				Status:     statusCompleted,
+				CreatedAt:  started,
+				FinishedAt: &finished,
+				Input:      map[string]any{"issue_id": "SAC-5", "repo": "hatchery"},
+			},
+			wantState:   rowStateDone,
+			wantSlot:    SlotLinuxVM,
+			wantIssueID: "SAC-5",
+		},
+		{
+			name: "failed run",
+			run: RawRun{
+				RunID:      "r-failed",
+				Workflow:   workflowDevFlow,
+				Status:     statusFailed,
+				CreatedAt:  started,
+				FinishedAt: &finished,
+				Input:      map[string]any{"issue_id": "SAC-6", "repo": "hatchery"},
+			},
+			wantState:   rowStateFailed,
+			wantSlot:    SlotLinuxVM,
+			wantIssueID: "SAC-6",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			detail := ProjectRunDetail(tc.run, EnvProd, tc.project, now)
+			if detail.RunState != tc.wantState {
+				t.Errorf("RunState = %q, want %q", detail.RunState, tc.wantState)
+			}
+			if detail.Slot != tc.wantSlot {
+				t.Errorf("Slot = %q, want %q", detail.Slot, tc.wantSlot)
+			}
+			if detail.IssueID != tc.wantIssueID {
+				t.Errorf("IssueID = %q, want %q", detail.IssueID, tc.wantIssueID)
+			}
+		})
+	}
+}

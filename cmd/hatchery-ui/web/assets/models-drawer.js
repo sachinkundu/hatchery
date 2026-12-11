@@ -63,8 +63,19 @@
       .replaceAll("'", '&#39;');
   }
 
+  function hasModelsData() {
+    return Boolean(state.data && typeof state.data === 'object');
+  }
+
   function isAdminSession() {
     return Boolean(state.data && state.data.is_admin === true);
+  }
+
+  function syncShellSettingsClass() {
+    const shell = byId('cockpit-shell');
+    if (shell && shell.classList && typeof shell.classList.toggle === 'function') {
+      shell.classList.toggle('is-settings-open', Boolean(state.open && hasModelsData()));
+    }
   }
 
   function normalizeEnv(env) {
@@ -334,37 +345,37 @@
     if (!slot) {
       return;
     }
-    if (!isAdminSession()) {
+    if (!hasModelsData()) {
       slot.textContent = '';
       return;
     }
-    const profileLabel = shortProfileLabel(state.data.active_profile);
     slot.innerHTML =
-      `<button type="button" id="models-drawer-trigger" class="models-trigger-btn" ` +
-        `aria-label="Open Admin Model Routing" aria-haspopup="dialog" ` +
-        `aria-expanded="${state.open ? 'true' : 'false'}" aria-controls="models-drawer">` +
+      `<button type="button" id="models-drawer-trigger" class="models-trigger-btn${state.open ? ' is-active' : ''}" ` +
+        `aria-label="Toggle Settings" aria-expanded="${state.open ? 'true' : 'false'}" aria-controls="models-drawer">` +
         SLIDERS_12_SVG +
-        '<span class="models-trigger-label">MODELS</span>' +
-        '<span class="models-trigger-sep" aria-hidden="true">·</span>' +
-        `<span class="models-trigger-profile">${escapeHTML(profileLabel)}</span>` +
+        '<span class="models-trigger-label">SETTINGS</span>' +
       '</button>';
 
     const btn = byId('models-drawer-trigger');
     if (btn) {
       btn.addEventListener('click', () => {
-        openDrawer();
+        if (state.open) {
+          closeDrawer(false);
+        } else {
+          openDrawer();
+        }
       });
     }
   }
 
-  function renderProfilePillsHTML() {
+  function renderProfilePillsHTML(readOnly) {
     const names = orderedProfileNames(state.data && state.data.profiles);
     const parts = [];
     for (const name of names) {
       const active = state.draft.activeProfile === name;
       parts.push(
         `<button type="button" class="models-profile-pill mono-font${active ? ' is-active' : ''}" ` +
-          `data-profile="${escapeHTML(name)}" aria-pressed="${active ? 'true' : 'false'}">` +
+          `data-profile="${escapeHTML(name)}" aria-pressed="${active ? 'true' : 'false'}"${readOnly ? ' disabled' : ''}>` +
           `${escapeHTML(fullProfileLabel(name))}` +
         '</button>'
       );
@@ -372,32 +383,38 @@
     return parts.join('');
   }
 
-  function renderScopeBarHTML() {
+  function renderScopeProjectOptionHTML(proj) {
+    const count = Object.keys(state.draft.projectOverrides[proj] || {}).length;
+    const noun = count === 1 ? 'override' : 'overrides';
+    const suffix = count > 0 ? ` (${count} ${noun})` : '';
+    const selected = state.selectedProject === proj ? ' selected' : '';
+    return `<option value="${escapeHTML(proj)}"${selected}>${escapeHTML(proj + suffix)}</option>`;
+  }
+
+  function renderClearProjectBtnHTML(readOnly) {
+    if (readOnly || !state.selectedProject) {
+      return '';
+    }
+    const activeCount = Object.keys(state.draft.projectOverrides[state.selectedProject] || {}).length;
+    const disabled = activeCount === 0 ? ' disabled' : '';
+    return `<button type="button" id="models-clear-project-btn" class="models-clear-btn mono-font"${disabled}>Clear project overrides</button>`;
+  }
+
+  function renderScopeBarHTML(readOnly) {
     const envUpper = state.env.toUpperCase();
     const projects = sortedProjects(state.data, state.draft);
+    const defaultSelected = state.selectedProject === '' ? ' selected' : '';
     const options = [
-      `<option value=""${state.selectedProject === '' ? ' selected' : ''}>Global (${escapeHTML(envUpper)} Default)</option>`,
+      `<option value=""${defaultSelected}>Global (${escapeHTML(envUpper)} Default)</option>`,
+      ...projects.map(renderScopeProjectOptionHTML),
     ];
-
-    for (const proj of projects) {
-      const count = Object.keys(state.draft.projectOverrides[proj] || {}).length;
-      const suffix = count > 0 ? ` (${count} ${count === 1 ? 'override' : 'overrides'})` : '';
-      const selected = state.selectedProject === proj ? ' selected' : '';
-      options.push(`<option value="${escapeHTML(proj)}"${selected}>${escapeHTML(proj + suffix)}</option>`);
-    }
-
-    const activeCount = state.selectedProject
-      ? Object.keys(state.draft.projectOverrides[state.selectedProject] || {}).length
-      : 0;
-    const clearBtn = state.selectedProject
-      ? `<button type="button" id="models-clear-project-btn" class="models-clear-btn mono-font"${activeCount === 0 ? ' disabled' : ''}>Clear project overrides</button>`
-      : '';
+    const disabledAttr = readOnly ? ' disabled' : '';
 
     return (
       '<div class="models-scope-bar">' +
         '<label for="models-scope-select" class="models-scope-label mono-font">Scope</label>' +
-        `<select id="models-scope-select" class="models-scope-select mono-font" aria-label="Routing override scope">${options.join('')}</select>` +
-        clearBtn +
+        `<select id="models-scope-select" class="models-scope-select mono-font" aria-label="Routing override scope"${disabledAttr}>${options.join('')}</select>` +
+        renderClearProjectBtnHTML(readOnly) +
       '</div>'
     );
   }
@@ -423,13 +440,12 @@
     const parts = [];
     for (const item of catalogItems) {
       const blocked = roleItem.requires_vision && item.supports_vision === false;
-      const price = formatPricePair(item.pricing_usd_per_1m);
       const suffix = blocked ? ' (text-only — blocked)' : '';
       const selected = item.id === selectedModelId ? ' selected' : '';
       const disabled = blocked ? ' disabled' : '';
       parts.push(
         `<option value="${escapeHTML(item.id)}"${selected}${disabled}>` +
-          `${escapeHTML(`${item.id} · ${price}${suffix}`)}` +
+          `${escapeHTML(`${item.id}${suffix}`)}` +
         '</option>'
       );
     }
@@ -446,7 +462,7 @@
     return '';
   }
 
-  function renderRoleRowHTML(roleItem, catalogItems) {
+  function renderRoleRowHTML(roleItem, catalogItems, readOnly) {
     const resolved = resolveEffectiveModelForScope(
       state.data,
       state.draft,
@@ -477,7 +493,7 @@
         '</div>' +
         '<div class="models-role-controls mono-font tabular">' +
           `<span class="models-runner-badge ${runnerClass}" data-runner-badge="${escapeHTML(roleItem.role)}">${escapeHTML(runner.toUpperCase())}</span>` +
-          `<select class="models-role-select mono-font" data-role-select="${escapeHTML(roleItem.role)}" aria-label="${escapeHTML(roleItem.label)} model">${optionsHTML}</select>` +
+          `<select class="models-role-select mono-font" data-role-select="${escapeHTML(roleItem.role)}" aria-label="${escapeHTML(roleItem.label)} model"${readOnly ? ' disabled' : ''}>${optionsHTML}</select>` +
           `<span class="models-price ${priceClass}" data-role-price="${escapeHTML(roleItem.role)}">${escapeHTML(priceText)}</span>` +
         '</div>' +
       '</div>'
@@ -522,71 +538,116 @@
     }
   }
 
+  function renderSettingsSidebarHTML(shortProfile) {
+    return (
+      '<aside class="settings-sidebar" aria-label="Settings navigation">' +
+        '<button type="button" id="models-drawer-close" class="models-close-btn settings-back-btn mono-font">← BACK TO FLOOR · ESC</button>' +
+        '<div class="settings-sidebar-kicker mono-font">SETTINGS</div>' +
+        '<nav class="settings-nav" aria-label="Settings sections">' +
+          '<button type="button" class="settings-nav-item is-active" data-settings-tab="models" aria-current="page">' +
+            '<span class="settings-nav-title">Models</span>' +
+            `<span class="settings-nav-caption mono-font">Profiles &amp; routing · ${escapeHTML(shortProfile)}</span>` +
+          '</button>' +
+        '</nav>' +
+        '<div class="settings-sidebar-footer mono-font">Additional workspace settings will appear here.</div>' +
+      '</aside>'
+    );
+  }
+
+  function renderDrawerFooterHTML(readOnly, modelsFile, saveText) {
+    if (readOnly) {
+      return (
+        '<div class="models-drawer-footer mono-font">' +
+          '<span class="models-footer-path">Read-only · Managed by HATCHERY_UI_ADMINS</span>' +
+        '</div>'
+      );
+    }
+    return (
+      '<div class="models-drawer-footer mono-font">' +
+        `<span class="models-footer-path">Atomic write · ${escapeHTML(modelsFile)}</span>` +
+        `<button type="button" id="models-save-btn" class="models-save-btn mono-font"${state.saving ? ' disabled' : ''}>${escapeHTML(saveText)}</button>` +
+      '</div>'
+    );
+  }
+
+  function focusDrawerAfterRender(root, focusInitial, preserved) {
+    if (!focusInitial) {
+      restoreDrawerFocusAndScroll(root, preserved);
+      return;
+    }
+    const closeBtn = byId('models-drawer-close');
+    if (closeBtn && typeof closeBtn.focus === 'function') {
+      closeBtn.focus();
+    }
+  }
+
   function renderDrawer(focusInitial) {
     const root = byId('models-drawer-root');
     if (!root) {
       return;
     }
-    if (!isAdminSession() || !state.open) {
+    if (!hasModelsData() || !state.open) {
+      syncShellSettingsClass();
       root.textContent = '';
       return;
     }
 
+    syncShellSettingsClass();
     const preserved = focusInitial ? { scrollTop: 0, focusSelector: '' } : captureDrawerFocusAndScroll(root);
+    const readOnly = !isAdminSession();
     const envUpper = state.env.toUpperCase();
     const version = Number(state.data.version) || 0;
     const modelsFile = state.data.models_file || DEFAULT_MODELS_FILE;
     const catalogItems = sortedCatalogItems(state.data.catalog);
     const roles = buildRoleList(state.data);
-    const rowsHTML = roles.map((roleItem) => renderRoleRowHTML(roleItem, catalogItems)).join('');
+    const rowsHTML = roles.map((roleItem) => renderRoleRowHTML(roleItem, catalogItems, readOnly)).join('');
     const saveText = state.saving ? 'SAVING...' : `SAVE ${envUpper} ROUTING`;
+    const shortProfile = shortProfileLabel(state.draft.activeProfile || state.data.active_profile);
+    const readOnlyBadge = readOnly
+      ? '<span class="models-readonly-badge mono-font">READ-ONLY</span>'
+      : '';
 
     root.innerHTML =
-      '<div id="models-drawer" class="models-drawer-backdrop">' +
-        '<aside class="models-drawer-panel" role="dialog" aria-modal="true" aria-labelledby="models-drawer-title" tabindex="-1">' +
-          '<div class="corner-tl" aria-hidden="true"></div>' +
-          '<div class="corner-bl" aria-hidden="true"></div>' +
-          '<div class="models-drawer-header">' +
-            '<div class="models-drawer-header-meta">' +
-              `<span class="models-env-pill mono-font" data-models-env="${escapeHTML(state.env)}">${escapeHTML(envUpper)}</span>` +
-              '<h2 id="models-drawer-title" class="models-drawer-title display-font">Admin Model Routing</h2>' +
-              `<span id="models-version-badge" class="models-version-badge mono-font tabular">models.json · v${escapeHTML(version)}</span>` +
+      '<div id="models-drawer" class="models-drawer-backdrop settings-workspace">' +
+        renderSettingsSidebarHTML(shortProfile) +
+        '<section class="settings-main" aria-labelledby="models-drawer-title">' +
+          '<div class="models-drawer-panel" tabindex="-1">' +
+            '<div class="corner-tl" aria-hidden="true"></div>' +
+            '<div class="corner-tr" aria-hidden="true"></div>' +
+            '<div class="corner-bl" aria-hidden="true"></div>' +
+            '<div class="corner-br" aria-hidden="true"></div>' +
+            '<div class="models-drawer-header">' +
+              '<div class="models-drawer-header-meta">' +
+                `<span class="models-env-pill mono-font" data-models-env="${escapeHTML(state.env)}">${escapeHTML(envUpper)}</span>` +
+                '<h2 id="models-drawer-title" class="models-drawer-title display-font">Model Routing</h2>' +
+                `<span id="models-version-badge" class="models-version-badge mono-font tabular">models.json · v${escapeHTML(version)}</span>` +
+                readOnlyBadge +
+              '</div>' +
             '</div>' +
-            '<button type="button" id="models-drawer-close" class="models-close-btn mono-font">ESC / CLOSE</button>' +
-          '</div>' +
-          '<div class="models-profiles-section">' +
-            '<div class="models-section-kicker mono-font">Active Routing Profile (Takes Effect Next Run · Zero Restarts)</div>' +
-            `<div class="models-profile-pills mono-font">${renderProfilePillsHTML()}</div>` +
-            renderScopeBarHTML() +
-          '</div>' +
-          renderFeedbackHTML() +
-          '<div class="models-matrix-scroll">' +
-            '<div class="models-matrix-head mono-font">' +
-              '<span>Role &amp; Modality Gate</span>' +
-              '<span>Runner · Model · Rate / 1M</span>' +
+            '<div class="models-profiles-section">' +
+              '<div class="models-section-kicker mono-font">Active Routing Profile (Takes Effect Next Run · Zero Restarts)</div>' +
+              `<div class="models-profile-pills mono-font">${renderProfilePillsHTML(readOnly)}</div>` +
+              renderScopeBarHTML(readOnly) +
             '</div>' +
-            `<div class="models-role-list">${rowsHTML}</div>` +
+            renderFeedbackHTML() +
+            '<div class="models-matrix-scroll">' +
+              '<div class="models-matrix-head mono-font">' +
+                '<span>Role &amp; Modality Gate</span>' +
+                '<span>Runner · Model · Rate / 1M</span>' +
+              '</div>' +
+              `<div class="models-role-list">${rowsHTML}</div>` +
+            '</div>' +
+            renderDrawerFooterHTML(readOnly, modelsFile, saveText) +
           '</div>' +
-          '<div class="models-drawer-footer mono-font">' +
-            `<span class="models-footer-path">Atomic write · ${escapeHTML(modelsFile)}</span>` +
-            `<button type="button" id="models-save-btn" class="models-save-btn mono-font"${state.saving ? ' disabled' : ''}>${escapeHTML(saveText)}</button>` +
-          '</div>' +
-        '</aside>' +
+        '</section>' +
       '</div>';
 
     bindDrawerEvents(root);
-    if (focusInitial) {
-      const closeBtn = byId('models-drawer-close');
-      if (closeBtn && typeof closeBtn.focus === 'function') {
-        closeBtn.focus();
-      }
-    } else {
-      restoreDrawerFocusAndScroll(root, preserved);
-    }
+    focusDrawerAfterRender(root, focusInitial, preserved);
   }
 
   function handlePresetClick(profileName) {
-    if (!profileName) {
+    if (!isAdminSession() || !profileName) {
       return;
     }
     state.draft.activeProfile = profileName;
@@ -622,6 +683,9 @@
   }
 
   function handleRoleSelectChange(roleName, modelId) {
+    if (!isAdminSession()) {
+      return;
+    }
     const roleItem = buildRoleList(state.data).find((r) => r.role === roleName);
     if (!roleItem) {
       return;
@@ -654,6 +718,9 @@
     const scopeSelect = byId('models-scope-select');
     if (scopeSelect) {
       scopeSelect.addEventListener('change', () => {
+        if (!isAdminSession()) {
+          return;
+        }
         state.selectedProject = scopeSelect.value;
         state.feedback = null;
         renderDrawer(false);
@@ -663,7 +730,7 @@
     const clearProjBtn = byId('models-clear-project-btn');
     if (clearProjBtn) {
       clearProjBtn.addEventListener('click', () => {
-        if (state.selectedProject) {
+        if (isAdminSession() && state.selectedProject) {
           delete state.draft.projectOverrides[state.selectedProject];
           state.feedback = null;
           renderDrawer(false);
@@ -673,20 +740,15 @@
   }
 
   function bindDrawerEvents(root) {
-    const backdrop = byId('models-drawer');
-    if (backdrop) {
-      backdrop.addEventListener('click', (event) => {
-        if (event.target === backdrop) {
-          closeDrawer(true);
-        }
-      });
-    }
-
     const closeBtn = byId('models-drawer-close');
     if (closeBtn) {
       closeBtn.addEventListener('click', () => {
         closeDrawer(true);
       });
+    }
+
+    if (!isAdminSession()) {
+      return;
     }
 
     bindProfileAndScopeEvents(root);
@@ -714,12 +776,13 @@
   }
 
   function openDrawer() {
-    if (!isAdminSession()) {
+    if (!hasModelsData()) {
       return;
     }
     state.open = true;
     state.feedback = null;
     hydrateDraft(state.data);
+    syncShellSettingsClass();
     renderTrigger();
     renderDrawer(true);
   }
@@ -730,6 +793,7 @@
     }
     state.open = false;
     state.feedback = null;
+    syncShellSettingsClass();
     renderDrawer(false);
     renderTrigger();
     if (restoreFocus) {
@@ -752,7 +816,7 @@
   function handleUnexpectedError(err) {
     state.saving = false;
     state.loading = false;
-    if (isAdminSession() && state.open) {
+    if (hasModelsData() && state.open) {
       state.feedback = {
         kind: 'error',
         message: err && err.message ? err.message : 'Unable to reach Model Routing API.',
@@ -777,7 +841,7 @@
     state.data = data;
     state.loading = false;
     state.selectedProject = '';
-    if (data && data.is_admin === true) {
+    if (data && typeof data === 'object') {
       hydrateDraft(data);
       if (!preserveOpen) {
         state.feedback = null;
@@ -786,6 +850,7 @@
       state.open = false;
       state.feedback = null;
     }
+    syncShellSettingsClass();
     renderTrigger();
     renderDrawer(false);
   }
@@ -795,9 +860,10 @@
       return;
     }
     state.loading = false;
-    if (!isAdminSession()) {
+    if (!hasModelsData()) {
       state.data = null;
       state.open = false;
+      syncShellSettingsClass();
       renderTrigger();
       renderDrawer(false);
       return;

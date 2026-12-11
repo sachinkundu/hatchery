@@ -215,30 +215,39 @@
   }
 
   /* VM Slot Capacity Meters */
+  function resolveSlotDisplay(title, slot) {
+    const rawIssue = slot ? (slot.active_issue_id || slot.issue_id) : '';
+    const activeIssue = rawIssue ? String(rawIssue) : '';
+    const isBusy = Boolean(slot && (slot.busy === true || slot.state === 'busy' || activeIssue));
+    return {
+      isBusy,
+      dotClass: isBusy ? 'slot-dot dot-gold' : 'slot-dot dot-idle',
+      label: isBusy ? `${title}: BUSY` : `${title}: IDLE`,
+      detail: isBusy && activeIssue ? `— ${activeIssue}` : '',
+    };
+  }
+
   function renderSlotMeter(elId, title, slot) {
     const el = byId(elId);
     if (!el) {
       return;
     }
-    const isBusy = Boolean(
-      slot && (slot.busy === true || slot.state === 'busy' || slot.issue_id)
-    );
+    const view = resolveSlotDisplay(title, slot);
     const dotEl = el.querySelector('.slot-dot');
     const labelEl = el.querySelector('.slot-label');
     const detailEl = el.querySelector('.slot-detail');
 
-    el.classList.toggle('is-idle', !isBusy);
-    el.dataset.slotState = isBusy ? 'busy' : 'idle';
+    el.classList.toggle('is-idle', !view.isBusy);
+    el.dataset.slotState = view.isBusy ? 'busy' : 'idle';
 
     if (dotEl) {
-      dotEl.className = isBusy ? 'slot-dot dot-gold' : 'slot-dot dot-idle';
+      dotEl.className = view.dotClass;
     }
     if (labelEl) {
-      labelEl.textContent = isBusy ? `${title}: BUSY` : `${title}: IDLE`;
+      labelEl.textContent = view.label;
     }
     if (detailEl) {
-      const issue = slot && slot.issue_id ? String(slot.issue_id) : '';
-      detailEl.textContent = isBusy && issue ? `— ${issue}` : '';
+      detailEl.textContent = view.detail;
     }
   }
 
@@ -487,6 +496,29 @@
     return String((item && (item.run_id || item.id || item.issue_id)) || '');
   }
 
+  function formatWorkflowBadge(workflow) {
+    const normalized = String(workflow || '').trim().toLowerCase();
+    if (!normalized) {
+      return '';
+    }
+    const labels = {
+      'dev-flow': 'DEV-FLOW',
+      'bug-flow': 'BUG-FLOW',
+      'exploratory-flow': 'EXPLORATORY-FLOW',
+      'compound-flow': 'COMPOUND-FLOW',
+    };
+    return labels[normalized] || normalized.toUpperCase();
+  }
+
+  function renderWorkflowBadgeHTML(workflow) {
+    const label = formatWorkflowBadge(workflow);
+    if (!label) {
+      return '';
+    }
+    const key = String(workflow || '').trim().toLowerCase();
+    return `<span class="flow-badge mono-font" data-workflow="${escapeHTML(key)}">${escapeHTML(label)}</span>`;
+  }
+
   function resolveNeedsCTA(item) {
     const rawUrl = item.cta_url || item.pr_url || item.linear_url || item.url || '';
     const href = sanitizeExternalURL(rawUrl);
@@ -517,6 +549,7 @@
         '<div class="needs-id-col">' +
           `<span class="row-issue-id">${escapeHTML(item.issue_id || runId)}</span>` +
           `<span class="row-repo">${escapeHTML(item.repo || '')}</span>` +
+          renderWorkflowBadgeHTML(item.workflow) +
         '</div>' +
         '<div class="needs-body">' +
           `<div class="needs-title">${escapeHTML(item.title || '')}</div>` +
@@ -530,28 +563,30 @@
     );
   }
 
+  function renderPhasePillHTML(phase) {
+    const label = escapeHTML(phase.label || phase.name || '');
+    if (phase.done === true || phase.state === 'done' || phase.completed) {
+      return `<span class="phase-item--done">${label} ✓</span>`;
+    }
+    if (phase.active === true || phase.state === 'active' || phase.current) {
+      return `<span class="phase-item--active">${label}</span>`;
+    }
+    return `<span class="phase-item--pending">${label}</span>`;
+  }
+
   function renderPhaseStack(item) {
-    if (Array.isArray(item.phases) && item.phases.length > 0) {
-      const parts = [];
-      for (const phase of item.phases) {
-        const label = escapeHTML(phase.label || phase.name || '');
-        if (phase.state === 'done' || phase.completed) {
-          parts.push(`<span class="phase-item--done">${label} ✓</span>`);
-        } else if (phase.state === 'active' || phase.current) {
-          parts.push(`<span class="phase-item--active">${label}</span>`);
-        } else {
-          parts.push(`<span class="phase-item--pending">${label}</span>`);
-        }
-      }
-      return parts.join('');
+    const phases = Array.isArray(item.phase_trail) ? item.phase_trail : item.phases;
+    if (Array.isArray(phases) && phases.length > 0) {
+      return phases.map(renderPhasePillHTML).join('');
     }
     const single = item.current_phase || item.phase || 'RUNNING';
     return `<span class="phase-item--active">${escapeHTML(single)}</span>`;
   }
 
   function resolveQueueLabel(item) {
-    if (item.queue_label) {
-      return String(item.queue_label);
+    const explicit = item.queue_badge || item.queue_label;
+    if (explicit) {
+      return String(explicit);
     }
     const pos = Number.parseInt(String(item.queue_position ?? 1), 10) || 1;
     const blocker = item.blocking_issue_id ? ` · BEHIND ${item.blocking_issue_id}` : '';
@@ -614,7 +649,7 @@
 
   function renderActiveOrQueuedRow(item) {
     const runId = resolveRunId(item);
-    const isQueued = item.state === 'queued' || item.is_queued === true || Number(item.queue_position) > 0;
+    const isQueued = isQueuedFloorItem(item);
     const rowState = isQueued ? 'queued' : 'active';
     const isSelected = runId !== '' && runId === state.selectedRunId;
     const rowClass = isQueued ? 'floor-row floor-row--queued' : 'floor-row floor-row--active';
@@ -630,6 +665,7 @@
         '<div class="col-id">' +
           `<span class="row-issue-id">${escapeHTML(item.issue_id || runId)}</span>` +
           `<span class="row-repo">${escapeHTML(item.repo || '')}</span>` +
+          renderWorkflowBadgeHTML(item.workflow) +
         '</div>' +
         '<div class="col-work">' +
           `<div class="row-title">${escapeHTML(item.title || '')}</div>` +
@@ -645,7 +681,7 @@
     if (item.timing_label) {
       return String(item.timing_label);
     }
-    const ago = item.moved_ago || formatAgo(item.ago_seconds);
+    const ago = item.moved_ago || formatAgo(item.moved_ago_seconds ?? item.ago_seconds);
     const elapsed = item.elapsed_label || (item.elapsed_seconds !== undefined ? formatDuration(item.elapsed_seconds) : '');
     if (ago && elapsed) {
       return `${ago} · ${elapsed}`;
@@ -653,11 +689,35 @@
     return ago || elapsed || '—';
   }
 
+  function resolveRecentOutcome(item) {
+    const rowState = String(item.row_state || '').toLowerCase();
+    if (rowState === 'testing') {
+      return { label: 'IN TESTING', pillClass: 'recent-pill recent-pill--testing chip-gold' };
+    }
+    if (rowState === 'failed') {
+      return { label: 'FAILED', pillClass: 'recent-pill recent-pill--failed chip-coral' };
+    }
+    const fallback = item.status_pill || item.status || item.outcome || 'DONE';
+    return { label: String(fallback), pillClass: 'recent-pill recent-pill--done' };
+  }
+
+  function resolveRecentSummary(item) {
+    const raw = String(item.current_status || item.summary || item.detail || item.subtitle || '').trim();
+    const rowState = String(item.row_state || '').toLowerCase();
+    if (rowState === 'testing' && raw) {
+      const lower = raw.toLowerCase();
+      if (!lower.includes('qa') && !lower.includes('testing')) {
+        return `${raw} · Awaiting QA`;
+      }
+    }
+    return raw;
+  }
+
   function renderRecentlyMovedRow(item) {
     const runId = resolveRunId(item);
     const isSelected = runId !== '' && runId === state.selectedRunId;
-    const pill = item.status_pill || item.status || item.outcome || 'DONE';
-    const summary = item.summary || item.detail || item.subtitle || '';
+    const outcome = resolveRecentOutcome(item);
+    const summary = resolveRecentSummary(item);
     const timing = resolveRecentTiming(item);
 
     return (
@@ -665,12 +725,13 @@
         '<div class="col-id">' +
           `<span class="row-issue-id">${escapeHTML(item.issue_id || runId)}</span>` +
           `<span class="row-repo">${escapeHTML(item.repo || '')}</span>` +
+          renderWorkflowBadgeHTML(item.workflow) +
         '</div>' +
         '<div class="col-work">' +
           `<div class="row-title">${escapeHTML(item.title || '')}</div>` +
         '</div>' +
         '<div class="col-phase">' +
-          `<span class="recent-pill">${escapeHTML(pill)}</span>` +
+          `<span class="${outcome.pillClass}">${escapeHTML(outcome.label)}</span>` +
         '</div>' +
         '<div class="col-status">' +
           `<span class="status-text status-text--muted">${escapeHTML(summary)}</span>` +
@@ -752,7 +813,7 @@
       'count-recently-moved',
       floor.recently_moved,
       renderRecentlyMovedRow,
-      'No recently moved items.'
+      'No recently completed runs.'
     );
   }
 
@@ -1269,6 +1330,7 @@
     updateRunDetail,
     getActiveRunDetail,
     findFloorItemByRunId,
+    formatWorkflowBadge,
     sanitizeExternalURL,
     formatDuration,
     escapeHTML,

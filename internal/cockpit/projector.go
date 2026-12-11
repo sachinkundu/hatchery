@@ -272,6 +272,8 @@ func ProjectRunDetail(run RawRun, env string, project ProjectMeta, now time.Time
 		IssueID:             rc.issueID,
 		Repo:                rc.repo,
 		Title:               rc.title,
+		RunState:            deriveRunDetailState(rc),
+		Slot:                SlotForCodeRunner(rc.codeRunner),
 		ActivePhase:         activePhase,
 		HeartbeatState:      hbState,
 		HeartbeatAgeSeconds: hbAge,
@@ -284,6 +286,19 @@ func ProjectRunDetail(run RawRun, env string, project ProjectMeta, now time.Time
 		LiveActivity:        activity,
 		LatestCursor:        strings.TrimSpace(run.LatestCursor),
 	}
+}
+
+func deriveRunDetailState(rc runContext) string {
+	if isTerminalStatus(rc.run.Status) {
+		return deriveRecentRowState(rc)
+	}
+	if isNeedsHumanGate(rc) || isAwaitingPRApproval(rc) {
+		return "needs_you"
+	}
+	if isActivelyExecuting(rc) {
+		return rowStateActive
+	}
+	return rowStateQueued
 }
 
 type projectIndex struct {
@@ -611,7 +626,7 @@ func detectTraceSignals(rc *runContext) {
 func fallbackIssueID(rc runContext) string {
 	switch rc.workflow {
 	case workflowExploratoryFlow:
-		return "QA"
+		return "QA SWEEP"
 	case workflowCompoundFlow:
 		return "COMPOUND"
 	default:

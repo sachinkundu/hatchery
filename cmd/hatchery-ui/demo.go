@@ -464,9 +464,8 @@ func buildDemoSAC348(now time.Time) cockpit.RawRun {
 		Status:    "QUEUED",
 		CreatedAt: enqueued,
 		Input: map[string]any{
-			"issue_id":           "SAC-348",
 			"repo":               "hatchery-test",
-			"title":              "Verify Testing queue & adversarial QA pass",
+			"title":              "Verify Testing queue (SAC-341) & adversarial QA sweep",
 			"code_runner":        "firecracker",
 			"verifying_issue_id": "SAC-341",
 		},
@@ -741,6 +740,13 @@ func (h *demoStreamHub) RecentRunEvents(_ context.Context, env, runID string, li
 	return out, nil
 }
 
+func isActivelyStreamingDemoRun(env, runID string) bool {
+	if strings.EqualFold(env, cockpit.EnvProd) && runID == demoRunSAC345 {
+		return true
+	}
+	return strings.EqualFold(env, cockpit.EnvStaging) && runID == demoRunStagingSAC450
+}
+
 func (h *demoStreamHub) SubscribeRun(
 	ctx context.Context,
 	env, runID, cursor string,
@@ -753,6 +759,11 @@ func (h *demoStreamHub) SubscribeRun(
 				return
 			}
 			afterSeq = parseCursorSeq(rec.Cursor)
+		}
+
+		if !isActivelyStreamingDemoRun(env, runID) {
+			<-ctx.Done()
+			return
 		}
 
 		ticker := time.NewTicker(h.tickInterval)
