@@ -1,0 +1,433 @@
+package cockpit
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/hatchet-dev/hatchet/pkg/client/rest"
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
+	"hatchery/internal/linear"
+)
+
+const (
+	// EnvProd identifies the production Hatchet tenant.
+	EnvProd = linear.EnvProd
+	// EnvStaging identifies the staging Hatchet tenant.
+	EnvStaging = linear.EnvStaging
+
+	// DefaultLookback is the default time window queried for Floor runs.
+	DefaultLookback = 24 * time.Hour
+
+	defaultRunListLimit int64 = 200
+)
+
+var (
+	// ErrInvalidEnv indicates an unsupported tenant environment value.
+	ErrInvalidEnv = errors.New("cockpit: invalid environment")
+	// ErrTenantNotConfigured indicates the requested tenant client is unavailable.
+	ErrTenantNotConfigured = errors.New("cockpit: tenant client is not configured")
+	// ErrStagingNotConfigured indicates staging was requested when no staging tenant is connected.
+	ErrStagingNotConfigured = errors.New("cockpit: staging tenant is not configured")
+	// ErrInvalidRunID indicates a missing or malformed workflow run identifier.
+	ErrInvalidRunID = errors.New("cockpit: invalid run id")
+)
+
+// TenantClient is a minimal read-only interface over a single Hatchet tenant.
+type TenantClient interface {
+	ListRuns(ctx context.Context, since time.Time) ([]RawRun, error)
+	GetRun(ctx context.Context, runID string) (RawRun, error)
+}
+
+type hatchetRunsAPI interface {
+	List(ctx context.Context, opts rest.V1WorkflowRunListParams) (*rest.V1TaskSummaryList, error)
+	Get(ctx context.Context, runID string) (*rest.V1WorkflowRunDetails, error)
+}
+
+type hatchetTenantClient struct {
+	runs  hatchetRunsAPI
+	limit int64
+}
+
+// NewHatchetTenantClient adapts a Hatchet SDK client into a strictly read-only TenantClient.
+// It returns nil when client is nil so optional tenants (such as staging) can pass it directly.
+func NewHatchetTenantClient(client *hatchet.Client) TenantClient {
+	if client == nil {
+		return nil
+	}
+	return &hatchetTenantClient{
+		runs:  client.Runs(),
+		limit: defaultRunListLimit,
+	}
+}
+
+func (c *hatchetTenantClient) ListRuns(ctx context.Context, since time.Time) ([]RawRun, error) {
+	if c == nil || c.runs == nil {
+		return nil, ErrTenantNotConfigured
+	}
+	limit := c.limit
+	if limit <= 0 {
+		limit = defaultRunListLimit
+	}
+	includePayloads := true
+	resp, err := c.runs.List(ctx, rest.V1WorkflowRunListParams{
+		Since:           since,
+		Limit:           &limit,
+		OnlyTasks:       false,
+		IncludePayloads: &includePayloads,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("cockpit: list workflow runs: %w", err)
+	}
+	if resp == nil || len(resp.Rows) == 0 {
+		return []RawRun{}, nil
+	}
+
+	out := make([]RawRun, 0, len(resp.Rows))
+	for _, row := range resp.Rows {
+		out = append(out, taskSummaryToRawRun(row))
+	}
+	return out, nil
+}
+
+func (c *hatchetTenantClient) GetRun(ctx context.Context, runID string) (RawRun, error) {
+	if c == nil || c.runs == nil {
+		return RawRun{}, ErrTenantNotConfigured
+	}
+	parsedID, err := uuid.Parse(strings.TrimSpace(runID))
+	if err != nil {
+		return RawRun{}, fmt.Errorf("%w: %q", ErrInvalidRunID, runID)
+	}
+	details, err := c.runs.Get(ctx, parsedID.String())
+	if err != nil {
+		return RawRun{}, fmt.Errorf("cockpit: get workflow run %s: %w", parsedID, err)
+	}
+	if details == nil {
+		return RawRun{}, fmt.Errorf("cockpit: empty workflow run details for %s", parsedID)
+	}
+	return workflowDetailsToRawRun(details), nil
+}
+
+func taskSummaryToRawRun(row rest.V1TaskSummary) RawRun {
+	runID := row.WorkflowRunExternalId.String()
+	if runID == "" || runID == uuid.Nil.String() {
+		runID = strings.TrimSpace(row.Metadata.Id)
+	}
+
+	var updatedAt *time.Time
+	if !row.Metadata.UpdatedAt.IsZero() {
+		ts := row.Metadata.UpdatedAt
+		updatedAt = &ts
+	}
+
+	raw := RawRun{
+		RunID:        runID,
+		Workflow:     derefString(row.WorkflowName),
+		Status:       string(row.Status),
+		DisplayName:  row.DisplayName,
+		CreatedAt:    row.CreatedAt,
+		StartedAt:    row.StartedAt,
+		FinishedAt:   row.FinishedAt,
+		UpdatedAt:    updatedAt,
+		ErrorMessage: derefString(row.ErrorMessage),
+		Input:        cloneAnyMap(map[string]any(row.Input)),
+		Output:       cloneAnyMap(map[string]any(row.Output)),
+		Metadata:     cloneAnyMap(derefMap(row.AdditionalMetadata)),
+	}
+
+	if row.Children != nil && len(*row.Children) > 0 {
+		raw.Tasks = make([]RawTaskRun, 0, len(*row.Children))
+		for _, child := range *row.Children {
+			raw.Tasks = append(raw.Tasks, taskSummaryToRawTask(child, nil))
+		}
+	}
+	return raw
+}
+
+func workflowDetailsToRawRun(details *rest.V1WorkflowRunDetails) RawRun {
+	shapeNames := make(map[string]string, len(details.Shape)*2)
+	for _, item := range details.Shape {
+		name := strings.TrimSpace(item.TaskName)
+		if name == "" {
+			continue
+		}
+		shapeNames[item.TaskExternalId.String()] = name
+		shapeNames[item.StepId.String()] = name
+	}
+
+	tasks := make([]RawTaskRun, 0, len(details.Tasks))
+	workflowName := ""
+	for _, t := range details.Tasks {
+		if workflowName == "" && t.WorkflowName != nil && strings.TrimSpace(*t.WorkflowName) != "" {
+			workflowName = strings.TrimSpace(*t.WorkflowName)
+		}
+		tasks = append(tasks, taskSummaryToRawTask(t, shapeNames))
+	}
+
+	createdAt := details.Run.Metadata.CreatedAt
+	if details.Run.CreatedAt != nil && !details.Run.CreatedAt.IsZero() {
+		createdAt = *details.Run.CreatedAt
+	}
+
+	var updatedAt *time.Time
+	if !details.Run.Metadata.UpdatedAt.IsZero() {
+		ts := details.Run.Metadata.UpdatedAt
+		updatedAt = &ts
+	}
+
+	return RawRun{
+		RunID:        strings.TrimSpace(details.Run.Metadata.Id),
+		Workflow:     workflowName,
+		Status:       string(details.Run.Status),
+		DisplayName:  details.Run.DisplayName,
+		CreatedAt:    createdAt,
+		StartedAt:    details.Run.StartedAt,
+		FinishedAt:   details.Run.FinishedAt,
+		UpdatedAt:    updatedAt,
+		ErrorMessage: derefString(details.Run.ErrorMessage),
+		Input:        cloneAnyMap(map[string]any(details.Run.Input)),
+		Output:       cloneAnyMap(map[string]any(details.Run.Output)),
+		Metadata:     cloneAnyMap(derefMap(details.Run.AdditionalMetadata)),
+		Tasks:        tasks,
+	}
+}
+
+func taskSummaryToRawTask(t rest.V1TaskSummary, shapeNames map[string]string) RawTaskRun {
+	taskName := resolveHatchetTaskName(t, shapeNames)
+	return RawTaskRun{
+		TaskID:       t.TaskExternalId.String(),
+		TaskName:     taskName,
+		DisplayName:  t.DisplayName,
+		Status:       string(t.Status),
+		Attempt:      derefInt(t.Attempt),
+		CreatedAt:    t.CreatedAt,
+		StartedAt:    t.StartedAt,
+		FinishedAt:   t.FinishedAt,
+		DurationMs:   derefInt(t.Duration),
+		ErrorMessage: derefString(t.ErrorMessage),
+		Input:        cloneAnyMap(map[string]any(t.Input)),
+		Output:       cloneAnyMap(map[string]any(t.Output)),
+		Metadata:     cloneAnyMap(derefMap(t.AdditionalMetadata)),
+	}
+}
+
+func resolveHatchetTaskName(t rest.V1TaskSummary, shapeNames map[string]string) string {
+	if len(shapeNames) > 0 {
+		if name, ok := shapeNames[t.TaskExternalId.String()]; ok && name != "" {
+			return name
+		}
+		if t.StepId != nil {
+			if name, ok := shapeNames[t.StepId.String()]; ok && name != "" {
+				return name
+			}
+		}
+	}
+	if action := derefString(t.ActionId); action != "" {
+		if _, after, ok := strings.Cut(action, ":"); ok && strings.TrimSpace(after) != "" {
+			return strings.TrimSpace(after)
+		}
+		return action
+	}
+	return strings.TrimSpace(t.DisplayName)
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return strings.TrimSpace(*p)
+}
+
+func derefInt(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func derefMap(p *map[string]any) map[string]any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func cloneAnyMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	return maps.Clone(in)
+}
+
+// StoreConfig configures the dual-tenant read-only Cockpit Store.
+type StoreConfig struct {
+	ProdClient      TenantClient
+	StagingClient   TenantClient
+	ProdProjects    map[string]linear.ProjectConfig
+	StagingProjects map[string]linear.ProjectConfig
+	Lookback        time.Duration
+	Now             func() time.Time
+}
+
+// Store orchestrates read-only prod/staging tenant queries and Factory domain projections.
+type Store struct {
+	prodClient      TenantClient
+	stagingClient   TenantClient
+	prodProjects    []ProjectMeta
+	stagingProjects []ProjectMeta
+	lookback        time.Duration
+	nowFn           func() time.Time
+}
+
+// NewStore creates a dual-tenant Cockpit Store with defensive copies of project registries.
+func NewStore(cfg StoreConfig) *Store {
+	lookback := cfg.Lookback
+	if lookback <= 0 {
+		lookback = DefaultLookback
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return &Store{
+		prodClient:      cfg.ProdClient,
+		stagingClient:   cfg.StagingClient,
+		prodProjects:    projectMapToMetas(cfg.ProdProjects, EnvProd),
+		stagingProjects: projectMapToMetas(cfg.StagingProjects, EnvStaging),
+		lookback:        lookback,
+		nowFn:           nowFn,
+	}
+}
+
+// HasStaging reports whether an optional staging tenant client is configured.
+func (s *Store) HasStaging() bool {
+	return s != nil && s.stagingClient != nil
+}
+
+// ProjectsForEnv returns the sorted configured project catalog for the requested environment.
+func (s *Store) ProjectsForEnv(env string) []ProjectItem {
+	if s == nil {
+		return []ProjectItem{}
+	}
+	normalized, err := normalizeStoreEnv(env)
+	if err != nil {
+		return []ProjectItem{}
+	}
+	return buildProjectItems(s.projectMetasForEnv(normalized), normalized)
+}
+
+// Floor fetches runs from the requested tenant and projects the filtered Factory Floor view.
+func (s *Store) Floor(ctx context.Context, filter FloorFilter) (FloorResponse, error) {
+	if s == nil {
+		return FloorResponse{}, ErrTenantNotConfigured
+	}
+	env, client, err := s.tenantForEnv(filter.Env)
+	if err != nil {
+		return FloorResponse{}, err
+	}
+
+	now := s.nowFn().UTC()
+	runs, err := client.ListRuns(ctx, now.Add(-s.lookback))
+	if err != nil {
+		return FloorResponse{}, err
+	}
+
+	filter.Env = env
+	return ProjectFloor(runs, env, s.HasStaging(), s.projectMetasForEnv(env), filter, now), nil
+}
+
+// Run fetches a single workflow run from the requested tenant and projects its multi-phase RunDetail.
+func (s *Store) Run(ctx context.Context, env, runID string) (RunDetail, error) {
+	if s == nil {
+		return RunDetail{}, ErrTenantNotConfigured
+	}
+	trimmedID := strings.TrimSpace(runID)
+	if trimmedID == "" {
+		return RunDetail{}, ErrInvalidRunID
+	}
+
+	resolvedEnv, client, err := s.tenantForEnv(env)
+	if err != nil {
+		return RunDetail{}, err
+	}
+
+	raw, err := client.GetRun(ctx, trimmedID)
+	if err != nil {
+		return RunDetail{}, err
+	}
+
+	now := s.nowFn().UTC()
+	metas := s.projectMetasForEnv(resolvedEnv)
+	projIndex := buildProjectIndex(metas)
+	rc := extractRunContext(raw, projIndex)
+	projectMeta, _ := projIndex.lookup(cmp.Or(rc.repo, rc.projectName))
+
+	return ProjectRunDetail(raw, resolvedEnv, projectMeta, now), nil
+}
+
+func (s *Store) tenantForEnv(rawEnv string) (string, TenantClient, error) {
+	env, err := normalizeStoreEnv(rawEnv)
+	if err != nil {
+		return "", nil, err
+	}
+	if env == EnvStaging {
+		if s.stagingClient == nil {
+			return "", nil, ErrStagingNotConfigured
+		}
+		return EnvStaging, s.stagingClient, nil
+	}
+	if s.prodClient == nil {
+		return "", nil, ErrTenantNotConfigured
+	}
+	return EnvProd, s.prodClient, nil
+}
+
+func (s *Store) projectMetasForEnv(env string) []ProjectMeta {
+	if env == EnvStaging {
+		return s.stagingProjects
+	}
+	return s.prodProjects
+}
+
+func normalizeStoreEnv(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", EnvProd:
+		return EnvProd, nil
+	case EnvStaging:
+		return EnvStaging, nil
+	default:
+		return "", fmt.Errorf("%w: %q", ErrInvalidEnv, raw)
+	}
+}
+
+func projectMapToMetas(projects map[string]linear.ProjectConfig, defaultEnv string) []ProjectMeta {
+	if len(projects) == 0 {
+		return nil
+	}
+	out := make([]ProjectMeta, 0, len(projects))
+	for _, name := range slices.Sorted(maps.Keys(projects)) {
+		cfg := projects[name]
+		runner := strings.ToLower(strings.TrimSpace(cfg.CodeRunner))
+		if runner == "" {
+			runner = "firecracker"
+		}
+		pEnv := strings.ToLower(strings.TrimSpace(cfg.Env))
+		if pEnv == "" {
+			pEnv = defaultEnv
+		}
+		out = append(out, ProjectMeta{
+			Name:       strings.TrimSpace(name),
+			Repo:       strings.Trim(strings.TrimSpace(cfg.Repo), "/"),
+			Env:        pEnv,
+			CodeRunner: runner,
+		})
+	}
+	return out
+}

@@ -1,0 +1,813 @@
+package cockpit
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStripRoundClutter(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "approved in N rounds", input: "Approved in 2 rounds", want: ""},
+		{name: "uppercase N ROUNDS", input: "2 ROUNDS", want: ""},
+		{name: "adv review fraction", input: "ADV. REVIEW 2/3", want: "ADV. REVIEW"},
+		{name: "round prefix with revisions", input: "Round 1: 2 revisions", want: "2 revisions"},
+		{name: "inline parenthesized round and fraction", input: "Reviewing design.md (Round 2 · 2/3)", want: "Reviewing design.md"},
+		{name: "preserves repo and file paths", input: "Drafted openspec/changes/sac-345/design.md in sachinkundu/hatchery", want: "Drafted openspec/changes/sac-345/design.md in sachinkundu/hatchery"},
+		{name: "strips cycle and attempt", input: "Fix attempt 2 · Cycle 1/3 · Checking tests", want: "Fix · Checking tests"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := StripRoundClutter(tc.input); got != tc.want {
+				t.Errorf("StripRoundClutter(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProjectRunDetail_DevFlowPhasesArtifactsAndCosts(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-15*time.Minute - 42*time.Second)
+	hb := now.Add(-2 * time.Second)
+	exitZero := 0
+
+	run := RawRun{
+		RunID:     "run-sac-345",
+		Env:       "prod",
+		Workflow:  workflowDevFlow,
+		Status:    statusRunning,
+		CreatedAt: started,
+		StartedAt: &started,
+		Input: map[string]any{
+			"issue_id": "SAC-345",
+			"title":    "Per-project Firecracker rootfs overlay & image cache",
+			"repo":     "sachinkundu/hatchery",
+		},
+		Metadata: map[string]any{
+			"issue_url": "https://linear.app/sachinkundu/issue/SAC-345",
+		},
+		Tasks: []RawTaskRun{
+			{
+				TaskID:    "t-intake",
+				TaskName:  "intake",
+				Status:    statusCompleted,
+				CreatedAt: started,
+				Output: map[string]any{
+					"issue_id":   "SAC-345",
+					"issue_url":  "https://linear.app/sachinkundu/issue/SAC-345",
+					"change_dir": "openspec/changes/sac-345",
+				},
+			},
+			{
+				TaskID:    "t-prop",
+				TaskName:  "propose-and-review",
+				Status:    statusCompleted,
+				CreatedAt: started.Add(time.Minute),
+				Output: map[string]any{
+					"proposal_pr_number": 41,
+					"proposal_pr_url":    "https://forgejo.example.com/sachinkundu/hatchery/pulls/41",
+					"steps": []any{
+						map[string]any{
+							"id":               "prop-1",
+							"title":            "Drafted proposal.md (Approved in 2 rounds)",
+							"state":            "done",
+							"duration_seconds": 180.0,
+							"path":             "openspec/changes/sac-345/proposal.md",
+							"model":            "ultra/gemini-4-carbon-high",
+							"cost_usd":         0.10,
+							"total_tokens":     42000,
+						},
+					},
+				},
+			},
+			{
+				TaskID:    "t-sync",
+				TaskName:  "design-sync-base",
+				Status:    statusCompleted,
+				CreatedAt: started.Add(4 * time.Minute),
+			},
+			{
+				TaskID:    "t-design",
+				TaskName:  "design-and-review",
+				Status:    statusRunning,
+				CreatedAt: started.Add(5 * time.Minute),
+				Output: map[string]any{
+					"steps": []any{
+						map[string]any{
+							"id":               "des-1",
+							"title":            "Drafted design.md",
+							"state":            "done",
+							"duration_seconds": 252.0,
+							"path":             "openspec/changes/sac-345/design.md",
+							"model":            "ultra/gemini-4-carbon-high",
+							"cost_usd":         0.12,
+							"total_tokens":     50000,
+						},
+						map[string]any{
+							"id":               "des-2",
+							"title":            "Adversary Feedback · Round 1 (2/3)",
+							"state":            "done",
+							"duration_seconds": 75.0,
+							"model":            "melious/glm-5.3",
+							"cost_usd":         0.05,
+							"total_tokens":     20000,
+							"findings": []any{
+								map[string]any{
+									"severity": "high",
+									"path":     "internal/rootfs/overlay.go",
+									"line":     44,
+									"message":  "Rollback behaviour unspecified if ext4 swap fails.",
+								},
+							},
+						},
+						map[string]any{
+							"id":               "des-3",
+							"title":            "Revised design.md",
+							"state":            "active",
+							"duration_seconds": 90.0,
+							"lines_added":      92,
+							"lines_deleted":    18,
+							"model":            "ultra/gemini-4-carbon-high",
+							"cost_usd":         0.11,
+							"total_tokens":     30000,
+						},
+					},
+				},
+			},
+		},
+		LiveActivity: []ActivityEntry{
+			{
+				Timestamp: hb,
+				Kind:      "VERIFY",
+				Summary:   "openspec validate sac-345 --strict (Round 2)",
+				Command:   "openspec validate sac-345 --strict",
+				ExitCode:  &exitZero,
+			},
+		},
+		LatestCursor:    "42",
+		LastHeartbeatAt: &hb,
+	}
+
+	detail := ProjectRunDetail(run, "prod", ProjectMeta{Name: "hatchery", Repo: "sachinkundu/hatchery"}, now)
+
+	// Verify 5 unnumbered dev-flow phases with plumbing tasks hidden.
+	wantPhaseKeys := []string{"proposal", "design", "specs", "build", "final_pr"}
+	wantPhaseLabels := []string{"PROPOSAL", "DESIGN", "SPECS", "BUILD", "FINAL PR"}
+	if len(detail.Phases) != len(wantPhaseKeys) {
+		t.Fatalf("len(Phases) = %d, want %d", len(detail.Phases), len(wantPhaseKeys))
+	}
+	for i, p := range detail.Phases {
+		if p.Key != wantPhaseKeys[i] || p.Label != wantPhaseLabels[i] {
+			t.Errorf("phase[%d] = (%q, %q), want (%q, %q)", i, p.Key, p.Label, wantPhaseKeys[i], wantPhaseLabels[i])
+		}
+		for _, step := range p.Steps {
+			if strings.Contains(step.ID, "intake") || strings.Contains(step.ID, "sync") {
+				t.Errorf("plumbing step %q leaked into phase %s", step.ID, p.Key)
+			}
+		}
+	}
+
+	if detail.ActivePhase != "design" {
+		t.Errorf("ActivePhase = %q, want design", detail.ActivePhase)
+	}
+	if detail.Phases[0].Status != stateDone || detail.Phases[1].Status != stateActive || detail.Phases[2].Status != statePending {
+		t.Errorf("unexpected phase statuses: proposal=%s design=%s specs=%s", detail.Phases[0].Status, detail.Phases[1].Status, detail.Phases[2].Status)
+	}
+
+	// Verify overview cost and token aggregation + per-step details.
+	if detail.TotalCostUSD != 0.38 {
+		t.Errorf("TotalCostUSD = %v, want 0.38", detail.TotalCostUSD)
+	}
+	if detail.TotalTokens != 142000 || detail.TotalTokensLabel != "142K TOK" {
+		t.Errorf("tokens = (%d, %q), want (142000, 142K TOK)", detail.TotalTokens, detail.TotalTokensLabel)
+	}
+	if detail.HeartbeatState != hbLive {
+		t.Errorf("HeartbeatState = %q, want %q", detail.HeartbeatState, hbLive)
+	}
+
+	// Verify round-count clutter stripped from step titles and activity.
+	if strings.Contains(strings.ToLower(detail.Phases[0].Steps[0].Title), "round") {
+		t.Errorf("round clutter leaked in proposal title: %q", detail.Phases[0].Steps[0].Title)
+	}
+	if strings.Contains(detail.Phases[1].Steps[1].Title, "2/3") || strings.Contains(strings.ToLower(detail.Phases[1].Steps[1].Title), "round") {
+		t.Errorf("round clutter leaked in adversary step title: %q", detail.Phases[1].Steps[1].Title)
+	}
+	if len(detail.Phases[1].Steps[1].Findings) != 1 || detail.Phases[1].Steps[1].Findings[0].Line != 44 {
+		t.Errorf("unexpected findings: %+v", detail.Phases[1].Steps[1].Findings)
+	}
+	if detail.Phases[1].Steps[2].LinesAdded != 92 || detail.Phases[1].Steps[2].LinesDeleted != 18 {
+		t.Errorf("unexpected diff counts: +%d -%d", detail.Phases[1].Steps[2].LinesAdded, detail.Phases[1].Steps[2].LinesDeleted)
+	}
+	if strings.Contains(strings.ToLower(detail.LiveActivity[0].Summary), "round") {
+		t.Errorf("round clutter leaked in activity summary: %q", detail.LiveActivity[0].Summary)
+	}
+
+	// Verify 4 product-surface artifact chips.
+	if len(detail.Artifacts) != 4 {
+		t.Fatalf("len(Artifacts) = %d, want 4", len(detail.Artifacts))
+	}
+	wantArt := []ArtifactMicro{
+		{Kind: "linear", Label: "Linear", URL: "https://linear.app/sachinkundu/issue/SAC-345", Available: true},
+		{Kind: "proposal", Label: "Proposal #41", URL: "https://forgejo.example.com/sachinkundu/hatchery/pulls/41", Available: true},
+		{Kind: "design", Label: "Design —", Available: false},
+		{Kind: "code", Label: "Code —", Available: false},
+	}
+	for i, w := range wantArt {
+		if detail.Artifacts[i] != w {
+			t.Errorf("artifact[%d] = %+v, want %+v", i, detail.Artifacts[i], w)
+		}
+	}
+}
+
+func TestProjectRunDetail_BugExploratoryAndCompoundPhases(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-10 * time.Minute)
+	finished := now.Add(-2 * time.Minute)
+
+	tests := []struct {
+		name           string
+		run            RawRun
+		wantPhaseKeys  []string
+		wantPhaseLabel []string
+		wantActive     string
+	}{
+		{
+			name: "bug-flow maps to 4 phases hiding intake and conclude",
+			run: RawRun{
+				RunID:      "bug-1",
+				Workflow:   workflowBugFlow,
+				Status:     statusCompleted,
+				CreatedAt:  started,
+				StartedAt:  &started,
+				FinishedAt: &finished,
+				Output: map[string]any{
+					"issue_id":    "SAC-341",
+					"repo":        "sachinkundu/hatchery-test",
+					"pr_number":   29,
+					"pr_url":      "https://forgejo.example.com/sachinkundu/hatchery-test/pulls/29",
+					"auto_merged": true,
+					"final_state": "Testing",
+				},
+				Tasks: []RawTaskRun{
+					{TaskID: "b0", TaskName: "intake", Status: statusCompleted, CreatedAt: started},
+					{TaskID: "b1", TaskName: "reproduce", Status: statusCompleted, CreatedAt: started.Add(time.Minute)},
+					{TaskID: "b2", TaskName: "fix-bug", Status: statusCompleted, CreatedAt: started.Add(2 * time.Minute)},
+					{TaskID: "b3", TaskName: "open-pr", Status: statusCompleted, CreatedAt: started.Add(3 * time.Minute)},
+					{TaskID: "b4", TaskName: "code-review", Status: statusCompleted, CreatedAt: started.Add(4 * time.Minute)},
+					{TaskID: "b5", TaskName: "ci-and-fix", Status: statusCompleted, CreatedAt: started.Add(5 * time.Minute)},
+					{TaskID: "b6", TaskName: "merge-pr", Status: statusCompleted, CreatedAt: started.Add(6 * time.Minute)},
+					{TaskID: "b7", TaskName: "conclude", Status: statusCompleted, CreatedAt: started.Add(7 * time.Minute)},
+				},
+			},
+			wantPhaseKeys:  []string{"reproduce", "fix", "ci_merge", "testing"},
+			wantPhaseLabel: []string{"REPRODUCE", "FIX", "CI & MERGE", "TESTING"},
+			wantActive:     "testing",
+		},
+		{
+			name: "exploratory-flow maps cleanly to EXPLORATORY QA",
+			run: RawRun{
+				RunID:     "exp-1",
+				Workflow:  workflowExploratoryFlow,
+				Status:    statusRunning,
+				CreatedAt: started,
+				Tasks: []RawTaskRun{
+					{TaskID: "e1", TaskName: "verify-testing", Status: statusCompleted, CreatedAt: started},
+					{TaskID: "e2", TaskName: "explore-and-file", Status: statusRunning, CreatedAt: started.Add(time.Minute)},
+				},
+			},
+			wantPhaseKeys:  []string{"exploratory_qa"},
+			wantPhaseLabel: []string{"EXPLORATORY QA"},
+			wantActive:     "exploratory_qa",
+		},
+		{
+			name: "compound-flow maps cleanly to COMPOUND",
+			run: RawRun{
+				RunID:     "cmp-1",
+				Workflow:  workflowCompoundFlow,
+				Status:    statusRunning,
+				CreatedAt: started,
+				Tasks: []RawTaskRun{
+					{TaskID: "c1", TaskName: "mine-traces", Status: statusCompleted, CreatedAt: started},
+					{TaskID: "c2", TaskName: "propose-compound", Status: statusRunning, CreatedAt: started.Add(time.Minute)},
+				},
+			},
+			wantPhaseKeys:  []string{"compound"},
+			wantPhaseLabel: []string{"COMPOUND"},
+			wantActive:     "compound",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			detail := ProjectRunDetail(tc.run, "prod", ProjectMeta{}, now)
+			if len(detail.Phases) != len(tc.wantPhaseKeys) {
+				t.Fatalf("len(Phases) = %d, want %d", len(detail.Phases), len(tc.wantPhaseKeys))
+			}
+			for i, p := range detail.Phases {
+				if p.Key != tc.wantPhaseKeys[i] || p.Label != tc.wantPhaseLabel[i] {
+					t.Errorf("phase[%d] = (%q, %q), want (%q, %q)", i, p.Key, p.Label, tc.wantPhaseKeys[i], tc.wantPhaseLabel[i])
+				}
+			}
+			if detail.ActivePhase != tc.wantActive {
+				t.Errorf("ActivePhase = %q, want %q", detail.ActivePhase, tc.wantActive)
+			}
+		})
+	}
+}
+
+func TestProjectFloor_ThreeSectionsAndZeroTelemetryURLs(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	t15m := now.Add(-15 * time.Minute)
+	t24m := now.Add(-24 * time.Minute)
+	t4m := now.Add(-4 * time.Minute)
+	t1m := now.Add(-1 * time.Minute)
+	t18m := now.Add(-18 * time.Minute)
+	tsThinking := now.Add(-34 * time.Second)
+	tsStalled := now.Add(-75 * time.Second)
+
+	projects := []ProjectMeta{
+		{Name: "hatchery", Repo: "sachinkundu/hatchery", Env: "prod", CodeRunner: "firecracker"},
+		{Name: "polestr", Repo: "sachinkundu/polestr", Env: "prod", CodeRunner: "macos"},
+		{Name: "hatchery-test", Repo: "sachinkundu/hatchery-test", Env: "prod", CodeRunner: "firecracker"},
+		{Name: "hatchery-ios-test", Repo: "sachinkundu/hatchery-ios-test", Env: "prod", CodeRunner: "macos"},
+	}
+
+	runs := []RawRun{
+		// NeedsYou 1: Design PR awaiting human approval
+		{
+			RunID:     "run-design-gate",
+			Workflow:  workflowDevFlow,
+			Status:    statusRunning,
+			CreatedAt: t24m,
+			Input: map[string]any{
+				"issue_id": "SAC-342",
+				"title":    "Implement OAuth refresh token rotation",
+				"repo":     "sachinkundu/polestr",
+			},
+			Tasks: []RawTaskRun{
+				{
+					TaskID:   "d1",
+					TaskName: "design-and-review",
+					Status:   statusRunning,
+					Output: map[string]any{
+						"design_pr_number": 18,
+						"design_pr_url":    "https://github.com/sachinkundu/polestr/pull/18",
+						"pr_opened_at":     t24m.Format(time.RFC3339),
+					},
+				},
+			},
+		},
+		// NeedsYou 2: Needs Human escalation (with poisoned Hatchet URL that MUST be stripped)
+		{
+			RunID:     "run-needs-human",
+			Workflow:  workflowBugFlow,
+			Status:    statusRunning,
+			CreatedAt: t15m,
+			Input: map[string]any{
+				"issue_id": "SAC-339",
+				"title":    "Crash on malformed JWT payload",
+				"repo":     "sachinkundu/hatchery-ios-test",
+			},
+			Metadata: map[string]any{
+				"needs_human":        true,
+				"needs_human_reason": "OAuth Expired (Round 2)",
+				"issue_url":          "https://homedesktop.tailde98db.ts.net:8450/workflow-runs/abc",
+			},
+			Tasks: []RawTaskRun{
+				{TaskID: "f1", TaskName: "fix-bug", Status: statusRunning, CreatedAt: t15m},
+			},
+		},
+		// Active Linux VM run (thinking heartbeat)
+		{
+			RunID:           "run-linux-active",
+			Workflow:        workflowDevFlow,
+			Status:          statusRunning,
+			CreatedAt:       t15m,
+			StartedAt:       &t15m,
+			LastHeartbeatAt: &tsThinking,
+			Input: map[string]any{
+				"issue_id": "SAC-345",
+				"title":    "Per-project Firecracker rootfs overlay",
+				"repo":     "sachinkundu/hatchery",
+			},
+			Tasks: []RawTaskRun{
+				{TaskID: "a1", TaskName: "propose-and-review", Status: statusCompleted, CreatedAt: t15m},
+				{TaskID: "a2", TaskName: "design-and-review", Status: statusRunning, CreatedAt: t4m},
+			},
+		},
+		// Queued Linux VM run #1
+		{
+			RunID:     "run-linux-q1",
+			Workflow:  workflowDevFlow,
+			Status:    statusQueued,
+			CreatedAt: t4m,
+			Input: map[string]any{
+				"issue_id": "SAC-346",
+				"title":    "Multi-currency VAT export CSV",
+				"repo":     "sachinkundu/hatchery-test",
+			},
+		},
+		// Queued Linux VM run #2 (exploratory QA verifying SAC-341)
+		{
+			RunID:     "run-linux-q2",
+			Workflow:  workflowExploratoryFlow,
+			Status:    statusQueued,
+			CreatedAt: t1m,
+			Input: map[string]any{
+				"issue_id":           "SAC-348",
+				"repo":               "sachinkundu/hatchery-test",
+				"verifying_issue_id": "SAC-341",
+			},
+		},
+		// Active macOS run (stalled heartbeat)
+		{
+			RunID:           "run-mac-active",
+			Workflow:        workflowDevFlow,
+			Status:          statusRunning,
+			CreatedAt:       t15m,
+			StartedAt:       &t15m,
+			LastHeartbeatAt: &tsStalled,
+			Input: map[string]any{
+				"issue_id": "SAC-350",
+				"title":    "SwiftUI spring transition tuning",
+				"repo":     "sachinkundu/polestr",
+			},
+			Tasks: []RawTaskRun{
+				{TaskID: "m1", TaskName: "apply-change", Status: statusRunning, CreatedAt: t4m},
+			},
+		},
+		// Recently Moved: bug-flow auto-merged -> testing
+		{
+			RunID:      "run-recent-bug",
+			Workflow:   workflowBugFlow,
+			Status:     statusCompleted,
+			CreatedAt:  t24m,
+			StartedAt:  &t24m,
+			FinishedAt: &t18m,
+			Output: map[string]any{
+				"issue_id":    "SAC-341",
+				"title":       "Prevent duplicate webhook dispatch",
+				"repo":        "sachinkundu/hatchery-test",
+				"pr_number":   29,
+				"auto_merged": true,
+				"final_state": "Testing",
+			},
+		},
+	}
+
+	floor := ProjectFloor(runs, "prod", true, projects, FloorFilter{}, now)
+
+	if floor.Env != "prod" || !floor.HasStaging {
+		t.Fatalf("unexpected env/staging: env=%q hasStaging=%v", floor.Env, floor.HasStaging)
+	}
+	if floor.TotalProjects != 4 || len(floor.Projects) != 4 {
+		t.Fatalf("projects count = %d/%d, want 4", floor.TotalProjects, len(floor.Projects))
+	}
+
+	// Verify NeedsYou cards.
+	if len(floor.NeedsYou) != 2 {
+		t.Fatalf("len(NeedsYou) = %d, want 2", len(floor.NeedsYou))
+	}
+	if floor.NeedsYou[0].IssueID != "SAC-342" || floor.NeedsYou[0].CTAKind != ctaKindPR || floor.NeedsYou[0].CTALabel != "Review PR #18" {
+		t.Errorf("NeedsYou[0] = %+v", floor.NeedsYou[0])
+	}
+	if floor.NeedsYou[1].IssueID != "SAC-339" || floor.NeedsYou[1].CTAKind != ctaKindLinear || floor.NeedsYou[1].CTAURL != "" {
+		t.Errorf("NeedsYou[1] = %+v (expected poisoned Hatchet URL stripped to empty)", floor.NeedsYou[1])
+	}
+	if strings.Contains(strings.ToLower(floor.NeedsYou[1].Badge), "round") {
+		t.Errorf("round clutter leaked into NeedsYou badge: %q", floor.NeedsYou[1].Badge)
+	}
+
+	// Verify Slot occupancy.
+	if !floor.Slots.LinuxVM.Busy || floor.Slots.LinuxVM.ActiveIssueID != "SAC-345" || floor.Slots.LinuxVM.QueueDepth != 2 {
+		t.Errorf("LinuxVM slot = %+v", floor.Slots.LinuxVM)
+	}
+	if !floor.Slots.MacOSIOS.Busy || floor.Slots.MacOSIOS.ActiveIssueID != "SAC-350" || floor.Slots.MacOSIOS.QueueDepth != 0 {
+		t.Errorf("MacOSIOS slot = %+v", floor.Slots.MacOSIOS)
+	}
+
+	// Verify ActiveQueued rows (2 active first, then 2 queued in FIFO order).
+	if len(floor.ActiveQueued) != 4 {
+		t.Fatalf("len(ActiveQueued) = %d, want 4", len(floor.ActiveQueued))
+	}
+	if floor.ActiveQueued[0].IssueID != "SAC-345" || floor.ActiveQueued[0].HeartbeatState != hbThinking {
+		t.Errorf("ActiveQueued[0] = %+v", floor.ActiveQueued[0])
+	}
+	if floor.ActiveQueued[1].IssueID != "SAC-350" || floor.ActiveQueued[1].HeartbeatState != hbStalled {
+		t.Errorf("ActiveQueued[1] = %+v", floor.ActiveQueued[1])
+	}
+	if floor.ActiveQueued[2].QueueBadge != "QUEUED #1 · BEHIND SAC-345" || floor.ActiveQueued[2].RowState != rowStateQueued {
+		t.Errorf("ActiveQueued[2] = %+v", floor.ActiveQueued[2])
+	}
+	if floor.ActiveQueued[3].QueueBadge != "QUEUED #2 · VERIFYING SAC-341" || floor.ActiveQueued[3].RowState != rowStateQueued {
+		t.Errorf("ActiveQueued[3] = %+v", floor.ActiveQueued[3])
+	}
+
+	// Verify RecentlyMoved.
+	if len(floor.RecentlyMoved) != 1 || floor.RecentlyMoved[0].RowState != rowStateTesting || floor.RecentlyMoved[0].CurrentStatus != "PR #29 auto-merged" {
+		t.Errorf("RecentlyMoved = %+v", floor.RecentlyMoved)
+	}
+
+	// Ensure serialized JSON contains zero Hatchet or Langfuse URLs and uses expected snake_case keys.
+	rawJSON, err := json.Marshal(floor)
+	if err != nil {
+		t.Fatalf("json.Marshal(floor): %v", err)
+	}
+	encoded := strings.ToLower(string(rawJSON))
+	for _, forbidden := range []string{"hatchet", "langfuse", ":8450", ":8094"} {
+		if strings.Contains(encoded, forbidden) {
+			t.Errorf("serialized FloorResponse contains forbidden telemetry substring %q", forbidden)
+		}
+	}
+	for _, wantKey := range []string{`"active_and_queued"`, `"needs_you"`, `"recently_moved"`, `"linux_vm"`, `"macos_ios"`, `"total_projects"`} {
+		if !strings.Contains(string(rawJSON), wantKey) {
+			t.Errorf("serialized FloorResponse missing JSON key %s", wantKey)
+		}
+	}
+}
+
+func TestProjectRunDetail_BlocksTelemetryURLsAndSurfacesPlumbingFailure(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	run := RawRun{
+		RunID:     "run-fail",
+		Workflow:  workflowDevFlow,
+		Status:    statusFailed,
+		CreatedAt: now.Add(-5 * time.Minute),
+		Output: map[string]any{
+			"issue_id":        "SAC-999",
+			"issue_url":       "http://127.0.0.1:8094/project/trace/123",
+			"proposal_pr_url": "https://hatchet.internal/workflow-runs/123",
+			"design_pr_url":   "https://langfuse.example.com/traces/abc",
+			"pr_url":          "javascript:alert(1)",
+		},
+		Tasks: []RawTaskRun{
+			{
+				TaskID:       "t-intake",
+				TaskName:     "setup-workspace",
+				Status:       statusFailed,
+				ErrorMessage: "clone failed (Attempt 2/3): remote auth rejected",
+				CreatedAt:    now.Add(-5 * time.Minute),
+			},
+		},
+	}
+
+	detail := ProjectRunDetail(run, "staging", ProjectMeta{}, now)
+	for _, art := range detail.Artifacts {
+		if art.Available || art.URL != "" {
+			t.Errorf("expected forbidden/non-http artifact URL to be rejected, got %+v", art)
+		}
+	}
+	if detail.Phases[0].Status != stateFailed {
+		t.Fatalf("expected plumbing failure to surface in first phase, got status %q", detail.Phases[0].Status)
+	}
+	foundFailure := false
+	for _, s := range detail.Phases[0].Steps {
+		if s.State == stateFailed && strings.Contains(s.FailureSummary, "remote auth rejected") && !strings.Contains(s.FailureSummary, "2/3") {
+			foundFailure = true
+		}
+	}
+	if !foundFailure {
+		t.Errorf("expected sanitized failure summary in first phase steps, got %+v", detail.Phases[0].Steps)
+	}
+}
+
+func TestFormatCompactTokens(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		tokens int
+		want   string
+	}{
+		{tokens: 0, want: "0 TOK"},
+		{tokens: -10, want: "0 TOK"},
+		{tokens: 850, want: "850 TOK"},
+		{tokens: 1500, want: "1.5K TOK"},
+		{tokens: 2000, want: "2K TOK"},
+		{tokens: 142000, want: "142K TOK"},
+		{tokens: 1250000, want: "1.2M TOK"},
+		{tokens: 2000000, want: "2M TOK"},
+	}
+
+	for _, tc := range tests {
+		if got := formatCompactTokens(tc.tokens); got != tc.want {
+			t.Errorf("formatCompactTokens(%d) = %q, want %q", tc.tokens, got, tc.want)
+		}
+	}
+}
+
+func TestProjectRunDetail_SynthesizedStepsGatesAndModels(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-20 * time.Minute)
+	done1 := now.Add(-15 * time.Minute)
+	done2 := now.Add(-10 * time.Minute)
+
+	run := RawRun{
+		RunID:     "run-synth",
+		Workflow:  workflowDevFlow,
+		Status:    statusRunning,
+		CreatedAt: started,
+		StartedAt: &started,
+		Input: map[string]any{
+			"issue_id": "SAC-801",
+			"title":    "Synthesized ledger steps test",
+			"repo":     "sachinkundu/hatchery",
+			"models": map[string]any{
+				"proposer":      "ultra/gemini-4-carbon-high",
+				"code_reviewer": "melious/glm-5.3",
+				"ci_fixer":      "ultra/gemini-4-neon-high",
+			},
+		},
+		Tasks: []RawTaskRun{
+			{
+				TaskID:     "t-prop",
+				TaskName:   "propose-and-review",
+				Status:     statusCompleted,
+				CreatedAt:  started,
+				StartedAt:  &started,
+				FinishedAt: &done1,
+				Output: map[string]any{
+					"proposal_pr_number": 7,
+					"proposal_pr_url":    "https://forgejo.example.com/sachinkundu/hatchery/pulls/7",
+					"cost_usd":           0.08,
+					"input_tokens":       10000,
+					"output_tokens":      2500,
+				},
+			},
+			{
+				TaskID:     "t-cr",
+				TaskName:   "code-review",
+				Status:     statusCompleted,
+				CreatedAt:  done1,
+				DurationMs: 45000,
+				Output: map[string]any{
+					"review_feedback": "Check error wrapping in handler (Round 2)",
+					"cost_usd":        0.04,
+					"tokens":          15000,
+				},
+			},
+			{
+				TaskID:     "t-ci",
+				TaskName:   "ci-and-fix",
+				Status:     statusCompleted,
+				CreatedAt:  done2,
+				DurationMs: 60000,
+				Output: map[string]any{
+					"ci_passed": true,
+					"pr_number": 9,
+					"pr_url":    "https://forgejo.example.com/sachinkundu/hatchery/pulls/9",
+				},
+			},
+			{
+				TaskID:    "t-pr",
+				TaskName:  "pr-review",
+				Status:    statusRunning,
+				CreatedAt: done2.Add(time.Minute),
+			},
+		},
+	}
+
+	detail := ProjectRunDetail(run, "prod", ProjectMeta{}, now)
+	if detail.ActivePhase != "final_pr" {
+		t.Fatalf("ActivePhase = %q, want final_pr", detail.ActivePhase)
+	}
+	if detail.TotalCostUSD != 0.12 {
+		t.Errorf("TotalCostUSD = %v, want 0.12", detail.TotalCostUSD)
+	}
+	if detail.TotalTokens != 27500 || detail.TotalTokensLabel != "28K TOK" {
+		t.Errorf("tokens = (%d, %q), want (27500, 28K TOK)", detail.TotalTokens, detail.TotalTokensLabel)
+	}
+	propStep := detail.Phases[0].Steps[0]
+	if propStep.Model != "ultra/gemini-4-carbon-high" || propStep.Path != "openspec/changes/sac-801/proposal.md" {
+		t.Errorf("propStep = %+v", propStep)
+	}
+	buildSteps := detail.Phases[3].Steps
+	if len(buildSteps) != 4 {
+		t.Fatalf("len(buildSteps) = %d, want 4", len(buildSteps))
+	}
+	if buildSteps[2].Model != "melious/glm-5.3" || len(buildSteps[2].Findings) != 1 || strings.Contains(buildSteps[2].Findings[0].Message, "Round") {
+		t.Errorf("code-review step = %+v", buildSteps[2])
+	}
+	if buildSteps[3].Subtitle != "CI checks green" {
+		t.Errorf("ci-and-fix subtitle = %q, want CI checks green", buildSteps[3].Subtitle)
+	}
+
+	// Verify this run appears in NeedsYou as an Awaiting PR Approval gate.
+	floor := ProjectFloor([]RawRun{run}, "prod", false, nil, FloorFilter{}, now)
+	if len(floor.NeedsYou) != 1 || floor.NeedsYou[0].Badge != "Awaiting PR Approval" || floor.NeedsYou[0].CTALabel != "Review PR #9" {
+		t.Errorf("NeedsYou = %+v", floor.NeedsYou)
+	}
+}
+
+func TestProjectFloor_ProposalGateBugShortCircuitAndCompoundRecent(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	t10m := now.Add(-10 * time.Minute)
+	t2m := now.Add(-2 * time.Minute)
+
+	runs := []RawRun{
+		{
+			RunID:     "run-prop-gate",
+			Workflow:  workflowDevFlow,
+			Status:    statusRunning,
+			CreatedAt: t10m,
+			Input: map[string]any{
+				"issue_id": "SAC-810",
+				"title":    "Proposal gate test",
+				"repo":     "sachinkundu/hatchery",
+			},
+			Tasks: []RawTaskRun{
+				{
+					TaskID:   "p1",
+					TaskName: "propose-and-review",
+					Status:   statusRunning,
+					Output: map[string]any{
+						"proposal_pr_number": 55,
+						"proposal_pr_url":    "https://forgejo.example.com/sachinkundu/hatchery/pulls/55",
+					},
+				},
+			},
+		},
+		{
+			RunID:      "run-bug-done",
+			Workflow:   workflowBugFlow,
+			Status:     statusCompleted,
+			CreatedAt:  t10m,
+			FinishedAt: &t2m,
+			Output: map[string]any{
+				"issue_id":        "SAC-811",
+				"title":           "Already fixed bug",
+				"repo":            "sachinkundu/hatchery-test",
+				"short_circuited": true,
+				"trace":           []string{"reproduce:already_fixed", "linear:Done"},
+			},
+		},
+		{
+			RunID:      "run-compound-done",
+			Workflow:   workflowCompoundFlow,
+			Status:     statusCompleted,
+			CreatedAt:  t10m,
+			FinishedAt: &now,
+			Output: map[string]any{
+				"targets": []any{
+					map[string]any{
+						"project":   "hatchery",
+						"repo":      "sachinkundu/hatchery",
+						"pr_number": 77,
+						"pr_url":    "https://forgejo.example.com/sachinkundu/hatchery/pulls/77",
+					},
+				},
+			},
+		},
+		{
+			RunID:        "run-failed-recent",
+			Workflow:     workflowDevFlow,
+			Status:       statusFailed,
+			CreatedAt:    t10m,
+			FinishedAt:   &t10m,
+			ErrorMessage: "CI timed out (Round 3 · 3/3)",
+			Input: map[string]any{
+				"issue_id": "SAC-812",
+				"title":    "Failed run test",
+				"repo":     "sachinkundu/hatchery",
+			},
+		},
+	}
+
+	floor := ProjectFloor(runs, "prod", false, nil, FloorFilter{}, now)
+	if len(floor.NeedsYou) != 1 || floor.NeedsYou[0].Badge != "Awaiting Proposal Approval" || floor.NeedsYou[0].CTALabel != "Review PR #55" {
+		t.Errorf("NeedsYou = %+v", floor.NeedsYou)
+	}
+	if len(floor.RecentlyMoved) != 3 {
+		t.Fatalf("len(RecentlyMoved) = %d, want 3", len(floor.RecentlyMoved))
+	}
+	if floor.RecentlyMoved[0].CurrentStatus != "Compound PR #77 opened" || floor.RecentlyMoved[0].RowState != rowStateDone {
+		t.Errorf("RecentlyMoved[0] = %+v", floor.RecentlyMoved[0])
+	}
+	if floor.RecentlyMoved[1].RowState != rowStateDone || floor.RecentlyMoved[1].IssueID != "SAC-811" {
+		t.Errorf("RecentlyMoved[1] = %+v", floor.RecentlyMoved[1])
+	}
+	if floor.RecentlyMoved[2].RowState != rowStateFailed || floor.RecentlyMoved[2].CurrentStatus != "CI timed out" {
+		t.Errorf("RecentlyMoved[2] = %+v", floor.RecentlyMoved[2])
+	}
+}
