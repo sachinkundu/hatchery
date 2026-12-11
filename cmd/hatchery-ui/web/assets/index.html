@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hatchery | Factory Floor</title>
+  <script>
+    (() => {
+      try {
+        const stored = globalThis.localStorage.getItem('hatchery-cockpit-theme');
+        const prefersDark = Boolean(
+          globalThis.matchMedia && globalThis.matchMedia('(prefers-color-scheme: dark)').matches
+        );
+        const isDark = stored === 'dark' || (stored !== 'light' && prefersDark);
+        document.documentElement.classList.toggle('dark', isDark);
+      } catch {
+        // Ignore restricted storage environments and retain default theme.
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./motion.css">
+  <link rel="stylesheet" href="./models-drawer.css">
+</head>
+<body>
+  <div id="cockpit-shell" class="cockpit-shell">
+
+    <!-- Top Dispatch Header -->
+    <header class="dispatch-header">
+      <div class="header-left">
+        <div class="brand-mark" aria-hidden="true">H</div>
+        <h1 class="brand-title display-font">
+          Hatchery <span class="brand-sep" aria-hidden="true">|</span> Factory Floor
+        </h1>
+        <div class="tenant-switcher mono-font" role="group" aria-label="Tenant environment">
+          <button type="button" class="tenant-btn is-active" data-env="prod" aria-pressed="true">PROD</button>
+          <button type="button" class="tenant-btn" data-env="staging" aria-pressed="false">STAGING</button>
+        </div>
+      </div>
+
+      <div class="header-right mono-font">
+        <div id="slot-linux-vm" class="slot-pill is-idle" data-slot="linux_vm" data-slot-state="idle">
+          <span class="slot-dot dot-idle" aria-hidden="true"></span>
+          <span class="slot-label">LINUX VM: IDLE</span>
+          <span class="slot-detail"></span>
+        </div>
+        <div id="slot-macos-ios" class="slot-pill is-idle" data-slot="macos_ios" data-slot-state="idle">
+          <span class="slot-dot dot-idle" aria-hidden="true"></span>
+          <span class="slot-label">MACOS/IOS: IDLE</span>
+          <span class="slot-detail"></span>
+        </div>
+        <div id="admin-models-slot" class="admin-models-slot"></div>
+        <div class="theme-switch" role="group" aria-label="Theme switch">
+          <button type="button" class="theme-btn theme-pill-light" data-theme="light" aria-pressed="true">LIGHT</button>
+          <button type="button" class="theme-btn theme-pill-dark" data-theme="dark" aria-pressed="false">DARK</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Scalable Search & Filter Toolbar (100+ Projects) -->
+    <div class="filter-toolbar mono-font">
+      <div class="project-combobox" id="project-combobox">
+        <button
+          type="button"
+          id="project-combobox-trigger"
+          class="combobox-trigger"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+          aria-controls="project-combobox-popover"
+        >
+          <span class="combobox-prefix">Project:</span>
+          <span id="project-combobox-label" class="combobox-value tabular">All (0)</span>
+          <svg class="icon-12 combobox-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/>
+          </svg>
+        </button>
+
+        <div id="project-combobox-popover" class="combobox-popover" hidden>
+          <div class="combobox-search-wrap">
+            <svg class="icon-12 text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">
+              <circle cx="11" cy="11" r="7"/>
+              <path stroke-linecap="round" d="M20 20l-3.5-3.5"/>
+            </svg>
+            <input
+              id="project-filter-input"
+              type="text"
+              class="combobox-search-input"
+              placeholder="Filter projects..."
+              aria-label="Filter projects"
+              aria-autocomplete="list"
+              aria-controls="project-combobox-list"
+              autocomplete="off"
+              spellcheck="false"
+            >
+          </div>
+          <div id="project-combobox-list" class="combobox-list" role="listbox" aria-label="Projects"></div>
+        </div>
+      </div>
+
+      <div class="floor-search-box">
+        <svg class="icon-12 text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">
+          <circle cx="11" cy="11" r="7"/>
+          <path stroke-linecap="round" d="M20 20l-3.5-3.5"/>
+        </svg>
+        <input
+          id="floor-search-input"
+          type="text"
+          class="floor-search-input"
+          placeholder="Filter issue or repo..."
+          aria-label="Filter issue or repo"
+          autocomplete="off"
+          spellcheck="false"
+        >
+        <button type="button" id="floor-search-clear" class="search-clear-btn" aria-label="Clear search" hidden>
+          <svg class="icon-12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">
+            <path stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/>
+          </svg>
+        </button>
+        <kbd class="search-kbd" aria-hidden="true">/</kbd>
+      </div>
+    </div>
+
+    <!-- Main Mosaic Grid (62% Floor / 38% Inspection Sheet) -->
+    <main class="cockpit-main">
+
+      <!-- Left Column (62%): Unnumbered Tabular Dispatch Floor -->
+      <div id="floor-pane" class="floor-pane" aria-label="Factory Dispatch Floor">
+        <div id="floor-banner" class="floor-banner mono-font" role="alert" hidden>
+          <span id="floor-banner-text">Unable to reach Factory Floor API.</span>
+          <button type="button" id="floor-retry-btn" class="banner-retry-btn">RETRY</button>
+        </div>
+
+        <!-- Needs You -->
+        <section id="section-needs-you" class="floor-section" aria-labelledby="heading-needs-you">
+          <div class="section-header mono-font">
+            <h2 id="heading-needs-you" class="section-heading">
+              Needs You <span id="count-needs-you" class="section-count tabular">(0)</span>
+            </h2>
+          </div>
+          <div id="list-needs-you" class="section-rows"></div>
+        </section>
+
+        <!-- Active & Queued -->
+        <section id="section-active-queued" class="floor-section floor-section--grow" aria-labelledby="heading-active-queued">
+          <div class="section-header mono-font">
+            <h2 id="heading-active-queued" class="section-heading">
+              Active &amp; Queued <span id="count-active-queued" class="section-count tabular">(0)</span>
+            </h2>
+          </div>
+          <div class="floor-table-header mono-font" role="row">
+            <div class="col-id" role="columnheader">ID &amp; Repo</div>
+            <div class="col-work" role="columnheader">Work Item</div>
+            <div class="col-phase" role="columnheader">Phase</div>
+            <div class="col-status" role="columnheader">Current Status</div>
+            <div class="col-heartbeat" role="columnheader">Heartbeat</div>
+          </div>
+          <div id="list-active-queued" class="section-rows"></div>
+        </section>
+
+        <!-- Recently Moved -->
+        <section id="section-recently-moved" class="floor-section floor-section--last" aria-labelledby="heading-recently-moved">
+          <div class="section-header mono-font">
+            <h2 id="heading-recently-moved" class="section-heading">
+              Recently Moved <span id="count-recently-moved" class="section-count tabular">(0)</span>
+            </h2>
+          </div>
+          <div id="list-recently-moved" class="section-rows"></div>
+        </section>
+      </div>
+
+      <!-- Right Column (38%): Issue Inspection Sheet -->
+      <section id="inspection-sheet-root" class="inspection-pane" aria-label="Issue Inspection Sheet">
+        <div class="mobile-sheet-bar">
+          <button type="button" id="mobile-back-to-floor" class="mobile-back-btn mono-font">
+            <svg class="icon-12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M19 12H5M11 6l-6 6 6 6"/>
+            </svg>
+            <span>Back to Floor</span>
+          </button>
+        </div>
+
+        <div id="inspection-sheet-body" class="sheet-frame">
+          <div class="corner-tl" aria-hidden="true"></div>
+          <div class="corner-tr" aria-hidden="true"></div>
+          <div class="corner-bl" aria-hidden="true"></div>
+          <div class="corner-br" aria-hidden="true"></div>
+          <div class="sheet-placeholder">
+            <div class="sheet-placeholder-kicker mono-font">INSPECTION SHEET</div>
+            <h2 class="sheet-placeholder-title display-font">No work item selected</h2>
+            <p class="sheet-placeholder-copy">
+              Select a row from the dispatch floor to inspect its phase ledger, artifact links, and live activity.
+            </p>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- Admin Model Routing Drawer Mount Point (SAC-445) -->
+  <div id="models-drawer-root"></div>
+
+  <script src="./app.js" defer></script>
+  <script src="./stream-motion.js" defer></script>
+  <script src="./models-drawer.js" defer></script>
+</body>
+</html>
