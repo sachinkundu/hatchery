@@ -89,7 +89,14 @@ Every repository managed by Hatchery should satisfy these local conventions befo
 
 ### Layer 5 — Worker Runtime Preflight
 
-- **Linux (`homedesktop`):** Confirm `hatchery.service`, `hatchery-linear.service`, and `hatchery-runner.socket` are `active`, `/etc/hatchery/melious-api-key` (`0600`) is provisioned for `hatchery-runner.service`, and `/var/lib/hatchery-config/models.json` (`0644`, template `deploy/models.example.json`) is present (mounted read-only via `BindReadOnlyPaths=-/var/lib/hatchery-config` in both `hatchery.service` and `hatchery-staging.service`).
+- **Linux (`homedesktop`):**
+  1. Confirm `hatchery.service`, `hatchery-linear.service`, and `hatchery-runner.socket` are `active`, `/etc/hatchery/melious-api-key` (`0600`) is provisioned for `hatchery-runner.service`, and `/var/lib/hatchery-config/models.json` (`0644`, template `deploy/models.example.json`) is present (mounted read-only via `BindReadOnlyPaths=-/var/lib/hatchery-config` in both `hatchery.service` and `hatchery-staging.service`).
+  2. **For iOS `ui_design` projects (`platform: "ios"`, `provider: "mobbin"`):**
+     - Run `./deploy/sync-mobbin-oauth.sh` from your macOS workstation to authorize a dedicated **`Hatchery Runner`** Mobbin OAuth session via standalone RFC 9728 / RFC 8414 / RFC 7591 Dynamic Client Registration + OAuth 2.1 PKCE (`S256`, `scope="openid offline_access"`), write `/etc/hatchery/mobbin-oauth-token` (`0600`) on `homedesktop`, clear any stale `/var/lib/hatchery-firecracker/mobbin-oauth-cache.json`, and restart `hatchery-runner.service`. Because it registers its own client separate from Antigravity Desktop, Supabase refresh-token families never collide.
+     - Warm up the hard-link-pinned `ios-planning.ext4` rootfs (exempt from LRU eviction) on `homedesktop`:
+       ```bash
+       ssh homedesktop 'cd /opt/hatchery/src && sudo ./deploy/build-project-rootfs.sh --repo hatchery/ios-planning --context . --dockerfile deploy/ios-planning.Dockerfile --alias ios-planning.ext4'
+       ```
 - **macOS (`code_runner: "macos"`):**
   1. Confirm `com.hatchery.ios-worker` (Prod) — and `com.hatchery.ios-worker-staging` (`deploy/com.hatchery.ios-worker-staging.plist`, `HATCHET_PROFILE=staging`) when testing Staging — is running (`launchctl list | grep hatchery`) and heartbeating in `~/Library/Logs/hatchery-macos.log` (or `~/Library/Logs/hatchery-macos-staging.log`).
   2. Confirm `xcode-select -p` matches `developer_dir` (`/Applications/Xcode.app/Contents/Developer`).
@@ -119,7 +126,16 @@ Every repository managed by Hatchery should satisfy these local conventions befo
      "ci_mode": "forge",
      "setup_command": "make generate",
      "verify_command": "make check",
-     "developer_dir": "/Applications/Xcode.app/Contents/Developer"
+     "developer_dir": "/Applications/Xcode.app/Contents/Developer",
+     "ui_design": {
+       "enabled": true,
+       "platform": "ios",
+       "provider": "mobbin",
+       "design_system_path": "docs/design/design-system.md",
+       "screens_path": "docs/design/ui-design-and-interactions.md",
+       "mobbin_collections": ["All saved"],
+       "mockup_viewport": "393x852"
+     }
    }
    ```
    Key fields (defined in [`internal/linear/projects.go`](../internal/linear/projects.go)):
@@ -133,6 +149,11 @@ Every repository managed by Hatchery should satisfy these local conventions befo
    - `setup_command`: optional shell command run once after checkout (e.g., `make generate` on macOS, or `go mod download` on Firecracker). When a Firecracker project uses a custom `dockerfile` or `.hatchery/Dockerfile`, `setup_command` is automatically deferred to run inside the resolved project rootfs image rather than the minimal default rootfs.
    - `verify_command`: injected into agent prompts (`implement`, `code-review`, `ci-fix`, `pr-feedback`, `bug-flow`) and executed by `ci_mode: "local"`.
    - `developer_dir`: optional `DEVELOPER_DIR` validated under `/Applications/` or `/Library/Developer/` on `hatchery-macos`.
+   - `ui_design`: optional `UIDesignConfig` enabling Hatchery's iOS Mobbin-grounded UI/UX designer, visual `[Proposal]`/`[Design]` mockup PRs, and SwiftUI motion verification (see [`docs/ui-ux-mobbin-flow.md`](ui-ux-mobbin-flow.md)). Validated fail-closed (`HasIOSMobbinUIDesign()`): non-iOS repos omit `ui_design` (or set `enabled: false` / `provider: "none"`) and skip UI/UX design mockups completely. For iOS repos (`enabled: true`, `platform: "ios"`, `provider: "mobbin"`):
+     - `design_system_path`: relative path to the repo's semantic design-token & SwiftUI component guide (also allowlisted for `compound-flow` taste compounding).
+     - `screens_path` *(optional)*: relative path to the repo's screen inventory / interaction architecture doc.
+     - `mobbin_collections` *(optional)*: curated iOS Mobbin collection names/IDs consulted before open Mobbin search (e.g., `["All saved"]`).
+     - `mockup_viewport` *(optional)*: logical iPhone viewport matching `^\d{3,4}x\d{3,4}$` (defaults to `"393x852"`).
 
 2. **Restart Affected Systemd Services (Mandatory):**
    [`deploy/hatchery-linear.service`](../deploy/hatchery-linear.service) and [`deploy/hatchery.service`](../deploy/hatchery.service) load `/etc/hatchery/projects.json` via systemd `LoadCredential=projects.json:/etc/hatchery/projects.json` (and [`deploy/hatchery-staging.service`](../deploy/hatchery-staging.service) loads `/etc/hatchery/projects-staging.json`), which snapshots the file into a per-unit private tmpfs at service start. Editing `projects.json` does **not** hot-reload (unlike `/var/lib/hatchery-config/models.json`, which hot-reloads per workflow run with zero restarts). Check that no workflow is mid-flight, then restart `hatchery-linear.service` and `hatchery.service` (plus `hatchery-staging.service` whenever `"env": "staging"` entries change):
