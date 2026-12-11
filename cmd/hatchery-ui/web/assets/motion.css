@@ -1,1 +1,281 @@
-/* Hatchery Factory Cockpit — Technical Instrument Motion (reserved for SAC-430) */
+/* Hatchery Factory Cockpit — Technical Instrument Motion & Liveness (SAC-430)
+ *
+ * Restrained avionics-inspired motion language:
+ *   1. Active-only breathing (opacity-only, zero idle/queued/needs-you motion)
+ *   2. 3-state heartbeat cadence (LIVE -> THINKING -> STALLED)
+ *   3. Mechanical paper-tape stream entry
+ *   4. Step completion morph & queued-to-active slot handoff
+ *   5. Disclosure chevron rotation, tabular-nums stability & cost increment wash
+ *   6. Accessibility (prefers-reduced-motion) & compositor-only discipline
+ */
+
+:root {
+  --motion-breathe-live: 2.8s cubic-bezier(0.4, 0, 0.2, 1);
+  --motion-breathe-thinking: 4.2s ease-in-out;
+  --motion-stalled: 1.2s steps(2, end);
+  --motion-tape-enter: 160ms cubic-bezier(0.16, 1, 0.3, 1);
+  --motion-tape-flash: 600ms ease-out;
+  --motion-step-morph: 180ms ease-out;
+  --motion-slot-handoff: 240ms ease-out;
+  --motion-disclosure: 150ms cubic-bezier(0.2, 0, 0, 1);
+  --motion-cost-flash: 400ms ease-out;
+}
+
+/* --------------------------------------------------------------------------
+ * Primitive 1: Active-Only Breathing (opacity-only compositor animation)
+ * Strictly scoped to actively executing indicators; Needs You, Queued, and
+ * Recently Moved rows remain 100% still.
+ * -------------------------------------------------------------------------- */
+
+@keyframes instrumentBreathe {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
+.breathe-live,
+.floor-row--active[data-row-state="active"] > .row-status-bar.bar-mint,
+.floor-row--active .heartbeat-live[data-heartbeat="live"] .dot-mint,
+.sheet-heartbeat[data-heartbeat-state="live"] [data-heartbeat-dot],
+[data-live-activity-dot].dot-mint,
+.slot-pill[data-slot-state="busy"] .slot-dot,
+.step-active .step-active-inner {
+  animation: instrumentBreathe var(--motion-breathe-live) infinite;
+}
+
+/* Guarantee non-executing rows and idle slots remain completely still. */
+.needs-row .row-status-bar,
+.floor-row--queued .row-status-bar,
+.floor-row--recent .row-status-bar,
+.slot-pill[data-slot-state="idle"] .slot-dot {
+  animation: none;
+}
+
+/* --------------------------------------------------------------------------
+ * Primitive 2: 3-State Heartbeat Cadence (LIVE -> THINKING -> STALLED)
+ * -------------------------------------------------------------------------- */
+
+@keyframes instrumentBreatheSlow {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes instrumentStalled {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
+.dot-mint,
+.dot-gold,
+.dot-coral {
+  transition: background-color 300ms ease, border-color 300ms ease;
+}
+
+.breathe-thinking,
+.floor-row--active[data-heartbeat="thinking"] > .row-status-bar,
+.floor-row--active .heartbeat-live[data-heartbeat="thinking"] .dot-gold,
+.sheet-heartbeat[data-heartbeat-state="thinking"] [data-heartbeat-dot],
+[data-live-activity-dot].dot-gold {
+  animation: instrumentBreatheSlow var(--motion-breathe-thinking) infinite;
+}
+
+.floor-row--active[data-heartbeat="thinking"] > .row-status-bar {
+  background-color: var(--gold-bar);
+}
+
+.pulse-stalled,
+.floor-row--active[data-heartbeat="stalled"] > .row-status-bar,
+.floor-row--active .heartbeat-live[data-heartbeat="stalled"] .dot-coral,
+.sheet-heartbeat[data-heartbeat-state="stalled"] [data-heartbeat-dot],
+[data-live-activity-dot].dot-coral {
+  animation: instrumentStalled var(--motion-stalled) 3;
+}
+
+.floor-row--active[data-heartbeat="stalled"] > .row-status-bar {
+  background-color: var(--coral-bar);
+}
+
+/* Steady Coral border persists after the 3-cycle stalled alert concludes. */
+.floor-row--active[data-heartbeat="stalled"],
+.sheet-meta-strip[data-heartbeat-state="stalled"],
+.sheet-card[data-heartbeat-state="stalled"] {
+  border-color: var(--coral-bar);
+}
+
+/* --------------------------------------------------------------------------
+ * Primitive 3: Paper-Tape Stream Entry (LIVE ACTIVITY)
+ * -------------------------------------------------------------------------- */
+
+@keyframes tapeSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes tapeFlash {
+  0% {
+    background-color: color-mix(in srgb, var(--mint) 14%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.stream-entry {
+  animation:
+    tapeSlideIn var(--motion-tape-enter) both,
+    tapeFlash var(--motion-tape-flash) both;
+}
+
+/* --------------------------------------------------------------------------
+ * Primitive 4: Step Completion Morph & Queued-to-Active Slot Handoff
+ * -------------------------------------------------------------------------- */
+
+@keyframes stepCompleteMorph {
+  0% {
+    opacity: 0.72;
+    transform: scale(0.86);
+    border-radius: 0;
+    background-color: var(--mint);
+    border-color: var(--mint-border);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    border-radius: 9999px;
+    background-color: var(--surface);
+    border-color: var(--ink);
+  }
+}
+
+.step-check {
+  transition:
+    border-radius var(--motion-step-morph),
+    background-color var(--motion-step-morph),
+    border-color var(--motion-step-morph);
+}
+
+.step-completed-morph {
+  animation: stepCompleteMorph var(--motion-step-morph) both;
+}
+
+@keyframes slotHandoffBar {
+  0% {
+    background-color: var(--gold-bar);
+    opacity: 1;
+  }
+  100% {
+    background-color: var(--mint);
+    opacity: 1;
+  }
+}
+
+.bar-gold,
+.bar-mint {
+  transition: background-color var(--motion-slot-handoff);
+}
+
+.slot-handoff > .row-status-bar,
+.row-status-bar.slot-handoff {
+  animation:
+    slotHandoffBar var(--motion-slot-handoff) both,
+    instrumentBreathe var(--motion-breathe-live) var(--motion-slot-handoff) infinite;
+}
+
+/* --------------------------------------------------------------------------
+ * Primitive 5: Disclosure Chevron, Tabular Stability & Cost Increment Wash
+ * -------------------------------------------------------------------------- */
+
+.disclosure-chevron {
+  transition: transform var(--motion-disclosure);
+}
+
+details[open] > summary .disclosure-chevron {
+  transform: rotate(90deg);
+}
+
+.tabular,
+[data-heartbeat-label],
+[data-run-elapsed],
+[data-run-cost],
+[data-run-tokens],
+.heartbeat-live,
+.heartbeat-muted,
+.step-duration,
+.activity-ts,
+.section-count {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes costIncrement {
+  0% {
+    color: var(--forest-text);
+  }
+  100% {
+    color: var(--ink);
+  }
+}
+
+.cost-updated {
+  animation: costIncrement var(--motion-cost-flash) both;
+}
+
+/* --------------------------------------------------------------------------
+ * Primitive 6: Accessibility & Idle CPU Discipline
+ * Disables all infinite breathing, entry, and transition animations while
+ * preserving static color, border, and shape states.
+ * -------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .breathe-live,
+  .breathe-thinking,
+  .pulse-stalled,
+  .stream-entry,
+  .cost-updated,
+  .step-completed-morph,
+  .slot-handoff,
+  .slot-handoff > .row-status-bar,
+  .row-status-bar.slot-handoff,
+  .floor-row--active[data-row-state="active"] > .row-status-bar.bar-mint,
+  .floor-row--active[data-heartbeat="thinking"] > .row-status-bar,
+  .floor-row--active[data-heartbeat="stalled"] > .row-status-bar,
+  .floor-row--active .heartbeat-live[data-heartbeat="live"] .dot-mint,
+  .floor-row--active .heartbeat-live[data-heartbeat="thinking"] .dot-gold,
+  .floor-row--active .heartbeat-live[data-heartbeat="stalled"] .dot-coral,
+  .sheet-heartbeat[data-heartbeat-state="live"] [data-heartbeat-dot],
+  .sheet-heartbeat[data-heartbeat-state="thinking"] [data-heartbeat-dot],
+  .sheet-heartbeat[data-heartbeat-state="stalled"] [data-heartbeat-dot],
+  [data-live-activity-dot].dot-mint,
+  [data-live-activity-dot].dot-gold,
+  [data-live-activity-dot].dot-coral,
+  .slot-pill[data-slot-state="busy"] .slot-dot,
+  .step-active .step-active-inner {
+    animation: none !important;
+  }
+
+  .disclosure-chevron,
+  .bar-gold,
+  .bar-mint,
+  .dot-mint,
+  .dot-gold,
+  .dot-coral,
+  .step-check {
+    transition: none !important;
+  }
+}

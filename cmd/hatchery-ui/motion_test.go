@@ -1,0 +1,611 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"hatchery/cmd/hatchery-ui/web"
+	"hatchery/internal/cockpit"
+)
+
+func TestMotionCSS_AllSixPrimitivesAndDiscipline(t *testing.T) {
+	t.Parallel()
+
+	raw, err := fs.ReadFile(web.Assets(), "motion.css")
+	if err != nil {
+		t.Fatalf("read embedded motion.css: %v", err)
+	}
+	css := string(raw)
+	lower := strings.ToLower(css)
+
+	requiredSnippets := []string{
+		// Primitive 1: Active-only breathing
+		"@keyframes instrumentBreathe",
+		".breathe-live",
+		`.floor-row--active[data-row-state="active"] > .row-status-bar.bar-mint`,
+		`.slot-pill[data-slot-state="busy"] .slot-dot`,
+		".step-active .step-active-inner",
+		"opacity: 0.42;",
+		"2.8s cubic-bezier(0.4, 0, 0.2, 1)",
+		// Primitive 2: 3-state heartbeat cadence
+		"@keyframes instrumentBreatheSlow",
+		"@keyframes instrumentStalled",
+		".breathe-thinking",
+		".pulse-stalled",
+		"4.2s ease-in-out",
+		"1.2s steps(2, end)",
+		`[data-heartbeat="stalled"]`,
+		`[data-heartbeat-state="stalled"]`,
+		// Primitive 3: Paper-tape stream entry
+		"@keyframes tapeSlideIn",
+		"@keyframes tapeFlash",
+		".stream-entry",
+		"translateY(4px)",
+		"14%",
+		// Primitive 4: Step completion morph & slot handoff
+		"@keyframes stepCompleteMorph",
+		".step-completed-morph",
+		".step-check",
+		"@keyframes slotHandoffBar",
+		".slot-handoff",
+		"240ms ease-out",
+		"180ms ease-out",
+		// Primitive 5: Disclosure chevron, tabular stability & cost wash
+		".disclosure-chevron",
+		"rotate(90deg)",
+		"tabular-nums",
+		"@keyframes costIncrement",
+		".cost-updated",
+		"--forest-text",
+		"--ink",
+		// Primitive 6: Accessibility & CPU discipline
+		"@media (prefers-reduced-motion: reduce)",
+		"animation: none !important;",
+		"transition: none !important;",
+	}
+	for _, snippet := range requiredSnippets {
+		if !strings.Contains(css, snippet) {
+			t.Errorf("motion.css missing required primitive snippet %q", snippet)
+		}
+	}
+
+	// Non-executing rows and idle slots must explicitly remain still.
+	stillSelectors := []string{
+		".needs-row .row-status-bar",
+		".floor-row--queued .row-status-bar",
+		".floor-row--recent .row-status-bar",
+		`.slot-pill[data-slot-state="idle"] .slot-dot`,
+	}
+	for _, sel := range stillSelectors {
+		if !strings.Contains(css, sel) {
+			t.Errorf("motion.css should explicitly keep %q non-animated", sel)
+		}
+	}
+
+	// Zero box-shadow anywhere in motion.css.
+	if strings.Contains(lower, "box-shadow") {
+		t.Error("motion.css must not use or animate box-shadow")
+	}
+
+	// Zero external URLs in motion.css.
+	for _, forbidden := range []string{"https://", "http://"} {
+		if strings.Contains(lower, forbidden) {
+			t.Errorf("motion.css must not reference external URL %q", forbidden)
+		}
+	}
+
+	// Zero width/height animations inside @keyframes blocks.
+	keyframeBlockRe := regexp.MustCompile(`(?s)@keyframes\s+[^{]+\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}`)
+	layoutPropRe := regexp.MustCompile(`(?i)\b(width|height)\s*:`)
+	for _, block := range keyframeBlockRe.FindAllString(css, -1) {
+		if layoutPropRe.MatchString(block) {
+			t.Errorf("keyframe block must not animate width or height:\n%s", block)
+		}
+	}
+}
+
+func TestStreamMotionJS_SyntaxAndContracts(t *testing.T) {
+	t.Parallel()
+
+	raw, err := fs.ReadFile(web.Assets(), "stream-motion.js")
+	if err != nil {
+		t.Fatalf("read embedded stream-motion.js: %v", err)
+	}
+	js := string(raw)
+	lower := strings.ToLower(js)
+
+	requiredContracts := []string{
+		"registerStreamModule",
+		"/api/v1/stream/floor",
+		"/api/v1/stream/runs/",
+		"appendLiveActivity",
+		"updateRunDetail",
+		"getActiveRunDetail",
+		"beforeunload",
+		"EventSource",
+		"slot-handoff",
+		"step-completed-morph",
+		"breathe-live",
+		"breathe-thinking",
+		"pulse-stalled",
+		"classifyHeartbeat",
+		"computeBackoffMs",
+		"createCursorTracker",
+		"detectSlotHandoffs",
+	}
+	for _, token := range requiredContracts {
+		if !strings.Contains(js, token) {
+			t.Errorf("stream-motion.js missing required contract %q", token)
+		}
+	}
+
+	for _, forbidden := range []string{"https://", "http://"} {
+		if strings.Contains(lower, forbidden) {
+			t.Errorf("stream-motion.js must not reference external URL %q", forbidden)
+		}
+	}
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed in PATH; skipping JS syntax check")
+	}
+	jsPath := filepath.Join("web", "assets", "stream-motion.js")
+	out, runErr := exec.Command(nodeBin, "--check", jsPath).CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("node --check %s failed: %v\n%s", jsPath, runErr, string(out))
+	}
+}
+
+func TestStreamMotionJS_NodeUnitSuite(t *testing.T) {
+	t.Parallel()
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed in PATH; skipping stream-motion.js unit tests")
+	}
+
+	jsPath, err := filepath.Abs(filepath.Join("web", "assets", "stream-motion.js"))
+	if err != nil {
+		t.Fatalf("resolve absolute path: %v", err)
+	}
+
+	script := `
+const assert = require('node:assert/strict');
+const modPath = process.argv[1];
+const m = require(modPath);
+
+// 1. Heartbeat cadence classifier (<15s live, 15s-60s thinking, >=60s or disconnected stalled)
+assert.equal(m.classifyHeartbeat(0), 'live');
+assert.equal(m.classifyHeartbeat(1.8), 'live');
+assert.equal(m.classifyHeartbeat(14.9), 'live');
+assert.equal(m.classifyHeartbeat(15), 'thinking');
+assert.equal(m.classifyHeartbeat(34), 'thinking');
+assert.equal(m.classifyHeartbeat(59.9), 'thinking');
+assert.equal(m.classifyHeartbeat(60), 'stalled');
+assert.equal(m.classifyHeartbeat(68), 'stalled');
+assert.equal(m.classifyHeartbeat(3, { sseConnected: false }), 'stalled');
+assert.equal(m.classifyHeartbeat(3, { vmHealthy: false }), 'stalled');
+assert.equal(m.classifyHeartbeat(3, { queued: true }), 'queued');
+assert.equal(m.classifyHeartbeat(95, { idle: true }), 'idle');
+
+// 2. Heartbeat labels
+assert.equal(m.formatHeartbeatLabel('live', 1.8), 'LIVE · 1.8S AGO');
+assert.equal(m.formatHeartbeatLabel('thinking', 34), 'THINKING · 34S');
+assert.equal(m.formatHeartbeatLabel('stalled', 68), 'STALLED · 68S');
+assert.equal(m.formatHeartbeatLabel('idle', 0), 'IDLE');
+
+// 3. Exponential backoff (500ms -> 8000ms cap)
+assert.deepEqual(
+  [0, 1, 2, 3, 4, 5, 6].map((n) => m.computeBackoffMs(n)),
+  [500, 1000, 2000, 4000, 8000, 8000, 8000]
+);
+
+// 4. Cursor tracking (numeric & opaque)
+const tracker = m.createCursorTracker();
+assert.equal(tracker.get('prod:run-1'), '');
+tracker.seedFromDetail('prod:run-1', { latest_cursor: '3' });
+assert.equal(tracker.get('prod:run-1'), '3');
+assert.equal(tracker.isSeen('prod:run-1', '2'), true);
+assert.equal(tracker.isSeen('prod:run-1', '3'), true);
+assert.equal(tracker.isSeen('prod:run-1', '4'), false);
+assert.deepEqual(tracker.observe('prod:run-1', '4'), { advanced: true, cursor: '4' });
+assert.deepEqual(tracker.observe('prod:run-1', '10'), { advanced: true, cursor: '10' });
+assert.deepEqual(tracker.observe('prod:run-1', '9'), { advanced: false, cursor: '10' });
+assert.deepEqual(tracker.observe('prod:run-2', 'opaque-a'), { advanced: true, cursor: 'opaque-a' });
+assert.deepEqual(tracker.observe('prod:run-2', 'opaque-a'), { advanced: false, cursor: 'opaque-a' });
+assert.deepEqual(tracker.observe('prod:run-2', 'opaque-b'), { advanced: true, cursor: 'opaque-b' });
+
+// 5. Slot handoff detection (queued -> active)
+const prevFloor = {
+  needs_you: [{ run_id: 'r-needs' }],
+  active_and_queued: [
+    { run_id: 'r-active', row_state: 'active' },
+    { run_id: 'r-q1', row_state: 'queued', queue_position: 1 },
+    { run_id: 'r-q2', row_state: 'queued', queue_position: 2 },
+  ],
+  recently_moved: [{ run_id: 'r-done' }],
+};
+const nextFloor = {
+  needs_you: [{ run_id: 'r-needs' }],
+  active_and_queued: [
+    { run_id: 'r-active', row_state: 'active' },
+    { run_id: 'r-q1', row_state: 'active' },
+    { run_id: 'r-q2', row_state: 'queued', queue_position: 1 },
+  ],
+  recently_moved: [{ run_id: 'r-done' }],
+};
+const handoffs = m.detectSlotHandoffs(
+  m.extractFloorRowStates(prevFloor),
+  m.extractFloorRowStates(nextFloor)
+);
+assert.deepEqual(handoffs, ['r-q1']);
+
+// 6. URL builders
+assert.equal(m.buildFloorStreamURL('prod', '', ''), '/api/v1/stream/floor?env=prod');
+assert.equal(
+  m.buildFloorStreamURL('staging', 'polestr', 'SAC-450'),
+  '/api/v1/stream/floor?env=staging&project=polestr&q=SAC-450'
+);
+assert.equal(
+  m.buildRunStreamURL('demo-prod-sac-345', 'prod', '7'),
+  '/api/v1/stream/runs/demo-prod-sac-345?env=prod&cursor=7'
+);
+
+// 7. Envelope patching (immutable cost wash + step completion morph)
+const origDetail = {
+  run_id: 'demo-prod-sac-345',
+  active_phase: 'design',
+  total_cost_usd: 0.38,
+  total_tokens: 142000,
+  total_tokens_label: '142K TOK',
+  phases: [
+    {
+      key: 'design',
+      label: 'Design',
+      status: 'active',
+      steps: [
+        { id: 'design-adversary-2', title: 'Adversary Review', state: 'active', cost_usd: 0.03 },
+      ],
+    },
+    { key: 'specs', label: 'Specs', status: 'pending', steps: [] },
+  ],
+};
+const costRes = m.applyEnvelopeToDetail(
+  origDetail,
+  {
+    type: 'cost_update',
+    phase: 'design',
+    cost_update: { phase: 'design', step_id: 'design-adversary-2', step_cost_usd: 0.05, total_cost_usd: 0.40, total_tokens: 150000 },
+  },
+  '8'
+);
+assert.equal(costRes.costIncreased, true);
+assert.equal(origDetail.total_cost_usd, 0.38, 'must not mutate original detail in place');
+assert.equal(costRes.detail.total_cost_usd, 0.40);
+assert.equal(costRes.detail.total_tokens_label, '150K TOK');
+assert.equal(costRes.detail.latest_cursor, '8');
+
+const stepRes = m.applyEnvelopeToDetail(
+  costRes.detail,
+  {
+    type: 'ledger_step',
+    phase: 'design',
+    ledger_step: { phase: 'design', step_id: 'design-adversary-2', title: 'Adversary Review', state: 'done', duration_seconds: 95 },
+  },
+  '9'
+);
+assert.deepEqual(stepRes.completedStepIds, ['design-adversary-2']);
+assert.equal(stepRes.detail.phases[0].steps[0].state, 'done');
+
+const phaseRes = m.applyEnvelopeToDetail(
+  stepRes.detail,
+  {
+    type: 'phase_transition',
+    phase: 'specs',
+    phase_transition: { phase: 'specs', state: 'active' },
+  },
+  '10'
+);
+assert.equal(phaseRes.detail.active_phase, 'specs');
+assert.equal(phaseRes.detail.phases[1].status, 'active');
+
+// 8. Live SSE wiring, cursor reconnect & clean teardown using mock EventSource
+delete require.cache[require.resolve(modPath)];
+const openedSockets = [];
+class MockEventSource {
+  constructor(url) {
+    this.url = url;
+    this.closed = false;
+    this.listeners = new Map();
+    openedSockets.push(this);
+  }
+  addEventListener(name, fn) {
+    if (!this.listeners.has(name)) {
+      this.listeners.set(name, []);
+    }
+    this.listeners.get(name).push(fn);
+  }
+  emit(name, ev) {
+    for (const fn of this.listeners.get(name) || []) {
+      fn(ev);
+    }
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
+let registeredMod = null;
+const appendedEntries = [];
+const updatedDetails = [];
+let activeDetail = {
+  run_id: 'run-live-1',
+  env: 'prod',
+  active_phase: 'design',
+  heartbeat_state: 'live',
+  heartbeat_age_seconds: 2,
+  total_cost_usd: 0.38,
+  total_tokens: 142000,
+  latest_cursor: '3',
+  phases: [{ key: 'design', label: 'Design', status: 'active', steps: [] }],
+  live_activity: [],
+};
+
+globalThis.EventSource = MockEventSource;
+globalThis.HatcheryCockpit = {
+  getState: () => ({ env: 'prod', project: '', query: '', selectedRunId: 'run-live-1', floor: null }),
+  onStateChange: () => () => {},
+  renderFloor: () => {},
+  appendLiveActivity: (entry) => {
+    appendedEntries.push(entry);
+    return true;
+  },
+  updateRunDetail: (d) => {
+    activeDetail = d;
+    updatedDetails.push(d);
+    return true;
+  },
+  getActiveRunDetail: () => activeDetail,
+  registerStreamModule: (mod) => {
+    registeredMod = mod;
+    mod.init(globalThis.HatcheryCockpit);
+  },
+};
+
+const scheduledTimers = [];
+const origSetTimeout = globalThis.setTimeout;
+const origClearTimeout = globalThis.clearTimeout;
+const origSetInterval = globalThis.setInterval;
+const origClearInterval = globalThis.clearInterval;
+globalThis.setTimeout = (fn, delay) => {
+  const rec = { fn, delay, cleared: false };
+  scheduledTimers.push(rec);
+  return rec;
+};
+globalThis.clearTimeout = (rec) => {
+  if (rec) rec.cleared = true;
+};
+globalThis.setInterval = () => ({ id: 'tick' });
+globalThis.clearInterval = () => {};
+
+require(modPath);
+assert.ok(registeredMod, 'module should register via HatcheryCockpit.registerStreamModule');
+assert.equal(openedSockets.length, 2);
+assert.equal(openedSockets[0].url, '/api/v1/stream/floor?env=prod');
+assert.equal(openedSockets[1].url, '/api/v1/stream/runs/run-live-1?env=prod&cursor=3');
+
+// Duplicate replay cursor <= 3 is ignored; cursor 4 is applied.
+openedSockets[1].emit('cockpit', {
+  lastEventId: '3',
+  data: JSON.stringify({ type: 'activity', activity: { kind: 'FOCUS', summary: 'duplicate' } }),
+});
+assert.equal(appendedEntries.length, 0);
+
+openedSockets[1].emit('cockpit', {
+  lastEventId: '4',
+  data: JSON.stringify({ type: 'activity', activity: { kind: 'VERIFY', summary: 'make check', exit_code: 0 } }),
+});
+assert.equal(appendedEntries.length, 1);
+assert.equal(appendedEntries[0].kind, 'VERIFY');
+
+// Error triggers immediate close and backoff reconnect carrying cursor=4.
+openedSockets[1].emit('error', {});
+assert.equal(openedSockets[1].closed, true);
+const reconnectTimer = scheduledTimers.find((t) => !t.cleared && t.delay === 500);
+assert.ok(reconnectTimer, 'first reconnect should schedule after 500ms backoff');
+reconnectTimer.fn();
+assert.equal(openedSockets.length, 3);
+assert.equal(openedSockets[2].url, '/api/v1/stream/runs/run-live-1?env=prod&cursor=4');
+
+// Switching run immediately closes previous run EventSource.
+registeredMod.onSelectRun('run-live-2', { env: 'prod' });
+assert.equal(openedSockets[2].closed, true);
+assert.equal(openedSockets[3].url, '/api/v1/stream/runs/run-live-2?env=prod');
+
+// Switching env closes both floor and run EventSources and opens staging floor stream.
+registeredMod.onEnvChange('staging');
+assert.equal(openedSockets[0].closed, true);
+assert.equal(openedSockets[3].closed, true);
+assert.equal(openedSockets[4].url, '/api/v1/stream/floor?env=staging');
+
+// Teardown closes all remaining sockets.
+registeredMod.teardown();
+assert.equal(openedSockets[4].closed, true);
+
+globalThis.setTimeout = origSetTimeout;
+globalThis.clearTimeout = origClearTimeout;
+globalThis.setInterval = origSetInterval;
+globalThis.clearInterval = origClearInterval;
+console.log('stream-motion unit suite passed');
+`
+
+	cmd := exec.Command(nodeBin, "-e", script, jsPath)
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("node unit suite failed: %v\n%s", runErr, string(out))
+	}
+}
+
+func TestDemoSSEIntegration_FloorAndRunCursorReplayAndDisconnect(t *testing.T) {
+	t.Parallel()
+
+	demo, err := newDemoBackend("", 40*time.Millisecond)
+	if err != nil {
+		t.Fatalf("newDemoBackend: %v", err)
+	}
+	defer demo.cleanup()
+
+	srv := newCockpitServer(cockpitServerOptions{
+		Store:             demo.store,
+		Streams:           demo.streams,
+		Auth:              newAuthenticator(nil, nil, true, false),
+		ModelsFile:        demo.modelsFile,
+		FloorPollInterval: 50 * time.Millisecond,
+		HeartbeatInterval: 80 * time.Millisecond,
+	})
+	ts := httptest.NewServer(srv.handler())
+	defer ts.Close()
+
+	// 1. Verify /api/v1/stream/floor delivers floor snapshots + heartbeats and disconnects cleanly.
+	floorCtx, cancelFloor := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelFloor()
+
+	floorReq, err := http.NewRequestWithContext(floorCtx, http.MethodGet, ts.URL+"/api/v1/stream/floor?env=prod", nil)
+	if err != nil {
+		t.Fatalf("create floor stream request: %v", err)
+	}
+	floorResp, err := ts.Client().Do(floorReq)
+	if err != nil {
+		t.Fatalf("connect floor stream: %v", err)
+	}
+	defer func() { _ = floorResp.Body.Close() }()
+
+	if floorResp.StatusCode != http.StatusOK {
+		t.Fatalf("floor stream status = %d, want 200", floorResp.StatusCode)
+	}
+	if ct := floorResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("floor stream content-type = %q, want text/event-stream", ct)
+	}
+
+	floorReader := bufio.NewReader(floorResp.Body)
+	var sawFloor, sawFloorHeartbeat bool
+	for range 10 {
+		frame := readNextSSEFrame(t, floorReader)
+		if frame.event == "floor" {
+			var snap cockpit.FloorResponse
+			if err := json.Unmarshal([]byte(frame.data), &snap); err != nil {
+				t.Fatalf("unmarshal floor snapshot: %v", err)
+			}
+			if snap.Env != cockpit.EnvProd || len(snap.ActiveQueued) == 0 {
+				t.Fatalf("unexpected floor snapshot: env=%q active_and_queued=%d", snap.Env, len(snap.ActiveQueued))
+			}
+			sawFloor = true
+		}
+		if frame.event == "heartbeat" {
+			sawFloorHeartbeat = true
+		}
+		if sawFloor && sawFloorHeartbeat {
+			break
+		}
+	}
+	if !sawFloor || !sawFloorHeartbeat {
+		t.Fatalf("floor stream missing events: sawFloor=%v sawHeartbeat=%v", sawFloor, sawFloorHeartbeat)
+	}
+	cancelFloor()
+	_, _ = io.Copy(io.Discard, floorResp.Body)
+
+	// 2. Verify /api/v1/stream/runs/{id}?cursor=2 replays cursor 3 and streams live cursor 4.
+	runCtx1, cancelRun1 := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelRun1()
+
+	runURL := ts.URL + "/api/v1/stream/runs/" + demoRunSAC345 + "?env=prod&cursor=2"
+	runReq1, err := http.NewRequestWithContext(runCtx1, http.MethodGet, runURL, nil)
+	if err != nil {
+		t.Fatalf("create run stream request: %v", err)
+	}
+	runResp1, err := ts.Client().Do(runReq1)
+	if err != nil {
+		t.Fatalf("connect run stream: %v", err)
+	}
+	defer func() { _ = runResp1.Body.Close() }()
+
+	if runResp1.StatusCode != http.StatusOK {
+		t.Fatalf("run stream status = %d, want 200", runResp1.StatusCode)
+	}
+
+	runReader1 := bufio.NewReader(runResp1.Body)
+	var gotCursors []int
+	for len(gotCursors) < 2 {
+		frame := readNextSSEFrame(t, runReader1)
+		if frame.event != "cockpit" {
+			continue
+		}
+		var env cockpit.StreamEnvelope
+		if err := json.Unmarshal([]byte(frame.data), &env); err != nil {
+			t.Fatalf("unmarshal cockpit envelope: %v", err)
+		}
+		seq, convErr := strconv.Atoi(frame.id)
+		if convErr != nil {
+			t.Fatalf("non-integer demo cursor id %q: %v", frame.id, convErr)
+		}
+		gotCursors = append(gotCursors, seq)
+	}
+	if gotCursors[0] != 3 {
+		t.Fatalf("first replayed cursor after ?cursor=2 = %d, want 3", gotCursors[0])
+	}
+	if gotCursors[1] <= 3 {
+		t.Fatalf("second live cursor = %d, want > 3", gotCursors[1])
+	}
+	lastSeen := gotCursors[1]
+	cancelRun1()
+	_, _ = io.Copy(io.Discard, runResp1.Body)
+
+	// 3. Verify reconnect with Last-Event-ID header resumes strictly after lastSeen.
+	runCtx2, cancelRun2 := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelRun2()
+
+	reconnectURL := ts.URL + "/api/v1/stream/runs/" + demoRunSAC345 + "?env=prod"
+	runReq2, err := http.NewRequestWithContext(runCtx2, http.MethodGet, reconnectURL, nil)
+	if err != nil {
+		t.Fatalf("create reconnect request: %v", err)
+	}
+	runReq2.Header.Set("Last-Event-ID", strconv.Itoa(lastSeen))
+
+	runResp2, err := ts.Client().Do(runReq2)
+	if err != nil {
+		t.Fatalf("reconnect run stream: %v", err)
+	}
+	defer func() { _ = runResp2.Body.Close() }()
+
+	runReader2 := bufio.NewReader(runResp2.Body)
+	var resumedSeq int
+	for range 10 {
+		frame := readNextSSEFrame(t, runReader2)
+		if frame.event != "cockpit" {
+			continue
+		}
+		seq, convErr := strconv.Atoi(frame.id)
+		if convErr != nil {
+			t.Fatalf("parse resumed cursor %q: %v", frame.id, convErr)
+		}
+		resumedSeq = seq
+		break
+	}
+	if resumedSeq <= lastSeen {
+		t.Fatalf("resumed cursor via Last-Event-ID=%d was %d, want > %d", lastSeen, resumedSeq, lastSeen)
+	}
+	cancelRun2()
+	_, _ = io.Copy(io.Discard, runResp2.Body)
+}
