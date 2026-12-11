@@ -568,6 +568,7 @@ type devFlowState struct {
 	DesignPRURL              string                `json:"design_pr_url,omitempty"`
 	DesignCycles             int                   `json:"design_cycles,omitempty"`
 	DesignFeedbackCycles     int                   `json:"design_feedback_cycles,omitempty"`
+	ApprovedDesignBundleKey  string                `json:"approved_design_bundle_key,omitempty"`
 	ApprovedDesignBundleB64  string                `json:"approved_design_bundle_b64,omitempty"`
 	HasApprovedDesignMockups bool                  `json:"has_approved_design_mockups,omitempty"`
 	SpecTasksCycles          int                   `json:"spec_tasks_cycles,omitempty"`

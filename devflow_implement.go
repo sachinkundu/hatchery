@@ -4,10 +4,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -108,19 +112,131 @@ func pushImplementationPatch(ctx hatchet.Context, codeRT devFlowRuntime, state *
 	return nil
 }
 
+const (
+	// maxMaterializeDesignChunkB64Bytes caps each materialize-approved-design
+	// RunStep payload safely below Linux's per-argv MAX_ARG_STRLEN (128 KiB),
+	// macOS ARG_MAX (1 MiB), microvm.MaxRequestBytes (2 MiB), and Hatchet gRPC
+	// (4 MiB), because both hatchery-guest (/bin/sh -c) and hatchery-macos
+	// (/bin/zsh -lc) pass req.Command as a single argv element.
+	maxMaterializeDesignChunkB64Bytes = 96 << 10
+	approvedDesignBundlesSubdir       = "design-bundles"
+)
+
+func isValidApprovedDesignBundleKey(key string) bool {
+	if len(key) != 64 {
+		return false
+	}
+	for i := range len(key) {
+		c := key[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func saveApprovedDesignBundleFile(trajectoryDir string, rawTarGz []byte) (string, error) {
+	cleanDir := strings.TrimSpace(trajectoryDir)
+	if cleanDir == "" {
+		return "", errors.New("trajectory directory is empty")
+	}
+	if len(rawTarGz) == 0 {
+		return "", errors.New("approved design bundle is empty")
+	}
+	if int64(len(rawTarGz)) > maxApprovedDesignBundleBytes {
+		return "", fmt.Errorf("approved design bundle exceeds %d byte limit (%d bytes)", maxApprovedDesignBundleBytes, len(rawTarGz))
+	}
+
+	sum := sha256.Sum256(rawTarGz)
+	key := hex.EncodeToString(sum[:])
+
+	bundleDir := filepath.Join(cleanDir, approvedDesignBundlesSubdir)
+	if err := os.MkdirAll(bundleDir, 0o700); err != nil {
+		return "", fmt.Errorf("create approved design bundle directory %q: %w", bundleDir, err)
+	}
+
+	tmp, err := os.CreateTemp(bundleDir, ".design-bundle-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp approved design bundle file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("chmod temp approved design bundle file: %w", err)
+	}
+	if _, err := tmp.Write(rawTarGz); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("write temp approved design bundle file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close temp approved design bundle file: %w", err)
+	}
+
+	target := filepath.Join(bundleDir, key+".tar.gz")
+	if err := os.Rename(tmpPath, target); err != nil {
+		return "", fmt.Errorf("commit approved design bundle %q: %w", target, err)
+	}
+	cleanup = false
+	return key, nil
+}
+
+func loadApprovedDesignBundleB64(trajectoryDir string, state devFlowState) (string, error) {
+	key := strings.TrimSpace(state.ApprovedDesignBundleKey)
+	if key == "" {
+		return strings.TrimSpace(state.ApprovedDesignBundleB64), nil
+	}
+	if !isValidApprovedDesignBundleKey(key) {
+		return "", fmt.Errorf("invalid approved design bundle key %q", key)
+	}
+	cleanDir := strings.TrimSpace(trajectoryDir)
+	if cleanDir == "" {
+		return "", errors.New("trajectory directory is not configured for approved design bundle")
+	}
+
+	bundleDir := filepath.Join(cleanDir, approvedDesignBundlesSubdir)
+	f, err := os.OpenInRoot(bundleDir, key+".tar.gz")
+	if err != nil {
+		return "", fmt.Errorf("open approved design bundle %s: %w", key, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	rawBytes, err := io.ReadAll(io.LimitReader(f, maxApprovedDesignBundleBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read approved design bundle %s: %w", key, err)
+	}
+	if int64(len(rawBytes)) > maxApprovedDesignBundleBytes {
+		return "", fmt.Errorf("approved design bundle %s exceeds %d byte limit", key, maxApprovedDesignBundleBytes)
+	}
+	sum := sha256.Sum256(rawBytes)
+	if gotKey := hex.EncodeToString(sum[:]); gotKey != key {
+		return "", fmt.Errorf("approved design bundle %s SHA-256 mismatch (got %s)", key, gotKey)
+	}
+	return base64.StdEncoding.EncodeToString(rawBytes), nil
+}
+
 func materializeApprovedDesignBundle(ctx hatchet.Context, codeRT devFlowRuntime, state *devFlowState) error {
 	if !state.HasApprovedDesignMockups ||
-		strings.TrimSpace(state.ApprovedDesignBundleB64) == "" ||
-		slices.Contains(state.Trace, "design:approved-materialized") {
+		slices.Contains(state.Trace, "design:approved-materialized") ||
+		(strings.TrimSpace(state.ApprovedDesignBundleKey) == "" && strings.TrimSpace(state.ApprovedDesignBundleB64) == "") {
 		return nil
 	}
 	if codeRT.sandbox == nil {
 		return errors.New("materialize-approved-design: sandbox runner is not configured")
 	}
-	if err := validateApprovedDesignArchive(state.ApprovedDesignBundleB64, designWalkthroughFile); err != nil {
+	rawB64, err := loadApprovedDesignBundleB64(codeRT.trajectoryDir, *state)
+	if err != nil {
 		return fmt.Errorf("materialize-approved-design: %w", err)
 	}
-	bundle, err := unpackVisualBundle(state.ApprovedDesignBundleB64, designWalkthroughFile)
+	if err := validateApprovedDesignArchive(rawB64, designWalkthroughFile); err != nil {
+		return fmt.Errorf("materialize-approved-design: %w", err)
+	}
+	bundle, err := unpackVisualBundle(rawB64, designWalkthroughFile)
 	if err != nil {
 		return fmt.Errorf("materialize-approved-design: unpack approved design bundle: %w", err)
 	}
@@ -131,39 +247,93 @@ func materializeApprovedDesignBundle(ctx hatchet.Context, codeRT devFlowRuntime,
 	if err != nil {
 		return fmt.Errorf("materialize-approved-design: re-pack approved design bundle: %w", err)
 	}
-
-	res, err := codeRT.sandbox.RunStep(ctx, "materialize-approved-design", 1, microvm.Request{
-		Command:    buildMaterializeApprovedDesignCommand(cleanB64),
-		ResumeFrom: state.codeWorkspaceID(),
-		Image:      state.effectiveRootfsImage(),
-	})
-	if err != nil {
-		return fmt.Errorf("materialize-approved-design: %w", err)
+	if err := runMaterializeApprovedDesignSteps(ctx, codeRT, state, cleanB64); err != nil {
+		return err
 	}
-	state.setCodeWorkspaceID(res.ID)
 	state.Trace = append(state.Trace, "design:approved-materialized")
+	state.ApprovedDesignBundleB64 = ""
 	return nil
 }
 
+func runMaterializeApprovedDesignSteps(ctx hatchet.Context, codeRT devFlowRuntime, state *devFlowState, cleanB64 string) error {
+	if len(cleanB64) <= maxMaterializeDesignChunkB64Bytes {
+		res, err := codeRT.sandbox.RunStep(ctx, "materialize-approved-design", 1, microvm.Request{
+			Command:    buildMaterializeApprovedDesignCommand(cleanB64),
+			ResumeFrom: state.codeWorkspaceID(),
+			Image:      state.effectiveRootfsImage(),
+		})
+		if err != nil {
+			return fmt.Errorf("materialize-approved-design: %w", err)
+		}
+		state.setCodeWorkspaceID(res.ID)
+		return nil
+	}
+
+	chunks := splitMaterializeDesignChunks(cleanB64, maxMaterializeDesignChunkB64Bytes)
+	for i := range chunks {
+		res, err := codeRT.sandbox.RunStep(ctx, "materialize-approved-design", i+1, microvm.Request{
+			Command:    materializeDesignChunkCommand(chunks, i),
+			ResumeFrom: state.codeWorkspaceID(),
+			Image:      state.effectiveRootfsImage(),
+		})
+		if err != nil {
+			return fmt.Errorf("materialize-approved-design chunk %d/%d: %w", i+1, len(chunks), err)
+		}
+		state.setCodeWorkspaceID(res.ID)
+	}
+	return nil
+}
+
+func splitMaterializeDesignChunks(data string, maxChunkBytes int) []string {
+	if maxChunkBytes <= 0 || len(data) <= maxChunkBytes {
+		return []string{data}
+	}
+	chunks := make([]string, 0, (len(data)+maxChunkBytes-1)/maxChunkBytes)
+	for start := 0; start < len(data); start += maxChunkBytes {
+		end := min(start+maxChunkBytes, len(data))
+		chunks = append(chunks, data[start:end])
+	}
+	return chunks
+}
+
+func materializeDesignChunkCommand(chunks []string, idx int) string {
+	switch idx {
+	case 0:
+		return buildMaterializeApprovedDesignChunkStartCommand(chunks[idx])
+	case len(chunks) - 1:
+		return buildMaterializeApprovedDesignChunkFinishCommand(chunks[idx])
+	default:
+		return buildMaterializeApprovedDesignChunkAppendCommand(chunks[idx])
+	}
+}
+
 func packCleanVisualBundle(bundle demoBundle, markdownFile string) (string, error) {
+	raw, err := packCleanVisualBundleBytes(bundle, markdownFile)
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(raw), nil
+}
+
+func packCleanVisualBundleBytes(bundle demoBundle, markdownFile string) ([]byte, error) {
 	if !isSafeFlatArchiveFilename(markdownFile) {
-		return "", fmt.Errorf("invalid visual bundle markdown filename %q", markdownFile)
+		return nil, fmt.Errorf("invalid visual bundle markdown filename %q", markdownFile)
 	}
 	md := strings.TrimSpace(bundle.DemoMarkdown)
 	if md == "" {
-		return "", fmt.Errorf("visual bundle missing non-empty %s", markdownFile)
+		return nil, fmt.Errorf("visual bundle missing non-empty %s", markdownFile)
 	}
 	if len(bundle.Assets) > maxDemoAssets {
-		return "", fmt.Errorf("visual bundle has %d assets (max %d)", len(bundle.Assets), maxDemoAssets)
+		return nil, fmt.Errorf("visual bundle has %d assets (max %d)", len(bundle.Assets), maxDemoAssets)
 	}
 
 	mdBytes := []byte(md + "\n")
 	assets, totalPayloadBytes, err := validateAndSortBundleAssets(bundle.Assets, int64(len(mdBytes)))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if totalPayloadBytes > maxApprovedDesignBundleBytes {
-		return "", fmt.Errorf("visual bundle payload exceeds %d byte limit (%d bytes)", maxApprovedDesignBundleBytes, totalPayloadBytes)
+		return nil, fmt.Errorf("visual bundle payload exceeds %d byte limit (%d bytes)", maxApprovedDesignBundleBytes, totalPayloadBytes)
 	}
 
 	var buf bytes.Buffer
@@ -173,23 +343,23 @@ func packCleanVisualBundle(bundle demoBundle, markdownFile string) (string, erro
 	tw := tar.NewWriter(gz)
 
 	if err := writeCleanTarRegularFile(tw, markdownFile, mdBytes); err != nil {
-		return "", err
+		return nil, err
 	}
 	for _, asset := range assets {
 		if err := writeCleanTarRegularFile(tw, "assets/"+asset.Name, asset.Data); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 	if err := tw.Close(); err != nil {
-		return "", fmt.Errorf("close visual bundle tar: %w", err)
+		return nil, fmt.Errorf("close visual bundle tar: %w", err)
 	}
 	if err := gz.Close(); err != nil {
-		return "", fmt.Errorf("close visual bundle gzip: %w", err)
+		return nil, fmt.Errorf("close visual bundle gzip: %w", err)
 	}
 	if int64(buf.Len()) > maxApprovedDesignBundleBytes {
-		return "", fmt.Errorf("visual bundle archive exceeds %d byte limit (%d bytes)", maxApprovedDesignBundleBytes, buf.Len())
+		return nil, fmt.Errorf("visual bundle archive exceeds %d byte limit (%d bytes)", maxApprovedDesignBundleBytes, buf.Len())
 	}
-	return base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+	return buf.Bytes(), nil
 }
 
 func validateAndSortBundleAssets(raw []forge.AttachmentInput, initialBytes int64) ([]forge.AttachmentInput, int64, error) {

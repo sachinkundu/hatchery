@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -580,6 +581,277 @@ func TestHandleApplyChange_ZeroOverheadNoOpWithoutApprovedMockups(t *testing.T) 
 			}
 			if slices.Contains(state.Trace, "design:approved-materialized") {
 				t.Fatalf("trace should not contain design:approved-materialized for %s: %v", tc.name, state.Trace)
+			}
+		})
+	}
+}
+
+func deterministicIncompressibleBytes(seed uint64, size int) []byte {
+	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+	out := make([]byte, size)
+	for i := 0; i < size; i += 8 {
+		v := rng.Uint64()
+		for j := 0; j < 8 && i+j < size; j++ {
+			out[i+j] = byte(v >> (8 * j))
+		}
+	}
+	return out
+}
+
+func TestMaterializeApprovedDesignBundle_OutOfBandAndChunked(t *testing.T) {
+	cases := []struct {
+		name      string
+		pngSize   int
+		webpSize  int
+		minB64Len int
+		minChunks int
+	}{
+		{
+			name:      "two chunks (start + finish)",
+			pngSize:   60 * 1024,
+			webpSize:  50 * 1024,
+			minB64Len: maxMaterializeDesignChunkB64Bytes + 1,
+			minChunks: 2,
+		},
+		{
+			name:      "multi-chunk >1.5 MiB base64 (start + intermediate append + finish)",
+			pngSize:   700 * 1024,
+			webpSize:  600 * 1024,
+			minB64Len: 1500 * 1024,
+			minChunks: 3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			trajDir := t.TempDir()
+			pngData := deterministicIncompressibleBytes(101, tc.pngSize)
+			webpData := deterministicIncompressibleBytes(202, tc.webpSize)
+			walkthrough := "## Approved Chunked iOS Design\n\n![States](assets/states-grid.png)\n\n![Motion](assets/sheet-spring-motion.webp)"
+
+			rawTarGz, err := packCleanVisualBundleBytes(demoBundle{
+				DemoMarkdown: walkthrough,
+				Assets: []forge.AttachmentInput{
+					{Name: "states-grid.png", Data: pngData},
+					{Name: "sheet-spring-motion.webp", Data: webpData},
+				},
+			}, designWalkthroughFile)
+			if err != nil {
+				t.Fatalf("packCleanVisualBundleBytes: %v", err)
+			}
+			b64Len := base64.StdEncoding.EncodedLen(len(rawTarGz))
+			if b64Len < tc.minB64Len {
+				t.Fatalf("expected >= %d base64 bytes, got %d", tc.minB64Len, b64Len)
+			}
+			wantChunks := (b64Len + maxMaterializeDesignChunkB64Bytes - 1) / maxMaterializeDesignChunkB64Bytes
+			if wantChunks < tc.minChunks {
+				t.Fatalf("expected >= %d chunks, got %d", tc.minChunks, wantChunks)
+			}
+
+			key, err := saveApprovedDesignBundleFile(trajDir, rawTarGz)
+			if err != nil {
+				t.Fatalf("saveApprovedDesignBundleFile: %v", err)
+			}
+
+			var calls []recordedSandboxCall
+			sb := &fakeSandboxRunner{
+				runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+					calls = append(calls, call)
+					return microvm.Result{
+						ID:    fmt.Sprintf("mac-%s-%d", call.stage, call.cycle),
+						State: "completed",
+					}, nil
+				},
+			}
+
+			rt := devFlowRuntime{
+				sandbox:       sb,
+				trajectoryDir: trajDir,
+			}
+			state := &devFlowState{
+				CodeRunner:               "macos",
+				CodeWorkspaceJobID:       "mac-macos-checkout-1",
+				HasApprovedDesignMockups: true,
+				ApprovedDesignBundleKey:  key,
+			}
+
+			if err := materializeApprovedDesignBundle(&fakeDurableContext{}, rt, state); err != nil {
+				t.Fatalf("materializeApprovedDesignBundle: %v", err)
+			}
+
+			if len(calls) != wantChunks {
+				t.Fatalf("chunk call count = %d, want %d (b64 len=%d)", len(calls), wantChunks, b64Len)
+			}
+			wantResume := "mac-macos-checkout-1"
+			for i, c := range calls {
+				if c.stage != "materialize-approved-design" || c.cycle != i+1 {
+					t.Fatalf("call[%d] = (%q, %d), want (materialize-approved-design, %d)", i, c.stage, c.cycle, i+1)
+				}
+				if c.req.ResumeFrom != wantResume {
+					t.Fatalf("call[%d] ResumeFrom = %q, want %q", i, c.req.ResumeFrom, wantResume)
+				}
+				if len(c.req.Command) > maxMaterializeDesignChunkB64Bytes+4096 {
+					t.Fatalf("call[%d] command too large: %d bytes", i, len(c.req.Command))
+				}
+				if len(c.req.Command) >= 128<<10 {
+					t.Fatalf("call[%d] command exceeds Linux MAX_ARG_STRLEN (128 KiB): %d bytes", i, len(c.req.Command))
+				}
+				if len(c.req.Command) >= microvm.MaxRequestBytes {
+					t.Fatalf("call[%d] command exceeds microvm.MaxRequestBytes: %d", i, len(c.req.Command))
+				}
+				wantResume = fmt.Sprintf("mac-materialize-approved-design-%d", i+1)
+			}
+			if state.CodeWorkspaceJobID != wantResume {
+				t.Fatalf("CodeWorkspaceJobID = %q, want %q", state.CodeWorkspaceJobID, wantResume)
+			}
+			if !slices.Contains(state.Trace, "design:approved-materialized") {
+				t.Fatalf("trace missing design:approved-materialized: %v", state.Trace)
+			}
+			if state.ApprovedDesignBundleB64 != "" {
+				t.Fatalf("expected ApprovedDesignBundleB64 cleared, got %d bytes", len(state.ApprovedDesignBundleB64))
+			}
+
+			// Execute every chunk script sequentially in a real temp git repo and verify exact materialization.
+			repoDir := initTestGitRepo(t)
+			for i, c := range calls {
+				cmd := exec.Command("/bin/sh", "-c", c.req.Command)
+				cmd.Dir = repoDir
+				if out, runErr := cmd.CombinedOutput(); runErr != nil {
+					t.Fatalf("chunk %d/%d shell command failed: %v\n%s", i+1, len(calls), runErr, string(out))
+				}
+			}
+
+			approvedDir := filepath.Join(repoDir, ".hatchery", "design", "approved")
+			if _, statErr := os.Stat(filepath.Join(approvedDir, ".bundle.b64.part")); !os.IsNotExist(statErr) {
+				t.Fatalf("expected .bundle.b64.part to be removed, got stat err=%v", statErr)
+			}
+			gotMD, readErr := os.ReadFile(filepath.Join(approvedDir, "walkthrough.md"))
+			if readErr != nil || string(gotMD) != walkthrough+"\n" {
+				t.Fatalf("walkthrough.md = (%q, %v), want %q", string(gotMD), readErr, walkthrough+"\n")
+			}
+			gotPNG, readErr := os.ReadFile(filepath.Join(approvedDir, "assets", "states-grid.png"))
+			if readErr != nil || !bytes.Equal(gotPNG, pngData) {
+				t.Fatalf("states-grid.png mismatch (err=%v, len=%d, want=%d)", readErr, len(gotPNG), len(pngData))
+			}
+			gotWebP, readErr := os.ReadFile(filepath.Join(approvedDir, "assets", "sheet-spring-motion.webp"))
+			if readErr != nil || !bytes.Equal(gotWebP, webpData) {
+				t.Fatalf("sheet-spring-motion.webp mismatch (err=%v, len=%d, want=%d)", readErr, len(gotWebP), len(webpData))
+			}
+			statusOut, statusErr := exec.Command("git", "-C", repoDir, "status", "--porcelain").CombinedOutput()
+			if statusErr != nil || strings.TrimSpace(string(statusOut)) != "" {
+				t.Fatalf("expected clean git status --porcelain, got err=%v out=%q", statusErr, string(statusOut))
+			}
+		})
+	}
+}
+
+func TestMaterializeApprovedDesignBundle_OutOfBandFailClosed(t *testing.T) {
+	validRaw, err := packCleanVisualBundleBytes(demoBundle{
+		DemoMarkdown: "# Approved\n",
+		Assets:       []forge.AttachmentInput{{Name: "screen.png", Data: []byte("png-data")}},
+	}, designWalkthroughFile)
+	if err != nil {
+		t.Fatalf("packCleanVisualBundleBytes: %v", err)
+	}
+
+	tamperedDir := t.TempDir()
+	tamperedKey, err := saveApprovedDesignBundleFile(tamperedDir, validRaw)
+	if err != nil {
+		t.Fatalf("saveApprovedDesignBundleFile(tampered): %v", err)
+	}
+	tamperedPath := filepath.Join(tamperedDir, "design-bundles", tamperedKey+".tar.gz")
+	if err := os.WriteFile(tamperedPath, append(slices.Clone(validRaw), 'X'), 0o600); err != nil {
+		t.Fatalf("tamper bundle file: %v", err)
+	}
+
+	oversizeDir := t.TempDir()
+	oversizeKey := strings.Repeat("a", 64)
+	if err := os.MkdirAll(filepath.Join(oversizeDir, "design-bundles"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oversizeDir, "design-bundles", oversizeKey+".tar.gz"), make([]byte, maxApprovedDesignBundleBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		trajDir string
+		key     string
+		wantSub string
+	}{
+		{
+			name:    "path traversal key",
+			trajDir: t.TempDir(),
+			key:     "../evil",
+			wantSub: "invalid approved design bundle key",
+		},
+		{
+			name:    "non-hex 64-char key",
+			trajDir: t.TempDir(),
+			key:     strings.Repeat("g", 64),
+			wantSub: "invalid approved design bundle key",
+		},
+		{
+			name:    "uppercase hex key",
+			trajDir: t.TempDir(),
+			key:     strings.Repeat("A", 64),
+			wantSub: "invalid approved design bundle key",
+		},
+		{
+			name:    "short hex key",
+			trajDir: t.TempDir(),
+			key:     "deadbeef",
+			wantSub: "invalid approved design bundle key",
+		},
+		{
+			name:    "missing trajectoryDir",
+			trajDir: "",
+			key:     strings.Repeat("0", 64),
+			wantSub: "trajectory directory is not configured",
+		},
+		{
+			name:    "missing bundle file",
+			trajDir: t.TempDir(),
+			key:     strings.Repeat("f", 64),
+			wantSub: "open approved design bundle",
+		},
+		{
+			name:    "tampered bundle SHA-256 mismatch",
+			trajDir: tamperedDir,
+			key:     tamperedKey,
+			wantSub: "SHA-256 mismatch",
+		},
+		{
+			name:    "oversize bundle file on disk",
+			trajDir: oversizeDir,
+			key:     oversizeKey,
+			wantSub: "exceeds",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sb := &fakeSandboxRunner{
+				runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+					t.Fatalf("sandbox must not execute on rejected out-of-band key (%s), got stage %q", tc.name, call.stage)
+					return microvm.Result{}, nil
+				},
+			}
+			rt := devFlowRuntime{
+				sandbox:       sb,
+				trajectoryDir: tc.trajDir,
+			}
+			state := &devFlowState{
+				WorkspaceJobID:           "job-1",
+				HasApprovedDesignMockups: true,
+				ApprovedDesignBundleKey:  tc.key,
+			}
+			err := materializeApprovedDesignBundle(&fakeDurableContext{}, rt, state)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("materializeApprovedDesignBundle(%s) err = %v, want substring %q", tc.name, err, tc.wantSub)
+			}
+			if slices.Contains(state.Trace, "design:approved-materialized") {
+				t.Fatalf("rejected out-of-band bundle must not mark design:approved-materialized")
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
@@ -581,11 +582,21 @@ func snapshotApprovedDesignBundle(ctx hatchet.Context, rt devFlowRuntime, state 
 	if !found {
 		return nil
 	}
-	cleanB64, err := packCleanVisualBundle(bundle, spec.effectiveMarkdownFile())
+	rawTarGz, err := packCleanVisualBundleBytes(bundle, spec.effectiveMarkdownFile())
 	if err != nil {
 		return fmt.Errorf("pack approved design bundle: %w", err)
 	}
-	state.ApprovedDesignBundleB64 = cleanB64
+	if dir := strings.TrimSpace(rt.trajectoryDir); dir != "" {
+		key, saveErr := saveApprovedDesignBundleFile(dir, rawTarGz)
+		if saveErr != nil {
+			return fmt.Errorf("save approved design bundle: %w", saveErr)
+		}
+		state.ApprovedDesignBundleKey = key
+		state.ApprovedDesignBundleB64 = ""
+	} else {
+		state.ApprovedDesignBundleKey = ""
+		state.ApprovedDesignBundleB64 = base64.StdEncoding.EncodeToString(rawTarGz)
+	}
 	state.HasApprovedDesignMockups = true
 	state.Trace = append(state.Trace, "design:approved-bundle-saved")
 	return nil
