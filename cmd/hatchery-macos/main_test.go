@@ -12,10 +12,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
+	"hatchery/internal/cockpit"
 	"hatchery/internal/microvm"
+	"hatchery/internal/trajectory"
 )
 
 func TestDecodeKeychainToken(t *testing.T) {
@@ -531,4 +536,186 @@ func TestPrepareJobEnvMobbinCredential(t *testing.T) {
 			t.Fatalf("parseKeychainAccounts = %v, want %v", got, want)
 		}
 	})
+}
+
+type fakeMacHatchetContext struct {
+	hatchet.Context
+	ctx         context.Context
+	runID       string
+	parentRunID *string
+
+	mu   sync.Mutex
+	logs []string
+}
+
+func (f *fakeMacHatchetContext) Deadline() (time.Time, bool)  { return f.ctx.Deadline() }
+func (f *fakeMacHatchetContext) Done() <-chan struct{}        { return f.ctx.Done() }
+func (f *fakeMacHatchetContext) Err() error                   { return f.ctx.Err() }
+func (f *fakeMacHatchetContext) Value(key any) any            { return f.ctx.Value(key) }
+func (f *fakeMacHatchetContext) GetContext() context.Context  { return f.ctx }
+func (f *fakeMacHatchetContext) WorkflowRunId() string        { return f.runID }       //nolint:revive // implements hatchet.Context
+func (f *fakeMacHatchetContext) ParentWorkflowRunId() *string { return f.parentRunID } //nolint:revive // implements hatchet.Context
+
+func (f *fakeMacHatchetContext) Log(message string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.logs = append(f.logs, message)
+}
+
+func (f *fakeMacHatchetContext) allLogs() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return strings.Join(f.logs, "\n")
+}
+
+type recordedMacEvent struct {
+	topic string
+	env   cockpit.StreamEnvelope
+}
+
+type fakeMacPublisher struct {
+	mu      sync.Mutex
+	events  []recordedMacEvent
+	failErr error
+}
+
+func (f *fakeMacPublisher) Publish(_ context.Context, topic string, env cockpit.StreamEnvelope) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failErr != nil {
+		return f.failErr
+	}
+	f.events = append(f.events, recordedMacEvent{topic: topic, env: env})
+	return nil
+}
+
+func (f *fakeMacPublisher) snapshot() []recordedMacEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.events)
+}
+
+func TestResolveMacStreamRunID(t *testing.T) {
+	parentFromCtx := "parent-from-ctx"
+	hctx := &fakeMacHatchetContext{
+		ctx:         context.Background(),
+		runID:       "child-run-id",
+		parentRunID: &parentFromCtx,
+	}
+
+	if got := resolveMacStreamRunID(hctx, microvm.StepInput{ParentRunID: "explicit-parent"}); got != "explicit-parent" {
+		t.Fatalf("explicit ParentRunID = %q, want explicit-parent", got)
+	}
+	if got := resolveMacStreamRunID(hctx, microvm.StepInput{}); got != "parent-from-ctx" {
+		t.Fatalf("ctx ParentWorkflowRunId = %q, want parent-from-ctx", got)
+	}
+	hctx.parentRunID = nil
+	if got := resolveMacStreamRunID(hctx, microvm.StepInput{}); got != "child-run-id" {
+		t.Fatalf("fallback WorkflowRunId = %q, want child-run-id", got)
+	}
+}
+
+func TestExecuteMacCommandLiveStreamTap(t *testing.T) {
+	const parentRunID = "77777777-7777-7777-7777-777777777777"
+	secret := "sk-mel-" + strings.Repeat("M4cT", 5)
+	workDir := t.TempDir()
+	jobDir := t.TempDir()
+
+	ndjson := strings.Join([]string{
+		`{"type":"step_start","sessionID":"ses_mac_1","model":"melious/glm-5.3"}`,
+		`{"type":"tool_use","sessionID":"ses_mac_1","part":{"id":"p1","type":"tool","callID":"c1","tool":"read","state":{"status":"completed","input":{"filePath":"` + filepath.Join(workDir, "App.swift") + `"}}}}`,
+		`{"type":"tool_use","sessionID":"ses_mac_1","part":{"id":"p2","type":"tool","callID":"c2","tool":"bash","state":{"status":"completed","input":{"command":"xcodebuild test token=` + secret + `"},"metadata":{"exitCode":0}}}}`,
+		`{"type":"text","sessionID":"ses_mac_1","part":{"id":"p3","type":"text","text":"{\"verdict\":\"approve\",\"summary\":\"All iOS checks green (` + secret + `)\"}"}}`,
+		`{"type":"step_finish","sessionID":"ses_mac_1","part":{"id":"p4","type":"step-finish","reason":"stop","tokens":{"input":1200,"output":250,"reasoning":50,"cache":{"read":100,"write":0}}}}`,
+	}, "\n")
+
+	streamFile := filepath.Join(workDir, "stream.ndjson")
+	if err := os.WriteFile(streamFile, []byte(ndjson+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	pub := &fakeMacPublisher{}
+	hctx := &fakeMacHatchetContext{ctx: context.Background(), runID: "child-mac-job"}
+
+	res, err := executeMacCommand(hctx, macExecSpec{
+		JobID:       "child-mac-job",
+		JobDir:      jobDir,
+		WorkDir:     workDir,
+		Stage:       "code-review",
+		Command:     "cat " + streamFile,
+		Redact:      []string{secret},
+		StreamRunID: parentRunID,
+		IssueID:     "SAC-427",
+		Repo:        "sachin/hatchery-ios-test",
+		Phase:       "build",
+		Model:       "melious/glm-5.3",
+		Publisher:   pub,
+	})
+	if err != nil || res.State != "completed" {
+		t.Fatalf("executeMacCommand = (%+v, %v)", res, err)
+	}
+
+	events := pub.snapshot()
+	var (
+		hasMacHeartbeat bool
+		hasRead         bool
+		hasVerify       bool
+		hasVerdict      bool
+		hasCost         bool
+	)
+	for _, ev := range events {
+		if ev.topic != cockpit.RunStreamTopic(parentRunID) {
+			t.Fatalf("topic = %q, want %q", ev.topic, cockpit.RunStreamTopic(parentRunID))
+		}
+		raw, _ := json.Marshal(ev.env)
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("mac stream envelope leaked secret: %s", string(raw))
+		}
+		switch ev.env.Type {
+		case cockpit.EventHeartbeat:
+			if ev.env.Heartbeat != nil && ev.env.Heartbeat.State == cockpit.HeartbeatLive && ev.env.Heartbeat.Message == macStreamSlotName {
+				hasMacHeartbeat = true
+			}
+		case cockpit.EventActivity:
+			if ev.env.Activity != nil && ev.env.Activity.Kind == trajectory.SemanticRead {
+				hasRead = true
+			}
+			if ev.env.Activity != nil && ev.env.Activity.Kind == trajectory.SemanticVerify {
+				hasVerify = true
+			}
+		case cockpit.EventAdversaryFindings:
+			if ev.env.AdversaryFindings != nil && ev.env.AdversaryFindings.Verdict == "approve" {
+				hasVerdict = true
+			}
+		case cockpit.EventCostUpdate:
+			if ev.env.CostUpdate != nil && ev.env.CostUpdate.TotalTokens > 0 {
+				hasCost = true
+			}
+		}
+	}
+	if !hasMacHeartbeat || !hasRead || !hasVerify || !hasVerdict || !hasCost {
+		t.Fatalf("missing expected mac stream events: hb=%v read=%v verify=%v verdict=%v cost=%v (all=%+v)",
+			hasMacHeartbeat, hasRead, hasVerify, hasVerdict, hasCost, events)
+	}
+
+	// Verify fail-open when publisher returns errors.
+	failPub := &fakeMacPublisher{failErr: errors.New("streams unavailable")}
+	failCtx := &fakeMacHatchetContext{ctx: context.Background(), runID: "child-mac-failopen"}
+	failRes, err := executeMacCommand(failCtx, macExecSpec{
+		JobID:       "child-mac-failopen",
+		JobDir:      t.TempDir(),
+		WorkDir:     workDir,
+		Stage:       "implement",
+		Command:     "cat " + streamFile,
+		StreamRunID: parentRunID,
+		IssueID:     "SAC-427",
+		Phase:       "build",
+		Publisher:   failPub,
+	})
+	if err != nil || failRes.State != "completed" {
+		t.Fatalf("fail-open executeMacCommand = (%+v, %v)", failRes, err)
+	}
+	if !strings.Contains(failCtx.allLogs(), "[cockpit] publish") {
+		t.Fatalf("expected non-fatal cockpit publish warning, got:\n%s", failCtx.allLogs())
+	}
 }

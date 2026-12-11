@@ -151,6 +151,7 @@ func handleBugReproduce(ctx hatchet.DurableContext, raw devFlowInput, parent *ha
 	if err != nil {
 		return state, fmt.Errorf("reproduce: %w", err)
 	}
+	codeRT.emitPhaseTransition(ctx, state.IssueID, "reproduce", "running", "Reproducing bug", "reproduce", "")
 
 	var humanGuidance string
 	for attempt := 1; ; attempt++ {
@@ -190,12 +191,14 @@ func handleBugReproduce(ctx hatchet.DurableContext, raw devFlowInput, parent *ha
 			state.ReproCommand = verdict.ReproCommand
 			state.FailureExcerpt = verdict.FailureExcerpt
 			state.Trace = append(state.Trace, "reproduce:reproduced")
+			codeRT.emitPhaseTransition(ctx, state.IssueID, "reproduce", "done", "Bug reproduced", "reproduce", state.RootCause)
 			return state, nil
 		case "already_fixed":
 			state.BugReproStatus = "already_fixed"
 			state.RootCause = cmp.Or(verdict.RootCause, verdict.Summary)
 			state.ShortCircuited = true
 			state.Trace = append(state.Trace, "reproduce:already_fixed")
+			codeRT.emitPhaseTransition(ctx, state.IssueID, "reproduce", "done", "Already fixed", "reproduce", state.RootCause)
 			return state, nil
 		case "cannot_reproduce":
 			state.BugReproStatus = "cannot_reproduce"
@@ -266,6 +269,7 @@ func handleFixBug(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.
 	if err != nil {
 		return state, fmt.Errorf("fix-bug: %w", err)
 	}
+	codeRT.emitPhaseTransition(ctx, state.IssueID, "fix", "running", "Implementing bugfix", "fix-bug", "")
 	state.ImplCycles = 0
 	if err := runSingleBugFixCycle(ctx, codeRT, in, &state, ""); err != nil {
 		return state, err
@@ -470,6 +474,7 @@ func runSandboxedBugReview(
 		return reviewVerdict{}, fmt.Errorf("code-review cycle %d: %w", reviewCycle, err)
 	}
 	state.Trace = append(state.Trace, fmt.Sprintf("code-review:%d:%s", reviewCycle, verdict.Verdict))
+	codeRT.emitAdversaryFindings(ctx, state.IssueID, "fix", "code-review", in.Models.BugReviewer, verdict, codeRT.verdictCostUSD(in.Models.BugReviewer, out))
 	return verdict, nil
 }
 
@@ -505,6 +510,7 @@ func handleBugCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hat
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: %w", err)
 	}
+	rt.emitPhaseTransition(ctx, state.IssueID, "ci_and_merge", "running", "Running CI checks", "ci-and-fix", "")
 	return runCIAndFix(ctx, in, state, rt)
 }
 
@@ -539,13 +545,19 @@ func handleBugMergePR(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 			return state, err
 		}
 		codeRT.recordHumanPRRevisions(ctx, state)
+		codeRT.emitPhaseTransition(ctx, state.IssueID, "ci_and_merge", "done", "PR merged", "merge-pr", "")
 		return state, nil
 	}
 
 	if !hasForge || state.PRNumber <= 0 {
 		return state, errors.New("merge-pr: forge PR is required for human PR review fallback")
 	}
-	return runBugPRHumanReviewFallback(ctx, codeRT, in, provider, state)
+	codeRT.emitPhaseTransition(ctx, state.IssueID, "ci_and_merge", "waiting", "Awaiting PR Approval", "merge-pr", "")
+	outState, err := runBugPRHumanReviewFallback(ctx, codeRT, in, provider, state)
+	if err == nil {
+		codeRT.emitPhaseTransition(ctx, outState.IssueID, "ci_and_merge", "done", "PR merged", "merge-pr", "")
+	}
+	return outState, err
 }
 
 func runBugPRHumanReviewFallback(
@@ -631,5 +643,6 @@ func handleBugConclude(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Ta
 	if err := rt.moveLinear(ctx, state.IssueID, "Testing", "Hatchery Concluder", state.Report); err != nil {
 		return state, fmt.Errorf("conclude: move issue to Testing: %w", err)
 	}
+	rt.emitPhaseTransition(ctx, state.IssueID, "testing", "done", "Ready for Testing", "conclude", "")
 	return state, nil
 }

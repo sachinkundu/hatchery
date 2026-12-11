@@ -3,7 +3,9 @@ package executil
 import (
 	"bytes"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"hatchery/internal/microvm"
@@ -80,5 +82,71 @@ func TestWriteGitAskPass(t *testing.T) {
 	}
 	if !strings.Contains(string(content), "GIT_TOKEN") || !strings.Contains(string(content), "FORGEJO_TOKEN") {
 		t.Fatalf("unexpected script content: %s", content)
+	}
+}
+
+func TestBoundedLogWriterLineObserverAndRedaction(t *testing.T) {
+	var persisted bytes.Buffer
+	secretPrefix := "sk-mel-"
+	secretSuffix := strings.Repeat("T3sT", 4)
+	secret := secretPrefix + secretSuffix
+	w := NewBoundedLogWriter(&persisted, 1024, 256, []string{secret})
+
+	var (
+		mu          sync.Mutex
+		observed    []string
+		seenWritten int64
+	)
+	w.SetLineObserver(func(line string) {
+		// Calling Written() inside the callback verifies we do not hold w.mu during observer invocation.
+		written := w.Written()
+		mu.Lock()
+		observed = append(observed, line)
+		seenWritten = written
+		mu.Unlock()
+	})
+
+	// Split both lines and the secret across multiple Write calls, including CRLF and trailing partial line.
+	chunks := []string{
+		"line1 token=" + secretPrefix,
+		secretSuffix + "\r\nline2 ",
+		"inline=" + secret + "\npartial-tail " + secret,
+	}
+	for _, chunk := range chunks {
+		if _, err := w.Write([]byte(chunk)); err != nil {
+			t.Fatalf("Write(%q): %v", chunk, err)
+		}
+	}
+
+	mu.Lock()
+	beforeFlush := slices.Clone(observed)
+	mu.Unlock()
+	if len(beforeFlush) != 2 {
+		t.Fatalf("observed before flush = %q, want 2 complete lines", beforeFlush)
+	}
+
+	w.FlushObserver()
+	w.FlushObserver() // second flush must be a no-op
+
+	mu.Lock()
+	got := slices.Clone(observed)
+	gotWritten := seenWritten
+	mu.Unlock()
+
+	want := []string{
+		"line1 token=" + microvm.RedactedPlaceholder,
+		"line2 inline=" + microvm.RedactedPlaceholder,
+		"partial-tail " + microvm.RedactedPlaceholder,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("observed = %q, want %q", got, want)
+	}
+	if gotWritten <= 0 {
+		t.Fatalf("expected positive Written() inside observer callback, got %d", gotWritten)
+	}
+	for _, line := range got {
+		if strings.Contains(line, secret) {
+			t.Fatalf("observer leaked secret in line %q", line)
+		}
 	}
 }

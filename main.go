@@ -20,6 +20,7 @@ import (
 	"hatchery/internal/models"
 	"hatchery/internal/otel"
 	"hatchery/internal/prompts"
+	"hatchery/internal/trajectory"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 	"go.opentelemetry.io/otel/trace"
@@ -112,10 +113,31 @@ func runStandaloneSandboxJob(
 	if cycle == 0 {
 		cycle = 1
 	}
+	var stream *sandboxStreamContext
+	if rt.cockpit != nil {
+		cfg, cfgErr := rt.loadModelsConfig()
+		if cfgErr != nil {
+			cfg = models.DefaultConfig()
+		}
+		stageName := strings.TrimSpace(input.Stage)
+		stream = &sandboxStreamContext{
+			accumulator: trajectory.NewStreamAccumulator("/work/workspace"),
+			publisher:   rt.cockpit,
+			runID:       safeWorkflowRunID(ctx, input.ParentRunID),
+			issueID:     strings.TrimSpace(input.IssueID),
+			repo:        strings.TrimSpace(input.Repo),
+			phase:       strings.TrimSpace(input.Phase),
+			stepID:      stageName,
+			stepTitle:   stepTitleForStage(stageName),
+			model:       strings.TrimSpace(input.Model),
+			modelsCfg:   cfg,
+			slot:        sandboxSlotLinuxVM,
+		}
+	}
 	if input.Stage != "" || input.Cycle != 0 {
-		res, err = executeSandboxStep(ctx, sandbox, input.Stage, cycle, req)
+		res, err = executeSandboxStepWithStream(ctx, sandbox, input.Stage, cycle, req, stream)
 	} else {
-		res, err = executeSandbox(ctx, sandbox, req)
+		res, err = executeSandboxWithIDAndStream(ctx, sandbox, ctx.WorkflowRunId(), req, stream)
 	}
 	endTime := time.Now().UTC()
 
@@ -187,11 +209,13 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 		return devFlowRuntime{}, fmt.Errorf("load prompt templates from %q: %w", promptsDir, err)
 	}
 
+	cockpitPub := newHatchetCockpitPublisher(client)
 	rt := devFlowRuntime{
-		sandbox:        httpSandboxRunner{client: sandbox},
+		sandbox:        httpSandboxRunner{client: sandbox, publisher: cockpitPub},
 		macosSandbox:   hatchetMacSandboxRunner{client: client},
 		prompts:        promptStore,
 		tracer:         tracer,
+		cockpit:        cockpitPub,
 		evalGate:       runLocalHarborCompare,
 		trajectoryDir:  strings.TrimSpace(os.Getenv("HATCHERY_TRAJECTORY_DIR")),
 		triggerBugFlow: newBugFlowTrigger(client),

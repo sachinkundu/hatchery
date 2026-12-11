@@ -15,6 +15,7 @@ import (
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
+	"hatchery/internal/cockpit"
 	"hatchery/internal/forge"
 	"hatchery/internal/microvm"
 	"hatchery/internal/prompts"
@@ -54,10 +55,12 @@ func handlePlanDemo(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.planningRootfsImage())
+	rt.emitPhaseTransition(ctx, state.IssueID, "specs", "running", "Planning visual demo", "plan-demo", "")
 
 	if err := runPlanDemoLoop(ctx, rt, in, &state); err != nil {
 		return state, err
 	}
+	rt.emitPhaseTransition(ctx, state.IssueID, "specs", "done", "Visual demo planned", "plan-demo", "")
 	return state, nil
 }
 
@@ -127,6 +130,12 @@ func runSandboxedDemoVerify(
 	cycle int,
 	restoreState string,
 ) (reviewVerdict, error) {
+	codeRT.emitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
+		Phase:  "build",
+		StepID: "demo-run",
+		Title:  "Replay visual demo",
+		State:  "running",
+	})
 	runRes, runErr := codeRT.sandbox.RunStep(ctx, "demo-run", cycle, microvm.Request{
 		Command:    buildDemoReplayCommand(),
 		ResumeFrom: state.codeWorkspaceID(),
@@ -142,6 +151,13 @@ func runSandboxedDemoVerify(
 			detail = runErr.Error()
 		}
 		state.Trace = append(state.Trace, fmt.Sprintf("demo-run:%d:fail", cycle))
+		codeRT.emitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
+			Phase:    "build",
+			StepID:   "demo-run",
+			Title:    "Replay visual demo",
+			Subtitle: "Clean-slate demo script failed",
+			State:    "failed",
+		})
 		return reviewVerdict{
 			Verdict:  "revise",
 			Summary:  "Demo script (.hatchery/demo/run.sh) failed clean-slate replay",
@@ -149,6 +165,12 @@ func runSandboxedDemoVerify(
 		}, nil
 	}
 	state.Trace = append(state.Trace, fmt.Sprintf("demo-run:%d:pass", cycle))
+	codeRT.emitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
+		Phase:  "build",
+		StepID: "demo-run",
+		Title:  "Replay visual demo",
+		State:  "done",
+	})
 
 	promptText, err := codeRT.renderPrompt(prompts.DemoVerifier, state.demoVerifierPromptData(cycle))
 	if err != nil {
@@ -173,6 +195,7 @@ func runSandboxedDemoVerify(
 		return reviewVerdict{}, fmt.Errorf("demo-verify cycle %d: %w", cycle, err)
 	}
 	state.Trace = append(state.Trace, fmt.Sprintf("demo-verify:%d:%s", cycle, verdict.Verdict))
+	codeRT.emitAdversaryFindings(ctx, state.IssueID, "build", "demo-verify", in.Models.DemoVerifier, verdict, codeRT.verdictCostUSD(in.Models.DemoVerifier, out))
 	return verdict, nil
 }
 

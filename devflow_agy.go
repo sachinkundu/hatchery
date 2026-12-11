@@ -14,6 +14,7 @@ import (
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
+	"hatchery/internal/cockpit"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
 	"hatchery/internal/prompts"
@@ -75,8 +76,13 @@ type sandboxImageEnsurer interface {
 }
 
 type httpSandboxRunner struct {
-	client *http.Client
-	image  string
+	client    *http.Client
+	image     string
+	publisher cockpitEventPublisher
+	issueID   string
+	repo      string
+	phase     string
+	modelsCfg models.Config
 }
 
 func (r httpSandboxRunner) withImage(image string) httpSandboxRunner {
@@ -87,6 +93,22 @@ func (r httpSandboxRunner) withImage(image string) httpSandboxRunner {
 func (r httpSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycle int, req microvm.Request) (microvm.Result, error) {
 	if req.Image == "" && r.image != "" {
 		req.Image = r.image
+	}
+	if r.publisher != nil {
+		stream := &sandboxStreamContext{
+			accumulator: trajectory.NewStreamAccumulator("/work/workspace"),
+			publisher:   r.publisher,
+			runID:       safeWorkflowRunID(ctx, ""),
+			issueID:     r.issueID,
+			repo:        r.repo,
+			phase:       cmp.Or(r.phase, phaseForStage("", stage)),
+			stepID:      stage,
+			stepTitle:   stepTitleForStage(stage),
+			model:       req.Model,
+			modelsCfg:   r.modelsCfg,
+			slot:        sandboxSlotLinuxVM,
+		}
+		return executeSandboxStepWithStream(ctx, r.client, stage, cycle, req, stream)
 	}
 	return executeSandboxStep(ctx, r.client, stage, cycle, req)
 }
@@ -103,6 +125,9 @@ type hatchetMacSandboxRunner struct {
 	client       *hatchet.Client
 	cacheKey     string
 	developerDir string
+	issueID      string
+	repo         string
+	phase        string
 }
 
 func (r hatchetMacSandboxRunner) withProjectContext(cacheKey, developerDir string) hatchetMacSandboxRunner {
@@ -122,6 +147,10 @@ func (r hatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycl
 		Credentials:  req.Credentials,
 		CacheKey:     r.cacheKey,
 		DeveloperDir: r.developerDir,
+		ParentRunID:  safeWorkflowRunID(ctx, ""),
+		IssueID:      r.issueID,
+		Repo:         cmp.Or(r.repo, r.cacheKey),
+		Phase:        cmp.Or(r.phase, phaseForStage("", stage)),
 	}
 	wr, err := r.client.Run(ctx, "ios-sandbox-job", input)
 	if err != nil {
@@ -1355,9 +1384,18 @@ func executeAgentAttemptWithAuth(
 		Model:       prep.Model,
 		Credentials: mergeStepCredentials(prep.Credential, spec.Credentials),
 	}
+	phase := phaseForStage(spec.Workflow, spec.Stage)
+	stepRT := rt.withSandboxStream(spec.IssueID, spec.Repo, phase)
+	stepRT.emitLedgerStep(ctx, spec.IssueID, cockpit.LedgerStepPayload{
+		Phase:  phase,
+		StepID: spec.Stage,
+		Title:  stepTitleForStage(spec.Stage),
+		State:  "running",
+		Model:  cmp.Or(prep.Model, spec.Model),
+	})
 	startTime := time.Now().UTC()
-	res, runErr := rt.sandbox.RunStep(ctx, stage, spec.Cycle, req)
-	stdout, stderr := readFullStepLogs(ctx, rt.sandbox, res)
+	res, runErr := stepRT.sandbox.RunStep(ctx, stage, spec.Cycle, req)
+	stdout, stderr := readFullStepLogs(ctx, stepRT.sandbox, res)
 	endTime := time.Now().UTC()
 
 	parsed, parseErr := parseAgyOutput(stdout)

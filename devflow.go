@@ -15,6 +15,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 	"go.opentelemetry.io/otel/trace"
 
+	"hatchery/internal/cockpit"
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
@@ -56,6 +57,7 @@ type devFlowRuntime struct {
 	forge          forgeFactory
 	prompts        prompts.Store
 	tracer         trace.Tracer
+	cockpit        cockpitEventPublisher
 	langfuse       scorePoster
 	langfuseMiner  langfuseFrictionMiner
 	evalGate       harborEvalGateRunner
@@ -444,14 +446,17 @@ func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, err
 		if rt.sandbox == nil {
 			return devFlowRuntime{}, errors.New("sandbox runner is not configured")
 		}
-		return rt.withProjectImage(state.effectiveRootfsImage()), nil
+		return rt.withProjectImage(state.effectiveRootfsImage()).withSandboxStream(state.IssueID, state.Repo, ""), nil
 	}
 	if rt.macosSandbox == nil {
 		return devFlowRuntime{}, errors.New("macos sandbox runner is not configured for code_runner=macos")
 	}
 	codeRT := rt
 	if mac, ok := rt.macosSandbox.(hatchetMacSandboxRunner); ok {
-		codeRT.sandbox = mac.withProjectContext(state.Repo, state.DeveloperDir)
+		mac = mac.withProjectContext(state.Repo, state.DeveloperDir)
+		mac.issueID = state.IssueID
+		mac.repo = state.Repo
+		codeRT.sandbox = mac
 	} else {
 		codeRT.sandbox = rt.macosSandbox
 	}
@@ -1228,9 +1233,32 @@ func runCIAndFix(ctx hatchet.DurableContext, in devFlowInput, state devFlowState
 	}
 	state.Trace = append(state.Trace, "linear:CI & Fixing")
 
+	ciPhase := "build"
+	if strings.TrimSpace(state.ChangeID) == "" {
+		ciPhase = "ci_and_merge"
+	}
+	codeRT.emitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
+		Phase:  ciPhase,
+		StepID: "ci-and-fix",
+		Title:  "CI verification",
+		State:  "running",
+	})
 	if err := ensureCIGreen(ctx, codeRT, in, provider, &state, "CI & Fixing"); err != nil {
+		codeRT.emitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
+			Phase:    ciPhase,
+			StepID:   "ci-and-fix",
+			Title:    "CI verification",
+			Subtitle: err.Error(),
+			State:    "failed",
+		})
 		return state, err
 	}
+	codeRT.emitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
+		Phase:  ciPhase,
+		StepID: "ci-and-fix",
+		Title:  "CI verification",
+		State:  "done",
+	})
 	codeRT.recordCIFirstPass(ctx, state)
 	return state, nil
 }
@@ -1484,6 +1512,7 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return state, fmt.Errorf("pr-review: init forge provider: %w", err)
 	}
+	codeRT.emitPhaseTransition(ctx, state.IssueID, "final_pr", "running", "Preparing PR for review", "pr-review", "")
 
 	if _, err := publishDemoToPR(ctx, codeRT, provider, &state); err != nil {
 		return state, fmt.Errorf("pr-review: %w", err)
@@ -1515,12 +1544,15 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		state.PRApproved = true
 		state.Trace = append(state.Trace, "gate:pr:auto-approve", "pr:merged")
 		codeRT.recordHumanPRRevisions(ctx, state)
+		codeRT.emitPhaseTransition(ctx, state.IssueID, "final_pr", "done", "PR merged", "pr-review", "")
 		return state, nil
 	}
 
+	codeRT.emitPhaseTransition(ctx, state.IssueID, "final_pr", "waiting", "Awaiting PR Approval", "pr-review", "")
 	outState, err := observePRSurface(ctx, codeRT, in, provider, state, resolveBotUsername(in, state))
 	if err == nil {
 		codeRT.recordHumanPRRevisions(ctx, outState)
+		codeRT.emitPhaseTransition(ctx, outState.IssueID, "final_pr", "done", "PR merged", "pr-review", "")
 	}
 	return outState, err
 }
@@ -1700,6 +1732,7 @@ func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err := rt.moveLinear(ctx, state.IssueID, "Done", "Hatchery Concluder", state.Report); err != nil {
 		return state, fmt.Errorf("conclude: move issue to Done: %w", err)
 	}
+	rt.emitPhaseTransition(ctx, state.IssueID, "final_pr", "done", "Done", "conclude", "")
 	return state, nil
 }
 

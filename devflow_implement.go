@@ -36,6 +36,7 @@ func handleApplyChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hat
 	if err != nil {
 		return state, fmt.Errorf("apply-change: %w", err)
 	}
+	codeRT.emitPhaseTransition(ctx, state.IssueID, "build", "running", "Implementing change", "apply-change", "")
 	if !slices.Contains(state.Trace, "linear:In Progress") {
 		if err := codeRT.moveLinear(ctx, state.IssueID, "In Progress", "", ""); err != nil {
 			return state, fmt.Errorf("apply-change: move issue to In Progress: %w", err)

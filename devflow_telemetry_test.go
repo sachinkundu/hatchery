@@ -21,6 +21,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"hatchery/internal/cockpit"
 	"hatchery/internal/forge"
 	"hatchery/internal/langfuse"
 	"hatchery/internal/microvm"
@@ -567,5 +568,128 @@ func TestOpenCodeTelemetryATIFAndLangfuseSpans(t *testing.T) {
 	defer scoreMu.Unlock()
 	if len(scores) != 1 || scores[0]["name"] != langfuse.ScoreToolErrorRate || scores[0]["value"] != 0.25 {
 		t.Fatalf("unexpected Langfuse scores: %+v", scores)
+	}
+}
+
+func TestCockpitDurableStreamWorkflowMarkersAndFailOpen(t *testing.T) {
+	const runID = "44444444-4444-4444-4444-444444444444"
+	reviewOut := strings.Join([]string{
+		`{"event":"init","conversation_id":"conv-c1","init":{"model":"melious/glm-5.3"}}`,
+		`{"event":"result","result":{"conversation_id":"conv-c1","status":"SUCCESS","structured_output":{"verdict":"approve","summary":"Clean diff","findings":[{"category":"quality","severity":"low","path":"sandbox.go","line":10,"title":"Nit","message":"Looks good"}]},"duration_seconds":2.0,"usage":{"input_tokens":2000,"output_tokens":400,"total_tokens":2400}}}`,
+	}, "\n")
+
+	pub := &fakeCockpitPublisher{}
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			return microvm.Result{
+				ID:     runID + "-" + call.stage + "-1",
+				State:  "completed",
+				Stdout: reviewOut,
+			}, nil
+		},
+	}
+	fg := &fakeForgeProvider{
+		prResp: forge.PullRequest{Number: 22, HTMLURL: "https://forgejo.local/sachin/hatchery/pulls/22", HeadSHA: "deadbeef"},
+	}
+	rt := devFlowRuntime{
+		sandbox: sb,
+		prompts: mustTestPrompts(t),
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		cockpit: pub,
+	}
+
+	dctx := &fakeDurableContext{
+		ctx:   context.Background(),
+		runID: runID,
+		parentState: devFlowState{
+			IssueID:        "SAC-427",
+			Title:          "Live stream bridge",
+			Repo:           "sachin/hatchery",
+			Branch:         "hatchery/sac-427",
+			BaseBranch:     "main",
+			ChangeID:       "sac-427",
+			WorkspaceJobID: "ws-1",
+			PRNumber:       22,
+			HeadSHA:        "deadbeef",
+			ImplCycles:     1,
+		},
+	}
+
+	state, err := handleCodeReview(dctx, devFlowInput{IssueID: "SAC-427", Repo: "sachin/hatchery"}, nil, rt)
+	if err != nil {
+		t.Fatalf("handleCodeReview: %v", err)
+	}
+	dctx.parentState = state
+	state, err = handleCIAndFix(dctx, devFlowInput{IssueID: "SAC-427", Repo: "sachin/hatchery"}, nil, rt)
+	if err != nil {
+		t.Fatalf("handleCIAndFix: %v", err)
+	}
+	dctx.parentState = state
+	if _, err := handlePRReview(dctx, devFlowInput{IssueID: "SAC-427", Repo: "sachin/hatchery", WaitForHuman: false}, nil, rt); err != nil {
+		t.Fatalf("handlePRReview: %v", err)
+	}
+
+	events := pub.snapshot()
+	seenTypes := map[cockpit.EnvelopeType]int{}
+	hasFinalPRDone := false
+	hasAdversaryFinding := false
+	for _, ev := range events {
+		if ev.topic != cockpit.RunStreamTopic(runID) {
+			t.Fatalf("topic = %q, want %q", ev.topic, cockpit.RunStreamTopic(runID))
+		}
+		seenTypes[ev.env.Type]++
+		if ev.env.Type == cockpit.EventPhaseTransition && ev.env.PhaseTransition != nil &&
+			ev.env.PhaseTransition.Phase == "final_pr" && ev.env.PhaseTransition.State == "done" {
+			hasFinalPRDone = true
+		}
+		if ev.env.Type == cockpit.EventAdversaryFindings && ev.env.AdversaryFindings != nil &&
+			ev.env.AdversaryFindings.Verdict == "approve" && len(ev.env.AdversaryFindings.Findings) == 1 {
+			hasAdversaryFinding = true
+		}
+	}
+	for _, want := range []cockpit.EnvelopeType{
+		cockpit.EventPhaseTransition,
+		cockpit.EventLedgerStep,
+		cockpit.EventAdversaryFindings,
+		cockpit.EventCostUpdate,
+	} {
+		if seenTypes[want] == 0 {
+			t.Fatalf("missing expected cockpit envelope type %q in %+v", want, seenTypes)
+		}
+	}
+	if !hasFinalPRDone {
+		t.Fatalf("expected final_pr done phase_transition in %+v", events)
+	}
+	if !hasAdversaryFinding {
+		t.Fatalf("expected structured adversary_findings envelope in %+v", events)
+	}
+
+	// Nil publisher is a safe no-op, and failing publisher logs non-fatally without failing tasks.
+	nilRT := devFlowRuntime{}
+	nilRT.emitPhaseTransition(dctx, "SAC-427", "build", "running", "Testing nil", "test", "")
+
+	failPub := &fakeCockpitPublisher{failErr: errors.New("hatchet streams down")}
+	failRT := rt
+	failRT.cockpit = failPub
+	failCtx := newFakeHatchetContext(context.Background(), runID)
+	failRT.publishCockpitEvent(failCtx, runID, cockpit.StreamEnvelope{
+		Type: cockpit.EventPhaseTransition,
+		PhaseTransition: &cockpit.PhaseTransitionPayload{
+			Phase: "build",
+			State: "running",
+		},
+	})
+	if !strings.Contains(failCtx.allLogs(), "[cockpit] publish phase_transition") {
+		t.Fatalf("expected non-fatal cockpit publish log, got:\n%s", failCtx.allLogs())
+	}
+
+	// Verify withSandboxStream propagates issue/repo/phase onto macOS runner metadata.
+	macRT := devFlowRuntime{
+		sandbox: hatchetMacSandboxRunner{cacheKey: "sachin/ios-app"},
+		cockpit: pub,
+	}.withSandboxStream("SAC-427", "sachin/ios-app", "build")
+	macRunner, ok := macRT.sandbox.(hatchetMacSandboxRunner)
+	if !ok || macRunner.issueID != "SAC-427" || macRunner.repo != "sachin/ios-app" || macRunner.phase != "build" {
+		t.Fatalf("unexpected mac runner stream metadata: %+v", macRunner)
 	}
 }

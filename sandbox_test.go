@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,8 +19,11 @@ import (
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
+	"hatchery/internal/cockpit"
 	"hatchery/internal/executil"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
+	"hatchery/internal/trajectory"
 )
 
 type fakeHatchetContext struct {
@@ -784,5 +788,332 @@ func TestHTTPStagingCDClientAndRuntimeEnvWiring(t *testing.T) {
 	}
 	if stagingRT.stagingCD != nil {
 		t.Fatal("expected staging runtime to leave stagingCD nil")
+	}
+}
+
+type recordedCockpitEvent struct {
+	topic string
+	env   cockpit.StreamEnvelope
+}
+
+type fakeCockpitPublisher struct {
+	mu      sync.Mutex
+	events  []recordedCockpitEvent
+	failErr error
+}
+
+func (f *fakeCockpitPublisher) Publish(_ context.Context, topic string, env cockpit.StreamEnvelope) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failErr != nil {
+		return f.failErr
+	}
+	f.events = append(f.events, recordedCockpitEvent{topic: topic, env: env})
+	return nil
+}
+
+func (f *fakeCockpitPublisher) snapshot() []recordedCockpitEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]recordedCockpitEvent, len(f.events))
+	copy(out, f.events)
+	return out
+}
+
+func TestFetchSandboxLogRange(t *testing.T) {
+	payload := []byte("0123456789abcdefghij")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/jobs/job-206/artifacts/stdout.log", "/jobs/job-206/artifacts/stderr.log":
+			http.ServeContent(w, r, "log", time.Time{}, bytes.NewReader(payload))
+		case "/jobs/job-200/artifacts/stdout.log":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		case "/jobs/job-416/artifacts/stdout.log":
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		case "/jobs/job-404/artifacts/stdout.log":
+			http.NotFound(w, r)
+		case "/jobs/job-500/artifacts/stdout.log":
+			http.Error(w, "disk error", http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	client := newRedirectClient(t, srv)
+
+	// 206 Partial Content incremental reads (stdout.log and stderr.log).
+	chunk1, next1, err := fetchSandboxLogRange(context.Background(), client, "job-206", "stdout.log", 0, 10)
+	if err != nil || string(chunk1) != "0123456789" || next1 != 10 {
+		t.Fatalf("206 chunk1 = (%q, %d, %v), want (0123456789, 10, nil)", chunk1, next1, err)
+	}
+	stderrChunk, stderrNext, err := fetchSandboxLogRange(context.Background(), client, "job-206", "stderr.log", 5, 5)
+	if err != nil || string(stderrChunk) != "56789" || stderrNext != 10 {
+		t.Fatalf("206 stderrChunk = (%q, %d, %v), want (56789, 10, nil)", stderrChunk, stderrNext, err)
+	}
+	chunk2, next2, err := fetchSandboxLogRange(context.Background(), client, "job-206", "stdout.log", next1, 64)
+	if err != nil || string(chunk2) != "abcdefghij" || next2 != 20 {
+		t.Fatalf("206 chunk2 = (%q, %d, %v), want (abcdefghij, 20, nil)", chunk2, next2, err)
+	}
+	// Reading past EOF triggers 416 from ServeContent -> graceful empty slice.
+	chunkEOF, nextEOF, err := fetchSandboxLogRange(context.Background(), client, "job-206", "stdout.log", next2, 64)
+	if err != nil || len(chunkEOF) != 0 || nextEOF != 20 {
+		t.Fatalf("206 EOF = (%q, %d, %v), want (empty, 20, nil)", chunkEOF, nextEOF, err)
+	}
+
+	// 200 OK slices cleanly from offset and handles offset >= len.
+	okChunk, okNext, err := fetchSandboxLogRange(context.Background(), client, "job-200", "stdout.log", 10, 64)
+	if err != nil || string(okChunk) != "abcdefghij" || okNext != 20 {
+		t.Fatalf("200 slice = (%q, %d, %v), want (abcdefghij, 20, nil)", okChunk, okNext, err)
+	}
+	okEmpty, okEmptyNext, err := fetchSandboxLogRange(context.Background(), client, "job-200", "stdout.log", 20, 64)
+	if err != nil || len(okEmpty) != 0 || okEmptyNext != 20 {
+		t.Fatalf("200 past-eof = (%q, %d, %v), want (empty, 20, nil)", okEmpty, okEmptyNext, err)
+	}
+
+	// Explicit 416 and 404 return nil, offset, nil.
+	if c, n, err := fetchSandboxLogRange(context.Background(), client, "job-416", "stdout.log", 5, 10); err != nil || len(c) != 0 || n != 5 {
+		t.Fatalf("416 = (%q, %d, %v)", c, n, err)
+	}
+	if c, n, err := fetchSandboxLogRange(context.Background(), client, "job-404", "stdout.log", 5, 10); err != nil || len(c) != 0 || n != 5 {
+		t.Fatalf("404 = (%q, %d, %v)", c, n, err)
+	}
+
+	// 500 surfaces as sandboxHTTPError.
+	if _, _, err := fetchSandboxLogRange(context.Background(), client, "job-500", "stdout.log", 0, 10); err == nil {
+		t.Fatal("expected error for 500 status")
+	}
+}
+
+func TestSandboxPollerLiveRangeTailAndHeartbeats(t *testing.T) {
+	const runID = "550e8400-e29b-41d4-a716-446655440099"
+	secretTok := "ghp_" + strings.Repeat("S3cR", 7)
+
+	chunk1Lines := strings.Join([]string{
+		`{"event":"init","conversation_id":"conv-live","init":{"cwd":"/work/workspace","model":"gemini-4-neon-high"}}`,
+		`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"update_focus","tool_info":{"name":"update_focus","parameters":{"focus":"Inspecting sandbox tailing (` + secretTok + `)"}}}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/workspace/sandbox.go"}}}}`,
+		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"/work/workspace/sandbox.go","Target":"old","Replacement":"new1\nnew2"}}}}`,
+	}, "\n") + "\n"
+	chunk2Lines := strings.Join([]string{
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":1.2,"tool_info":{"name":"run_command","parameters":{"CommandLine":"go test ./..."},"output":"ok"}}}`,
+		`{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"agent_response","text_delta":"done","usage":{"input_tokens":1000,"output_tokens":200,"total_tokens":1200}}}`,
+		`{"event":"result","result":{"conversation_id":"conv-live","status":"SUCCESS","structured_output":{"verdict":"revise","summary":"Handle edge case","findings":[{"severity":"high","path":"/work/workspace/sandbox.go","line":42,"message":"Check 416"}]},"usage":{"input_tokens":1200,"output_tokens":300,"total_tokens":1500}}}`,
+	}, "\n") // intentionally no trailing newline to test Flush()
+
+	var (
+		mu      sync.Mutex
+		logData []byte
+		stepNum int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/artifacts/stdout.log") {
+			mu.Lock()
+			buf := append([]byte(nil), logData...)
+			mu.Unlock()
+			http.ServeContent(w, r, "stdout.log", time.Time{}, bytes.NewReader(buf))
+			return
+		}
+		mu.Lock()
+		stepNum++
+		n := stepNum
+		logLen := int64(len(logData))
+		mu.Unlock()
+
+		switch n {
+		case 1:
+			http.Error(w, "sandbox runner is busy", http.StatusConflict)
+		case 2:
+			_ = json.NewEncoder(w).Encode(microvm.Result{ID: "job-live", State: "running", StdoutBytes: logLen, ArtifactDir: "/jobs/job-live"})
+		case 3:
+			mu.Lock()
+			logData = append(logData, []byte(chunk1Lines)...)
+			logLen = int64(len(logData))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(microvm.Result{ID: "job-live", State: "running", StdoutBytes: logLen, ArtifactDir: "/jobs/job-live"})
+		case 4, 5:
+			// No new stdout bytes: tests live -> thinking -> stalled transitions.
+			_ = json.NewEncoder(w).Encode(microvm.Result{ID: "job-live", State: "running", StdoutBytes: logLen, ArtifactDir: "/jobs/job-live"})
+		case 6:
+			http.Error(w, "runner restarting", http.StatusServiceUnavailable)
+		case 7:
+			mu.Lock()
+			logData = append(logData, []byte(chunk2Lines)...)
+			logLen = int64(len(logData))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(microvm.Result{ID: "job-live", State: "completed", StdoutBytes: logLen, ArtifactDir: "/jobs/job-live"})
+		}
+	}))
+	defer srv.Close()
+
+	baseTime := time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC)
+	now := baseTime
+	pub := &fakeCockpitPublisher{}
+	ctx := newFakeHatchetContext(context.Background(), runID)
+
+	p := &sandboxPoller{
+		ctx:     ctx,
+		client:  srv.Client(),
+		id:      "job-live",
+		url:     srv.URL + "/jobs/job-live",
+		payload: []byte(`{"command":"agy -p hi"}`),
+		method:  http.MethodPut,
+		nowFn:   func() time.Time { return now },
+		stream: &sandboxStreamContext{
+			accumulator: trajectory.NewStreamAccumulator("/work/workspace"),
+			publisher:   pub,
+			runID:       runID,
+			issueID:     "SAC-427",
+			repo:        "sachin/hatchery",
+			phase:       "build",
+			stepID:      "code-review",
+			stepTitle:   "Adversary code review",
+			model:       "gemini-4-neon-high",
+			modelsCfg:   models.DefaultConfig(),
+			slot:        sandboxSlotLinuxVM,
+		},
+	}
+
+	// Step 1: 409 busy -> HeartbeatQueued.
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 1: done=%v err=%v", done, err)
+	}
+	// Step 2: PUT accepted -> HeartbeatLive.
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 2: done=%v err=%v", done, err)
+	}
+	// Step 3: chunk1 tailed -> FOCUS, READ, EDIT published & milestones logged.
+	now = now.Add(2 * time.Second)
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 3: done=%v err=%v", done, err)
+	}
+	// Step 4: +20s idle -> HeartbeatThinking.
+	now = now.Add(20 * time.Second)
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 4: done=%v err=%v", done, err)
+	}
+	// Step 5: +65s total idle -> HeartbeatStalled (vmHealthy=true).
+	now = now.Add(45 * time.Second)
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 5: done=%v err=%v", done, err)
+	}
+	// Step 6: 503 unreachable (after resetting lastHeartbeat to live to verify transition on unreachable).
+	p.lastHeartbeat = cockpit.HeartbeatLive
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 6: done=%v err=%v", done, err)
+	}
+	// Step 7: completed -> drains chunk2 and flushes trailing VERDICT.
+	done, res, err := p.step()
+	if !done || err != nil || res.State != "completed" {
+		t.Fatalf("step 7: done=%v err=%v res=%+v", done, err, res)
+	}
+
+	events := pub.snapshot()
+	var (
+		heartbeats []cockpit.HeartbeatState
+		activities []trajectory.SemanticKind
+		verdicts   []*cockpit.AdversaryFindingsPayload
+		costs      []*cockpit.CostUpdatePayload
+	)
+	for _, ev := range events {
+		if ev.topic != cockpit.RunStreamTopic(runID) {
+			t.Fatalf("topic = %q, want %q", ev.topic, cockpit.RunStreamTopic(runID))
+		}
+		raw, _ := json.Marshal(ev.env)
+		if strings.Contains(string(raw), secretTok) {
+			t.Fatalf("published envelope leaked secret: %s", string(raw))
+		}
+		switch ev.env.Type {
+		case cockpit.EventHeartbeat:
+			heartbeats = append(heartbeats, ev.env.Heartbeat.State)
+		case cockpit.EventActivity:
+			activities = append(activities, ev.env.Activity.Kind)
+		case cockpit.EventAdversaryFindings:
+			verdicts = append(verdicts, ev.env.AdversaryFindings)
+		case cockpit.EventCostUpdate:
+			costs = append(costs, ev.env.CostUpdate)
+		}
+	}
+
+	wantHBs := []cockpit.HeartbeatState{
+		cockpit.HeartbeatQueued,
+		cockpit.HeartbeatLive,
+		cockpit.HeartbeatThinking,
+		cockpit.HeartbeatStalled,
+		cockpit.HeartbeatStalled,
+	}
+	if len(heartbeats) != len(wantHBs) {
+		t.Fatalf("heartbeats = %v, want %v", heartbeats, wantHBs)
+	}
+	for i := range wantHBs {
+		if heartbeats[i] != wantHBs[i] {
+			t.Fatalf("heartbeats[%d] = %q, want %q (all=%v)", i, heartbeats[i], wantHBs[i], heartbeats)
+		}
+	}
+
+	seenAct := map[trajectory.SemanticKind]bool{}
+	for _, k := range activities {
+		seenAct[k] = true
+	}
+	for _, want := range []trajectory.SemanticKind{
+		trajectory.SemanticFocus,
+		trajectory.SemanticRead,
+		trajectory.SemanticEdit,
+		trajectory.SemanticVerify,
+	} {
+		if !seenAct[want] {
+			t.Fatalf("missing activity kind %q in %v", want, activities)
+		}
+	}
+	if len(verdicts) != 1 || verdicts[0].Verdict != "revise" || len(verdicts[0].Findings) != 1 {
+		t.Fatalf("unexpected verdicts: %+v", verdicts)
+	}
+	if len(costs) == 0 || costs[len(costs)-1].TotalTokens != 1500 {
+		t.Fatalf("unexpected cost updates: %+v", costs)
+	}
+
+	logs := ctx.allLogs()
+	if strings.Contains(logs, secretTok) {
+		t.Fatalf("milestone logs leaked secret:\n%s", logs)
+	}
+	for _, wantLog := range []string{"[live:code-review] FOCUS:", "[live:code-review] EDIT:", "[live:code-review] VERIFY:", "[live:code-review] VERDICT:"} {
+		if !strings.Contains(logs, wantLog) {
+			t.Fatalf("expected milestone log %q in:\n%s", wantLog, logs)
+		}
+	}
+}
+
+func TestSandboxPollerFailOpenPublisherError(t *testing.T) {
+	const runID = "550e8400-e29b-41d4-a716-4466554400aa"
+	line := `{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"make check"}}}}` + "\n"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/artifacts/stdout.log") {
+			http.ServeContent(w, r, "stdout.log", time.Time{}, bytes.NewReader([]byte(line)))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(microvm.Result{
+			ID:          "job-failopen",
+			State:       "completed",
+			StdoutBytes: int64(len(line)),
+			ArtifactDir: "/jobs/job-failopen",
+		})
+	}))
+	defer srv.Close()
+
+	pub := &fakeCockpitPublisher{failErr: errors.New("streams unavailable")}
+	ctx := newFakeHatchetContext(context.Background(), runID)
+
+	res, err := executeSandboxWithIDAndStream(ctx, newRedirectClient(t, srv), "job-failopen", microvm.Request{Command: "make check"}, &sandboxStreamContext{
+		publisher: pub,
+		runID:     runID,
+		issueID:   "SAC-427",
+		phase:     "build",
+		stepID:    "implement",
+	})
+	if err != nil || res.State != "completed" {
+		t.Fatalf("expected fail-open success, got res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(ctx.allLogs(), "[cockpit] publish") {
+		t.Fatalf("expected non-fatal cockpit publish warning in logs:\n%s", ctx.allLogs())
 	}
 }

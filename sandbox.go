@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,18 +16,39 @@ import (
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
+	"hatchery/internal/cockpit"
 	"hatchery/internal/executil"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
+	"hatchery/internal/trajectory"
 )
 
 const (
-	sandboxScheduleLimit   = 2 * microvm.RunLimit
-	sandboxTaskLimit       = 2*microvm.RunLimit + 5*time.Minute
-	sandboxPollInterval    = 2 * time.Second
-	ensureImageTimeout     = 20 * time.Minute
-	defaultStagingCDSock   = "/run/hatchery-cd.sock"
-	stagingCDDeployTimeout = 35 * time.Minute
+	sandboxScheduleLimit               = 2 * microvm.RunLimit
+	sandboxTaskLimit                   = 2*microvm.RunLimit + 5*time.Minute
+	sandboxPollInterval                = 2 * time.Second
+	ensureImageTimeout                 = 20 * time.Minute
+	defaultStagingCDSock               = "/run/hatchery-cd.sock"
+	stagingCDDeployTimeout             = 35 * time.Minute
+	defaultSandboxTailChunkBytes int64 = 256 << 10
+	maxFinalTailChunks                 = 32
+	sandboxSlotLinuxVM                 = "linux_vm"
+	sandboxSlotMacOSIOS                = "macos_ios"
 )
+
+type sandboxStreamContext struct {
+	accumulator *trajectory.StreamAccumulator
+	publisher   cockpitEventPublisher
+	runID       string
+	issueID     string
+	repo        string
+	phase       string
+	stepID      string
+	stepTitle   string
+	model       string
+	modelsCfg   models.Config
+	slot        string
+}
 
 type stagingCDDeployer interface {
 	DeployStaging(ctx context.Context, minSHA string) (string, error)
@@ -146,14 +168,35 @@ func executeSandbox(ctx hatchet.Context, client *http.Client, request microvm.Re
 }
 
 func executeSandboxStep(ctx hatchet.Context, client *http.Client, stage string, cycle int, request microvm.Request) (microvm.Result, error) {
+	return executeSandboxStepWithStream(ctx, client, stage, cycle, request, nil)
+}
+
+func executeSandboxStepWithStream(
+	ctx hatchet.Context,
+	client *http.Client,
+	stage string,
+	cycle int,
+	request microvm.Request,
+	stream *sandboxStreamContext,
+) (microvm.Result, error) {
 	id, err := microvm.StepJobID(ctx.WorkflowRunId(), stage, cycle)
 	if err != nil {
 		return microvm.Result{}, err
 	}
-	return executeSandboxWithID(ctx, client, id, request)
+	return executeSandboxWithIDAndStream(ctx, client, id, request, stream)
 }
 
 func executeSandboxWithID(ctx hatchet.Context, client *http.Client, id string, request microvm.Request) (microvm.Result, error) {
+	return executeSandboxWithIDAndStream(ctx, client, id, request, nil)
+}
+
+func executeSandboxWithIDAndStream(
+	ctx hatchet.Context,
+	client *http.Client,
+	id string,
+	request microvm.Request,
+	stream *sandboxStreamContext,
+) (microvm.Result, error) {
 	var result microvm.Result
 	if err := request.Validate(); err != nil {
 		return result, err
@@ -165,6 +208,18 @@ func executeSandboxWithID(ctx hatchet.Context, client *http.Client, id string, r
 	url := "http://runner/jobs/" + id
 	defer cancelSandboxIfNeeded(ctx, client, url)
 
+	if stream != nil {
+		if stream.accumulator == nil {
+			stream.accumulator = trajectory.NewStreamAccumulator("/work/workspace")
+		}
+		if strings.TrimSpace(stream.slot) == "" {
+			stream.slot = sandboxSlotLinuxVM
+		}
+		if strings.TrimSpace(stream.runID) == "" {
+			stream.runID = safeWorkflowRunID(ctx, "")
+		}
+	}
+
 	poller := &sandboxPoller{
 		ctx:     ctx,
 		client:  client,
@@ -172,6 +227,7 @@ func executeSandboxWithID(ctx hatchet.Context, client *http.Client, id string, r
 		url:     url,
 		payload: payload,
 		method:  http.MethodPut,
+		stream:  stream,
 	}
 	for {
 		done, res, err := poller.step()
@@ -206,6 +262,18 @@ type sandboxPoller struct {
 	unreachableSince time.Time
 	nextLog          time.Time
 	queued           bool
+	stdoutCursor     int64
+	lastActivityAt   time.Time
+	lastHeartbeat    cockpit.HeartbeatState
+	stream           *sandboxStreamContext
+	nowFn            func() time.Time
+}
+
+func (p *sandboxPoller) now() time.Time {
+	if p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now().UTC()
 }
 
 func (p *sandboxPoller) step() (bool, microvm.Result, error) {
@@ -218,12 +286,7 @@ func (p *sandboxPoller) step() (bool, microvm.Result, error) {
 	case err == nil:
 		return p.handleStatus(status)
 	case p.method == http.MethodPut && code == http.StatusConflict && strings.Contains(err.Error(), "runner is busy"):
-		p.unreachableSince = time.Time{}
-		if !p.queued {
-			p.ctx.Log("Waiting for a sandbox slot on homedesktop")
-			p.queued = true
-		}
-		return false, p.result, nil
+		return p.handleBusy()
 	case isRetryableStatus(code):
 		return p.handleUnreachable(err)
 	default:
@@ -231,33 +294,269 @@ func (p *sandboxPoller) step() (bool, microvm.Result, error) {
 	}
 }
 
+func (p *sandboxPoller) handleBusy() (bool, microvm.Result, error) {
+	p.unreachableSince = time.Time{}
+	if !p.queued {
+		p.ctx.Log("Waiting for a sandbox slot on homedesktop")
+		p.queued = true
+	}
+	p.emitHeartbeat(true, true)
+	return false, p.result, nil
+}
+
 func (p *sandboxPoller) handleStatus(status microvm.Result) (bool, microvm.Result, error) {
 	p.result = status
 	p.unreachableSince = time.Time{}
+	now := p.now()
 	if p.method == http.MethodPut {
 		p.ctx.Log(fmt.Sprintf("Sandbox job %s saves artifacts at %s", p.id, p.result.ArtifactDir))
 		p.method = http.MethodGet
-		p.nextLog = time.Now().Add(5 * time.Minute)
+		p.nextLog = now.Add(5 * time.Minute)
+		p.lastActivityAt = now
+	}
+	if p.lastActivityAt.IsZero() {
+		p.lastActivityAt = now
 	}
 	if p.result.State != "running" {
+		p.drainAndFlushStream(status.StdoutBytes)
 		res, err := reportSandboxResult(p.ctx, p.result)
 		return true, res, err
 	}
-	if time.Now().After(p.nextLog) {
+	if status.StdoutBytes > p.stdoutCursor {
+		p.tailStdoutOnce()
+	}
+	p.emitHeartbeat(true, false)
+	if now.After(p.nextLog) {
 		p.ctx.Log(fmt.Sprintf("Sandbox still running, captured %d stdout bytes and %d stderr bytes", p.result.StdoutBytes, p.result.StderrBytes))
-		p.nextLog = time.Now().Add(5 * time.Minute)
+		p.nextLog = now.Add(5 * time.Minute)
 	}
 	return false, p.result, nil
 }
 
 func (p *sandboxPoller) handleUnreachable(err error) (bool, microvm.Result, error) {
+	now := p.now()
 	if p.unreachableSince.IsZero() {
-		p.unreachableSince = time.Now()
+		p.unreachableSince = now
 	}
-	if time.Since(p.unreachableSince) >= 2*time.Minute {
+	p.emitHeartbeat(false, false)
+	if now.Sub(p.unreachableSince) >= 2*time.Minute {
 		return true, p.result, fmt.Errorf("sandbox runner was unreachable for 2 minutes: %w", err)
 	}
 	return false, p.result, nil
+}
+
+func (p *sandboxPoller) tailStdoutOnce() bool {
+	if p.stream == nil || p.client == nil || strings.TrimSpace(p.url) == "" {
+		return false
+	}
+	prev := p.stdoutCursor
+	chunk, nextOffset, err := fetchSandboxLogRangeURL(
+		safeStdContext(p.ctx),
+		p.client,
+		strings.TrimRight(p.url, "/")+"/artifacts/stdout.log",
+		p.stdoutCursor,
+		defaultSandboxTailChunkBytes,
+	)
+	if err != nil || len(chunk) == 0 {
+		return false
+	}
+	p.stdoutCursor = nextOffset
+	p.lastActivityAt = p.now()
+	if p.stream.accumulator == nil {
+		p.stream.accumulator = trajectory.NewStreamAccumulator("/work/workspace")
+	}
+	deltas := p.stream.accumulator.Feed(chunk)
+	publishStreamDeltas(p.ctx, p.stream, deltas, p.now())
+	return nextOffset > prev
+}
+
+func (p *sandboxPoller) drainAndFlushStream(stdoutBytes int64) {
+	if p.stream == nil {
+		return
+	}
+	for range maxFinalTailChunks {
+		if stdoutBytes <= p.stdoutCursor {
+			break
+		}
+		if !p.tailStdoutOnce() {
+			break
+		}
+	}
+	if p.stream.accumulator != nil {
+		publishStreamDeltas(p.ctx, p.stream, p.stream.accumulator.Flush(), p.now())
+	}
+}
+
+func (p *sandboxPoller) emitHeartbeat(vmHealthy, queued bool) {
+	if p.stream == nil || p.stream.publisher == nil {
+		return
+	}
+	now := p.now()
+	var idleFor time.Duration
+	if !p.lastActivityAt.IsZero() && now.After(p.lastActivityAt) {
+		idleFor = now.Sub(p.lastActivityAt)
+	}
+	state := cockpit.ClassifyHeartbeat(idleFor, vmHealthy, queued)
+	if state == p.lastHeartbeat {
+		return
+	}
+	p.lastHeartbeat = state
+	slot := cmp.Or(strings.TrimSpace(p.stream.slot), sandboxSlotLinuxVM)
+	payload := &cockpit.HeartbeatPayload{
+		State:       state,
+		IdleSeconds: int(idleFor.Seconds()),
+		VMHealthy:   vmHealthy,
+		Message:     formatHeartbeatMessage(slot, state, vmHealthy),
+	}
+	if queued {
+		payload.QueuePosition = 1
+	}
+	publishStreamEnvelopeFailOpen(p.ctx, p.stream.publisher, p.stream.runID, cockpit.StreamEnvelope{
+		Type:          cockpit.EventHeartbeat,
+		WorkflowRunID: p.stream.runID,
+		IssueID:       p.stream.issueID,
+		Phase:         p.stream.phase,
+		Timestamp:     now,
+		Heartbeat:     payload,
+	})
+}
+
+func formatHeartbeatMessage(slot string, state cockpit.HeartbeatState, vmHealthy bool) string {
+	switch state {
+	case cockpit.HeartbeatQueued:
+		return slot + ": waiting for sandbox slot"
+	case cockpit.HeartbeatStalled:
+		if !vmHealthy {
+			return slot + ": runner unreachable"
+		}
+		return slot + ": no recent sandbox activity"
+	default:
+		return slot
+	}
+}
+
+func publishStreamDeltas(ctx hatchet.Context, stream *sandboxStreamContext, deltas []trajectory.SemanticDelta, now time.Time) {
+	if stream == nil || len(deltas) == 0 {
+		return
+	}
+	for _, delta := range deltas {
+		logSemanticMilestone(ctx, stream.stepID, delta)
+		if stream.publisher == nil {
+			continue
+		}
+		if env, ok := buildEnvelopeForDelta(stream, delta, now); ok {
+			publishStreamEnvelopeFailOpen(ctx, stream.publisher, stream.runID, env)
+		}
+	}
+}
+
+func logSemanticMilestone(ctx hatchet.Context, stepID string, delta trajectory.SemanticDelta) {
+	switch delta.Kind {
+	case trajectory.SemanticFocus, trajectory.SemanticEdit, trajectory.SemanticVerify, trajectory.SemanticVerdict:
+		if strings.TrimSpace(delta.Summary) == "" {
+			return
+		}
+		prefix := "[live]"
+		if s := strings.TrimSpace(stepID); s != "" {
+			prefix = "[live:" + s + "]"
+		}
+		safeLog(ctx, fmt.Sprintf("%s %s: %s", prefix, delta.Kind, delta.Summary))
+	}
+}
+
+func buildEnvelopeForDelta(stream *sandboxStreamContext, delta trajectory.SemanticDelta, now time.Time) (cockpit.StreamEnvelope, bool) {
+	base := cockpit.StreamEnvelope{
+		WorkflowRunID: stream.runID,
+		IssueID:       stream.issueID,
+		Phase:         stream.phase,
+		Timestamp:     now,
+	}
+	switch delta.Kind {
+	case trajectory.SemanticFocus, trajectory.SemanticRead, trajectory.SemanticEdit, trajectory.SemanticVerify:
+		base.Type = cockpit.EventActivity
+		base.Activity = &cockpit.ActivityItem{
+			Kind:            delta.Kind,
+			Summary:         delta.Summary,
+			Path:            delta.Path,
+			Files:           delta.Files,
+			LinesAdded:      delta.LinesAdded,
+			LinesDeleted:    delta.LinesDeleted,
+			Command:         delta.Command,
+			ExitCode:        delta.ExitCode,
+			DurationSeconds: delta.DurationSeconds,
+			StepIndex:       delta.StepIndex,
+			Timestamp:       now,
+		}
+		return base, true
+	case trajectory.SemanticVerdict:
+		modelID := effectiveStreamModel(stream, delta.Model)
+		var costUSD float64
+		if stream.accumulator != nil {
+			costUSD = cockpit.EstimateStepCostUSD(stream.modelsCfg, modelID, stream.accumulator.Usage())
+		}
+		base.Type = cockpit.EventAdversaryFindings
+		base.AdversaryFindings = &cockpit.AdversaryFindingsPayload{
+			Phase:    stream.phase,
+			StepID:   stream.stepID,
+			Model:    modelID,
+			Verdict:  delta.Verdict,
+			Summary:  delta.Summary,
+			Findings: delta.Findings,
+			CostUSD:  costUSD,
+		}
+		return base, true
+	case trajectory.SemanticStepState:
+		if delta.Usage == nil {
+			return cockpit.StreamEnvelope{}, false
+		}
+		modelID := effectiveStreamModel(stream, delta.Model)
+		costUSD := cockpit.EstimateStepCostUSD(stream.modelsCfg, modelID, *delta.Usage)
+		u := *delta.Usage
+		base.Type = cockpit.EventCostUpdate
+		base.CostUpdate = &cockpit.CostUpdatePayload{
+			Phase:       stream.phase,
+			StepID:      stream.stepID,
+			Model:       modelID,
+			Usage:       &u,
+			StepCostUSD: costUSD,
+			TotalTokens: u.TotalTokens,
+		}
+		return base, true
+	default:
+		return cockpit.StreamEnvelope{}, false
+	}
+}
+
+func effectiveStreamModel(stream *sandboxStreamContext, deltaModel string) string {
+	if m := strings.TrimSpace(deltaModel); m != "" {
+		return m
+	}
+	if stream != nil && stream.accumulator != nil {
+		if m := strings.TrimSpace(stream.accumulator.Model()); m != "" {
+			return m
+		}
+	}
+	if stream != nil {
+		return strings.TrimSpace(stream.model)
+	}
+	return ""
+}
+
+func publishStreamEnvelopeFailOpen(ctx hatchet.Context, pub cockpitEventPublisher, runID string, env cockpit.StreamEnvelope) {
+	if pub == nil {
+		return
+	}
+	resolvedRunID := safeWorkflowRunID(ctx, runID)
+	if resolvedRunID == "" {
+		return
+	}
+	if strings.TrimSpace(env.WorkflowRunID) == "" {
+		env.WorkflowRunID = resolvedRunID
+	}
+	topic := cockpit.RunStreamTopic(resolvedRunID)
+	if err := pub.Publish(safeStdContext(ctx), topic, env); err != nil {
+		safeLog(ctx, fmt.Sprintf("[cockpit] publish %s to %s failed: %v", env.Type, topic, err))
+	}
 }
 
 func isRetryableStatus(code int) bool {
@@ -380,6 +679,65 @@ func fetchSandboxLog(ctx context.Context, client *http.Client, jobID, name strin
 		return "", fmt.Errorf("read sandbox %s: %w", name, err)
 	}
 	return string(data), nil
+}
+
+func fetchSandboxLogRange(ctx context.Context, client *http.Client, jobID, name string, offset, maxBytes int64) ([]byte, int64, error) {
+	if client == nil || strings.TrimSpace(jobID) == "" {
+		return nil, offset, errors.New("sandbox client and job ID are required")
+	}
+	url := fmt.Sprintf("http://runner/jobs/%s/artifacts/%s", jobID, name)
+	return fetchSandboxLogRangeURL(ctx, client, url, offset, maxBytes)
+}
+
+func fetchSandboxLogRangeURL(ctx context.Context, client *http.Client, artifactURL string, offset, maxBytes int64) ([]byte, int64, error) {
+	if client == nil || strings.TrimSpace(artifactURL) == "" {
+		return nil, offset, errors.New("sandbox client and artifact URL are required")
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultSandboxTailChunkBytes
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, artifactURL, http.NoBody)
+	if err != nil {
+		return nil, offset, err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+maxBytes-1))
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, offset, fmt.Errorf("fetch sandbox log range: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+		if err != nil {
+			return nil, offset, fmt.Errorf("read sandbox log range: %w", err)
+		}
+		return data, offset + int64(len(data)), nil
+	case http.StatusOK:
+		all, err := io.ReadAll(io.LimitReader(resp.Body, offset+maxBytes))
+		if err != nil {
+			return nil, offset, fmt.Errorf("read sandbox log: %w", err)
+		}
+		if int64(len(all)) <= offset {
+			return nil, offset, nil
+		}
+		delta := all[offset:]
+		return delta, offset + int64(len(delta)), nil
+	case http.StatusRequestedRangeNotSatisfiable, http.StatusNotFound:
+		return nil, offset, nil
+	default:
+		message, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, offset, &sandboxHTTPError{
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			Message:    strings.TrimSpace(string(message)),
+		}
+	}
 }
 
 func sandboxRequest(ctx context.Context, client *http.Client, method, url string, payload []byte) (microvm.Result, int, error) {

@@ -3,9 +3,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -14,25 +16,33 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
+	"hatchery/internal/cockpit"
 	"hatchery/internal/executil"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 	"hatchery/internal/otel"
+	"hatchery/internal/trajectory"
 )
 
 const (
-	workerName          = "software-factory-worker-ios"
-	defaultServerURL    = "https://homedesktop.tailde98db.ts.net:8450"
-	defaultGRPCHostPort = "homedesktop.tailde98db.ts.net:8451"
-	defaultTLSStrategy  = "tls"
-	defaultProfile      = "default"
-	iosScheduleTimeout  = 48 * time.Hour
-	iosExecutionTimeout = 2 * time.Hour
-	defaultCommandLimit = 1 * time.Hour
+	workerName              = "software-factory-worker-ios"
+	defaultServerURL        = "https://homedesktop.tailde98db.ts.net:8450"
+	defaultGRPCHostPort     = "homedesktop.tailde98db.ts.net:8451"
+	defaultTLSStrategy      = "tls"
+	defaultProfile          = "default"
+	iosScheduleTimeout      = 48 * time.Hour
+	iosExecutionTimeout     = 2 * time.Hour
+	defaultCommandLimit     = 1 * time.Hour
+	macStreamPublishTimeout = 3 * time.Second
+	macStreamHeartbeatTick  = 2 * time.Second
+	macStreamQueueBuffer    = 128
+	macStreamSlotName       = "macos_ios"
 )
 
 func main() {
@@ -128,11 +138,12 @@ func runWorker(ctx context.Context) error {
 		LimitStrategy: &strategy,
 	})
 
+	streamPub := newHatchetMacStreamPublisher(client)
 	sandbox := client.NewStandaloneTask("ios-sandbox-job", func(ctx hatchet.Context, input microvm.StepInput) (microvm.Result, error) {
 		if err := validateStepInput(input); err != nil {
 			return microvm.Result{}, err
 		}
-		return runIOSCommand(ctx, input)
+		return runIOSCommand(ctx, input, streamPub)
 	}, hatchet.WithScheduleTimeout(iosScheduleTimeout),
 		hatchet.WithExecutionTimeout(iosExecutionTimeout),
 		iosConcurrency,
@@ -173,7 +184,7 @@ func detectXcodeVersion(env []string) string {
 	return strings.Join(lines, " / ")
 }
 
-func runIOSCommand(ctx hatchet.Context, input microvm.StepInput) (microvm.Result, error) {
+func runIOSCommand(ctx hatchet.Context, input microvm.StepInput, pub macStreamPublisher) (microvm.Result, error) {
 	base, err := jobsBaseDir()
 	if err != nil {
 		return microvm.Result{}, err
@@ -204,13 +215,19 @@ func runIOSCommand(ctx hatchet.Context, input microvm.StepInput) (microvm.Result
 	}
 	ctx.Log(fmt.Sprintf("Running macOS/iOS job %s (stage=%s) in %s (artifacts at %s)", jobID, stage, workDir, jobDir))
 	return executeMacCommand(ctx, macExecSpec{
-		JobID:   jobID,
-		JobDir:  jobDir,
-		WorkDir: workDir,
-		Stage:   stage,
-		Command: input.Command,
-		Env:     env,
-		Redact:  redact,
+		JobID:       jobID,
+		JobDir:      jobDir,
+		WorkDir:     workDir,
+		Stage:       stage,
+		Command:     input.Command,
+		Env:         env,
+		Redact:      redact,
+		StreamRunID: resolveMacStreamRunID(ctx, input),
+		IssueID:     strings.TrimSpace(input.IssueID),
+		Repo:        strings.TrimSpace(input.Repo),
+		Phase:       strings.TrimSpace(input.Phase),
+		Model:       strings.TrimSpace(input.Model),
+		Publisher:   pub,
 	})
 }
 
@@ -235,13 +252,19 @@ func validateWorkingDir(dir string) (string, error) {
 }
 
 type macExecSpec struct {
-	JobID   string
-	JobDir  string
-	WorkDir string
-	Stage   string
-	Command string
-	Env     []string
-	Redact  []string
+	JobID       string
+	JobDir      string
+	WorkDir     string
+	Stage       string
+	Command     string
+	Env         []string
+	Redact      []string
+	StreamRunID string
+	IssueID     string
+	Repo        string
+	Phase       string
+	Model       string
+	Publisher   macStreamPublisher
 }
 
 func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, error) {
@@ -264,6 +287,11 @@ func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, e
 	outCapture := executil.NewBoundedLogWriter(stdoutFile, microvm.MacMaxLogBytes, microvm.PreviewBytes, spec.Redact)
 	errCapture := executil.NewBoundedLogWriter(stderrFile, microvm.MacMaxLogBytes, microvm.PreviewBytes, spec.Redact)
 
+	tap := startMacLiveStreamTap(runCtx, ctx, spec)
+	if tap != nil {
+		outCapture.SetLineObserver(tap.ObserveLine)
+	}
+
 	cmd := exec.CommandContext(runCtx, "/bin/zsh", "-lc", spec.Command) //nolint:gosec // macOS worker intentionally executes workflow shell commands
 	cmd.Dir = spec.WorkDir
 	cmd.Env = spec.Env
@@ -279,6 +307,10 @@ func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, e
 	cmd.WaitDelay = 5 * time.Second
 
 	runErr := cmd.Run()
+	if tap != nil {
+		outCapture.FlushObserver()
+		tap.Close()
+	}
 	finishedAt := time.Now().UTC()
 
 	result := microvm.Result{
@@ -339,5 +371,311 @@ func applyRunError(runCtx context.Context, runErr error, result *microvm.Result)
 	default:
 		result.State = "failed"
 		result.Error = runErr.Error()
+	}
+}
+
+type macStreamPublisher interface {
+	Publish(ctx context.Context, topic string, env cockpit.StreamEnvelope) error
+}
+
+type hatchetMacStreamPublisher struct {
+	client *hatchet.Client
+}
+
+func newHatchetMacStreamPublisher(client *hatchet.Client) macStreamPublisher {
+	if client == nil {
+		return nil
+	}
+	return hatchetMacStreamPublisher{client: client}
+}
+
+func (p hatchetMacStreamPublisher) Publish(ctx context.Context, topic string, env cockpit.StreamEnvelope) error {
+	if p.client == nil || strings.TrimSpace(topic) == "" {
+		return nil
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("marshal cockpit envelope: %w", err)
+	}
+	pubCtx, cancel := context.WithTimeout(ctx, macStreamPublishTimeout)
+	defer cancel()
+	return p.client.Streams().Publish(pubCtx, topic, data)
+}
+
+func resolveMacStreamRunID(ctx hatchet.Context, input microvm.StepInput) string {
+	if id := strings.TrimSpace(input.ParentRunID); id != "" {
+		return id
+	}
+	if parent := safeMacParentRunID(ctx); parent != "" {
+		return parent
+	}
+	return safeMacWorkflowRunID(ctx)
+}
+
+func safeMacParentRunID(ctx hatchet.Context) (id string) {
+	if ctx == nil {
+		return ""
+	}
+	defer func() {
+		if recover() != nil {
+			id = ""
+		}
+	}()
+	if parent := ctx.ParentWorkflowRunId(); parent != nil {
+		return strings.TrimSpace(*parent)
+	}
+	return ""
+}
+
+func safeMacWorkflowRunID(ctx hatchet.Context) (id string) {
+	if ctx == nil {
+		return ""
+	}
+	defer func() {
+		if recover() != nil {
+			id = ""
+		}
+	}()
+	return strings.TrimSpace(ctx.WorkflowRunId())
+}
+
+func safeMacLog(ctx hatchet.Context, msg string) {
+	if ctx == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	ctx.Log(msg)
+}
+
+type macLiveStreamTap struct {
+	ctx           hatchet.Context
+	pubCtx        context.Context
+	publisher     macStreamPublisher
+	topic         string
+	runID         string
+	issueID       string
+	phase         string
+	stepID        string
+	model         string
+	modelsCfg     models.Config
+	mu            sync.Mutex
+	acc           *trajectory.StreamAccumulator
+	lastActivity  time.Time
+	lastHeartbeat cockpit.HeartbeatState
+	queue         chan cockpit.StreamEnvelope
+	stopHB        chan struct{}
+	hbDone        chan struct{}
+	pubDone       chan struct{}
+	closed        bool
+}
+
+func startMacLiveStreamTap(runCtx context.Context, hctx hatchet.Context, spec macExecSpec) *macLiveStreamTap {
+	runID := strings.TrimSpace(spec.StreamRunID)
+	if spec.Publisher == nil || runID == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+	tap := &macLiveStreamTap{
+		ctx:          hctx,
+		pubCtx:       context.WithoutCancel(runCtx),
+		publisher:    spec.Publisher,
+		topic:        cockpit.RunStreamTopic(runID),
+		runID:        runID,
+		issueID:      strings.TrimSpace(spec.IssueID),
+		phase:        strings.TrimSpace(spec.Phase),
+		stepID:       strings.TrimSpace(spec.Stage),
+		model:        strings.TrimSpace(spec.Model),
+		modelsCfg:    models.DefaultConfig(),
+		acc:          trajectory.NewStreamAccumulator(spec.WorkDir),
+		lastActivity: now,
+		queue:        make(chan cockpit.StreamEnvelope, macStreamQueueBuffer),
+		stopHB:       make(chan struct{}),
+		hbDone:       make(chan struct{}),
+		pubDone:      make(chan struct{}),
+	}
+	go tap.runPublishLoop()
+	tap.emitHeartbeat(true)
+	go tap.runHeartbeatLoop()
+	return tap
+}
+
+func (t *macLiveStreamTap) runPublishLoop() {
+	defer close(t.pubDone)
+	for env := range t.queue {
+		if err := t.publisher.Publish(t.pubCtx, t.topic, env); err != nil {
+			safeMacLog(t.ctx, fmt.Sprintf("[cockpit] publish %s to %s failed: %v", env.Type, t.topic, err))
+		}
+	}
+}
+
+func (t *macLiveStreamTap) runHeartbeatLoop() {
+	defer close(t.hbDone)
+	ticker := time.NewTicker(macStreamHeartbeatTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.stopHB:
+			return
+		case <-ticker.C:
+			t.emitHeartbeat(true)
+		}
+	}
+}
+
+func (t *macLiveStreamTap) ObserveLine(line string) {
+	now := time.Now().UTC()
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	t.lastActivity = now
+	deltas := t.acc.Feed([]byte(line + "\n"))
+	envelopes := t.buildEnvelopesLocked(deltas, now)
+	hbEnv, sendHB := t.nextHeartbeatLocked(true, now)
+	t.mu.Unlock()
+
+	if sendHB {
+		t.enqueue(hbEnv)
+	}
+	for _, env := range envelopes {
+		t.enqueue(env)
+	}
+}
+
+func (t *macLiveStreamTap) Close() {
+	now := time.Now().UTC()
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	t.closed = true
+	deltas := t.acc.Flush()
+	envelopes := t.buildEnvelopesLocked(deltas, now)
+	t.mu.Unlock()
+
+	close(t.stopHB)
+	<-t.hbDone
+	for _, env := range envelopes {
+		t.enqueue(env)
+	}
+	close(t.queue)
+	<-t.pubDone
+}
+
+func (t *macLiveStreamTap) emitHeartbeat(vmHealthy bool) {
+	now := time.Now().UTC()
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	env, ok := t.nextHeartbeatLocked(vmHealthy, now)
+	t.mu.Unlock()
+	if ok {
+		t.enqueue(env)
+	}
+}
+
+func (t *macLiveStreamTap) nextHeartbeatLocked(vmHealthy bool, now time.Time) (cockpit.StreamEnvelope, bool) {
+	idleFor := max(now.Sub(t.lastActivity), 0)
+	state := cockpit.ClassifyHeartbeat(idleFor, vmHealthy, false)
+	if state == t.lastHeartbeat {
+		return cockpit.StreamEnvelope{}, false
+	}
+	t.lastHeartbeat = state
+	return cockpit.StreamEnvelope{
+		Type:          cockpit.EventHeartbeat,
+		WorkflowRunID: t.runID,
+		IssueID:       t.issueID,
+		Phase:         t.phase,
+		Timestamp:     now,
+		Heartbeat: &cockpit.HeartbeatPayload{
+			State:       state,
+			IdleSeconds: int(idleFor.Seconds()),
+			VMHealthy:   vmHealthy,
+			Message:     macStreamSlotName,
+		},
+	}, true
+}
+
+func (t *macLiveStreamTap) enqueue(env cockpit.StreamEnvelope) {
+	select {
+	case t.queue <- env:
+	default:
+		safeMacLog(t.ctx, fmt.Sprintf("[cockpit] stream queue full; dropping %s event", env.Type))
+	}
+}
+
+func (t *macLiveStreamTap) buildEnvelopesLocked(deltas []trajectory.SemanticDelta, now time.Time) []cockpit.StreamEnvelope {
+	if len(deltas) == 0 {
+		return nil
+	}
+	out := make([]cockpit.StreamEnvelope, 0, len(deltas))
+	for _, delta := range deltas {
+		if env, ok := t.deltaToEnvelopeLocked(delta, now); ok {
+			out = append(out, env)
+		}
+	}
+	return out
+}
+
+func (t *macLiveStreamTap) deltaToEnvelopeLocked(delta trajectory.SemanticDelta, now time.Time) (cockpit.StreamEnvelope, bool) {
+	base := cockpit.StreamEnvelope{
+		WorkflowRunID: t.runID,
+		IssueID:       t.issueID,
+		Phase:         t.phase,
+		Timestamp:     now,
+	}
+	modelID := cmp.Or(strings.TrimSpace(delta.Model), strings.TrimSpace(t.acc.Model()), t.model)
+	switch delta.Kind {
+	case trajectory.SemanticFocus, trajectory.SemanticRead, trajectory.SemanticEdit, trajectory.SemanticVerify:
+		base.Type = cockpit.EventActivity
+		base.Activity = &cockpit.ActivityItem{
+			Kind:            delta.Kind,
+			Summary:         delta.Summary,
+			Path:            delta.Path,
+			Files:           delta.Files,
+			LinesAdded:      delta.LinesAdded,
+			LinesDeleted:    delta.LinesDeleted,
+			Command:         delta.Command,
+			ExitCode:        delta.ExitCode,
+			DurationSeconds: delta.DurationSeconds,
+			StepIndex:       delta.StepIndex,
+			Timestamp:       now,
+		}
+		return base, true
+	case trajectory.SemanticVerdict:
+		costUSD := cockpit.EstimateStepCostUSD(t.modelsCfg, modelID, t.acc.Usage())
+		base.Type = cockpit.EventAdversaryFindings
+		base.AdversaryFindings = &cockpit.AdversaryFindingsPayload{
+			Phase:    t.phase,
+			StepID:   t.stepID,
+			Model:    modelID,
+			Verdict:  delta.Verdict,
+			Summary:  delta.Summary,
+			Findings: delta.Findings,
+			CostUSD:  costUSD,
+		}
+		return base, true
+	case trajectory.SemanticStepState:
+		if delta.Usage == nil {
+			return cockpit.StreamEnvelope{}, false
+		}
+		costUSD := cockpit.EstimateStepCostUSD(t.modelsCfg, modelID, *delta.Usage)
+		u := *delta.Usage
+		base.Type = cockpit.EventCostUpdate
+		base.CostUpdate = &cockpit.CostUpdatePayload{
+			Phase:       t.phase,
+			StepID:      t.stepID,
+			Model:       modelID,
+			Usage:       &u,
+			StepCostUSD: costUSD,
+			TotalTokens: u.TotalTokens,
+		}
+		return base, true
+	default:
+		return cockpit.StreamEnvelope{}, false
 	}
 }

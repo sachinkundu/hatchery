@@ -17,12 +17,275 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"hatchery/internal/cockpit"
 	"hatchery/internal/langfuse"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
 	"hatchery/internal/prompts"
 	"hatchery/internal/trajectory"
 )
+
+const cockpitPublishTimeout = 3 * time.Second
+
+type cockpitEventPublisher interface {
+	Publish(ctx context.Context, topic string, env cockpit.StreamEnvelope) error
+}
+
+type hatchetCockpitPublisher struct {
+	client *hatchet.Client
+}
+
+func newHatchetCockpitPublisher(client *hatchet.Client) cockpitEventPublisher {
+	if client == nil {
+		return nil
+	}
+	return hatchetCockpitPublisher{client: client}
+}
+
+func (p hatchetCockpitPublisher) Publish(ctx context.Context, topic string, env cockpit.StreamEnvelope) error {
+	if p.client == nil || strings.TrimSpace(topic) == "" {
+		return nil
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("marshal cockpit stream envelope: %w", err)
+	}
+	pubCtx, cancel := context.WithTimeout(safeStdContext(ctx), cockpitPublishTimeout)
+	defer cancel()
+	return p.client.Streams().Publish(pubCtx, topic, data)
+}
+
+func (rt devFlowRuntime) publishCockpitEvent(ctx hatchet.Context, runID string, env cockpit.StreamEnvelope) {
+	if rt.cockpit == nil {
+		return
+	}
+	resolvedRunID := safeWorkflowRunID(ctx, runID)
+	if resolvedRunID == "" {
+		return
+	}
+	if strings.TrimSpace(env.WorkflowRunID) == "" {
+		env.WorkflowRunID = resolvedRunID
+	}
+	if env.Timestamp.IsZero() {
+		env.Timestamp = rt.now()
+	}
+	topic := cockpit.RunStreamTopic(resolvedRunID)
+	if err := rt.cockpit.Publish(safeStdContext(ctx), topic, env); err != nil {
+		safeLog(ctx, fmt.Sprintf("[cockpit] publish %s to %s failed: %v", env.Type, topic, err))
+	}
+}
+
+func (rt devFlowRuntime) emitPhaseTransition(ctx hatchet.Context, issueID, phase, state, status, task, message string) {
+	if rt.cockpit == nil {
+		return
+	}
+	rt.publishCockpitEvent(ctx, "", cockpit.StreamEnvelope{
+		Type:    cockpit.EventPhaseTransition,
+		IssueID: strings.TrimSpace(issueID),
+		Phase:   phase,
+		PhaseTransition: &cockpit.PhaseTransitionPayload{
+			Phase:   phase,
+			State:   state,
+			Status:  trajectory.Sanitize(status),
+			Task:    task,
+			Message: trajectory.Sanitize(message),
+		},
+	})
+}
+
+func (rt devFlowRuntime) emitLedgerStep(ctx hatchet.Context, issueID string, payload cockpit.LedgerStepPayload) {
+	if rt.cockpit == nil {
+		return
+	}
+	payload.Title = trajectory.Sanitize(payload.Title)
+	payload.Subtitle = trajectory.Sanitize(payload.Subtitle)
+	payload.Model = trajectory.Sanitize(payload.Model)
+	rt.publishCockpitEvent(ctx, "", cockpit.StreamEnvelope{
+		Type:       cockpit.EventLedgerStep,
+		IssueID:    strings.TrimSpace(issueID),
+		Phase:      payload.Phase,
+		LedgerStep: &payload,
+	})
+}
+
+func (rt devFlowRuntime) emitAdversaryFindings(
+	ctx hatchet.Context,
+	issueID, phase, stepID, model string,
+	verdict reviewVerdict,
+	costUSD float64,
+) {
+	if rt.cockpit == nil {
+		return
+	}
+	rt.publishCockpitEvent(ctx, "", cockpit.StreamEnvelope{
+		Type:    cockpit.EventAdversaryFindings,
+		IssueID: strings.TrimSpace(issueID),
+		Phase:   phase,
+		AdversaryFindings: &cockpit.AdversaryFindingsPayload{
+			Phase:    phase,
+			StepID:   stepID,
+			Model:    trajectory.Sanitize(model),
+			Verdict:  trajectory.Sanitize(verdict.Verdict),
+			Summary:  trajectory.Sanitize(verdict.Summary),
+			Findings: convertReviewFindings(verdict),
+			CostUSD:  costUSD,
+		},
+	})
+}
+
+func (rt devFlowRuntime) emitCostUpdate(
+	ctx hatchet.Context,
+	runID, issueID, phase, stepID, model string,
+	usage trajectory.TokenUsage,
+	stepCostUSD float64,
+) {
+	if rt.cockpit == nil {
+		return
+	}
+	u := usage
+	rt.publishCockpitEvent(ctx, runID, cockpit.StreamEnvelope{
+		Type:    cockpit.EventCostUpdate,
+		IssueID: strings.TrimSpace(issueID),
+		Phase:   phase,
+		CostUpdate: &cockpit.CostUpdatePayload{
+			Phase:       phase,
+			StepID:      stepID,
+			Model:       trajectory.Sanitize(model),
+			Usage:       &u,
+			StepCostUSD: stepCostUSD,
+			TotalTokens: usage.TotalTokens,
+		},
+	})
+}
+
+func (rt devFlowRuntime) estimateModelCostUSD(modelID string, usage trajectory.TokenUsage) float64 {
+	cfg, err := rt.loadModelsConfig()
+	if err != nil {
+		cfg = models.DefaultConfig()
+	}
+	return cockpit.EstimateStepCostUSD(cfg, modelID, usage)
+}
+
+func (rt devFlowRuntime) verdictCostUSD(modelID string, out agyJSONOutput) float64 {
+	if out.Usage == nil {
+		return 0
+	}
+	return rt.estimateModelCostUSD(modelID, *out.Usage)
+}
+
+func (rt devFlowRuntime) withSandboxStream(issueID, repo, phase string) devFlowRuntime {
+	cfg, err := rt.loadModelsConfig()
+	if err != nil {
+		cfg = models.DefaultConfig()
+	}
+	if r, ok := rt.sandbox.(httpSandboxRunner); ok {
+		r.publisher = rt.cockpit
+		r.issueID = strings.TrimSpace(issueID)
+		r.repo = strings.TrimSpace(repo)
+		r.phase = strings.TrimSpace(phase)
+		r.modelsCfg = cfg
+		rt.sandbox = r
+	}
+	if m, ok := rt.sandbox.(hatchetMacSandboxRunner); ok {
+		m.issueID = strings.TrimSpace(issueID)
+		m.repo = cmp.Or(strings.TrimSpace(repo), m.repo)
+		m.phase = strings.TrimSpace(phase)
+		rt.sandbox = m
+	}
+	return rt
+}
+
+func convertReviewFindings(verdict reviewVerdict) []trajectory.VerdictFinding {
+	if len(verdict.Findings) > 0 {
+		out := make([]trajectory.VerdictFinding, 0, len(verdict.Findings))
+		for _, f := range verdict.Findings {
+			out = append(out, trajectory.VerdictFinding{
+				Category: trajectory.Sanitize(strings.TrimSpace(f.Category)),
+				Severity: trajectory.Sanitize(strings.TrimSpace(f.Severity)),
+				Path:     trajectory.Sanitize(strings.TrimSpace(f.Path)),
+				Line:     f.Line,
+				Title:    trajectory.Sanitize(strings.TrimSpace(f.Title)),
+				Message:  trajectory.Sanitize(strings.TrimSpace(f.Message)),
+			})
+		}
+		return out
+	}
+	if len(verdict.Issues) == 0 {
+		return nil
+	}
+	out := make([]trajectory.VerdictFinding, 0, len(verdict.Issues))
+	for _, issue := range verdict.Issues {
+		if msg := trajectory.Sanitize(strings.TrimSpace(issue)); msg != "" {
+			out = append(out, trajectory.VerdictFinding{Message: msg})
+		}
+	}
+	return out
+}
+
+func phaseForStage(workflow, stage string) string {
+	s := strings.TrimSpace(stage)
+	if strings.TrimSpace(workflow) == "bug-flow" {
+		return bugFlowPhaseForStage(s)
+	}
+	return devFlowPhaseForStage(s)
+}
+
+func bugFlowPhaseForStage(stage string) string {
+	switch stage {
+	case "reproduce", "intake", "intake-setup":
+		return "reproduce"
+	case "fix-bug", "open-pr", "code-review", "push-bug-fix":
+		return "fix"
+	case "ci-and-fix", "fix-ci", "verify-ci", "push-ci-fix", "merge-pr":
+		return "ci_and_merge"
+	case "conclude":
+		return "testing"
+	default:
+		return "fix"
+	}
+}
+
+func devFlowPhaseForStage(stage string) string {
+	switch stage {
+	case "propose", "proposal-review", "openspec-bootstrap", "push-proposal", "push-proposal-feedback":
+		return "proposal"
+	case "design", "design-review", "design-sync-base", "push-design", "push-design-feedback":
+		return "design"
+	case "specs-tasks", "specs-tasks-review", "specs-sync-base", "openspec-validate", "plan-demo", "demo-plan-validate":
+		return "specs"
+	case "pr-review", "archive-change", "archive-checkout", "openspec-archive", "archive-push", "conclude":
+		return "final_pr"
+	default:
+		return "build"
+	}
+}
+
+var stageStepTitles = map[string]string{
+	"propose":            "Draft proposal",
+	"proposal-review":    "Review proposal",
+	"design":             "Draft design",
+	"design-review":      "Review design",
+	"specs-tasks":        "Draft specs & tasks",
+	"specs-tasks-review": "Review specs & tasks",
+	"plan-demo":          "Plan visual demo",
+	"implement":          "Implement change",
+	"code-review":        "Adversary code review",
+	"demo-run":           "Replay visual demo",
+	"demo-verify":        "Verify visual demo",
+	"fix-ci":             "Fix CI failure",
+	"pr-feedback":        "Address PR feedback",
+	"openspec-archive":   "Archive OpenSpec change",
+	"reproduce":          "Reproduce bug",
+	"fix-bug":            "Implement bugfix",
+}
+
+func stepTitleForStage(stage string) string {
+	s := strings.TrimSpace(stage)
+	if title, ok := stageStepTitles[s]; ok {
+		return title
+	}
+	return s
+}
 
 type scorePoster interface {
 	PostScore(ctx context.Context, in langfuse.ScoreInput) error
@@ -127,6 +390,7 @@ func recordAgyAttemptTelemetry(ctx hatchet.Context, rt devFlowRuntime, evt agyTe
 	}
 
 	traceID := emitAgySpans(ctx, rt, traj, evt, workflowRunID, jobID, promptSHA)
+	emitAgyCockpitStepSummary(ctx, rt, traj, evt, workflowRunID)
 
 	if strings.TrimSpace(evt.Stdout) == "" && evt.AttemptErr != nil {
 		return
@@ -135,6 +399,53 @@ func recordAgyAttemptTelemetry(ctx hatchet.Context, rt devFlowRuntime, evt agyTe
 	comment := fmt.Sprintf("stage=%s cycle=%d errors=%d/%d",
 		evt.Spec.Stage, evt.Spec.Cycle, traj.Summary.ToolErrorCount, traj.Summary.ToolCallCount)
 	rt.postScoreNonFatal(ctx, traceID, workflowRunID, langfuse.ScoreToolErrorRate, rate, comment)
+}
+
+func emitAgyCockpitStepSummary(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	traj trajectory.Parsed,
+	evt agyTelemetryEvent,
+	workflowRunID string,
+) {
+	if rt.cockpit == nil {
+		return
+	}
+	phase := phaseForStage(evt.Spec.Workflow, evt.Spec.Stage)
+	modelName := resolveTelemetryModel(evt.Spec.Model, traj)
+	usage := traj.Summary.Usage
+	costUSD := rt.estimateModelCostUSD(modelName, usage)
+	stepState := "done"
+	if evt.AttemptErr != nil || strings.EqualFold(evt.Parsed.Status, "ERROR") {
+		stepState = "failed"
+	}
+	var durSec float64
+	if !evt.StartTime.IsZero() && !evt.EndTime.IsZero() && evt.EndTime.After(evt.StartTime) {
+		durSec = evt.EndTime.Sub(evt.StartTime).Seconds()
+	}
+	var usagePtr *trajectory.TokenUsage
+	if usage.TotalTokens > 0 || usage.InputTokens > 0 || usage.OutputTokens > 0 {
+		u := usage
+		usagePtr = &u
+	}
+	rt.publishCockpitEvent(ctx, workflowRunID, cockpit.StreamEnvelope{
+		Type:    cockpit.EventLedgerStep,
+		IssueID: strings.TrimSpace(evt.Spec.IssueID),
+		Phase:   phase,
+		LedgerStep: &cockpit.LedgerStepPayload{
+			Phase:           phase,
+			StepID:          evt.Spec.Stage,
+			Title:           stepTitleForStage(evt.Spec.Stage),
+			State:           stepState,
+			Model:           modelName,
+			Usage:           usagePtr,
+			CostUSD:         costUSD,
+			DurationSeconds: durSec,
+		},
+	})
+	if usagePtr != nil || costUSD > 0 {
+		rt.emitCostUpdate(ctx, workflowRunID, evt.Spec.IssueID, phase, evt.Spec.Stage, modelName, usage, costUSD)
+	}
 }
 
 func resolveTelemetryJobID(resID, workflowRunID, stage string, cycle int) string {

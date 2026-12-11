@@ -123,6 +123,7 @@ func runProposeAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devF
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.planningRootfsImage())
+	rt.emitPhaseTransition(ctx, state.IssueID, "proposal", "running", "Drafting proposal.md", "propose-and-review", "")
 
 	bootRes, err := rt.sandbox.RunStep(ctx, "openspec-bootstrap", 1, microvm.Request{
 		Command:     buildBootstrapOpenSpecCommand(state.BaseBranch, state.ProposalBranch, state.ChangeID),
@@ -147,6 +148,7 @@ func runDesignAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFl
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.planningRootfsImage())
+	rt.emitPhaseTransition(ctx, state.IssueID, "design", "running", "Drafting design.md", "design-and-review", "")
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 		return state, fmt.Errorf("design-and-review: move issue to Planning: %w", err)
@@ -175,6 +177,7 @@ func runSpecsAndTasks(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlow
 	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.planningRootfsImage())
+	rt.emitPhaseTransition(ctx, state.IssueID, "specs", "running", "Drafting OpenSpec specs & tasks", "specs-and-tasks", "")
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 		return state, fmt.Errorf("specs-and-tasks: move issue to Planning: %w", err)
@@ -195,6 +198,7 @@ func runSpecsAndTasks(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlow
 	if _, err := runSpecsTasksReviewLoop(ctx, rt, in, &state, ""); err != nil {
 		return state, err
 	}
+	rt.emitPhaseTransition(ctx, state.IssueID, "specs", "done", "Specs & tasks validated", "specs-and-tasks", "")
 	return state, nil
 }
 
@@ -267,9 +271,11 @@ func executeArtifactPRStage(
 		if err := maybeSnapshotApprovedDesign(ctx, rt, &state, cfg); err != nil {
 			return state, fmt.Errorf("%s: snapshot approved design bundle: %w", cfg.kind, err)
 		}
+		rt.emitPhaseTransition(ctx, state.IssueID, cfg.kind, "done", cfg.label+" approved", cfg.kind+"-and-review", "")
 		return state, nil
 	}
 
+	rt.emitPhaseTransition(ctx, state.IssueID, cfg.kind, "waiting", "Awaiting "+cfg.label+" Approval", cfg.kind+"-and-review", "")
 	return observeArtifactPRSurface(ctx, rt, in, provider, state, cfg, resolveBotUsername(in, state))
 }
 
@@ -473,6 +479,7 @@ func executePlanningReviewer(
 	if err != nil {
 		return reviewVerdict{}, revRes, fmt.Errorf("%s cycle %d: %w", stage, cycle, err)
 	}
+	rt.emitAdversaryFindings(ctx, state.IssueID, phaseForStage("dev-flow", stage), stage, model, verdict, rt.verdictCostUSD(model, revOut))
 	return verdict, revRes, nil
 }
 
@@ -668,6 +675,7 @@ func completeApprovedArtifactPR(
 		return fmt.Errorf("%s-review: snapshot approved design bundle: %w", cfg.kind, err)
 	}
 	ctx.Log(fmt.Sprintf("[%s-review] %s; advancing workflow", cfg.kind, summary))
+	rt.emitPhaseTransition(ctx, state.IssueID, cfg.kind, "done", cfg.label+" approved", cfg.kind+"-and-review", summary)
 	return nil
 }
 

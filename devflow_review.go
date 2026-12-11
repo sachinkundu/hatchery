@@ -28,6 +28,7 @@ func handleCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 	if err != nil {
 		return state, fmt.Errorf("code-review: %w", err)
 	}
+	codeRT.emitPhaseTransition(ctx, state.IssueID, "build", "running", "Reviewing implementation & demo", "code-review", "")
 	if _, err := codeRT.forge(state.GitProvider, state.GitRemote); err != nil {
 		return state, fmt.Errorf("code-review: init forge provider: %w", err)
 	}
@@ -117,6 +118,7 @@ func runSandboxedCodeReview(
 		return reviewVerdict{}, fmt.Errorf("code-review cycle %d: %w", cycle, err)
 	}
 	state.Trace = append(state.Trace, fmt.Sprintf("code-review:%d:%s", cycle, verdict.Verdict))
+	codeRT.emitAdversaryFindings(ctx, state.IssueID, "build", "code-review", in.Models.CodeReviewer, verdict, codeRT.verdictCostUSD(in.Models.CodeReviewer, out))
 	return verdict, nil
 }
 

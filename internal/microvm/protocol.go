@@ -120,6 +120,10 @@ type StepInput struct {
 	WorkingDir   string   `json:"working_dir,omitempty"`
 	CacheKey     string   `json:"cache_key,omitempty"`
 	DeveloperDir string   `json:"developer_dir,omitempty"`
+	ParentRunID  string   `json:"parent_run_id,omitempty"`
+	IssueID      string   `json:"issue_id,omitempty"`
+	Repo         string   `json:"repo,omitempty"`
+	Phase        string   `json:"phase,omitempty"`
 }
 
 // LogReadInput identifies a saved log stream for a completed or running job.
