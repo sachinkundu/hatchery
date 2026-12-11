@@ -842,11 +842,58 @@
     renderDefaultSheetPlaceholder(bodyEl, state.selectedRunId);
   }
 
-  function selectRun(runId) {
+  function isQueuedFloorItem(item) {
+    if (!item || typeof item !== 'object') {
+      return false;
+    }
+    return (
+      item.row_state === 'queued' ||
+      item.state === 'queued' ||
+      item.is_queued === true ||
+      Number(item.queue_position) > 0
+    );
+  }
+
+  function firstRunIdInList(list, filterFn) {
+    if (!Array.isArray(list)) {
+      return '';
+    }
+    for (const item of list) {
+      if (filterFn && !filterFn(item)) {
+        continue;
+      }
+      const id = resolveRunId(item);
+      if (id) {
+        return id;
+      }
+    }
+    return '';
+  }
+
+  function pickInitialRunId(floor) {
+    if (!floor || typeof floor !== 'object') {
+      return '';
+    }
+    const activeFirst = firstRunIdInList(
+      floor.active_and_queued,
+      (item) => !isQueuedFloorItem(item)
+    );
+    if (activeFirst) {
+      return activeFirst;
+    }
+    return (
+      firstRunIdInList(floor.active_and_queued) ||
+      firstRunIdInList(floor.needs_you) ||
+      firstRunIdInList(floor.recently_moved)
+    );
+  }
+
+  function selectRun(runId, options) {
     const nextRunId = String(runId || '');
+    const openMobile = !(options && options.openMobile === false);
     setState({
       selectedRunId: nextRunId,
-      mobileSheetOpen: nextRunId !== '',
+      mobileSheetOpen: nextRunId !== '' && openMobile,
     });
     syncSelectedRowStyles();
     syncMobileSheetState();
@@ -895,6 +942,12 @@
         error: '',
       });
       renderFloor();
+      if (!state.selectedRunId) {
+        const autoRunId = pickInitialRunId(data);
+        if (autoRunId) {
+          selectRun(autoRunId, { openMobile: false });
+        }
+      }
       invokeModuleHook(registry.streamModule, 'onFloorUpdate', data, getState());
       return data;
     } catch (err) {
@@ -924,6 +977,30 @@
     } catch {
       // Keep core floor responsive if an optional extension throws.
     }
+  }
+
+  function appendLiveActivity(entry, options) {
+    const renderer = registry.sheetRenderer;
+    if (renderer && typeof renderer.appendLiveActivity === 'function') {
+      return renderer.appendLiveActivity(entry, options);
+    }
+    return false;
+  }
+
+  function updateRunDetail(runDetail) {
+    const renderer = registry.sheetRenderer;
+    if (renderer && typeof renderer.updateRunDetail === 'function') {
+      return renderer.updateRunDetail(runDetail);
+    }
+    return false;
+  }
+
+  function getActiveRunDetail() {
+    const renderer = registry.sheetRenderer;
+    if (renderer && typeof renderer.getActiveRunDetail === 'function') {
+      return renderer.getActiveRunDetail();
+    }
+    return null;
   }
 
   function registerSheetRenderer(renderer) {
@@ -1188,6 +1265,11 @@
     registerSheetRenderer,
     registerStreamModule,
     registerModelsModule,
+    appendLiveActivity,
+    updateRunDetail,
+    getActiveRunDetail,
+    findFloorItemByRunId,
+    sanitizeExternalURL,
     formatDuration,
     escapeHTML,
   };

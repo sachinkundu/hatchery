@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"io/fs"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -17,6 +18,7 @@ func TestAssetsServesRequiredFiles(t *testing.T) {
 		"motion.css",
 		"models-drawer.css",
 		"app.js",
+		"sheet.js",
 		"stream-motion.js",
 		"models-drawer.js",
 	}
@@ -101,7 +103,7 @@ func TestEmbeddedFontsHaveValidWOFF2Magic(t *testing.T) {
 
 func TestBlueprintDomainInvariants(t *testing.T) {
 	assets := Assets()
-	checkedFiles := []string{"index.html", "app.js"}
+	checkedFiles := []string{"index.html", "app.js", "sheet.js"}
 	forbiddenTokens := []string{
 		"01.",
 		"02.",
@@ -112,6 +114,8 @@ func TestBlueprintDomainInvariants(t *testing.T) {
 		"2 rounds",
 		"hatchet",
 		"langfuse",
+		"raw stdout",
+		"stdout.log",
 	}
 
 	for _, name := range checkedFiles {
@@ -138,6 +142,7 @@ func TestIndexHTMLMountPointsAndContracts(t *testing.T) {
 	requiredSnippets := []string{
 		`id="admin-models-slot"`,
 		`id="inspection-sheet-root"`,
+		`sheet-card`,
 		`id="models-drawer-root"`,
 		`id="slot-linux-vm"`,
 		`id="slot-macos-ios"`,
@@ -148,6 +153,7 @@ func TestIndexHTMLMountPointsAndContracts(t *testing.T) {
 		`href="./motion.css"`,
 		`href="./models-drawer.css"`,
 		`src="./app.js"`,
+		`src="./sheet.js"`,
 		`src="./stream-motion.js"`,
 		`src="./models-drawer.js"`,
 	}
@@ -191,12 +197,105 @@ func TestStylesAndRegistryContracts(t *testing.T) {
 		"registerSheetRenderer",
 		"registerStreamModule",
 		"registerModelsModule",
+		"appendLiveActivity",
+		"updateRunDetail",
+		"getActiveRunDetail",
 		"formatDuration",
 		"escapeHTML",
 	}
 	for _, symbol := range requiredExports {
 		if !strings.Contains(js, symbol) {
 			t.Errorf("app.js missing required registry symbol %q", symbol)
+		}
+	}
+}
+
+func TestInspectionSheetContracts(t *testing.T) {
+	assets := Assets()
+
+	cssRaw, err := fs.ReadFile(assets, "styles.css")
+	if err != nil {
+		t.Fatalf("read styles.css: %v", err)
+	}
+	css := string(cssRaw)
+	requiredCSS := []string{
+		".sheet-card",
+		".artifact-chip",
+		"height: 22px;",
+		".artifact-chip--empty",
+		"border-style: dashed;",
+		".adversary-well",
+		"max-height: 160px;",
+		"overflow-y: auto;",
+		".step-failed",
+		".step-failure-callout",
+		".jump-to-live-btn",
+		".disclosure-chevron",
+	}
+	for _, snippet := range requiredCSS {
+		if !strings.Contains(css, snippet) {
+			t.Errorf("styles.css missing required inspection sheet CSS %q", snippet)
+		}
+	}
+
+	sheetRaw, err := fs.ReadFile(assets, "sheet.js")
+	if err != nil {
+		t.Fatalf("read sheet.js: %v", err)
+	}
+	sheet := string(sheetRaw)
+	requiredSheet := []string{
+		"registerSheetRenderer",
+		"/api/v1/runs/",
+		`width="10" height="10"`,
+		"artifact-chip--link",
+		"artifact-chip--empty",
+		"data-heartbeat-dot",
+		"data-heartbeat-label",
+		"data-run-cost",
+		"data-run-tokens",
+		"data-live-activity-dot",
+		"data-live-feed",
+		"data-jump-to-live",
+		"adversary-drawer",
+		"adversary-well",
+		"step-failure-callout",
+		"jump-to-live-btn",
+		"stream-entry",
+		"appendLiveActivity",
+		"updateRunDetail",
+		"getActiveRunDetail",
+	}
+	for _, snippet := range requiredSheet {
+		if !strings.Contains(sheet, snippet) {
+			t.Errorf("sheet.js missing required inspection sheet contract %q", snippet)
+		}
+	}
+
+	buttonRe := regexp.MustCompile(`<button\b[^>]*>`)
+	for _, tag := range buttonRe.FindAllString(sheet, -1) {
+		if !strings.Contains(tag, `type="button"`) {
+			t.Errorf("button tag in sheet.js missing type=\"button\": %s", tag)
+		}
+	}
+}
+
+func TestEmbeddedJavaScriptSyntax(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed in PATH; skipping JS syntax check")
+	}
+
+	jsFiles := []string{
+		"app.js",
+		"sheet.js",
+		"stream-motion.js",
+		"models-drawer.js",
+	}
+	for _, name := range jsFiles {
+		fullPath := filepath.Join("assets", name)
+		out, runErr := exec.Command(nodeBin, "--check", fullPath).CombinedOutput()
+		if runErr != nil {
+			t.Errorf("node --check failed for %s: %v\n%s", name, runErr, string(out))
 		}
 	}
 }
