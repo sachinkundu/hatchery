@@ -39,7 +39,10 @@ Every repository managed by Hatchery should satisfy these local conventions befo
 ### Layer 2 — CI, SonarQube & Single-Host Simulator Serialization
 
 1. **Forgejo Actions CI (`.forgejo/workflows/ci.yml`) & SonarQube (`sonar-project.properties`):**
-   - Trigger on `push` (`main`) and `pull_request` (including Draft PRs, because `dev-flow`'s `ci-and-fix` runs **before** `pr-review` marks the PR Ready).
+   - Trigger on `push` (`main`) and `pull_request` (including Draft PRs, because `dev-flow`'s `ci-and-fix` runs **before** `pr-review` marks the PR Ready), plus unrestricted `workflow_dispatch` for manual runs.
+   - Add `paths-ignore: ['**/*.md', 'openspec/**']` to `on.push` and `on.pull_request` so `[Proposal]`/`[Design]` PRs, `open-wip-pr`, `archive-change`, and Markdown-only doc updates skip redundant CI runs. Never ignore `'docs/**'` as a blanket directory so machine-validated files such as `docs/architecture/*.json` still trigger CI.
+   - Add `concurrency: { group: ci-${{ github.workflow }}-${{ github.ref }}, cancel-in-progress: true }` so rapid follow-up pushes cancel superseded runs immediately.
+   - For Go Linux jobs running on `homedesktop` (`hatchery-ci:go1.26`), mount the runner-allowlisted named cache volumes (`ci-gocache:/root/.cache/go-build`, `ci-gomod:/go/pkg/mod`, `ci-golangci:/root/.cache/golangci-lint`, `ci-trivy:/root/.cache/trivy`, `ci-sonar:/root/.sonar/cache`) under `container.volumes`.
    - Pass `-Dsonar.qualitygate.wait=true` to `sonar-scanner` and include an `if: failure()` step that prints exact failing Quality Gate conditions and `file:line [rule] (severity) message` issues to stdout so Hatchery's `ci-and-fix` loop can parse and fix failures automatically.
    - Verify `main` is green before onboarding.
 2. **Single-Mac Cross-Daemon Simulator FIFO Lock (for Hybrid macOS/iOS + `ci_mode: "forge"`):**

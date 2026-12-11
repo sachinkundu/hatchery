@@ -556,6 +556,233 @@ func TestHandleSyncMain_AllBranches(t *testing.T) {
 	})
 }
 
+func TestHandleSyncMain_DocsOnlyAndNonDocsPaths(t *testing.T) {
+	makeDiffRunner := func(srv **cdServer, ancestorErr error, diffOut string, diffErr error, deployCalled *bool) *fakeCmdRunner {
+		return &fakeCmdRunner{
+			fn: func(name string, args []string) ([]byte, error) {
+				switch {
+				case name == "git" && slices.Contains(args, "fetch"):
+					return nil, nil
+				case name == "git" && slices.Contains(args, "rev-parse"):
+					return []byte(testMainSHA + "\n"), nil
+				case name == "git" && slices.Contains(args, "merge-base"):
+					return nil, ancestorErr
+				case name == "git" && slices.Contains(args, "diff"):
+					return []byte(diffOut), diffErr
+				case name == (*srv).deployScript:
+					*deployCalled = true
+					_ = os.WriteFile(filepath.Join((*srv).stagingDir, "VERSION"), []byte(testMainSHA+" 2026-12-11T12:00:00Z\n"), 0o600)
+					return []byte("ok"), nil
+				default:
+					return nil, errors.New("unexpected cmd")
+				}
+			},
+		}
+	}
+
+	t.Run("docs-only main commits skip CI and binary rebuild", func(t *testing.T) {
+		var srv *cdServer
+		var deployed bool
+		ci := &fakeCIChecker{getStatus: forge.CIStatus{SHA: testMainSHA, State: forge.CIStatePending, Summary: "no checks reported"}}
+		diff := "README.md\nAGENTS.md\ndocs/staging-and-self-hosting.md\nopenspec/changes/demo/tasks.md\nopenspec/config.yaml\n"
+		srv = newTestCDServer(t, ci, makeDiffRunner(&srv, nil, diff, nil, &deployed))
+		curVer := testParentSHA + " 2026-12-10T11:00:00Z"
+		_ = os.WriteFile(filepath.Join(srv.stagingDir, "VERSION"), []byte(curVer+"\n"), 0o600)
+
+		rec := httptest.NewRecorder()
+		srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sync-main", http.NoBody))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp syncMainResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if deployed || len(ci.getCalls) != 0 || resp.Action != "noop" || resp.Reason != "docs_only" || resp.SHA != testMainSHA || resp.Version != curVer {
+			t.Fatalf("unexpected docs_only sync resp: %+v deployed=%t ciCalls=%v", resp, deployed, ci.getCalls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		diff string
+	}{
+		{name: "prompts template requires CI", diff: "prompts/code_reviewer.tmpl\n"},
+		{name: "evals script requires CI", diff: "evals/runner/run_suite.py\n"},
+		{name: "docs architecture json requires CI", diff: "docs/architecture/context-map.json\n"},
+		{name: "Makefile requires CI", diff: "Makefile\n"},
+		{name: "deploy script requires CI", diff: "deploy/deploy-staging.sh\n"},
+		{name: "mixed docs and Go code requires CI", diff: "README.md\ncmd/hatchery-cd/server.go\n"},
+		{name: "empty diff fails closed and requires CI", diff: "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var srv *cdServer
+			var deployed bool
+			ci := &fakeCIChecker{getStatus: forge.CIStatus{SHA: testMainSHA, State: forge.CIStateSuccess}}
+			srv = newTestCDServer(t, ci, makeDiffRunner(&srv, nil, tc.diff, nil, &deployed))
+			_ = os.WriteFile(filepath.Join(srv.stagingDir, "VERSION"), []byte(testParentSHA+" 2026-12-10T11:00:00Z\n"), 0o600)
+
+			rec := httptest.NewRecorder()
+			srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sync-main", http.NoBody))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+			var resp syncMainResponse
+			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+			if !deployed || len(ci.getCalls) != 1 || resp.Action != "deployed" {
+				t.Fatalf("expected CI check and deploy for %q, resp=%+v deployed=%t ciCalls=%v", tc.diff, resp, deployed, ci.getCalls)
+			}
+		})
+	}
+
+	t.Run("non-ancestor staging SHA or git diff error fails closed to CI check", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			ancestorErr error
+			diffErr     error
+		}{
+			{name: "non-ancestor", ancestorErr: errors.New("exit 1")},
+			{name: "diff error", diffErr: errors.New("bad revision")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var srv *cdServer
+				var deployed bool
+				ci := &fakeCIChecker{getStatus: forge.CIStatus{SHA: testMainSHA, State: forge.CIStatePending}}
+				srv = newTestCDServer(t, ci, makeDiffRunner(&srv, tc.ancestorErr, "README.md\n", tc.diffErr, &deployed))
+				_ = os.WriteFile(filepath.Join(srv.stagingDir, "VERSION"), []byte(testParentSHA+" 2026-12-10T11:00:00Z\n"), 0o600)
+
+				rec := httptest.NewRecorder()
+				srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sync-main", http.NoBody))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+				}
+				var resp syncMainResponse
+				_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+				if deployed || len(ci.getCalls) != 1 || resp.Action != "pending_ci" {
+					t.Fatalf("expected fail-closed pending_ci, resp=%+v deployed=%t ciCalls=%v", resp, deployed, ci.getCalls)
+				}
+			})
+		}
+	})
+}
+
+func TestHandleDeployStaging_DocsOnlyAndMixedCommits(t *testing.T) {
+	makeRunner := func(srv **cdServer, diffOut string, deployCount *int) *fakeCmdRunner {
+		return &fakeCmdRunner{
+			fn: func(name string, args []string) ([]byte, error) {
+				switch {
+				case name == "git" && slices.Contains(args, "fetch"):
+					return nil, nil
+				case name == "git" && slices.Contains(args, "rev-parse"):
+					return []byte(testMainSHA + "\n"), nil
+				case name == "git" && slices.Contains(args, "merge-base"):
+					return nil, nil
+				case name == "git" && slices.Contains(args, "diff"):
+					return []byte(diffOut), nil
+				case name == (*srv).deployScript:
+					*deployCount++
+					_ = os.WriteFile(filepath.Join((*srv).stagingDir, "VERSION"), []byte(testMainSHA+" 2026-12-11T12:30:00Z\n"), 0o600)
+					return []byte("deployed ok\n"), nil
+				default:
+					return nil, errors.New("unexpected command")
+				}
+			},
+		}
+	}
+
+	t.Run("docs-only commit skips WaitForCI and rebuild unless forced", func(t *testing.T) {
+		var srv *cdServer
+		var deployCount int
+		ci := &fakeCIChecker{waitErr: errors.New("no CI checks reported")}
+		srv = newTestCDServer(t, ci, makeRunner(&srv, "docs/dev-flow.md\nopenspec/specs/foo.md\n", &deployCount))
+		curVer := testParentSHA + " 2026-12-10T11:00:00Z"
+		_ = os.WriteFile(filepath.Join(srv.stagingDir, "VERSION"), []byte(curVer+"\n"), 0o600)
+
+		// Default (force=false) -> 200 OK, already_deployed=true, skipped_docs_only=true, 0 WaitForCI/deploy calls.
+		rec := httptest.NewRecorder()
+		srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/deploy-staging", strings.NewReader(`{}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("docs-only deploy status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp deployStagingResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !resp.AlreadyDeployed || !resp.SkippedDocsOnly || resp.Version != curVer || resp.SHA != testMainSHA || len(ci.waitCalls) != 0 || deployCount != 0 {
+			t.Fatalf("unexpected docs-only deploy resp: %+v waitCalls=%v deployCount=%d", resp, ci.waitCalls, deployCount)
+		}
+
+		// With force=true on docs-only commit -> still skips WaitForCI (CI was skipped by paths-ignore) and runs deploy script.
+		rec = httptest.NewRecorder()
+		srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/deploy-staging", strings.NewReader(`{"force":true}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("forced docs-only deploy status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode forced: %v", err)
+		}
+		if resp.AlreadyDeployed || deployCount != 1 || len(ci.waitCalls) != 0 {
+			t.Fatalf("expected forced docs-only deploy without WaitForCI, resp=%+v waitCalls=%v deployCount=%d", resp, ci.waitCalls, deployCount)
+		}
+	})
+
+	t.Run("prompts or mixed code+docs commit requires WaitForCI", func(t *testing.T) {
+		for _, diff := range []string{"prompts/implementer.tmpl\n", "README.md\ndevflow.go\n"} {
+			var srv *cdServer
+			var deployCount int
+			ci := &fakeCIChecker{waitStatus: forge.CIStatus{SHA: testMainSHA, State: forge.CIStateFailure, Summary: "lint failed"}}
+			srv = newTestCDServer(t, ci, makeRunner(&srv, diff, &deployCount))
+			_ = os.WriteFile(filepath.Join(srv.stagingDir, "VERSION"), []byte(testParentSHA+" 2026-12-10T11:00:00Z\n"), 0o600)
+
+			rec := httptest.NewRecorder()
+			srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/deploy-staging", strings.NewReader(`{}`)))
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("diff %q status = %d, want 502 (body=%s)", diff, rec.Code, rec.Body.String())
+			}
+			if len(ci.waitCalls) != 1 || deployCount != 0 {
+				t.Fatalf("diff %q expected 1 WaitForCI call and 0 deploys, got waitCalls=%v deployCount=%d", diff, ci.waitCalls, deployCount)
+			}
+		}
+	})
+}
+
+func TestIsDocsOnlyPathAndExtractVersionSHA(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"README.md", true},
+		{"./AGENTS.md", true},
+		{"docs/dev-flow.md", true},
+		{"docs/nested/guide.md", true},
+		{"openspec/config.yaml", true},
+		{"openspec/changes/sac-453/tasks.md", true},
+		{"docs/architecture/context-map.json", false},
+		{"docs/designs/factory-cockpit/cockpit-blueprint.html", false},
+		{"prompts/code_reviewer.tmpl", false},
+		{"evals/runner/run_suite.py", false},
+		{"Makefile", false},
+		{"deploy/deploy-staging.sh", false},
+		{"cmd/hatchery-cd/server.go", false},
+		{"openspec-not-dir.go", false},
+		{"", false},
+	} {
+		if got := isDocsOnlyPath(tc.path); got != tc.want {
+			t.Errorf("isDocsOnlyPath(%q) = %t, want %t", tc.path, got, tc.want)
+		}
+	}
+
+	if got := extractVersionSHA(testMainSHA + " 2026-12-11T10:00:00Z"); got != testMainSHA {
+		t.Errorf("extractVersionSHA valid = %q, want %q", got, testMainSHA)
+	}
+	if got := extractVersionSHA("not-a-sha 2026-12-11T10:00:00Z"); got != "" {
+		t.Errorf("extractVersionSHA invalid = %q, want empty", got)
+	}
+	if got := extractVersionSHA(""); got != "" {
+		t.Errorf("extractVersionSHA empty = %q, want empty", got)
+	}
+}
+
 func TestHandleRollbackStaging(t *testing.T) {
 	var srv *cdServer
 	runner := &fakeCmdRunner{

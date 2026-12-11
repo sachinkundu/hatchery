@@ -3,8 +3,18 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'openspec/**'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'openspec/**'
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   quality:
@@ -12,6 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: hatchery-ci:go1.26
+      volumes:
+        - ci-gocache:/root/.cache/go-build
+        - ci-gomod:/go/pkg/mod
+        - ci-golangci:/root/.cache/golangci-lint
+        - ci-sonar:/root/.sonar/cache
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -109,6 +124,10 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: hatchery-ci:go1.26
+      volumes:
+        - ci-gocache:/root/.cache/go-build
+        - ci-gomod:/go/pkg/mod
+        - ci-trivy:/root/.cache/trivy
     steps:
       - name: Checkout
         uses: actions/checkout@v4
