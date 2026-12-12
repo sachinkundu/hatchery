@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -16,8 +17,27 @@ import (
 
 const (
 	// DefaultGraphQLEndpoint is Linear's GraphQL API endpoint.
-	DefaultGraphQLEndpoint = "https://api.linear.app/graphql"
-	maxGraphQLResponseSize = 2 * 1024 * 1024
+	DefaultGraphQLEndpoint     = "https://api.linear.app/graphql"
+	maxGraphQLResponseSize     = 2 * 1024 * 1024
+	maxMarkerCommentScanIssues = 25
+)
+
+var (
+	linearUUIDRe       = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	markerActiveStates = []string{
+		"Backlog",
+		"Triage",
+		"Todo",
+		"Ready",
+		"Planning",
+		"Plan Review",
+		"In Progress",
+		"CI & Fixing",
+		"PR Review",
+		"Concluding",
+		"Testing",
+		"Needs Human",
+	}
 )
 
 // Actor identifies a Linear user or OAuth application actor.
@@ -134,6 +154,7 @@ type CreateIssueInput struct {
 	Description string
 	StateName   string
 	LabelNames  []string
+	Assignee    string
 	Priority    int
 }
 
@@ -717,8 +738,15 @@ func (c *Client) CreateIssue(ctx context.Context, in CreateIssueInput) (Issue, e
 	if err != nil {
 		return Issue{}, err
 	}
+	var assigneeID string
+	if strings.TrimSpace(in.Assignee) != "" {
+		assigneeID, err = c.resolveAssigneeID(ctx, in.Assignee)
+		if err != nil {
+			return Issue{}, err
+		}
+	}
 
-	gqlInput := buildCreateIssueGQLInput(teamID, title, stateID, in, labelIDs)
+	gqlInput := buildCreateIssueGQLInput(teamID, title, stateID, assigneeID, in, labelIDs)
 	const mutation = `mutation CreateIssue($input: IssueCreateInput!) {
 		issueCreate(input: $input) {
 			success
@@ -805,7 +833,7 @@ func (c *Client) resolveIssueLabels(ctx context.Context, teamID string, requeste
 	return ids, labels, nil
 }
 
-func buildCreateIssueGQLInput(teamID, title, stateID string, in CreateIssueInput, labelIDs []string) map[string]any {
+func buildCreateIssueGQLInput(teamID, title, stateID, assigneeID string, in CreateIssueInput, labelIDs []string) map[string]any {
 	gqlInput := map[string]any{
 		"teamId":  teamID,
 		"title":   title,
@@ -820,10 +848,152 @@ func buildCreateIssueGQLInput(teamID, title, stateID string, in CreateIssueInput
 	if len(labelIDs) > 0 {
 		gqlInput["labelIds"] = labelIDs
 	}
+	if assigneeID != "" {
+		gqlInput["assigneeId"] = assigneeID
+	}
 	if in.Priority > 0 {
 		gqlInput["priority"] = in.Priority
 	}
 	return gqlInput
+}
+
+type gqlUser struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	DisplayName string `json:"displayName"`
+	Email       string `json:"email"`
+	Active      bool   `json:"active"`
+}
+
+func (c *Client) resolveAssigneeID(ctx context.Context, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if linearUUIDRe.MatchString(trimmed) {
+		return trimmed, nil
+	}
+
+	const query = `query ListUsers {
+		users(first: 100) {
+			nodes {
+				id
+				name
+				displayName
+				email
+				active
+			}
+		}
+	}`
+	var resp struct {
+		Users struct {
+			Nodes []gqlUser `json:"nodes"`
+		} `json:"users"`
+	}
+	if err := c.doGraphQL(ctx, query, nil, &resp); err != nil {
+		return "", err
+	}
+	if matchedID := matchLinearUserID(resp.Users.Nodes, trimmed); matchedID != "" {
+		return matchedID, nil
+	}
+	return "", fmt.Errorf("linear: assignee %q not found", trimmed)
+}
+
+func matchLinearUserID(users []gqlUser, target string) string {
+	var inactiveFallback string
+	for _, u := range users {
+		id := strings.TrimSpace(u.ID)
+		if id == "" || !userMatchesAssignee(u, target) {
+			continue
+		}
+		if u.Active {
+			return id
+		}
+		if inactiveFallback == "" {
+			inactiveFallback = id
+		}
+	}
+	return inactiveFallback
+}
+
+func userMatchesAssignee(u gqlUser, target string) bool {
+	return strings.EqualFold(strings.TrimSpace(u.Email), target) ||
+		strings.EqualFold(strings.TrimSpace(u.Name), target) ||
+		strings.EqualFold(strings.TrimSpace(u.DisplayName), target)
+}
+
+// FindIssueWithMarker searches recent or active issues in projectName for an HTML/text dedup
+// marker, checking issue descriptions first and falling back to comments on up to the 25
+// most recently updated issues.
+func (c *Client) FindIssueWithMarker(ctx context.Context, projectName, marker string, since time.Time) (*Issue, bool, error) {
+	projectName = strings.TrimSpace(projectName)
+	if projectName == "" {
+		return nil, false, errors.New("linear: project name is required")
+	}
+	marker = strings.TrimSpace(marker)
+	if marker == "" {
+		return nil, false, errors.New("linear: dedup marker is required")
+	}
+
+	var sincePtr *time.Time
+	if !since.IsZero() {
+		sinceCopy := since
+		sincePtr = &sinceCopy
+	}
+	issues, err := c.ListProjectIssues(ctx, ListProjectIssuesFilter{
+		ProjectName:           projectName,
+		StateNames:            markerActiveStates,
+		IncludeCompletedSince: sincePtr,
+		Limit:                 100,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+
+	for i := range issues {
+		if strings.Contains(issues[i].Description, marker) {
+			matched := issues[i]
+			return &matched, true, nil
+		}
+	}
+
+	ordered := slices.Clone(issues)
+	slices.SortStableFunc(ordered, compareUpdatedAtDesc)
+	if len(ordered) > maxMarkerCommentScanIssues {
+		ordered = ordered[:maxMarkerCommentScanIssues]
+	}
+
+	for i := range ordered {
+		if strings.TrimSpace(ordered[i].ID) == "" {
+			continue
+		}
+		comments, err := c.ListIssueComments(ctx, ordered[i].ID)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, cm := range comments {
+			if strings.Contains(cm.Body, marker) {
+				matched := ordered[i]
+				return &matched, true, nil
+			}
+		}
+	}
+	return nil, false, nil
+}
+
+func compareUpdatedAtDesc(a, b Issue) int {
+	ta, errA := time.Parse(time.RFC3339Nano, strings.TrimSpace(a.UpdatedAt))
+	tb, errB := time.Parse(time.RFC3339Nano, strings.TrimSpace(b.UpdatedAt))
+	if errA == nil && errB == nil {
+		return tb.Compare(ta)
+	}
+	if errA == nil {
+		return -1
+	}
+	if errB == nil {
+		return 1
+	}
+	return strings.Compare(strings.TrimSpace(b.UpdatedAt), strings.TrimSpace(a.UpdatedAt))
 }
 
 func (c *Client) doGraphQL(ctx context.Context, query string, variables map[string]any, out any) error {
