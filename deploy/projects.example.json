@@ -65,6 +65,20 @@
         "screens_path": "docs/screens.md",
         "mobbin_collections": ["Polestr UI & Motion References"],
         "mockup_viewport": "393x852"
+      },
+      "feedback": {
+        "enabled": true,
+        "intake_state": "Backlog",
+        "intake_labels": ["User Feedback"],
+        "assignee": "Sachin Kundu",
+        "sources": {
+          "testflight": {
+            "enabled": true,
+            "app_id": "6845384814",
+            "bundle_id": "com.voxdez.polestr",
+            "webhook_secret_credential": "asc-polestr-webhook-secret"
+          }
+        }
       }
     }
   }

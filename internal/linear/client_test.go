@@ -3,8 +3,10 @@ package linear
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -611,4 +613,341 @@ func TestClient_ListIssueLabelsAndCreateIssue(t *testing.T) {
 	if len(gotLabelIDs) != 2 || gotLabelIDs[0] != "lbl-shared" || gotLabelIDs[1] != "lbl-ws" {
 		t.Fatalf("unexpected labelIds: %+v", seenCreateInput["labelIds"])
 	}
+}
+
+func TestClient_CreateIssueWithAssigneeResolution(t *testing.T) {
+	var listUsersCalls atomic.Int32
+	var seenCreateInput map[string]any
+	var failUsersQuery atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode req: %v", err)
+		}
+		switch {
+		case strings.Contains(req.Query, "query TeamStates"):
+			_, _ = w.Write([]byte(`{"data":{"team":{"states":{"nodes":[
+				{"id":"st-backlog","name":"Backlog","type":"backlog"}
+			]}}}}`))
+		case strings.Contains(req.Query, "query ListUsers"):
+			listUsersCalls.Add(1)
+			if failUsersQuery.Load() {
+				_, _ = w.Write([]byte(`{"errors":[{"message":"users forbidden"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"users":{"nodes":[
+				{"id":"","name":"Invalid","displayName":"Invalid","email":"invalid@example.com","active":true},
+				{"id":"u-inactive","name":"Sachin Kundu","displayName":"sachin-old","email":"old@voxdez.com","active":false},
+				{"id":"u-active","name":"Sachin Kundu","displayName":"sachin","email":"sachin@voxdez.com","active":true},
+				{"id":"u-former","name":"Former Maintainer","displayName":"former","email":"former@voxdez.com","active":false}
+			]}}}`))
+		case strings.Contains(req.Query, "mutation CreateIssue"):
+			seenCreateInput, _ = req.Variables["input"].(map[string]any)
+			_, _ = w.Write([]byte(`{"data":{"issueCreate":{
+				"success":true,
+				"issue":{
+					"id":"iss-fb-1",
+					"identifier":"SAC-600",
+					"title":"Feedback crash",
+					"state":{"id":"st-backlog","name":"Backlog","type":"backlog"},
+					"team":{"id":"team-1","key":"SAC","name":"Sachin"}
+				}
+			}}}`))
+		default:
+			t.Fatalf("unexpected query: %s", req.Query)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		Endpoint:    srv.URL,
+		TokenSource: StaticTokenSource{AccessToken: "tok"},
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 1. Direct UUID skips ListUsers query completely.
+	directUUID := "11111111-2222-3333-4444-55555555555A"
+	_, err = client.CreateIssue(context.Background(), CreateIssueInput{
+		TeamID:    "team-1",
+		Title:     "UUID assigned",
+		StateName: "Backlog",
+		Assignee:  "  " + directUUID + "  ",
+	})
+	if err != nil {
+		t.Fatalf("CreateIssue(UUID): %v", err)
+	}
+	if listUsersCalls.Load() != 0 {
+		t.Fatalf("listUsersCalls = %d, want 0 for direct UUID", listUsersCalls.Load())
+	}
+	if seenCreateInput["assigneeId"] != directUUID {
+		t.Fatalf("assigneeId = %v, want %q", seenCreateInput["assigneeId"], directUUID)
+	}
+
+	// 2. Name/DisplayName/Email match prefers active == true over earlier inactive user.
+	for _, queryVal := range []string{"  sachin kundu  ", "SACHIN", "SACHIN@VOXDEZ.COM"} {
+		_, err = client.CreateIssue(context.Background(), CreateIssueInput{
+			TeamID:    "team-1",
+			Title:     "Feedback crash",
+			StateName: "Backlog",
+			Assignee:  queryVal,
+		})
+		if err != nil {
+			t.Fatalf("CreateIssue(%q): %v", queryVal, err)
+		}
+		if seenCreateInput["assigneeId"] != "u-active" {
+			t.Fatalf("CreateIssue(%q) assigneeId = %v, want u-active", queryVal, seenCreateInput["assigneeId"])
+		}
+	}
+
+	// 3. Inactive fallback when only an inactive user matches.
+	_, err = client.CreateIssue(context.Background(), CreateIssueInput{
+		TeamID:    "team-1",
+		Title:     "Legacy assigned",
+		StateName: "Backlog",
+		Assignee:  "former@voxdez.com",
+	})
+	if err != nil {
+		t.Fatalf("CreateIssue(inactive fallback): %v", err)
+	}
+	if seenCreateInput["assigneeId"] != "u-former" {
+		t.Fatalf("assigneeId = %v, want u-former", seenCreateInput["assigneeId"])
+	}
+
+	// 4. Unknown assignee fails with descriptive error.
+	_, err = client.CreateIssue(context.Background(), CreateIssueInput{
+		TeamID:    "team-1",
+		Title:     "Unknown assignee",
+		StateName: "Backlog",
+		Assignee:  "Nobody Here",
+	})
+	if err == nil || !strings.Contains(err.Error(), `assignee "Nobody Here" not found`) {
+		t.Fatalf("expected not found error, got: %v", err)
+	}
+
+	// 5. ListUsers GraphQL failure propagates.
+	failUsersQuery.Store(true)
+	_, err = client.CreateIssue(context.Background(), CreateIssueInput{
+		TeamID:    "team-1",
+		Title:     "GQL failure",
+		StateName: "Backlog",
+		Assignee:  "Sachin Kundu",
+	})
+	if err == nil || !strings.Contains(err.Error(), "users forbidden") {
+		t.Fatalf("expected users forbidden error, got: %v", err)
+	}
+}
+
+func TestClient_FindIssueWithMarker(t *testing.T) {
+	const marker = "<!-- hatchery:feedback:testflight:sub-42 -->"
+
+	t.Run("validation errors", func(t *testing.T) {
+		client, err := NewClient(ClientConfig{
+			Endpoint:    "http://127.0.0.1:1",
+			TokenSource: StaticTokenSource{AccessToken: "tok"},
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		if _, _, err := client.FindIssueWithMarker(context.Background(), " ", marker, time.Now()); err == nil {
+			t.Fatal("expected error for blank projectName")
+		}
+		if _, _, err := client.FindIssueWithMarker(context.Background(), "polestr", " ", time.Now()); err == nil {
+			t.Fatal("expected error for blank marker")
+		}
+	})
+
+	t.Run("first pass finds marker in description with zero comment queries", func(t *testing.T) {
+		var commentCalls atomic.Int32
+		var seenVars map[string]any
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req graphQLRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch {
+			case strings.Contains(req.Query, "query ListProjectIssues"):
+				seenVars = req.Variables
+				_, _ = w.Write([]byte(`{"data":{"issues":{"nodes":[
+					{"id":"iss-1","identifier":"SAC-601","title":"Other","description":"clean","updatedAt":"2026-12-12T08:00:00Z"},
+					{"id":"iss-2","identifier":"SAC-602","title":"Crash on launch","description":"Details\n` + marker + `","updatedAt":"2026-12-11T08:00:00Z"}
+				]}}}`))
+			case strings.Contains(req.Query, "query IssueComments"):
+				commentCalls.Add(1)
+				t.Fatal("IssueComments must not be queried when marker is found in issue description")
+			default:
+				t.Fatalf("unexpected query: %s", req.Query)
+			}
+		}))
+		defer srv.Close()
+
+		client, err := NewClient(ClientConfig{
+			Endpoint:    srv.URL,
+			TokenSource: StaticTokenSource{AccessToken: "tok"},
+			HTTPClient:  srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		since := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+		found, ok, err := client.FindIssueWithMarker(context.Background(), "polestr", marker, since)
+		if err != nil {
+			t.Fatalf("FindIssueWithMarker: %v", err)
+		}
+		if !ok || found == nil || found.Identifier != "SAC-602" {
+			t.Fatalf("got (%+v, %v), want SAC-602", found, ok)
+		}
+		if commentCalls.Load() != 0 {
+			t.Fatalf("commentCalls = %d, want 0", commentCalls.Load())
+		}
+		if seenVars["first"] != float64(100) {
+			t.Fatalf("first = %v, want 100", seenVars["first"])
+		}
+		filterMap, _ := seenVars["filter"].(map[string]any)
+		orSlice, _ := filterMap["or"].([]any)
+		if len(orSlice) != 2 {
+			t.Fatalf("expected 2-clause OR filter with states + since, got: %+v", filterMap)
+		}
+		stateClause, _ := orSlice[0].(map[string]any)
+		stateInner, _ := stateClause["state"].(map[string]any)
+		nameInner, _ := stateInner["name"].(map[string]any)
+		rawStates, _ := nameInner["in"].([]any)
+		gotStates := make([]string, 0, len(rawStates))
+		for _, s := range rawStates {
+			str, _ := s.(string)
+			gotStates = append(gotStates, str)
+		}
+		wantStates := []string{
+			"Backlog", "Triage", "Todo", "Ready", "Planning", "Plan Review",
+			"In Progress", "CI & Fixing", "PR Review", "Concluding", "Testing", "Needs Human",
+		}
+		if !slices.Equal(gotStates, wantStates) {
+			t.Fatalf("StateNames = %#v, want %#v", gotStates, wantStates)
+		}
+	})
+
+	t.Run("second pass scans comments on up to 25 most recently updated issues", func(t *testing.T) {
+		var queriedIssueIDs []string
+		targetIssueID := "iss-18" // within top 25 when sorted descending (30..06)
+		activeMarker := marker
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req graphQLRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch {
+			case strings.Contains(req.Query, "query ListProjectIssues"):
+				// Return 30 issues in ascending order (oldest first) plus an issue without UpdatedAt
+				// to exercise descending sort + top-25 cap.
+				nodes := make([]map[string]any, 0, 32)
+				nodes = append(nodes,
+					map[string]any{"id": "", "identifier": "SAC-EMPTY", "description": "no id", "updatedAt": "2026-12-12T23:59:59Z"},
+					map[string]any{"id": "iss-unparsed-a", "identifier": "SAC-UA", "description": "no ts", "updatedAt": "invalid-a"},
+					map[string]any{"id": "iss-unparsed-b", "identifier": "SAC-UB", "description": "no ts", "updatedAt": "invalid-b"},
+				)
+				for i := 1; i <= 28; i++ {
+					nodes = append(nodes, map[string]any{
+						"id":          fmt.Sprintf("iss-%02d", i),
+						"identifier":  fmt.Sprintf("SAC-%d", 700+i),
+						"title":       fmt.Sprintf("Issue %d", i),
+						"description": "no marker here",
+						"updatedAt":   time.Date(2026, 11, i, 12, 0, 0, 0, time.UTC).Format(time.RFC3339),
+					})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{"issues": map[string]any{"nodes": nodes}},
+				})
+			case strings.Contains(req.Query, "query IssueComments"):
+				id, _ := req.Variables["id"].(string)
+				queriedIssueIDs = append(queriedIssueIDs, id)
+				body := "unrelated comment"
+				if id == targetIssueID {
+					body = "+1 tester report\n" + activeMarker
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"issue": map[string]any{
+							"comments": map[string]any{
+								"nodes": []map[string]any{{"id": "c-1", "body": body}},
+							},
+						},
+					},
+				})
+			}
+		}))
+		defer srv.Close()
+
+		client, err := NewClient(ClientConfig{
+			Endpoint:    srv.URL,
+			TokenSource: StaticTokenSource{AccessToken: "tok"},
+			HTTPClient:  srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		// Match inside top 25 stops early and returns the issue.
+		found, ok, err := client.FindIssueWithMarker(context.Background(), "polestr", marker, time.Time{})
+		if err != nil {
+			t.Fatalf("FindIssueWithMarker: %v", err)
+		}
+		if !ok || found == nil || found.ID != "iss-18" {
+			t.Fatalf("got (%+v, %v), want iss-18", found, ok)
+		}
+		if len(queriedIssueIDs) != 11 || queriedIssueIDs[0] != "iss-28" || queriedIssueIDs[len(queriedIssueIDs)-1] != "iss-18" {
+			t.Fatalf("unexpected comment scan order/count (%d): %v", len(queriedIssueIDs), queriedIssueIDs)
+		}
+
+		// Marker only on an old issue outside top 25 returns (nil, false, nil) and caps comment queries at <= 25.
+		queriedIssueIDs = nil
+		targetIssueID = "iss-01"
+		found, ok, err = client.FindIssueWithMarker(context.Background(), "polestr", marker, time.Time{})
+		if err != nil {
+			t.Fatalf("FindIssueWithMarker(miss): %v", err)
+		}
+		if ok || found != nil {
+			t.Fatalf("expected miss outside top-25, got (%+v, %v)", found, ok)
+		}
+		// 25 top issues includes 1 empty-ID skipped entry => 24 comment queries, never querying iss-01..iss-04.
+		if len(queriedIssueIDs) > 25 || slices.Contains(queriedIssueIDs, "iss-01") {
+			t.Fatalf("expected top-25 cap excluding iss-01, got %d queries: %v", len(queriedIssueIDs), queriedIssueIDs)
+		}
+	})
+
+	t.Run("propagates ListProjectIssues and ListIssueComments errors", func(t *testing.T) {
+		failIssues := true
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req graphQLRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if strings.Contains(req.Query, "query ListProjectIssues") {
+				if failIssues {
+					_, _ = w.Write([]byte(`{"errors":[{"message":"issues query failed"}]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"data":{"issues":{"nodes":[{"id":"iss-1","identifier":"SAC-1","description":"clean","updatedAt":"2026-12-12T00:00:00Z"}]}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"errors":[{"message":"comments query failed"}]}`))
+		}))
+		defer srv.Close()
+
+		client, err := NewClient(ClientConfig{
+			Endpoint:    srv.URL,
+			TokenSource: StaticTokenSource{AccessToken: "tok"},
+			HTTPClient:  srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+
+		if _, _, err := client.FindIssueWithMarker(context.Background(), "polestr", marker, time.Now()); err == nil || !strings.Contains(err.Error(), "issues query failed") {
+			t.Fatalf("expected issues query error, got: %v", err)
+		}
+		failIssues = false
+		if _, _, err := client.FindIssueWithMarker(context.Background(), "polestr", marker, time.Now()); err == nil || !strings.Contains(err.Error(), "comments query failed") {
+			t.Fatalf("expected comments query error, got: %v", err)
+		}
+	})
 }
