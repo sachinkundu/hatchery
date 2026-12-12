@@ -197,4 +197,56 @@ const (
   },
   "required": ["disposition", "severity", "summary"]
 }`
+
+	// EpicPlanSchema defines the structured JSON output schema for epic_planner.tmpl.
+	EpicPlanSchema = `{
+  "type": "object",
+  "properties": {
+    "summary": {
+      "type": "string"
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["logical", "file_collision", "bug_after_feature"]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": ["from", "to", "kind", "reason"]
+      }
+    },
+    "leaves": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "issue_id": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["dev_flow", "bug_verify_after_features", "bug_flow", "manual_ops", "skip_done"]
+          },
+          "scope_boundary": {
+            "type": "string"
+          }
+        },
+        "required": ["issue_id", "mode", "scope_boundary"]
+      }
+    }
+  },
+  "required": ["summary", "edges", "leaves"]
+}`
 )
