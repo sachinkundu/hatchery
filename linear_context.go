@@ -585,29 +585,97 @@ func materializeLinearContextBundle(
 	traceMarker string,
 	image string,
 ) error {
+	_, _, err := materializeOrStageLinearContextBundle(ctx, rt, state, useCodeWorkspace, traceMarker, image, false)
+	return err
+}
+
+func materializeOrStageLinearContextBundle(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	state *devFlowState,
+	useCodeWorkspace bool,
+	traceMarker string,
+	image string,
+	deferToNextStep bool,
+) (microvm.StreamBundle, bool, error) {
 	if !state.HasLinearContextFiles ||
 		slices.Contains(state.Trace, traceMarker) ||
 		(strings.TrimSpace(state.LinearContextBundleKey) == "" && strings.TrimSpace(state.LinearContextBundleB64) == "") {
-		return nil
+		return microvm.StreamBundle{}, false, nil
 	}
 	if rt.sandbox == nil {
-		return errors.New("materialize-linear-context: sandbox runner is not configured")
+		return microvm.StreamBundle{}, false, errors.New("materialize-linear-context: sandbox runner is not configured")
 	}
 	rawB64, err := loadLinearContextBundleB64(rt.trajectoryDir, *state)
 	if err != nil {
-		return fmt.Errorf("materialize-linear-context: %w", err)
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-linear-context: %w", err)
 	}
 	if err := validateLinearContextArchive(rawB64); err != nil {
-		return fmt.Errorf("materialize-linear-context: %w", err)
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-linear-context: %w", err)
 	}
+
+	resumeWorkspaceID := state.WorkspaceJobID
+	if useCodeWorkspace {
+		resumeWorkspaceID = state.codeWorkspaceID()
+	}
+	if useCodeWorkspace {
+		if pub, ok := rt.sandbox.(macStreamBundlePublisher); ok && pub.SupportsStreamBundles(resumeWorkspaceID) {
+			return materializeLinearContextViaStream(ctx, rt, pub, state, rawB64, traceMarker, image, deferToNextStep)
+		}
+	}
+
 	if err := runMaterializeLinearContextSteps(ctx, rt, state, rawB64, useCodeWorkspace, image); err != nil {
-		return err
+		return microvm.StreamBundle{}, false, err
 	}
 	state.Trace = append(state.Trace, traceMarker)
 	if useCodeWorkspace || !state.usesMacOSCodeRunner() {
 		state.LinearContextBundleB64 = ""
 	}
-	return nil
+	return microvm.StreamBundle{}, false, nil
+}
+
+func materializeLinearContextViaStream(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	pub macStreamBundlePublisher,
+	state *devFlowState,
+	rawB64 string,
+	traceMarker string,
+	image string,
+	deferToNextStep bool,
+) (microvm.StreamBundle, bool, error) {
+	tarGzBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rawB64))
+	if err != nil {
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-linear-context: decode bundle: %w", err)
+	}
+	streamBundle, err := pub.PublishStreamBundle(
+		ctx,
+		microvm.StreamBundleKindLinear,
+		microvm.StreamBundleTargetLinear,
+		tarGzBytes,
+		maxLinearContextBundleBytes,
+	)
+	if err != nil {
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-linear-context: %w", err)
+	}
+	if deferToNextStep {
+		state.Trace = append(state.Trace, traceMarker)
+		state.LinearContextBundleB64 = ""
+		return streamBundle, true, nil
+	}
+	res, err := rt.sandbox.RunStep(ctx, "materialize-linear-context", 1, microvm.Request{
+		Command:       ":",
+		ResumeFrom:    state.codeWorkspaceID(),
+		Image:         image,
+		StreamBundles: []microvm.StreamBundle{streamBundle},
+	})
+	if err != nil {
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-linear-context: %w", err)
+	}
+	state.setCodeWorkspaceID(res.ID)
+	state.Trace = append(state.Trace, traceMarker)
+	state.LinearContextBundleB64 = ""
+	return microvm.StreamBundle{}, false, nil
 }
 
 func runMaterializeLinearContextSteps(

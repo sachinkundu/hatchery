@@ -210,6 +210,9 @@ func ProjectFloor(
 	var recentItems []recentRowItem
 
 	for _, run := range runs {
+		if IsHiddenFloorWorkflow(run.Workflow, run.DisplayName) {
+			continue
+		}
 		rc := extractRunContext(run, projIndex)
 		phases := buildPhaseDetails(rc, now)
 
@@ -677,6 +680,40 @@ func fallbackRunTitle(rc runContext) string {
 	default:
 		return cmp.Or(StripRoundClutter(rc.run.DisplayName), rc.workflow)
 	}
+}
+
+// IsHiddenFloorWorkflow reports whether a Hatchet workflow represents internal
+// execution or orchestration plumbing that should not appear on the Factory Floor.
+func IsHiddenFloorWorkflow(workflow, displayName string) bool {
+	if isHiddenWorkflowToken(workflow) {
+		return true
+	}
+	if strings.TrimSpace(workflow) != "" {
+		return false
+	}
+	return isHiddenDisplayName(displayName)
+}
+
+func isHiddenWorkflowToken(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ios-sandbox-job", "ios-read-log", "sandbox-job", "epic-reconcile":
+		return true
+	default:
+		return false
+	}
+}
+
+func isHiddenDisplayName(displayName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(displayName))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range []string{"ios-sandbox-job", "ios-read-log", "sandbox-job", "epic-reconcile", "reconcile"} {
+		if lower == prefix || strings.HasPrefix(lower, prefix+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeWorkflowName(raw, displayName string) string {

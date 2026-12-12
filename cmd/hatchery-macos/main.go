@@ -200,11 +200,12 @@ func runWorker(ctx context.Context) error {
 	})
 
 	streamPub := newHatchetMacStreamPublisher(client)
+	rawStreams := newHatchetRawStreamTransport(client)
 	sandbox := client.NewStandaloneTask("ios-sandbox-job", func(ctx hatchet.Context, input microvm.StepInput) (microvm.Result, error) {
 		if err := validateStepInput(input); err != nil {
 			return microvm.Result{}, err
 		}
-		return runIOSCommand(ctx, input, streamPub, workerID, tier)
+		return runIOSCommand(ctx, input, streamPub, rawStreams, workerID, tier)
 	}, hatchet.WithScheduleTimeout(iosScheduleTimeout),
 		hatchet.WithExecutionTimeout(iosExecutionTimeout),
 		iosConcurrency,
@@ -252,7 +253,13 @@ func detectXcodeVersion(env []string) string {
 	return strings.Join(lines, " / ")
 }
 
-func runIOSCommand(ctx hatchet.Context, input microvm.StepInput, pub macStreamPublisher, workerID, workerTier string) (microvm.Result, error) {
+func runIOSCommand(
+	ctx hatchet.Context,
+	input microvm.StepInput,
+	pub macStreamPublisher,
+	rawStreams microvm.StreamTransport,
+	workerID, workerTier string,
+) (microvm.Result, error) {
 	base, err := jobsBaseDir()
 	if err != nil {
 		return microvm.Result{}, err
@@ -261,6 +268,9 @@ func runIOSCommand(ctx hatchet.Context, input microvm.StepInput, pub macStreamPu
 	jobDir := filepath.Join(base, jobID)
 	workDir, err := prepareStepWorkspace(ctx, base, jobID, input)
 	if err != nil {
+		return microvm.Result{}, err
+	}
+	if err := materializeMacStreamBundles(ctx, rawStreams, workDir, input.StreamBundles); err != nil {
 		return microvm.Result{}, err
 	}
 	cacheDir, err := prepareCacheDir(input.CacheKey)
@@ -283,21 +293,23 @@ func runIOSCommand(ctx hatchet.Context, input microvm.StepInput, pub macStreamPu
 	}
 	ctx.Log(fmt.Sprintf("Running macOS/iOS job %s (stage=%s worker=%s tier=%s) in %s (artifacts at %s)", jobID, stage, workerID, workerTier, workDir, jobDir))
 	return executeMacCommand(ctx, macExecSpec{
-		JobID:       jobID,
-		JobDir:      jobDir,
-		WorkDir:     workDir,
-		Stage:       stage,
-		Command:     input.Command,
-		Env:         env,
-		Redact:      redact,
-		StreamRunID: resolveMacStreamRunID(ctx, input),
-		IssueID:     strings.TrimSpace(input.IssueID),
-		Repo:        strings.TrimSpace(input.Repo),
-		Phase:       strings.TrimSpace(input.Phase),
-		Model:       strings.TrimSpace(input.Model),
-		WorkerID:    workerID,
-		WorkerTier:  workerTier,
-		Publisher:   pub,
+		JobID:                jobID,
+		JobDir:               jobDir,
+		WorkDir:              workDir,
+		Stage:                stage,
+		Command:              input.Command,
+		Env:                  env,
+		Redact:               redact,
+		StreamRunID:          resolveMacStreamRunID(ctx, input),
+		IssueID:              strings.TrimSpace(input.IssueID),
+		Repo:                 strings.TrimSpace(input.Repo),
+		Phase:                strings.TrimSpace(input.Phase),
+		Model:                strings.TrimSpace(input.Model),
+		WorkerID:             workerID,
+		WorkerTier:           workerTier,
+		Publisher:            pub,
+		LogPublisher:         rawStreams,
+		StreamBundlesApplied: len(input.StreamBundles) > 0,
 	})
 }
 
@@ -322,21 +334,23 @@ func validateWorkingDir(dir string) (string, error) {
 }
 
 type macExecSpec struct {
-	JobID       string
-	JobDir      string
-	WorkDir     string
-	Stage       string
-	Command     string
-	Env         []string
-	Redact      []string
-	StreamRunID string
-	IssueID     string
-	Repo        string
-	Phase       string
-	Model       string
-	WorkerID    string
-	WorkerTier  string
-	Publisher   macStreamPublisher
+	JobID                string
+	JobDir               string
+	WorkDir              string
+	Stage                string
+	Command              string
+	Env                  []string
+	Redact               []string
+	StreamRunID          string
+	IssueID              string
+	Repo                 string
+	Phase                string
+	Model                string
+	WorkerID             string
+	WorkerTier           string
+	Publisher            macStreamPublisher
+	LogPublisher         microvm.StreamPublisher
+	StreamBundlesApplied bool
 }
 
 func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, error) {
@@ -386,21 +400,23 @@ func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, e
 	finishedAt := time.Now().UTC()
 
 	result := microvm.Result{
-		ID:              spec.JobID,
-		State:           "completed",
-		Stage:           spec.Stage,
-		Stdout:          executil.HatchetPreview(outCapture.Preview()),
-		Stderr:          executil.HatchetPreview(errCapture.Preview()),
-		StdoutBytes:     outCapture.Written(),
-		StderrBytes:     errCapture.Written(),
-		OutputTruncated: outCapture.Truncated() || errCapture.Truncated(),
-		ArtifactDir:     spec.JobDir,
-		Workspace:       spec.WorkDir,
-		XcodeVersion:    detectXcodeVersion(spec.Env),
-		WorkerID:        spec.WorkerID,
-		WorkerTier:      spec.WorkerTier,
-		CreatedAt:       createdAt,
-		FinishedAt:      &finishedAt,
+		ID:                      spec.JobID,
+		State:                   "completed",
+		Stage:                   spec.Stage,
+		Stdout:                  executil.HatchetPreview(outCapture.Preview()),
+		Stderr:                  executil.HatchetPreview(errCapture.Preview()),
+		StdoutBytes:             outCapture.Written(),
+		StderrBytes:             errCapture.Written(),
+		OutputTruncated:         outCapture.Truncated() || errCapture.Truncated(),
+		ArtifactDir:             spec.JobDir,
+		Workspace:               spec.WorkDir,
+		XcodeVersion:            detectXcodeVersion(spec.Env),
+		WorkerID:                spec.WorkerID,
+		WorkerTier:              spec.WorkerTier,
+		StreamTransferSupported: true,
+		StreamBundlesApplied:    spec.StreamBundlesApplied,
+		CreatedAt:               createdAt,
+		FinishedAt:              &finishedAt,
 	}
 
 	applyRunError(runCtx, runErr, &result)
@@ -408,6 +424,10 @@ func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, e
 	if result.TimedOut || result.State == "cancelled" {
 		shutdownBootedSimulators()
 	}
+	// Flush stdout/stderr files before publishing to Durable Streams so readers see every byte.
+	_ = stdoutFile.Close()
+	_ = stderrFile.Close()
+	publishMacJobLogs(context.Background(), func(msg string) { safeMacLog(ctx, msg) }, spec.LogPublisher, spec.JobID, spec.JobDir, &result)
 
 	if result.Stdout != "" {
 		ctx.Log("macOS stdout (preview)\n" + result.Stdout)

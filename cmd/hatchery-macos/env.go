@@ -85,7 +85,7 @@ func validateStepInput(input microvm.StepInput) error {
 		}
 		seen[cred] = struct{}{}
 	}
-	return nil
+	return microvm.ValidateStreamBundles(input.StreamBundles)
 }
 
 func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir string) ([]string, []string, error) {

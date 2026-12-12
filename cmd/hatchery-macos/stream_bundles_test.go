@@ -1,0 +1,263 @@
+//go:build darwin
+
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"iter"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"hatchery/internal/microvm"
+)
+
+type fakeMacStreamTransport struct {
+	mu       sync.Mutex
+	topics   map[string][][]byte
+	resetLog []string
+	pubErr   error
+}
+
+func newFakeMacStreamTransport() *fakeMacStreamTransport {
+	return &fakeMacStreamTransport{topics: make(map[string][][]byte)}
+}
+
+func (f *fakeMacStreamTransport) Publish(_ context.Context, topic string, message []byte) error {
+	if f.pubErr != nil {
+		return f.pubErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.topics[topic] = append(f.topics[topic], append([]byte(nil), message...))
+	return nil
+}
+
+func (f *fakeMacStreamTransport) Subscribe(_ context.Context, topic string) iter.Seq2[[]byte, error] {
+	return func(yield func([]byte, error) bool) {
+		f.mu.Lock()
+		frames := append([][]byte(nil), f.topics[topic]...)
+		f.mu.Unlock()
+		for _, frame := range frames {
+			if !yield(frame, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (f *fakeMacStreamTransport) Reset(_ context.Context, topic string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.topics, topic)
+	f.resetLog = append(f.resetLog, topic)
+	return nil
+}
+
+func buildTestTarGz(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, data := range files {
+		hdr := &tar.Header{
+			Name:     name,
+			Mode:     0644,
+			Size:     int64(len(data)),
+			Typeflag: tar.TypeReg,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("WriteHeader(%s): %v", name, err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			t.Fatalf("Write(%s): %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func initTestGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0600); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	for _, args := range [][]string{
+		{"add", "README.md"},
+		{"commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+}
+
+func TestMaterializeMacStreamBundles_DesignAndLinearRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	workDir := t.TempDir()
+	initTestGitRepo(t, workDir)
+
+	tr := newFakeMacStreamTransport()
+	designTopic, _ := microvm.BundleStreamTopic(microvm.StreamBundleKindDesign, "design-12345678")
+	linearTopic, _ := microvm.BundleStreamTopic(microvm.StreamBundleKindLinear, "linear-12345678")
+
+	designTar := buildTestTarGz(t, map[string][]byte{
+		"design.md":           []byte("# Approved Design\n"),
+		"assets/screen-1.png": []byte("png-bytes"),
+	})
+	linearTar := buildTestTarGz(t, map[string][]byte{
+		"SAC-349.md":           []byte("# Linear Context\n"),
+		"attachments/spec.pdf": []byte("pdf-bytes"),
+	})
+
+	if err := microvm.PublishStreamBytes(context.Background(), tr, designTopic, designTar, false); err != nil {
+		t.Fatalf("publish design: %v", err)
+	}
+	if err := microvm.PublishStreamBytes(context.Background(), tr, linearTopic, linearTar, false); err != nil {
+		t.Fatalf("publish linear: %v", err)
+	}
+
+	bundles := []microvm.StreamBundle{
+		{Kind: microvm.StreamBundleKindLinear, Topic: linearTopic, TargetDir: microvm.StreamBundleTargetLinear},
+		{Kind: microvm.StreamBundleKindDesign, Topic: designTopic, TargetDir: microvm.StreamBundleTargetDesign},
+	}
+	if err := materializeMacStreamBundles(context.Background(), tr, workDir, bundles); err != nil {
+		t.Fatalf("materializeMacStreamBundles: %v", err)
+	}
+
+	gotDesign, err := os.ReadFile(filepath.Join(workDir, ".hatchery/design/approved/design.md"))
+	if err != nil || string(gotDesign) != "# Approved Design\n" {
+		t.Fatalf("design.md = %q, err=%v", gotDesign, err)
+	}
+	gotAsset, err := os.ReadFile(filepath.Join(workDir, ".hatchery/design/approved/assets/screen-1.png"))
+	if err != nil || string(gotAsset) != "png-bytes" {
+		t.Fatalf("asset = %q, err=%v", gotAsset, err)
+	}
+	gotLinear, err := os.ReadFile(filepath.Join(workDir, ".hatchery/linear/SAC-349.md"))
+	if err != nil || string(gotLinear) != "# Linear Context\n" {
+		t.Fatalf("linear = %q, err=%v", gotLinear, err)
+	}
+
+	// Verify .hatchery/ is excluded from git status so tracked status remains clean.
+	status, hasGit, err := macGitStatusPorcelain(context.Background(), workDir)
+	if err != nil || !hasGit || strings.TrimSpace(status) != "" {
+		t.Fatalf("git status = %q (hasGit=%v, err=%v), want clean", status, hasGit, err)
+	}
+	if len(tr.resetLog) != 2 {
+		t.Fatalf("expected 2 reset topics, got %+v", tr.resetLog)
+	}
+}
+
+func TestMaterializeMacStreamBundles_RejectsUnsafeArchiveAndMissingDesignMD(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects path traversal", func(t *testing.T) {
+		t.Parallel()
+		workDir := t.TempDir()
+		tr := newFakeMacStreamTransport()
+		topic, _ := microvm.BundleStreamTopic(microvm.StreamBundleKindLinear, "unsafe-12345678")
+		badTar := buildTestTarGz(t, map[string][]byte{
+			"../escape.txt": []byte("evil"),
+		})
+		_ = microvm.PublishStreamBytes(context.Background(), tr, topic, badTar, false)
+		err := materializeMacStreamBundles(context.Background(), tr, workDir, []microvm.StreamBundle{
+			{Kind: microvm.StreamBundleKindLinear, Topic: topic, TargetDir: microvm.StreamBundleTargetLinear},
+		})
+		if err == nil || !strings.Contains(err.Error(), "unsafe archive path") {
+			t.Fatalf("err = %v, want unsafe archive path", err)
+		}
+	})
+
+	t.Run("rejects design bundle without design.md", func(t *testing.T) {
+		t.Parallel()
+		workDir := t.TempDir()
+		tr := newFakeMacStreamTransport()
+		topic, _ := microvm.BundleStreamTopic(microvm.StreamBundleKindDesign, "nodesign-123456")
+		noDesignTar := buildTestTarGz(t, map[string][]byte{
+			"assets/shot.png": []byte("png"),
+		})
+		_ = microvm.PublishStreamBytes(context.Background(), tr, topic, noDesignTar, false)
+		err := materializeMacStreamBundles(context.Background(), tr, workDir, []microvm.StreamBundle{
+			{Kind: microvm.StreamBundleKindDesign, Topic: topic, TargetDir: microvm.StreamBundleTargetDesign},
+		})
+		if err == nil || !strings.Contains(err.Error(), "design.md") {
+			t.Fatalf("err = %v, want missing design.md error", err)
+		}
+	})
+}
+
+func TestPublishMacJobLogs_StreamsLargeLogsAndFallsBackOnError(t *testing.T) {
+	t.Parallel()
+
+	jobID := "64ab3177-23eb-4f5f-a20c-3d3ed1f191fd"
+	jobDir := t.TempDir()
+	largeStdout := strings.Repeat("stream-json-line\n", 1000)
+	if err := os.WriteFile(filepath.Join(jobDir, "stdout.log"), []byte(largeStdout), 0600); err != nil {
+		t.Fatalf("write stdout.log: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(jobDir, "stderr.log"), []byte("tiny"), 0600); err != nil {
+		t.Fatalf("write stderr.log: %v", err)
+	}
+
+	tr := newFakeMacStreamTransport()
+	res := microvm.Result{
+		ID:          jobID,
+		Stdout:      largeStdout[:256],
+		StdoutBytes: int64(len(largeStdout)),
+		Stderr:      "tiny",
+		StderrBytes: 4,
+	}
+	publishMacJobLogs(context.Background(), nil, tr, jobID, jobDir, &res)
+	if res.StdoutStreamTopic == "" {
+		t.Fatal("expected StdoutStreamTopic to be set for truncated stdout")
+	}
+	if res.StderrStreamTopic != "" {
+		t.Fatalf("expected empty StderrStreamTopic for inline stderr, got %q", res.StderrStreamTopic)
+	}
+
+	got, err := microvm.ReadStreamBytes(context.Background(), tr, res.StdoutStreamTopic, microvm.MacMaxLogBytes)
+	if err != nil {
+		t.Fatalf("ReadStreamBytes: %v", err)
+	}
+	if string(got) != largeStdout {
+		t.Fatalf("decoded log mismatch: got %d bytes, want %d", len(got), len(largeStdout))
+	}
+
+	// Publish failure is non-fatal and leaves topic empty so homedesktop falls back to ios-read-log.
+	var logged string
+	tr.pubErr = errors.New("stream down")
+	resFallback := microvm.Result{ID: jobID, Stdout: "a", StdoutBytes: int64(len(largeStdout))}
+	publishMacJobLogs(context.Background(), func(msg string) { logged = msg }, tr, jobID, jobDir, &resFallback)
+	if resFallback.StdoutStreamTopic != "" {
+		t.Fatalf("expected empty topic on publish error, got %q", resFallback.StdoutStreamTopic)
+	}
+	if !strings.Contains(logged, "falling back to ios-read-log") {
+		t.Fatalf("expected fallback warning log, got %q", logged)
+	}
+}

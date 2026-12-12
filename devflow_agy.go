@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/cockpit"
@@ -132,14 +134,54 @@ func (r httpSandboxRunner) EnsureImage(ctx context.Context, workspaceJobID, repo
 	return ensureSandboxImage(ctx, r.client, workspaceJobID, repo, dockerfile)
 }
 
+const (
+	macJobRegistryMaxEntries = 2048
+	macStreamTransferTimeout = 2 * time.Minute
+)
+
+type hatchetStreamTransport struct {
+	client *hatchet.Client
+}
+
+func (t hatchetStreamTransport) Publish(ctx context.Context, topic string, message []byte) error {
+	return t.client.Streams().Publish(ctx, topic, message)
+}
+
+func (t hatchetStreamTransport) Subscribe(ctx context.Context, topic string) iter.Seq2[[]byte, error] {
+	return func(yield func([]byte, error) bool) {
+		for ev, err := range t.client.Streams().Subscribe(ctx, topic) {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if !yield(ev.Payload, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (t hatchetStreamTransport) Reset(ctx context.Context, topic string) error {
+	return t.client.Streams().Reset(ctx, topic)
+}
+
+type macStreamBundlePublisher interface {
+	SupportsStreamBundles(workspaceJobID string) bool
+	PublishStreamBundle(ctx context.Context, kind, targetDir string, tarGz []byte, maxBytes int64) (microvm.StreamBundle, error)
+}
+
 type macJobWorkerRegistry struct {
-	mu    sync.RWMutex
-	byJob map[string]string
+	mu            sync.RWMutex
+	byJob         map[string]string
+	logTopics     map[string]string
+	streamSupport map[string]bool
 }
 
 func newMacJobWorkerRegistry() *macJobWorkerRegistry {
 	return &macJobWorkerRegistry{
-		byJob: make(map[string]string),
+		byJob:         make(map[string]string),
+		logTopics:     make(map[string]string),
+		streamSupport: make(map[string]bool),
 	}
 }
 
@@ -153,7 +195,7 @@ func (reg *macJobWorkerRegistry) Record(jobID, workerID string) {
 		return
 	}
 	reg.mu.Lock()
-	if reg.byJob == nil {
+	if reg.byJob == nil || len(reg.byJob) >= macJobRegistryMaxEntries {
 		reg.byJob = make(map[string]string)
 	}
 	reg.byJob[jobID] = workerID
@@ -174,8 +216,72 @@ func (reg *macJobWorkerRegistry) Lookup(jobID string) string {
 	return workerID
 }
 
+func (reg *macJobWorkerRegistry) RecordLogTopic(jobID, name, topic string) {
+	if reg == nil {
+		return
+	}
+	jobID = strings.TrimSpace(jobID)
+	name = strings.TrimSpace(name)
+	topic = strings.TrimSpace(topic)
+	if jobID == "" || name == "" || topic == "" {
+		return
+	}
+	reg.mu.Lock()
+	if reg.logTopics == nil || len(reg.logTopics) >= macJobRegistryMaxEntries {
+		reg.logTopics = make(map[string]string)
+	}
+	reg.logTopics[jobID+":"+name] = topic
+	reg.mu.Unlock()
+}
+
+func (reg *macJobWorkerRegistry) LookupLogTopic(jobID, name string) string {
+	if reg == nil {
+		return ""
+	}
+	jobID = strings.TrimSpace(jobID)
+	name = strings.TrimSpace(name)
+	if jobID == "" || name == "" {
+		return ""
+	}
+	reg.mu.RLock()
+	topic := reg.logTopics[jobID+":"+name]
+	reg.mu.RUnlock()
+	return topic
+}
+
+func (reg *macJobWorkerRegistry) RecordStreamSupport(jobID string, supported bool) {
+	if reg == nil {
+		return
+	}
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return
+	}
+	reg.mu.Lock()
+	if reg.streamSupport == nil || len(reg.streamSupport) >= macJobRegistryMaxEntries {
+		reg.streamSupport = make(map[string]bool)
+	}
+	reg.streamSupport[jobID] = supported
+	reg.mu.Unlock()
+}
+
+func (reg *macJobWorkerRegistry) SupportsStreamTransfer(jobID string) bool {
+	if reg == nil {
+		return false
+	}
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return false
+	}
+	reg.mu.RLock()
+	supported := reg.streamSupport[jobID]
+	reg.mu.RUnlock()
+	return supported
+}
+
 type hatchetMacSandboxRunner struct {
 	client        *hatchet.Client
+	streams       microvm.StreamTransport
 	workers       *macJobWorkerRegistry
 	cacheKey      string
 	developerDir  string
@@ -186,6 +292,51 @@ type hatchetMacSandboxRunner struct {
 	gitBranch     string
 	gitBaseBranch string
 	gitCredential string
+}
+
+func (r hatchetMacSandboxRunner) effectiveStreams() microvm.StreamTransport {
+	if r.streams != nil {
+		return r.streams
+	}
+	if r.client != nil {
+		return hatchetStreamTransport{client: r.client}
+	}
+	return nil
+}
+
+func (r hatchetMacSandboxRunner) SupportsStreamBundles(workspaceJobID string) bool {
+	return r.effectiveStreams() != nil && r.workers != nil && r.workers.SupportsStreamTransfer(workspaceJobID)
+}
+
+func (r hatchetMacSandboxRunner) PublishStreamBundle(
+	ctx context.Context,
+	kind, targetDir string,
+	tarGz []byte,
+	maxBytes int64,
+) (microvm.StreamBundle, error) {
+	tr := r.effectiveStreams()
+	if tr == nil {
+		return microvm.StreamBundle{}, errors.New("macOS stream transport is not configured")
+	}
+	topic, err := microvm.BundleStreamTopic(kind, uuid.NewString())
+	if err != nil {
+		return microvm.StreamBundle{}, err
+	}
+	bundle := microvm.StreamBundle{
+		Kind:      kind,
+		Topic:     topic,
+		TargetDir: targetDir,
+		MaxBytes:  maxBytes,
+	}
+	if err := microvm.ValidateStreamBundle(bundle); err != nil {
+		return microvm.StreamBundle{}, err
+	}
+	pubCtx, cancel := context.WithTimeout(ctx, macStreamTransferTimeout)
+	defer cancel()
+	if err := microvm.PublishStreamBytes(pubCtx, tr, topic, tarGz, false); err != nil {
+		return microvm.StreamBundle{}, fmt.Errorf("publish %s stream bundle: %w", kind, err)
+	}
+	return bundle, nil
 }
 
 func (r hatchetMacSandboxRunner) withProjectContext(cacheKey, developerDir string) hatchetMacSandboxRunner {
@@ -261,6 +412,7 @@ func (r hatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycl
 		GitBranch:     r.gitBranch,
 		GitBaseBranch: r.gitBaseBranch,
 		GitCredential: r.gitCredential,
+		StreamBundles: req.StreamBundles,
 	}
 	wr, err := r.client.Run(
 		ctx,
@@ -275,13 +427,31 @@ func (r hatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycl
 	if err := wr.TaskOutput("ios-sandbox-job").Into(&res); err != nil {
 		return microvm.Result{}, fmt.Errorf("decode ios-sandbox-job result: %w", err)
 	}
-	if res.ID != "" && res.WorkerID != "" {
-		r.recordJobWorker(res.ID, res.WorkerID)
+	if res.ID != "" {
+		if res.WorkerID != "" {
+			r.recordJobWorker(res.ID, res.WorkerID)
+		}
+		r.workers.RecordStreamSupport(res.ID, res.StreamTransferSupported)
+		r.workers.RecordLogTopic(res.ID, "stdout.log", res.StdoutStreamTopic)
+		r.workers.RecordLogTopic(res.ID, "stderr.log", res.StderrStreamTopic)
 	}
 	return res, nil
 }
 
 func (r hatchetMacSandboxRunner) ReadLog(ctx context.Context, jobID, name string) (string, error) {
+	if topic := r.workers.LookupLogTopic(jobID, name); topic != "" {
+		if tr := r.effectiveStreams(); tr != nil {
+			readCtx, cancel := context.WithTimeout(ctx, macStreamTransferTimeout)
+			raw, err := microvm.ReadStreamBytes(readCtx, tr, topic, microvm.MacMaxLogBytes)
+			cancel()
+			if err == nil {
+				return string(raw), nil
+			}
+		}
+	}
+	if r.client == nil {
+		return "", errors.New("macOS Hatchet client is not configured for ios-read-log fallback")
+	}
 	return readChunkedMacLog(ctx, func(ctx context.Context, input microvm.LogReadInput) (microvm.LogReadResult, error) {
 		var opts []hatchet.RunOptFunc
 		if labels := r.desiredReadLogLabels(input.JobID); len(labels) > 0 {
@@ -344,6 +514,7 @@ type agyStepSpec struct {
 	IssueID       string
 	Repo          string
 	WorkflowRunID string
+	StreamBundles []microvm.StreamBundle
 }
 
 type preparedAgentStep struct {
@@ -1443,6 +1614,10 @@ func runAgyStepWithAuthEscalation(
 		if authFailure == stepAuthFailureNone {
 			return res, parsed, err
 		}
+		if res.ID != "" && res.StreamBundlesApplied {
+			spec.ResumeFrom = res.ID
+			spec.StreamBundles = nil
+		}
 		if !in.WaitForHuman {
 			return res, parsed, stepAuthFailureError(authFailure, prep.Runner, spec.Stage)
 		}
@@ -1542,11 +1717,12 @@ func executeAgentAttemptWithAuth(
 	}
 	runnerLabel := cmp.Or(prep.Runner, models.RunnerAgy)
 	req := microvm.Request{
-		Command:     prep.Command,
-		ResumeFrom:  spec.ResumeFrom,
-		Image:       spec.Image,
-		Model:       prep.Model,
-		Credentials: mergeStepCredentials(prep.Credential, spec.Credentials),
+		Command:       prep.Command,
+		ResumeFrom:    spec.ResumeFrom,
+		Image:         spec.Image,
+		Model:         prep.Model,
+		Credentials:   mergeStepCredentials(prep.Credential, spec.Credentials),
+		StreamBundles: spec.StreamBundles,
 	}
 	phase := phaseForStage(spec.Workflow, spec.Stage)
 	stepRT := rt.withSandboxStream(spec.IssueID, spec.Repo, phase)

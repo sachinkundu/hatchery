@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,7 +27,9 @@ const (
 	// DefaultLookback is the default time window queried for Floor runs.
 	DefaultLookback = 24 * time.Hour
 
-	defaultRunListLimit int64 = 200
+	defaultRunListLimit      int64 = 200
+	defaultWorkflowListLimit int   = 200
+	workflowIDCacheTTL             = 60 * time.Second
 )
 
 var (
@@ -51,9 +54,20 @@ type hatchetRunsAPI interface {
 	Get(ctx context.Context, runID string) (*rest.V1WorkflowRunDetails, error)
 }
 
+type hatchetWorkflowsAPI interface {
+	List(ctx context.Context, opts *rest.WorkflowListParams) (*rest.WorkflowList, error)
+}
+
 type hatchetTenantClient struct {
-	runs  hatchetRunsAPI
-	limit int64
+	runs      hatchetRunsAPI
+	workflows hatchetWorkflowsAPI
+	limit     int64
+	nowFn     func() time.Time
+
+	wfMu         sync.Mutex
+	cachedWfIDs  []uuid.UUID
+	cachedWfAt   time.Time
+	hasCachedWfs bool
 }
 
 // NewHatchetTenantClient adapts a Hatchet SDK client into a strictly read-only TenantClient.
@@ -63,9 +77,56 @@ func NewHatchetTenantClient(client *hatchet.Client) TenantClient {
 		return nil
 	}
 	return &hatchetTenantClient{
-		runs:  client.Runs(),
-		limit: defaultRunListLimit,
+		runs:      client.Runs(),
+		workflows: client.Workflows(),
+		limit:     defaultRunListLimit,
 	}
+}
+
+func (c *hatchetTenantClient) now() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (c *hatchetTenantClient) visibleWorkflowIDs(ctx context.Context) []uuid.UUID {
+	if c == nil || c.workflows == nil {
+		return nil
+	}
+	now := c.now()
+	c.wfMu.Lock()
+	if c.hasCachedWfs && now.Sub(c.cachedWfAt) < workflowIDCacheTTL {
+		ids := slices.Clone(c.cachedWfIDs)
+		c.wfMu.Unlock()
+		return ids
+	}
+	c.wfMu.Unlock()
+
+	limit := defaultWorkflowListLimit
+	resp, err := c.workflows.List(ctx, &rest.WorkflowListParams{Limit: &limit})
+	if err != nil || resp == nil || resp.Rows == nil {
+		return nil
+	}
+
+	ids := make([]uuid.UUID, 0, len(*resp.Rows))
+	for _, wf := range *resp.Rows {
+		if IsHiddenFloorWorkflow(wf.Name, "") {
+			continue
+		}
+		parsed, parseErr := uuid.Parse(strings.TrimSpace(wf.Metadata.Id))
+		if parseErr != nil {
+			continue
+		}
+		ids = append(ids, parsed)
+	}
+
+	c.wfMu.Lock()
+	c.cachedWfIDs = slices.Clone(ids)
+	c.cachedWfAt = now
+	c.hasCachedWfs = true
+	c.wfMu.Unlock()
+	return ids
 }
 
 func (c *hatchetTenantClient) ListRuns(ctx context.Context, since time.Time) ([]RawRun, error) {
@@ -77,12 +138,16 @@ func (c *hatchetTenantClient) ListRuns(ctx context.Context, since time.Time) ([]
 		limit = defaultRunListLimit
 	}
 	includePayloads := true
-	resp, err := c.runs.List(ctx, rest.V1WorkflowRunListParams{
+	params := rest.V1WorkflowRunListParams{
 		Since:           since,
 		Limit:           &limit,
 		OnlyTasks:       false,
 		IncludePayloads: &includePayloads,
-	})
+	}
+	if ids := c.visibleWorkflowIDs(ctx); len(ids) > 0 {
+		params.WorkflowIds = &ids
+	}
+	resp, err := c.runs.List(ctx, params)
 	if err != nil {
 		return nil, fmt.Errorf("cockpit: list workflow runs: %w", err)
 	}
@@ -92,7 +157,11 @@ func (c *hatchetTenantClient) ListRuns(ctx context.Context, since time.Time) ([]
 
 	out := make([]RawRun, 0, len(resp.Rows))
 	for _, row := range resp.Rows {
-		out = append(out, taskSummaryToRawRun(row))
+		raw := taskSummaryToRawRun(row)
+		if IsHiddenFloorWorkflow(raw.Workflow, raw.DisplayName) {
+			continue
+		}
+		out = append(out, raw)
 	}
 	return out, nil
 }
@@ -348,6 +417,7 @@ func (s *Store) FloorWithEnricher(ctx context.Context, filter FloorFilter, enric
 	if err != nil {
 		return FloorResponse{}, err
 	}
+	runs = filterVisibleFloorRuns(runs)
 	if enrich != nil && len(runs) > 0 {
 		enrich(ctx, env, runs)
 	}
@@ -392,6 +462,20 @@ func (s *Store) RunWithEnricher(ctx context.Context, env, runID string, enrich f
 	projectMeta, _ := projIndex.lookup(cmp.Or(rc.repo, rc.projectName))
 
 	return ProjectRunDetail(raw, resolvedEnv, projectMeta, now), nil
+}
+
+func filterVisibleFloorRuns(runs []RawRun) []RawRun {
+	if len(runs) == 0 {
+		return runs
+	}
+	out := make([]RawRun, 0, len(runs))
+	for _, run := range runs {
+		if IsHiddenFloorWorkflow(run.Workflow, run.DisplayName) {
+			continue
+		}
+		out = append(out, run)
+	}
+	return out
 }
 
 func (s *Store) tenantForEnv(rawEnv string) (string, TenantClient, error) {

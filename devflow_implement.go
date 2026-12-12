@@ -47,15 +47,24 @@ func handleApplyChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hat
 	if err := ensureCodeWorkspace(ctx, codeRT, in, &state); err != nil {
 		return state, err
 	}
+	var pendingBundles []microvm.StreamBundle
 	if state.usesMacOSCodeRunner() {
-		if err := materializeLinearContextBundle(ctx, codeRT, &state, true, linearContextMacOSMaterialized, ""); err != nil {
+		linearBundle, staged, err := materializeOrStageLinearContextBundle(ctx, codeRT, &state, true, linearContextMacOSMaterialized, "", true)
+		if err != nil {
 			return state, err
 		}
+		if staged {
+			pendingBundles = append(pendingBundles, linearBundle)
+		}
 	}
-	if err := materializeApprovedDesignBundle(ctx, codeRT, &state); err != nil {
+	designBundle, staged, err := materializeOrStageApprovedDesignBundle(ctx, codeRT, &state, true)
+	if err != nil {
 		return state, err
 	}
-	if err := runSingleImplementCycle(ctx, codeRT, in, &state, ""); err != nil {
+	if staged {
+		pendingBundles = append(pendingBundles, designBundle)
+	}
+	if err := runSingleImplementCycleWithBundles(ctx, codeRT, in, &state, "", pendingBundles); err != nil {
 		return state, err
 	}
 	if err := pushImplementationPatch(ctx, codeRT, &state); err != nil {
@@ -74,20 +83,32 @@ func runSingleImplementCycle(
 	state *devFlowState,
 	feedback string,
 ) error {
+	return runSingleImplementCycleWithBundles(ctx, codeRT, in, state, feedback, nil)
+}
+
+func runSingleImplementCycleWithBundles(
+	ctx hatchet.DurableContext,
+	codeRT devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	feedback string,
+	streamBundles []microvm.StreamBundle,
+) error {
 	state.ImplCycles++
 	implPrompt, err := codeRT.renderPrompt(prompts.Implementer, state.implementerPromptData(feedback))
 	if err != nil {
 		return err
 	}
 	implRes, implOut, err := runAgyStepWithAuthEscalation(ctx, codeRT, in, state, agyStepSpec{
-		Stage:        "implement",
-		Cycle:        state.ImplCycles,
-		Model:        in.Models.Implementer,
-		Mode:         agyModeAuto,
-		PromptName:   prompts.Implementer,
-		Prompt:       implPrompt,
-		ResumeFrom:   state.codeWorkspaceID(),
-		RestoreState: "In Progress",
+		Stage:         "implement",
+		Cycle:         state.ImplCycles,
+		Model:         in.Models.Implementer,
+		Mode:          agyModeAuto,
+		PromptName:    prompts.Implementer,
+		Prompt:        implPrompt,
+		ResumeFrom:    state.codeWorkspaceID(),
+		RestoreState:  "In Progress",
+		StreamBundles: streamBundles,
 	})
 	if err != nil {
 		return err
@@ -227,38 +248,95 @@ func loadApprovedDesignBundleB64(trajectoryDir string, state devFlowState) (stri
 }
 
 func materializeApprovedDesignBundle(ctx hatchet.Context, codeRT devFlowRuntime, state *devFlowState) error {
+	_, _, err := materializeOrStageApprovedDesignBundle(ctx, codeRT, state, false)
+	return err
+}
+
+func materializeOrStageApprovedDesignBundle(
+	ctx hatchet.Context,
+	codeRT devFlowRuntime,
+	state *devFlowState,
+	deferToNextStep bool,
+) (microvm.StreamBundle, bool, error) {
 	if !state.HasApprovedDesignMockups ||
 		slices.Contains(state.Trace, "design:approved-materialized") ||
 		(strings.TrimSpace(state.ApprovedDesignBundleKey) == "" && strings.TrimSpace(state.ApprovedDesignBundleB64) == "") {
-		return nil
+		return microvm.StreamBundle{}, false, nil
 	}
 	if codeRT.sandbox == nil {
-		return errors.New("materialize-approved-design: sandbox runner is not configured")
+		return microvm.StreamBundle{}, false, errors.New("materialize-approved-design: sandbox runner is not configured")
 	}
 	rawB64, err := loadApprovedDesignBundleB64(codeRT.trajectoryDir, *state)
 	if err != nil {
-		return fmt.Errorf("materialize-approved-design: %w", err)
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-approved-design: %w", err)
 	}
 	if err := validateApprovedDesignArchive(rawB64, designWalkthroughFile); err != nil {
-		return fmt.Errorf("materialize-approved-design: %w", err)
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-approved-design: %w", err)
 	}
 	bundle, err := unpackVisualBundle(rawB64, designWalkthroughFile)
 	if err != nil {
-		return fmt.Errorf("materialize-approved-design: unpack approved design bundle: %w", err)
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-approved-design: unpack approved design bundle: %w", err)
 	}
 	if strings.TrimSpace(bundle.DemoMarkdown) == "" {
-		return fmt.Errorf("materialize-approved-design: approved design bundle missing non-empty %s", designWalkthroughFile)
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-approved-design: approved design bundle missing non-empty %s", designWalkthroughFile)
 	}
+
+	if pub, ok := codeRT.sandbox.(macStreamBundlePublisher); ok && pub.SupportsStreamBundles(state.codeWorkspaceID()) {
+		return materializeApprovedDesignViaStream(ctx, codeRT, pub, state, bundle, deferToNextStep)
+	}
+
 	cleanB64, err := packCleanVisualBundle(bundle, designWalkthroughFile)
 	if err != nil {
-		return fmt.Errorf("materialize-approved-design: re-pack approved design bundle: %w", err)
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-approved-design: re-pack approved design bundle: %w", err)
 	}
 	if err := runMaterializeApprovedDesignSteps(ctx, codeRT, state, cleanB64); err != nil {
-		return err
+		return microvm.StreamBundle{}, false, err
 	}
 	state.Trace = append(state.Trace, "design:approved-materialized")
 	state.ApprovedDesignBundleB64 = ""
-	return nil
+	return microvm.StreamBundle{}, false, nil
+}
+
+func materializeApprovedDesignViaStream(
+	ctx hatchet.Context,
+	codeRT devFlowRuntime,
+	pub macStreamBundlePublisher,
+	state *devFlowState,
+	bundle demoBundle,
+	deferToNextStep bool,
+) (microvm.StreamBundle, bool, error) {
+	cleanTarGz, err := packCleanVisualBundleBytes(bundle, designWalkthroughFile)
+	if err != nil {
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-approved-design: re-pack approved design bundle: %w", err)
+	}
+	streamBundle, err := pub.PublishStreamBundle(
+		ctx,
+		microvm.StreamBundleKindDesign,
+		microvm.StreamBundleTargetDesign,
+		cleanTarGz,
+		maxApprovedDesignBundleBytes,
+	)
+	if err != nil {
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-approved-design: %w", err)
+	}
+	if deferToNextStep {
+		state.Trace = append(state.Trace, "design:approved-materialized")
+		state.ApprovedDesignBundleB64 = ""
+		return streamBundle, true, nil
+	}
+	res, err := codeRT.sandbox.RunStep(ctx, "materialize-approved-design", 1, microvm.Request{
+		Command:       ":",
+		ResumeFrom:    state.codeWorkspaceID(),
+		Image:         state.effectiveRootfsImage(),
+		StreamBundles: []microvm.StreamBundle{streamBundle},
+	})
+	if err != nil {
+		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-approved-design: %w", err)
+	}
+	state.setCodeWorkspaceID(res.ID)
+	state.Trace = append(state.Trace, "design:approved-materialized")
+	state.ApprovedDesignBundleB64 = ""
+	return microvm.StreamBundle{}, false, nil
 }
 
 func runMaterializeApprovedDesignSteps(ctx hatchet.Context, codeRT devFlowRuntime, state *devFlowState, cleanB64 string) error {

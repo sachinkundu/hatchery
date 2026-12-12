@@ -1253,3 +1253,145 @@ func TestFoldStreamEnvelopesIntoRun_InFlightProposalGateSlotAndElapsed(t *testin
 		}
 	})
 }
+
+func TestProjectFloor_FiltersInternalPlumbingWorkflows(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+	started := now.Add(-5 * time.Minute)
+	finished := now.Add(-1 * time.Minute)
+
+	projects := []ProjectMeta{
+		{Name: "polestr", Repo: "sachin/polestr", Env: "prod", CodeRunner: "macos"},
+	}
+
+	runs := []RawRun{
+		{
+			RunID:     "dev-sac-349",
+			Workflow:  workflowDevFlow,
+			Status:    statusRunning,
+			CreatedAt: started,
+			StartedAt: &started,
+			Input: map[string]any{
+				"issue_id": "SAC-349",
+				"title":    "POSA 2026 Move Catalog",
+				"repo":     "sachin/polestr",
+			},
+			Tasks: []RawTaskRun{
+				{TaskID: "t1", TaskName: "apply-change", Status: statusRunning, CreatedAt: started, StartedAt: &started},
+			},
+		},
+		{
+			RunID:       "ios-job-running",
+			Workflow:    "ios-sandbox-job",
+			DisplayName: "ios-sandbox-job-1797090785367",
+			Status:      statusRunning,
+			CreatedAt:   started.Add(time.Second),
+			StartedAt:   &started,
+			Input: map[string]any{
+				"repo": "sachin/polestr",
+			},
+		},
+		{
+			RunID:       "ios-job-done",
+			Workflow:    "ios-sandbox-job",
+			DisplayName: "ios-sandbox-job-1797090776303",
+			Status:      statusCompleted,
+			CreatedAt:   started,
+			FinishedAt:  &finished,
+		},
+		{
+			RunID:       "ios-log-done",
+			Workflow:    "ios-read-log",
+			DisplayName: "ios-read-log-1797094228446",
+			Status:      statusCompleted,
+			CreatedAt:   started,
+			FinishedAt:  &finished,
+		},
+		{
+			RunID:       "sandbox-done",
+			Workflow:    "sandbox-job",
+			DisplayName: "sandbox-job-123",
+			Status:      statusCompleted,
+			CreatedAt:   started,
+			FinishedAt:  &finished,
+		},
+		{
+			RunID:       "reconcile-done",
+			Workflow:    "epic-reconcile",
+			DisplayName: "reconcile-1797095025290",
+			Status:      statusCompleted,
+			CreatedAt:   started,
+			FinishedAt:  &finished,
+		},
+		{
+			RunID:       "unnamed-reconcile",
+			Workflow:    "",
+			DisplayName: "reconcile-1797095099999",
+			Status:      statusCompleted,
+			CreatedAt:   started,
+			FinishedAt:  &finished,
+		},
+		{
+			RunID:       "epic-launch-done",
+			Workflow:    "epic-launch",
+			DisplayName: "epic-launch-1",
+			Status:      statusCompleted,
+			CreatedAt:   started,
+			FinishedAt:  &finished,
+			Input: map[string]any{
+				"issue_id": "SAC-331",
+				"title":    "[Epic] Slice 2: Visual POSA Move Library",
+				"repo":     "sachin/polestr",
+			},
+		},
+	}
+
+	floor := ProjectFloor(runs, "prod", true, projects, FloorFilter{}, now)
+
+	if len(floor.ActiveQueued) != 1 || floor.ActiveQueued[0].RunID != "dev-sac-349" {
+		t.Fatalf("ActiveQueued = %+v, want only dev-sac-349", floor.ActiveQueued)
+	}
+	if floor.Slots.MacOSIOS.QueueDepth != 0 || floor.Slots.MacOSIOS.ActiveCount != 1 || floor.Slots.MacOSIOS.ActiveRunID != "dev-sac-349" {
+		t.Fatalf("MacOSIOS slot distorted by ios-sandbox-job: %+v", floor.Slots.MacOSIOS)
+	}
+	if floor.Slots.LinuxVM.Busy || floor.Slots.LinuxVM.QueueDepth != 0 {
+		t.Fatalf("LinuxVM slot should be idle: %+v", floor.Slots.LinuxVM)
+	}
+	if len(floor.Projects) != 1 || floor.Projects[0].ActiveCount != 1 {
+		t.Fatalf("polestr ActiveCount = %+v, want 1", floor.Projects)
+	}
+	if len(floor.RecentlyMoved) != 1 || floor.RecentlyMoved[0].RunID != "epic-launch-done" {
+		t.Fatalf("RecentlyMoved = %+v, want only epic-launch-done", floor.RecentlyMoved)
+	}
+}
+
+func TestIsHiddenFloorWorkflow(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		workflow string
+		display  string
+		want     bool
+	}{
+		{"ios-sandbox-job", "", true},
+		{"IOS-READ-LOG", "", true},
+		{"sandbox-job", "", true},
+		{"epic-reconcile", "", true},
+		{"", "ios-sandbox-job-1234", true},
+		{"", "ios-read-log-1234", true},
+		{"", "sandbox-job-1234", true},
+		{"", "reconcile-1234", true},
+		{"", "epic-reconcile", true},
+		{"", "", false},
+		{"dev-flow", "reconcile-something", false},
+		{"epic-launch", "epic-launch-123", false},
+		{"bug-flow", "", false},
+		{"feedback-flow", "", false},
+	}
+	for _, tc := range cases {
+		if got := IsHiddenFloorWorkflow(tc.workflow, tc.display); got != tc.want {
+			t.Errorf("IsHiddenFloorWorkflow(%q, %q) = %v, want %v", tc.workflow, tc.display, got, tc.want)
+		}
+	}
+}

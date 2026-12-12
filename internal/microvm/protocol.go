@@ -166,15 +166,16 @@ func StepJobID(workflowRunID, stage string, cycle int) (string, error) {
 }
 
 type Request struct {
-	Source      string   `json:"source,omitempty"`
-	Command     string   `json:"command,omitempty"`
-	Bundle      string   `json:"bundle,omitempty"`
-	ResumeFrom  string   `json:"resume_from,omitempty"`
-	Image       string   `json:"image,omitempty"`
-	Model       string   `json:"model,omitempty"`
-	Credentials []string `json:"credentials,omitempty"`
-	TenantEnv   string   `json:"tenant_env,omitempty"`
-	Fixture     bool     `json:"timeout_fixture,omitempty"`
+	Source        string         `json:"source,omitempty"`
+	Command       string         `json:"command,omitempty"`
+	Bundle        string         `json:"bundle,omitempty"`
+	ResumeFrom    string         `json:"resume_from,omitempty"`
+	Image         string         `json:"image,omitempty"`
+	Model         string         `json:"model,omitempty"`
+	Credentials   []string       `json:"credentials,omitempty"`
+	TenantEnv     string         `json:"tenant_env,omitempty"`
+	StreamBundles []StreamBundle `json:"stream_bundles,omitempty"`
+	Fixture       bool           `json:"timeout_fixture,omitempty"`
 }
 
 // StepInput is the Hatchet task input schema shared by sandbox-job (Firecracker)
@@ -184,22 +185,23 @@ type StepInput struct {
 	Bundle     string `json:"bundle,omitempty"`
 	ResumeFrom string `json:"resume_from,omitempty"`
 	// Image selects an optional custom Firecracker rootfs image (.ext4); ignored by macOS runners.
-	Image         string   `json:"image,omitempty"`
-	Stage         string   `json:"stage,omitempty"`
-	Cycle         int      `json:"cycle,omitempty"`
-	Model         string   `json:"model,omitempty"`
-	Credentials   []string `json:"credentials,omitempty"`
-	WorkingDir    string   `json:"working_dir,omitempty"`
-	CacheKey      string   `json:"cache_key,omitempty"`
-	DeveloperDir  string   `json:"developer_dir,omitempty"`
-	ParentRunID   string   `json:"parent_run_id,omitempty"`
-	IssueID       string   `json:"issue_id,omitempty"`
-	Repo          string   `json:"repo,omitempty"`
-	Phase         string   `json:"phase,omitempty"`
-	GitRemote     string   `json:"git_remote,omitempty"`
-	GitBranch     string   `json:"git_branch,omitempty"`
-	GitBaseBranch string   `json:"git_base_branch,omitempty"`
-	GitCredential string   `json:"git_credential,omitempty"`
+	Image         string         `json:"image,omitempty"`
+	Stage         string         `json:"stage,omitempty"`
+	Cycle         int            `json:"cycle,omitempty"`
+	Model         string         `json:"model,omitempty"`
+	Credentials   []string       `json:"credentials,omitempty"`
+	WorkingDir    string         `json:"working_dir,omitempty"`
+	CacheKey      string         `json:"cache_key,omitempty"`
+	DeveloperDir  string         `json:"developer_dir,omitempty"`
+	ParentRunID   string         `json:"parent_run_id,omitempty"`
+	IssueID       string         `json:"issue_id,omitempty"`
+	Repo          string         `json:"repo,omitempty"`
+	Phase         string         `json:"phase,omitempty"`
+	GitRemote     string         `json:"git_remote,omitempty"`
+	GitBranch     string         `json:"git_branch,omitempty"`
+	GitBaseBranch string         `json:"git_base_branch,omitempty"`
+	GitCredential string         `json:"git_credential,omitempty"`
+	StreamBundles []StreamBundle `json:"stream_bundles,omitempty"`
 }
 
 // LogReadInput identifies a saved log stream for a completed or running job.
@@ -261,6 +263,9 @@ func (r Request) validateCommand() error {
 	}
 	if r.Model != "" && !modelPattern.MatchString(r.Model) {
 		return errors.New("model must be a valid model identifier")
+	}
+	if err := ValidateStreamBundles(r.StreamBundles); err != nil {
+		return err
 	}
 	return validateCredentials(r.Credentials)
 }
@@ -363,26 +368,30 @@ type GuestResult struct {
 }
 
 type Result struct {
-	ID              string     `json:"job_id"`
-	State           string     `json:"state"`
-	Stage           string     `json:"stage"`
-	Stdout          string     `json:"stdout"`
-	Stderr          string     `json:"stderr"`
-	StdoutBytes     int64      `json:"stdout_bytes"`
-	StderrBytes     int64      `json:"stderr_bytes"`
-	ExitStatus      *int       `json:"exit_status"`
-	OutputTruncated bool       `json:"output_truncated"`
-	TimedOut        bool       `json:"timed_out"`
-	Error           string     `json:"error,omitempty"`
-	ArtifactDir     string     `json:"artifact_dir"`
-	Workspace       string     `json:"workspace,omitempty"`
-	Archive         string     `json:"archive,omitempty"`
-	ArchiveError    string     `json:"archive_error,omitempty"`
-	XcodeVersion    string     `json:"xcode_version,omitempty"`
-	WorkerID        string     `json:"worker_id,omitempty"`
-	WorkerTier      string     `json:"worker_tier,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	ID                      string     `json:"job_id"`
+	State                   string     `json:"state"`
+	Stage                   string     `json:"stage"`
+	Stdout                  string     `json:"stdout"`
+	Stderr                  string     `json:"stderr"`
+	StdoutBytes             int64      `json:"stdout_bytes"`
+	StderrBytes             int64      `json:"stderr_bytes"`
+	ExitStatus              *int       `json:"exit_status"`
+	OutputTruncated         bool       `json:"output_truncated"`
+	TimedOut                bool       `json:"timed_out"`
+	Error                   string     `json:"error,omitempty"`
+	ArtifactDir             string     `json:"artifact_dir"`
+	Workspace               string     `json:"workspace,omitempty"`
+	Archive                 string     `json:"archive,omitempty"`
+	ArchiveError            string     `json:"archive_error,omitempty"`
+	XcodeVersion            string     `json:"xcode_version,omitempty"`
+	WorkerID                string     `json:"worker_id,omitempty"`
+	WorkerTier              string     `json:"worker_tier,omitempty"`
+	StdoutStreamTopic       string     `json:"stdout_stream_topic,omitempty"`
+	StderrStreamTopic       string     `json:"stderr_stream_topic,omitempty"`
+	StreamTransferSupported bool       `json:"stream_transfer_supported,omitempty"`
+	StreamBundlesApplied    bool       `json:"stream_bundles_applied,omitempty"`
+	CreatedAt               time.Time  `json:"created_at"`
+	FinishedAt              *time.Time `json:"finished_at,omitempty"`
 }
 
 type Progress struct {

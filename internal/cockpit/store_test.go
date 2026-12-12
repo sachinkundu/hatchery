@@ -61,6 +61,17 @@ func (f *fakeHatchetRunsAPI) Get(_ context.Context, runID string) (*rest.V1Workf
 	return f.getResp, f.getErr
 }
 
+type fakeHatchetWorkflowsAPI struct {
+	resp  *rest.WorkflowList
+	err   error
+	calls int
+}
+
+func (f *fakeHatchetWorkflowsAPI) List(_ context.Context, _ *rest.WorkflowListParams) (*rest.WorkflowList, error) {
+	f.calls++
+	return f.resp, f.err
+}
+
 func TestStore_DualTenantAnd100PlusProjectFiltering(t *testing.T) {
 	t.Parallel()
 
@@ -368,5 +379,124 @@ func TestHatchetTenantClientAdapter(t *testing.T) {
 	}
 	if got.Tasks[0].TaskName != "design-and-review" || got.Tasks[0].DurationMs != durMs {
 		t.Errorf("task = %+v", got.Tasks[0])
+	}
+}
+
+func TestHatchetTenantClient_FiltersHiddenWorkflowsAndCachesIDs(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+	devWfID := uuid.New()
+	iosWfID := uuid.New()
+	reconcileWfID := uuid.New()
+	devRunID := uuid.New()
+	iosRunID := uuid.New()
+	devName := workflowDevFlow
+	iosName := "ios-sandbox-job"
+
+	wfAPI := &fakeHatchetWorkflowsAPI{
+		resp: &rest.WorkflowList{
+			Rows: &[]rest.Workflow{
+				{Name: workflowDevFlow, Metadata: rest.APIResourceMeta{Id: devWfID.String()}},
+				{Name: "ios-sandbox-job", Metadata: rest.APIResourceMeta{Id: iosWfID.String()}},
+				{Name: "epic-reconcile", Metadata: rest.APIResourceMeta{Id: reconcileWfID.String()}},
+				{Name: "broken-uuid-wf", Metadata: rest.APIResourceMeta{Id: "not-a-uuid"}},
+			},
+		},
+	}
+	runsAPI := &fakeHatchetRunsAPI{
+		listResp: &rest.V1TaskSummaryList{
+			Rows: []rest.V1TaskSummary{
+				{
+					WorkflowRunExternalId: devRunID,
+					WorkflowName:          &devName,
+					DisplayName:           "dev-flow-1",
+					Status:                enums.V1TaskStatusCOMPLETED,
+					CreatedAt:             now.Add(-2 * time.Minute),
+				},
+				{
+					WorkflowRunExternalId: iosRunID,
+					WorkflowName:          &iosName,
+					DisplayName:           "ios-sandbox-job-1",
+					Status:                enums.V1TaskStatusCOMPLETED,
+					CreatedAt:             now.Add(-1 * time.Minute),
+				},
+			},
+		},
+	}
+
+	curTime := now
+	client := &hatchetTenantClient{
+		runs:      runsAPI,
+		workflows: wfAPI,
+		nowFn:     func() time.Time { return curTime },
+	}
+
+	runs, err := client.ListRuns(context.Background(), now.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("ListRuns #1: %v", err)
+	}
+	if len(runs) != 1 || runs[0].RunID != devRunID.String() {
+		t.Fatalf("ListRuns #1 = %+v, want only dev-flow run", runs)
+	}
+	if runsAPI.lastOpts.WorkflowIds == nil || len(*runsAPI.lastOpts.WorkflowIds) != 1 || (*runsAPI.lastOpts.WorkflowIds)[0] != devWfID {
+		t.Fatalf("WorkflowIds = %+v, want [%s]", runsAPI.lastOpts.WorkflowIds, devWfID)
+	}
+	if wfAPI.calls != 1 {
+		t.Fatalf("workflows.List calls = %d, want 1", wfAPI.calls)
+	}
+
+	// Second call within cache TTL reuses cached workflow IDs.
+	curTime = curTime.Add(30 * time.Second)
+	if _, err := client.ListRuns(context.Background(), now.Add(-time.Hour)); err != nil {
+		t.Fatalf("ListRuns #2: %v", err)
+	}
+	if wfAPI.calls != 1 {
+		t.Fatalf("expected cached workflows.List, got calls = %d", wfAPI.calls)
+	}
+
+	// After cache TTL, refreshes workflow IDs; errors gracefully fall back to unfiltered query.
+	curTime = curTime.Add(workflowIDCacheTTL)
+	wfAPI.err = errors.New("temporary error")
+	if _, err := client.ListRuns(context.Background(), now.Add(-time.Hour)); err != nil {
+		t.Fatalf("ListRuns #3 fallback: %v", err)
+	}
+	if wfAPI.calls != 2 {
+		t.Fatalf("expected refreshed workflows.List, got calls = %d", wfAPI.calls)
+	}
+	if runsAPI.lastOpts.WorkflowIds != nil {
+		t.Fatalf("expected nil WorkflowIds on fallback, got %+v", runsAPI.lastOpts.WorkflowIds)
+	}
+}
+
+func TestStore_FloorWithEnricherSkipsHiddenWorkflows(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+	store := NewStore(StoreConfig{
+		ProdClient: &fakeTenantClient{
+			runs: []RawRun{
+				{RunID: "dev-1", Workflow: workflowDevFlow, Status: statusRunning, CreatedAt: now},
+				{RunID: "ios-1", Workflow: "ios-sandbox-job", Status: statusRunning, CreatedAt: now},
+				{RunID: "log-1", Workflow: "ios-read-log", Status: statusCompleted, CreatedAt: now},
+			},
+		},
+		Now: func() time.Time { return now },
+	})
+
+	var enrichedIDs []string
+	resp, err := store.FloorWithEnricher(context.Background(), FloorFilter{Env: EnvProd}, func(_ context.Context, _ string, runs []RawRun) {
+		for _, r := range runs {
+			enrichedIDs = append(enrichedIDs, r.RunID)
+		}
+	})
+	if err != nil {
+		t.Fatalf("FloorWithEnricher: %v", err)
+	}
+	if len(enrichedIDs) != 1 || enrichedIDs[0] != "dev-1" {
+		t.Fatalf("enrichedIDs = %+v, want [dev-1]", enrichedIDs)
+	}
+	if len(resp.ActiveQueued) != 1 || resp.ActiveQueued[0].RunID != "dev-1" {
+		t.Fatalf("ActiveQueued = %+v, want [dev-1]", resp.ActiveQueued)
 	}
 }
