@@ -16,18 +16,20 @@ import (
 	"testing"
 	"time"
 
+	"hatchery/internal/feedback"
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 )
 
 type fakeDispatcher struct {
-	triggered     []linear.TriggerPayload
-	triggeredBugs []linear.TriggerPayload
-	pushed        []linear.HumanResponsePayload
-	forgePREvts   []forge.PRWebhookEvent
-	forgeCIEvts   []forge.CIWebhookEvent
-	runID         string
-	err           error
+	triggered         []linear.TriggerPayload
+	triggeredBugs     []linear.TriggerPayload
+	triggeredFeedback []feedback.TriggerPayload
+	pushed            []linear.HumanResponsePayload
+	forgePREvts       []forge.PRWebhookEvent
+	forgeCIEvts       []forge.CIWebhookEvent
+	runID             string
+	err               error
 }
 
 func (f *fakeDispatcher) TriggerDevFlow(_ context.Context, payload linear.TriggerPayload) (string, error) {
@@ -43,6 +45,14 @@ func (f *fakeDispatcher) TriggerBugFlow(_ context.Context, payload linear.Trigge
 		return "", f.err
 	}
 	f.triggeredBugs = append(f.triggeredBugs, payload)
+	return f.runID, nil
+}
+
+func (f *fakeDispatcher) TriggerFeedbackFlow(_ context.Context, payload feedback.TriggerPayload) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	f.triggeredFeedback = append(f.triggeredFeedback, payload)
 	return f.runID, nil
 }
 
@@ -712,7 +722,7 @@ func TestBridge_TriggersBugFlowWithLabelHydrationAndReproGate(t *testing.T) {
 }
 
 func (f *fakeDispatcher) totalCalls() int {
-	return len(f.triggered) + len(f.triggeredBugs) + len(f.pushed) + len(f.forgePREvts) + len(f.forgeCIEvts)
+	return len(f.triggered) + len(f.triggeredBugs) + len(f.triggeredFeedback) + len(f.pushed) + len(f.forgePREvts) + len(f.forgeCIEvts)
 }
 
 func TestValidateStagingConfigAndLoadOptionalSecret(t *testing.T) {

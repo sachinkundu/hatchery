@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"hatchery/internal/feedback"
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 )
@@ -28,6 +29,7 @@ const (
 type hatchetDispatcher interface {
 	TriggerDevFlow(ctx context.Context, payload linear.TriggerPayload) (string, error)
 	TriggerBugFlow(ctx context.Context, payload linear.TriggerPayload) (string, error)
+	TriggerFeedbackFlow(ctx context.Context, payload feedback.TriggerPayload) (string, error)
 	PushHumanResponse(ctx context.Context, payload linear.HumanResponsePayload) error
 	PushForgePREvent(ctx context.Context, payload forge.PRWebhookEvent) error
 	PushForgeCIEvent(ctx context.Context, payload forge.CIWebhookEvent) error
@@ -38,16 +40,17 @@ type issueFetcher interface {
 }
 
 type bridge struct {
-	webhookSecret       []byte
-	forgeWebhookSecret  []byte
-	githubWebhookSecret []byte
-	router              linear.RouterConfig
-	issues              issueFetcher
-	dispatcher          hatchetDispatcher
-	stagingDispatcher   hatchetDispatcher
-	cdSyncer            func(ctx context.Context)
-	now                 func() time.Time
-	replayWindow        time.Duration
+	webhookSecret        []byte
+	forgeWebhookSecret   []byte
+	githubWebhookSecret  []byte
+	feedbackSecretLoader func(credName string) ([]byte, error)
+	router               linear.RouterConfig
+	issues               issueFetcher
+	dispatcher           hatchetDispatcher
+	stagingDispatcher    hatchetDispatcher
+	cdSyncer             func(ctx context.Context)
+	now                  func() time.Time
+	replayWindow         time.Duration
 }
 
 func (b *bridge) dispatcherForEnv(env string) (hatchetDispatcher, error) {
@@ -83,6 +86,7 @@ func (b *bridge) handler() http.Handler {
 	mux.HandleFunc("POST /webhooks/linear", b.handleLinearWebhook)
 	mux.HandleFunc("POST /webhooks/forgejo", b.handleForgejoWebhook)
 	mux.HandleFunc("POST /webhooks/github", b.handleGitHubWebhook)
+	mux.HandleFunc("POST /webhooks/feedback/{source}/{project}", b.handleFeedbackWebhook)
 	return mux
 }
 
