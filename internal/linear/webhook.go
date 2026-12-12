@@ -1,6 +1,7 @@
 package linear
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -47,6 +48,27 @@ type WebhookIssueData struct {
 	Project    *Project       `json:"project,omitempty"`
 	Labels     []IssueLabel   `json:"labels,omitempty"`
 	LabelIDs   []string       `json:"labelIds,omitempty"`
+	Parent     *RelatedIssue  `json:"parent,omitempty"`
+	ChildCount int            `json:"childCount,omitempty"`
+	Blocks     []RelatedIssue `json:"blocks,omitempty"`
+	BlockedBy  []RelatedIssue `json:"blockedBy,omitempty"`
+}
+
+// HasEpicTitlePrefix reports whether title begins with a "[Epic]" prefix (case-insensitive, trimmed).
+func HasEpicTitlePrefix(title string) bool {
+	const prefix = "[epic]"
+	trimmed := strings.TrimSpace(title)
+	return len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix)
+}
+
+// IsContainer reports whether the webhook issue acts as an Epic or multi-task Feature container.
+func (d WebhookIssueData) IsContainer() bool {
+	return d.ChildCount > 0 || d.HasLabel("Epic") || HasEpicTitlePrefix(d.Title)
+}
+
+// IsContainer reports whether the issue acts as an Epic or multi-task Feature container.
+func (i Issue) IsContainer() bool {
+	return i.ChildCount > 0 || i.HasLabel("Epic") || HasEpicTitlePrefix(i.Title)
 }
 
 // HasLabel reports whether the webhook issue payload carries a label matching name (case-insensitive, trimmed).
@@ -73,10 +95,13 @@ type WebhookCommentData struct {
 type ActionKind string
 
 const (
-	ActionIgnore         ActionKind = "ignore"
-	ActionTriggerFlow    ActionKind = "trigger_dev_flow"
-	ActionTriggerBugFlow ActionKind = "trigger_bug_flow"
-	ActionHumanResponse  ActionKind = "human_response"
+	ActionIgnore               ActionKind = "ignore"
+	ActionTriggerFlow          ActionKind = "trigger_dev_flow"
+	ActionTriggerBugFlow       ActionKind = "trigger_bug_flow"
+	ActionTriggerEpicLaunch    ActionKind = "trigger_epic_launch"
+	ActionTriggerEpicReconcile ActionKind = "trigger_epic_reconcile"
+	ActionHoldBlockedLeaf      ActionKind = "hold_blocked_leaf"
+	ActionHumanResponse        ActionKind = "human_response"
 )
 
 // TriggerPayload is the input sent to Hatchet when triggering dev-flow or bug-flow.
@@ -112,6 +137,21 @@ type HumanResponsePayload struct {
 	Feedback string `json:"feedback,omitempty"`
 }
 
+// EpicReconcilePayload is the input sent to Hatchet when triggering epic-reconcile.
+type EpicReconcilePayload struct {
+	EpicID     string   `json:"epic_id"`
+	BlockedIDs []string `json:"blocked_ids,omitempty"`
+	Trigger    string   `json:"trigger,omitempty"`
+	Project    string   `json:"project,omitempty"`
+	Repo       string   `json:"repo,omitempty"`
+}
+
+// BlockedLeafHoldPayload identifies a ready/todo leaf issue held due to incomplete blockers.
+type BlockedLeafHoldPayload struct {
+	IssueID    string   `json:"issue_id"`
+	BlockerIDs []string `json:"blocker_ids"`
+}
+
 // ClassifiedAction is the routing result for a verified Linear webhook.
 type ClassifiedAction struct {
 	Kind          ActionKind
@@ -119,6 +159,8 @@ type ClassifiedAction struct {
 	Reason        string
 	Trigger       *TriggerPayload
 	HumanResponse *HumanResponsePayload
+	EpicReconcile *EpicReconcilePayload
+	BlockedLeaf   *BlockedLeafHoldPayload
 }
 
 // RouterConfig controls which Linear events trigger dev-flow or human gate events.
@@ -199,9 +241,9 @@ func ClassifyIssueEvent(event WebhookEvent, issue WebhookIssueData, cfg RouterCo
 	return ClassifyIssueEventWithContext(event, issue, cfg, "", "")
 }
 
-// ClassifyIssueEventWithContext classifies an Issue webhook, additionally recognizing
-// human board-drag transitions out of "Plan Review" (when prevStateName is resolved)
-// as linear:human:response plan gate decisions.
+// ClassifyIssueEventWithContext classifies an Issue webhook, routing Epic/Feature containers,
+// guarding unstarted child creations and blocked leaves, reconciling completed child/blocker
+// updates, and recognizing human board-drag transitions out of "Plan Review".
 func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, cfg RouterConfig, prevStateName, feedback string) ClassifiedAction {
 	if IsSelfAuthored(event, cfg.AppActorID) {
 		return ClassifiedAction{Kind: ActionIgnore, Reason: "self-authored event"}
@@ -209,39 +251,51 @@ func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, c
 	if !matchesScope(issue, cfg) {
 		return ClassifiedAction{Kind: ActionIgnore, Reason: "outside tracked project/team scope"}
 	}
-
-	if event.Action == "update" {
-		if _, stateChanged := event.UpdatedFrom["stateId"]; !stateChanged {
-			return ClassifiedAction{Kind: ActionIgnore, Reason: "issue update did not change state"}
-		}
-	} else if event.Action != "create" {
-		return ClassifiedAction{Kind: ActionIgnore, Reason: "unsupported issue action"}
+	if ok, reason := hasEffectiveStateTransition(event, issue); !ok {
+		return ClassifiedAction{Kind: ActionIgnore, Reason: reason}
+	}
+	if isChildCreatedUnderUnstartedParent(event, issue) {
+		return ClassifiedAction{Kind: ActionIgnore, Reason: "child created under unstarted parent container"}
 	}
 
 	stateName := ""
 	if issue.State != nil {
 		stateName = issue.State.Name
 	}
-	issueID := issue.Identifier
-	if issueID == "" {
-		issueID = issue.ID
+	issueID := cmp.Or(strings.TrimSpace(issue.Identifier), strings.TrimSpace(issue.ID))
+	projCfg, hasProjCfg, env := resolveIssueProject(issue.Project, cfg.Projects)
+	triggerStates := cfg.TriggerStates
+	if hasProjCfg && len(projCfg.TriggerStates) > 0 {
+		triggerStates = projCfg.TriggerStates
 	}
 
-	projCfg, hasProjCfg, env := resolveIssueProject(issue.Project, cfg.Projects)
+	if issue.IsContainer() {
+		return classifyContainerIssueEvent(issue, issueID, stateName, env, cfg.DefaultRepo, triggerStates, projCfg, hasProjCfg)
+	}
 
 	if event.Action == "update" {
 		if planAction, ok := classifyPlanGateTransition(prevStateName, stateName, issueID, feedback); ok {
 			planAction.Env = env
 			return planAction
 		}
+		if recAction, ok := classifyCompletionReconcile(issue, issueID, stateName, env, cfg.DefaultRepo, projCfg, hasProjCfg); ok {
+			return recAction
+		}
 	}
 
-	triggerStates := cfg.TriggerStates
-	if hasProjCfg && len(projCfg.TriggerStates) > 0 {
-		triggerStates = projCfg.TriggerStates
-	}
 	if !matchesTriggerState(stateName, triggerStates) {
 		return ClassifiedAction{Kind: ActionIgnore, Reason: fmt.Sprintf("state %q is not a trigger state", stateName)}
+	}
+	if blockers := incompleteBlockerIDs(issue.BlockedBy); len(blockers) > 0 {
+		return ClassifiedAction{
+			Kind:   ActionHoldBlockedLeaf,
+			Env:    env,
+			Reason: fmt.Sprintf("issue %s entered trigger state %q while blocked by %s", issueID, stateName, strings.Join(blockers, ", ")),
+			BlockedLeaf: &BlockedLeafHoldPayload{
+				IssueID:    issueID,
+				BlockerIDs: blockers,
+			},
+		}
 	}
 
 	trigger := buildTriggerPayload(issueID, issue.Title, cfg.DefaultRepo, projCfg, hasProjCfg)
@@ -261,6 +315,164 @@ func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, c
 		Reason:  fmt.Sprintf("issue %s entered trigger state %q", issueID, stateName),
 		Trigger: trigger,
 	}
+}
+
+func hasEffectiveStateTransition(event WebhookEvent, issue WebhookIssueData) (bool, string) {
+	if event.Action == "create" {
+		return true, ""
+	}
+	if event.Action != "update" {
+		return false, "unsupported issue action"
+	}
+	rawPrev, stateChanged := event.UpdatedFrom["stateId"]
+	if !stateChanged {
+		return false, "issue update did not change state"
+	}
+	prevID, _ := rawPrev.(string)
+	prevID = strings.TrimSpace(prevID)
+	currID := strings.TrimSpace(issue.StateID)
+	if currID == "" && issue.State != nil {
+		currID = strings.TrimSpace(issue.State.ID)
+	}
+	if prevID != "" && currID != "" && prevID == currID {
+		return false, "issue update did not change state"
+	}
+	return true, ""
+}
+
+func isChildCreatedUnderUnstartedParent(event WebhookEvent, issue WebhookIssueData) bool {
+	if event.Action != "create" || issue.Parent == nil {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(issue.Parent.State.Name), "In Progress")
+}
+
+func classifyContainerIssueEvent(
+	issue WebhookIssueData,
+	issueID, stateName, env, defaultRepo string,
+	triggerStates []string,
+	projCfg ProjectConfig,
+	hasProjCfg bool,
+) ClassifiedAction {
+	if !matchesContainerTriggerState(stateName, triggerStates) {
+		return ClassifiedAction{
+			Kind:   ActionIgnore,
+			Reason: fmt.Sprintf("container state %q is not an epic trigger state", stateName),
+		}
+	}
+	return ClassifiedAction{
+		Kind:    ActionTriggerEpicLaunch,
+		Env:     env,
+		Reason:  fmt.Sprintf("container %s entered epic trigger state %q", issueID, stateName),
+		Trigger: buildTriggerPayload(issueID, issue.Title, defaultRepo, projCfg, hasProjCfg),
+	}
+}
+
+func matchesContainerTriggerState(stateName string, triggerStates []string) bool {
+	if strings.EqualFold(strings.TrimSpace(stateName), "In Progress") {
+		return true
+	}
+	return matchesTriggerState(stateName, triggerStates)
+}
+
+func classifyCompletionReconcile(
+	issue WebhookIssueData,
+	issueID, stateName, env, defaultRepo string,
+	projCfg ProjectConfig,
+	hasProjCfg bool,
+) (ClassifiedAction, bool) {
+	if issue.State == nil || !isCompletedOrCanceledWorkflowState(*issue.State) {
+		return ClassifiedAction{}, false
+	}
+	blockedIDs := collectRelatedIdentifiers(issue.Blocks)
+	if issue.Parent == nil && len(blockedIDs) == 0 {
+		return ClassifiedAction{}, false
+	}
+
+	epicID := ""
+	if issue.Parent != nil {
+		epicID = cmp.Or(strings.TrimSpace(issue.Parent.Identifier), strings.TrimSpace(issue.Parent.ID))
+	}
+	projectName := ""
+	if issue.Project != nil {
+		projectName = strings.TrimSpace(issue.Project.Name)
+	}
+	repo := defaultRepo
+	if hasProjCfg && strings.TrimSpace(projCfg.Repo) != "" {
+		repo = projCfg.Repo
+	}
+	return ClassifiedAction{
+		Kind:   ActionTriggerEpicReconcile,
+		Env:    env,
+		Reason: fmt.Sprintf("issue %s entered terminal state %q requiring epic reconcile", issueID, stateName),
+		EpicReconcile: &EpicReconcilePayload{
+			EpicID:     epicID,
+			BlockedIDs: blockedIDs,
+			Trigger:    "webhook:" + issueID,
+			Project:    projectName,
+			Repo:       repo,
+		},
+	}, true
+}
+
+func isCompletedOrCanceledWorkflowState(st WorkflowState) bool {
+	stType := strings.ToLower(strings.TrimSpace(st.Type))
+	if stType != "" {
+		return stType == "completed" || stType == "canceled"
+	}
+	stName := strings.ToLower(strings.TrimSpace(st.Name))
+	return stName == "done" || stName == "canceled" || stName == "cancelled"
+}
+
+func incompleteBlockerIDs(blockedBy []RelatedIssue) []string {
+	if len(blockedBy) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(blockedBy))
+	var out []string
+	for _, b := range blockedBy {
+		if isCompletedOrCanceledWorkflowState(b.State) {
+			continue
+		}
+		id := cmp.Or(strings.TrimSpace(b.Identifier), strings.TrimSpace(b.ID))
+		if id == "" {
+			continue
+		}
+		upper := strings.ToUpper(id)
+		if _, dup := seen[upper]; dup {
+			continue
+		}
+		seen[upper] = struct{}{}
+		out = append(out, id)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		return strings.Compare(strings.ToUpper(a), strings.ToUpper(b))
+	})
+	return out
+}
+
+func collectRelatedIdentifiers(items []RelatedIssue) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	var out []string
+	for _, item := range items {
+		id := cmp.Or(strings.TrimSpace(item.Identifier), strings.TrimSpace(item.ID))
+		if id == "" {
+			continue
+		}
+		upper := strings.ToUpper(id)
+		if _, dup := seen[upper]; dup {
+			continue
+		}
+		seen[upper] = struct{}{}
+		out = append(out, id)
+	}
+	slices.SortFunc(out, func(a, b string) int {
+		return strings.Compare(strings.ToUpper(a), strings.ToUpper(b))
+	})
+	return out
 }
 
 func resolveIssueProject(project *Project, projects map[string]ProjectConfig) (ProjectConfig, bool, string) {

@@ -9,16 +9,6 @@ import (
 	"strings"
 )
 
-const (
-	RelationEpic         = "epic"
-	RelationParent       = "parent"
-	RelationBlockedBy    = "blocked_by"
-	RelationBlocks       = "blocks"
-	RelationRelated      = "related"
-	RelationDuplicates   = "duplicates"
-	RelationDuplicatedBy = "duplicated_by"
-)
-
 // RelatedIssue captures a linked Linear issue (parent/epic, blocking, blocked-by, or related).
 type RelatedIssue struct {
 	ID           string        `json:"id"`
@@ -77,16 +67,32 @@ type gqlIssueRelation struct {
 	Issue        *gqlLinkedIssue `json:"issue"`
 }
 
+type gqlRelationConnection struct {
+	Nodes []gqlIssueRelation `json:"nodes"`
+}
+
+type gqlPageInfo struct {
+	HasNextPage bool   `json:"hasNextPage"`
+	EndCursor   string `json:"endCursor"`
+}
+
+type gqlChildStub struct {
+	ID         string `json:"id"`
+	Identifier string `json:"identifier"`
+}
+
+type gqlChildConnection struct {
+	Nodes    []gqlChildStub `json:"nodes"`
+	PageInfo *gqlPageInfo   `json:"pageInfo,omitempty"`
+}
+
 type gqlIssueContext struct {
 	gqlIssue
-	Comments  *gqlCommentConnection `json:"comments"`
-	Parent    *gqlParentIssue       `json:"parent"`
-	Relations *struct {
-		Nodes []gqlIssueRelation `json:"nodes"`
-	} `json:"relations"`
-	InverseRelations *struct {
-		Nodes []gqlIssueRelation `json:"nodes"`
-	} `json:"inverseRelations"`
+	Comments         *gqlCommentConnection  `json:"comments"`
+	Parent           *gqlParentIssue        `json:"parent"`
+	Children         *gqlChildConnection    `json:"children"`
+	Relations        *gqlRelationConnection `json:"relations"`
+	InverseRelations *gqlRelationConnection `json:"inverseRelations"`
 }
 
 const getIssueContextQuery = `query GetIssueContext($id: String!) {
@@ -101,6 +107,7 @@ const getIssueContextQuery = `query GetIssueContext($id: String!) {
 		team { id key name }
 		project { id name }
 		labels(first: 25) { nodes { id name } }
+		children(first: 250) { nodes { id identifier } }
 		comments(first: 100) {
 			nodes {
 				id
@@ -205,8 +212,17 @@ func (g gqlIssueContext) toIssueContext() IssueContext {
 	if g.Comments != nil && len(g.Comments.Nodes) > 0 {
 		out.Comments = sortCommentsChronologically(g.Comments.Nodes)
 	}
+	if g.Parent != nil && (strings.TrimSpace(g.Parent.ID) != "" || strings.TrimSpace(g.Parent.Identifier) != "") {
+		directParent := g.Parent.toRelatedIssue(RelationParent)
+		directParent.Comments = nil
+		out.Issue.Parent = &directParent
+	}
+	if g.Children != nil {
+		out.Issue.ChildCount = len(g.Children.Nodes)
+	}
 	out.Parent, out.Epic = resolveParentAndEpic(g.Parent)
 	out.Related = collectIssueRelations(out.Issue, g.Relations, g.InverseRelations)
+	out.Issue.Blocks, out.Issue.BlockedBy = splitBlockingRelations(out.Issue, g.Relations, g.InverseRelations)
 	return out
 }
 
@@ -258,12 +274,8 @@ func (p gqlParentIssue) toRelatedIssue(kind string) RelatedIssue {
 
 func collectIssueRelations(
 	self Issue,
-	outbound *struct {
-		Nodes []gqlIssueRelation `json:"nodes"`
-	},
-	inbound *struct {
-		Nodes []gqlIssueRelation `json:"nodes"`
-	},
+	outbound *gqlRelationConnection,
+	inbound *gqlRelationConnection,
 ) []RelatedIssue {
 	var related []RelatedIssue
 	seen := make(map[string]struct{})
@@ -325,6 +337,11 @@ func normalizeRelationKind(rawType string, inverse bool) string {
 			return RelationBlockedBy
 		}
 		return RelationBlocks
+	case "blocked_by", "blockedby":
+		if inverse {
+			return RelationBlocks
+		}
+		return RelationBlockedBy
 	case "related":
 		return RelationRelated
 	case "duplicate":
