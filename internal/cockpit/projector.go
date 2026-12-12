@@ -47,10 +47,12 @@ const (
 
 // ProjectMeta describes a configured repository/project for slot and catalog projection.
 type ProjectMeta struct {
-	Name       string `json:"name"`
-	Repo       string `json:"repo"`
-	Env        string `json:"env"`
-	CodeRunner string `json:"code_runner"`
+	Name        string `json:"name"`
+	Repo        string `json:"repo"`
+	Env         string `json:"env"`
+	CodeRunner  string `json:"code_runner"`
+	GitProvider string `json:"git_provider,omitempty"`
+	GitRemote   string `json:"git_remote,omitempty"`
 }
 
 // RawRun is a workflow-engine-agnostic representation of a single workflow execution.
@@ -105,6 +107,8 @@ type runContext struct {
 	issueID           string
 	issueURL          string
 	repo              string
+	gitProvider       string
+	gitRemote         string
 	title             string
 	codeRunner        string
 	changeDir         string
@@ -222,7 +226,7 @@ func ProjectFloor(
 			continue
 		}
 
-		slot := SlotForCodeRunner(rc.codeRunner)
+		slot := effectiveExecutionSlot(rc)
 		cand := buildSlotCandidate(rc, slot)
 		activeCandidates = append(activeCandidates, pendingActive{rc: rc, phases: phases, candidate: cand})
 		slotCandidates = append(slotCandidates, cand)
@@ -424,15 +428,7 @@ func extractRunContext(run RawRun, idx projectIndex) runContext {
 
 func applyContextFallbacks(rc *runContext, idx projectIndex) {
 	if p, ok := idx.lookup(cmp.Or(rc.repo, rc.projectName)); ok {
-		if p.Name != "" {
-			rc.projectName = p.Name
-		}
-		if rc.repo == "" {
-			rc.repo = p.Repo
-		}
-		if rc.codeRunner == "" && rc.workflow != workflowFeedbackFlow {
-			rc.codeRunner = p.CodeRunner
-		}
+		applyProjectMetaFallback(rc, p)
 	}
 	applyFeedbackContextFallbacks(rc)
 	if rc.issueID == "" {
@@ -445,6 +441,18 @@ func applyContextFallbacks(rc *runContext, idx projectIndex) {
 		rc.changeDir = "openspec/changes/" + strings.ToLower(rc.issueID)
 	}
 	detectTraceSignals(rc)
+}
+
+func applyProjectMetaFallback(rc *runContext, p ProjectMeta) {
+	if p.Name != "" {
+		rc.projectName = p.Name
+	}
+	rc.repo = cmp.Or(rc.repo, p.Repo)
+	rc.gitProvider = cmp.Or(rc.gitProvider, p.GitProvider)
+	rc.gitRemote = cmp.Or(rc.gitRemote, p.GitRemote)
+	if rc.codeRunner == "" && rc.workflow != workflowFeedbackFlow {
+		rc.codeRunner = p.CodeRunner
+	}
 }
 
 func applyPayloadToContext(rc *runContext, m map[string]any) {
@@ -466,6 +474,12 @@ func applyIdentityFields(rc *runContext, m map[string]any) {
 	}
 	if v := getString(m, "repo"); v != "" {
 		rc.repo = strings.Trim(v, "/")
+	}
+	if v := getString(m, "git_provider"); v != "" {
+		rc.gitProvider = strings.ToLower(v)
+	}
+	if v := getString(m, "git_remote"); v != "" {
+		rc.gitRemote = v
 	}
 	if v := getString(m, "project"); v != "" && rc.projectName == "" {
 		rc.projectName = v
@@ -1306,6 +1320,15 @@ func buildArtifacts(rc runContext) []ArtifactMicro {
 	propURL := sanitizeProductURL(rc.proposalPRURL)
 	designURL := sanitizeProductURL(rc.designPRURL)
 	codeURL := sanitizeProductURL(rc.codePRURL)
+	fallbackPulls := deriveRepoPullsURL(rc)
+	switch rc.awaitingApproval {
+	case "proposal":
+		propURL = cmp.Or(propURL, fallbackPulls)
+	case "design":
+		designURL = cmp.Or(designURL, fallbackPulls)
+	case "pr", "code", "final_pr":
+		codeURL = cmp.Or(codeURL, fallbackPulls)
+	}
 
 	switch rc.workflow {
 	case workflowDevFlow:
@@ -1424,6 +1447,9 @@ func isAwaitingPRApproval(rc runContext) bool {
 }
 
 func detectPRApprovalGate(rc runContext) (gateKind string, prNumber int, prURL string, ok bool) {
+	if rc.awaitingApproval == "none" {
+		return "", 0, "", false
+	}
 	if kind, num, link, found := detectExplicitPRGate(rc); found {
 		return kind, num, link, true
 	}
@@ -1431,15 +1457,70 @@ func detectPRApprovalGate(rc runContext) (gateKind string, prNumber int, prURL s
 }
 
 func detectExplicitPRGate(rc runContext) (gateKind string, prNumber int, prURL string, ok bool) {
+	fallbackPulls := deriveRepoPullsURL(rc)
 	switch rc.awaitingApproval {
 	case "proposal":
-		return "proposal", rc.proposalPRNumber, sanitizeProductURL(rc.proposalPRURL), true
+		return "proposal", rc.proposalPRNumber, cmp.Or(sanitizeProductURL(rc.proposalPRURL), fallbackPulls), true
 	case "design":
-		return "design", rc.designPRNumber, sanitizeProductURL(rc.designPRURL), true
+		return "design", rc.designPRNumber, cmp.Or(sanitizeProductURL(rc.designPRURL), fallbackPulls), true
 	case "pr", "code", "final_pr":
-		return "code", rc.codePRNumber, sanitizeProductURL(rc.codePRURL), true
+		return "code", rc.codePRNumber, cmp.Or(sanitizeProductURL(rc.codePRURL), fallbackPulls), true
 	default:
 		return "", 0, "", false
+	}
+}
+
+func deriveRepoPullsURL(rc runContext) string {
+	raw := strings.TrimSpace(rc.gitRemote)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	cleanPath := strings.TrimSuffix(strings.TrimRight(u.Path, "/"), ".git")
+	cleanPath = strings.TrimRight(cleanPath, "/")
+	if cleanPath == "" && rc.repo != "" {
+		cleanPath = "/" + strings.Trim(rc.repo, "/")
+	}
+	if cleanPath == "" {
+		return ""
+	}
+	suffix := "/pulls"
+	if strings.EqualFold(rc.gitProvider, "gitlab") {
+		suffix = "/-/merge_requests"
+	}
+	u.Path = cleanPath + suffix
+	return sanitizeProductURL(u.String())
+}
+
+func effectiveExecutionSlot(rc runContext) string {
+	switch rc.workflow {
+	case "epic-launch", "epic-reconcile", workflowCompoundFlow:
+		return SlotLinuxVM
+	}
+	baseSlot := SlotForCodeRunner(rc.codeRunner)
+	if baseSlot != SlotMacOSIOS {
+		return baseSlot
+	}
+	if rc.workflow == workflowDevFlow && isLinuxHostedDevFlowTask(activeRunningTaskName(rc.run.Tasks)) {
+		return SlotLinuxVM
+	}
+	return baseSlot
+}
+
+func isLinuxHostedDevFlowTask(taskName string) bool {
+	switch taskName {
+	case "intake", "setup-workspace", "openspec-bootstrap", "propose-and-review",
+		"design-sync-base", "design-and-review", "specs-sync-base", "specs-and-tasks",
+		"plan-demo", "open-wip-pr", "archive-change", "conclude":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1866,7 +1947,7 @@ func computeRunElapsed(run RawRun, ref time.Time) float64 {
 		return 0
 	}
 	end := ref
-	if run.FinishedAt != nil && !run.FinishedAt.IsZero() {
+	if (isTerminalStatus(run.Status) || strings.TrimSpace(run.Status) == "") && run.FinishedAt != nil && !run.FinishedAt.IsZero() {
 		end = *run.FinishedAt
 	}
 	return max(end.Sub(start).Seconds(), 0)

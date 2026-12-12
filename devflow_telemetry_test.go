@@ -692,4 +692,26 @@ func TestCockpitDurableStreamWorkflowMarkersAndFailOpen(t *testing.T) {
 	if !ok || macRunner.issueID != "SAC-427" || macRunner.repo != "sachin/ios-app" || macRunner.phase != "build" {
 		t.Fatalf("unexpected mac runner stream metadata: %+v", macRunner)
 	}
+
+	// Verify emitPRGateWaiting and emitNeedsHumanWaiting populate PhaseTransitionPayload fields.
+	gatePub := &fakeCockpitPublisher{}
+	gateRT := rt
+	gateRT.cockpit = gatePub
+	gateRT.emitPRGateWaiting(dctx, "SAC-349", "proposal", "Proposal", "propose-and-review", 17, "https://forgejo.example.com/sachin/polestr/pulls/17")
+	gateRT.emitNeedsHumanWaiting(dctx, "SAC-349", "proposal", "propose", "Mobbin OAuth Expired")
+	nilRT.emitNeedsHumanWaiting(dctx, "SAC-349", "proposal", "propose", "noop")
+
+	gateEvents := gatePub.snapshot()
+	if len(gateEvents) != 2 {
+		t.Fatalf("len(gateEvents) = %d, want 2", len(gateEvents))
+	}
+	if pt := gateEvents[0].env.PhaseTransition; pt == nil || pt.State != "waiting" || pt.PRNumber != 17 || pt.PRURL != "https://forgejo.example.com/sachin/polestr/pulls/17" || pt.Task != "propose-and-review" {
+		t.Fatalf("unexpected PR gate transition: %+v", pt)
+	}
+	if pt := gateEvents[1].env.PhaseTransition; pt == nil || pt.State != "waiting" || !pt.NeedsHuman || pt.NeedsHumanReason != "Mobbin OAuth Expired" {
+		t.Fatalf("unexpected NeedsHuman transition: %+v", pt)
+	}
+	if mergeEscalationPhase("Proposal") != "proposal" || mergeEscalationPhase("Design") != "design" || mergeEscalationPhase("Code") != "final_pr" {
+		t.Fatalf("unexpected mergeEscalationPhase mapping")
+	}
 }

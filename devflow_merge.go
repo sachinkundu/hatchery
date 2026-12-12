@@ -623,6 +623,18 @@ func escalateMergeFailureToNeedsHuman(
 		return
 	}
 	state.Trace = append(state.Trace, "linear:Needs Human")
+	rt.emitNeedsHumanWaiting(ctx, state.IssueID, mergeEscalationPhase(prLabel), "auto-rebase", fmt.Sprintf("Merge conflict on %s PR #%d", prLabel, prNumber))
+}
+
+func mergeEscalationPhase(prLabel string) string {
+	switch strings.ToLower(strings.TrimSpace(prLabel)) {
+	case "proposal":
+		return "proposal"
+	case "design":
+		return "design"
+	default:
+		return "final_pr"
+	}
 }
 
 func formatMergeEscalationComment(state devFlowState, prLabel string, prNumber int, branch string, cause error) string {

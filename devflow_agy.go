@@ -1447,9 +1447,16 @@ func runAgyStepWithAuthEscalation(
 			return res, parsed, stepAuthFailureError(authFailure, prep.Runner, spec.Stage)
 		}
 		comment := stepAuthEscalationComment(authFailure, prep.Runner)
+		phase := phaseForStage(spec.Workflow, spec.Stage)
+		reason := "OAuth Expired"
+		if authFailure == stepAuthFailureMobbin {
+			reason = "Mobbin OAuth Expired"
+		}
+		rt.emitNeedsHumanWaiting(ctx, state.IssueID, phase, spec.Stage, reason)
 		if escErr := escalateAuthGateWithComment(ctx, rt, in, state, spec.RestoreState, comment); escErr != nil {
 			return res, parsed, escErr
 		}
+		rt.emitPhaseTransition(ctx, state.IssueID, phase, "running", stepTitleForStage(spec.Stage), spec.Stage, "")
 	}
 }
 

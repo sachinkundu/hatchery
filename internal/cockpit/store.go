@@ -323,8 +323,18 @@ func (s *Store) ProjectsForEnv(env string) []ProjectItem {
 	return buildProjectItems(s.projectMetasForEnv(normalized), normalized)
 }
 
+// RunEnricher optionally mutates raw runs (for example, folding retained stream envelopes
+// into non-terminal runs) prior to domain projection.
+type RunEnricher func(ctx context.Context, env string, runs []RawRun)
+
 // Floor fetches runs from the requested tenant and projects the filtered Factory Floor view.
 func (s *Store) Floor(ctx context.Context, filter FloorFilter) (FloorResponse, error) {
+	return s.FloorWithEnricher(ctx, filter, nil)
+}
+
+// FloorWithEnricher fetches runs from the requested tenant, runs optional enricher before
+// projection, and projects the filtered Factory Floor view.
+func (s *Store) FloorWithEnricher(ctx context.Context, filter FloorFilter, enrich RunEnricher) (FloorResponse, error) {
 	if s == nil {
 		return FloorResponse{}, ErrTenantNotConfigured
 	}
@@ -338,6 +348,9 @@ func (s *Store) Floor(ctx context.Context, filter FloorFilter) (FloorResponse, e
 	if err != nil {
 		return FloorResponse{}, err
 	}
+	if enrich != nil && len(runs) > 0 {
+		enrich(ctx, env, runs)
+	}
 
 	filter.Env = env
 	return ProjectFloor(runs, env, s.HasStaging(), s.projectMetasForEnv(env), filter, now), nil
@@ -345,6 +358,12 @@ func (s *Store) Floor(ctx context.Context, filter FloorFilter) (FloorResponse, e
 
 // Run fetches a single workflow run from the requested tenant and projects its multi-phase RunDetail.
 func (s *Store) Run(ctx context.Context, env, runID string) (RunDetail, error) {
+	return s.RunWithEnricher(ctx, env, runID, nil)
+}
+
+// RunWithEnricher fetches a single workflow run, runs optional enricher on the RawRun before
+// domain projection, and projects its multi-phase RunDetail.
+func (s *Store) RunWithEnricher(ctx context.Context, env, runID string, enrich func(*RawRun)) (RunDetail, error) {
 	if s == nil {
 		return RunDetail{}, ErrTenantNotConfigured
 	}
@@ -361,6 +380,9 @@ func (s *Store) Run(ctx context.Context, env, runID string) (RunDetail, error) {
 	raw, err := client.GetRun(ctx, trimmedID)
 	if err != nil {
 		return RunDetail{}, err
+	}
+	if enrich != nil {
+		enrich(&raw)
 	}
 
 	now := s.nowFn().UTC()
@@ -423,10 +445,12 @@ func projectMapToMetas(projects map[string]linear.ProjectConfig, defaultEnv stri
 			pEnv = defaultEnv
 		}
 		out = append(out, ProjectMeta{
-			Name:       strings.TrimSpace(name),
-			Repo:       strings.Trim(strings.TrimSpace(cfg.Repo), "/"),
-			Env:        pEnv,
-			CodeRunner: runner,
+			Name:        strings.TrimSpace(name),
+			Repo:        strings.Trim(strings.TrimSpace(cfg.Repo), "/"),
+			Env:         pEnv,
+			CodeRunner:  runner,
+			GitProvider: strings.ToLower(strings.TrimSpace(cfg.GitProvider)),
+			GitRemote:   strings.TrimSpace(cfg.GitRemote),
 		})
 	}
 	return out

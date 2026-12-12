@@ -165,16 +165,22 @@ func (s *cockpitServer) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	detail, err := s.store.Run(r.Context(), env, runID)
+	var recent []StreamRecord
+	if s.streams != nil {
+		recent, _ = s.streams.RecentRunEvents(r.Context(), env, runID, maxRecentFoldEvents)
+	}
+	envelopes := decodeStreamRecordsForRun(runID, recent)
+
+	detail, err := s.store.RunWithEnricher(r.Context(), env, runID, func(raw *cockpit.RawRun) {
+		cockpit.FoldStreamEnvelopesIntoRun(raw, envelopes)
+	})
 	if err != nil {
 		writeStoreError(w, err)
 		return
 	}
 
-	if s.streams != nil {
-		if recent, recErr := s.streams.RecentRunEvents(r.Context(), env, runID, maxRecentFoldEvents); recErr == nil && len(recent) > 0 {
-			foldStreamEvents(&detail, recent, s.now())
-		}
+	if len(recent) > 0 {
+		foldStreamEvents(&detail, recent, s.now())
 	}
 	writeJSONOK(w, detail)
 }

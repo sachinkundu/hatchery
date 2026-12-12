@@ -1112,3 +1112,250 @@ func TestFoldStreamEvents_MultiSandboxStepCostAndTokenRollup(t *testing.T) {
 		t.Errorf("LiveActivity window = [%q .. %q], want newest 200 entries", detail.LiveActivity[0].Summary, detail.LiveActivity[len(detail.LiveActivity)-1].Summary)
 	}
 }
+
+func TestFloorAndRunEndpoints_InFlightProposalPRWaitingGate(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 12, 14, 5, 0, 0, time.UTC)
+	started := now.Add(-20 * time.Minute)
+	intakeFinished := started.Add(8 * time.Second)
+	waitingAt := now.Add(-6 * time.Minute)
+	prURL := "https://forgejo.example.com/sachin/polestr/pulls/17"
+
+	mustJSON := func(v any) []byte {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return b
+	}
+
+	run := cockpit.RawRun{
+		RunID:      "0b720e10-4d97-430a-b7e7-9b3aa5fbbb4e",
+		Workflow:   "dev-flow",
+		Status:     "RUNNING",
+		CreatedAt:  started,
+		StartedAt:  &started,
+		FinishedAt: &intakeFinished,
+		Input: map[string]any{
+			"issue_id": "SAC-349",
+			"repo":     "sachin/polestr",
+			"title":    "Slice 2.1: Bundled POSA 2026 Move Catalog",
+		},
+		Tasks: []cockpit.RawTaskRun{
+			{
+				TaskID:     "t-intake",
+				TaskName:   "intake",
+				Status:     "COMPLETED",
+				CreatedAt:  started,
+				StartedAt:  &started,
+				FinishedAt: &intakeFinished,
+				Output: map[string]any{
+					"issue_id":     "SAC-349",
+					"issue_url":    "https://linear.app/sachinkundu/issue/SAC-349",
+					"repo":         "sachin/polestr",
+					"code_runner":  "macos",
+					"git_provider": "forgejo",
+					"git_remote":   "https://forgejo.example.com/sachin/polestr.git",
+				},
+			},
+			{
+				TaskID:    "t-prop",
+				TaskName:  "propose-and-review",
+				Status:    "RUNNING",
+				CreatedAt: intakeFinished,
+				StartedAt: &intakeFinished,
+			},
+		},
+	}
+
+	store := cockpit.NewStore(cockpit.StoreConfig{
+		ProdClient: &fakeTenantClient{
+			runs: []cockpit.RawRun{run},
+			byID: map[string]cockpit.RawRun{run.RunID: run},
+		},
+		ProdProjects: map[string]linear.ProjectConfig{
+			"polestr": {
+				Repo:        "sachin/polestr",
+				CodeRunner:  "macos",
+				Env:         "prod",
+				GitProvider: "forgejo",
+				GitRemote:   "https://forgejo.example.com/sachin/polestr.git",
+			},
+		},
+		Now: func() time.Time { return now },
+	})
+
+	sub := &fakePublishTimeSubscriber{
+		fakeRunStreamSubscriber: &fakeRunStreamSubscriber{
+			recent: []StreamRecord{
+				{
+					Cursor: "1",
+					Payload: mustJSON(cockpit.StreamEnvelope{
+						Type:          cockpit.EventLedgerStep,
+						WorkflowRunID: run.RunID,
+						Phase:         "proposal",
+						Timestamp:     started.Add(12 * time.Minute),
+						LedgerStep: &cockpit.LedgerStepPayload{
+							Phase:   "proposal",
+							StepID:  "propose",
+							Title:   "Draft proposal",
+							State:   "done",
+							Model:   "gemini-4-carbon-high",
+							CostUSD: 3.43,
+						},
+					}),
+				},
+				{
+					Cursor: "2",
+					Payload: mustJSON(cockpit.StreamEnvelope{
+						Type:          cockpit.EventLedgerStep,
+						WorkflowRunID: run.RunID,
+						Phase:         "proposal",
+						Timestamp:     started.Add(13 * time.Minute),
+						LedgerStep: &cockpit.LedgerStepPayload{
+							Phase:   "proposal",
+							StepID:  "proposal-review",
+							Title:   "Review proposal",
+							State:   "done",
+							Model:   "melious/glm-5.3",
+							CostUSD: 0.06,
+						},
+					}),
+				},
+				{
+					Cursor: "3",
+					Payload: mustJSON(cockpit.StreamEnvelope{
+						Type:          cockpit.EventHeartbeat,
+						WorkflowRunID: run.RunID,
+						Phase:         "proposal",
+						Timestamp:     waitingAt.Add(-5 * time.Second),
+						Heartbeat:     &cockpit.HeartbeatPayload{State: cockpit.HeartbeatLive, VMHealthy: true},
+					}),
+				},
+				{
+					Cursor: "4",
+					Payload: mustJSON(cockpit.StreamEnvelope{
+						Type:          cockpit.EventPhaseTransition,
+						WorkflowRunID: run.RunID,
+						IssueID:       "SAC-349",
+						Phase:         "proposal",
+						Timestamp:     waitingAt,
+						PhaseTransition: &cockpit.PhaseTransitionPayload{
+							Phase:    "proposal",
+							State:    "waiting",
+							Status:   "Awaiting Proposal Approval",
+							Task:     "propose-and-review",
+							PRNumber: 17,
+							PRURL:    prURL,
+						},
+					}),
+				},
+			},
+		},
+		pubTimes: map[string]time.Time{
+			"prod:" + run.RunID: waitingAt,
+		},
+	}
+
+	srv := newCockpitServer(cockpitServerOptions{
+		Store:   store,
+		Streams: sub,
+		Auth:    newAuthenticator(nil, nil, true, false),
+		Now:     func() time.Time { return now },
+	})
+	h := srv.handler()
+
+	// 1. Floor surfaces SAC-349 in NeedsYou (NOT ActiveQueued / STALLED) with idle macOS/Linux slots.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/floor?env=prod", http.NoBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/floor = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var floor cockpit.FloorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &floor); err != nil {
+		t.Fatalf("decode floor: %v", err)
+	}
+	if len(floor.ActiveQueued) != 0 || floor.Slots.MacOSIOS.Busy || floor.Slots.LinuxVM.Busy {
+		t.Fatalf("expected SAC-349 out of ActiveQueued and slots idle, got active=%+v slots=%+v", floor.ActiveQueued, floor.Slots)
+	}
+	if len(floor.NeedsYou) != 1 || floor.NeedsYou[0].CTALabel != "Review PR #17" || floor.NeedsYou[0].CTAURL != prURL {
+		t.Fatalf("NeedsYou = %+v", floor.NeedsYou)
+	}
+
+	// 2. RunDetail shows needs_you, Proposal #17 link, pruned synthetic wrapper step, and gate-wait-proposal step.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+run.RunID+"?env=prod", http.NoBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/runs = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var detail cockpit.RunDetail
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode run detail: %v", err)
+	}
+	if detail.RunState != "needs_you" || detail.HeartbeatState != "idle" || detail.ElapsedSeconds < 1100 {
+		t.Fatalf("detail state=%q hb=%q elapsed=%.1f", detail.RunState, detail.HeartbeatState, detail.ElapsedSeconds)
+	}
+	if len(detail.Artifacts) < 2 || detail.Artifacts[1].Label != "Proposal #17" || detail.Artifacts[1].URL != prURL {
+		t.Fatalf("detail Proposal artifact = %+v", detail.Artifacts)
+	}
+	propSteps := detail.Phases[0].Steps
+	if len(propSteps) != 3 || propSteps[0].ID != "propose" || propSteps[1].ID != "proposal-review" || propSteps[2].ID != "gate-wait-proposal" || propSteps[2].State != "pending" {
+		t.Fatalf("unexpected proposal phase steps (synthetic wrapper should be pruned): %+v", propSteps)
+	}
+
+	// 3. Folding feedback "running" removes gate-wait-proposal and restores active RunState; "done" completes gate step.
+	foldStreamEvents(&detail, []StreamRecord{
+		{
+			Cursor: "5",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventPhaseTransition,
+				Phase:     "proposal",
+				Timestamp: now,
+				PhaseTransition: &cockpit.PhaseTransitionPayload{
+					Phase:  "proposal",
+					State:  "running",
+					Status: "Revising proposal.md",
+				},
+			}),
+		},
+	}, now)
+	if detail.RunState != "active" || len(detail.Phases[0].Steps) != 2 {
+		t.Fatalf("after feedback running: state=%q steps=%+v", detail.RunState, detail.Phases[0].Steps)
+	}
+
+	foldStreamEvents(&detail, []StreamRecord{
+		{
+			Cursor: "6",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventPhaseTransition,
+				Phase:     "proposal",
+				Timestamp: now,
+				PhaseTransition: &cockpit.PhaseTransitionPayload{
+					Phase:            "proposal",
+					State:            "waiting",
+					Status:           "Needs Human",
+					NeedsHuman:       true,
+					NeedsHumanReason: "Mobbin OAuth Expired",
+				},
+			}),
+		},
+		{
+			Cursor: "7",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:      cockpit.EventPhaseTransition,
+				Phase:     "proposal",
+				Timestamp: now,
+				PhaseTransition: &cockpit.PhaseTransitionPayload{
+					Phase:  "proposal",
+					State:  "done",
+					Status: "Proposal approved",
+				},
+			}),
+		},
+	}, now)
+	lastStep := detail.Phases[0].Steps[len(detail.Phases[0].Steps)-1]
+	if detail.Phases[0].Status != "done" || lastStep.ID != "gate-wait-proposal" || lastStep.State != "done" || lastStep.Title != "Proposal approved" {
+		t.Fatalf("after done transition: status=%q lastStep=%+v", detail.Phases[0].Status, lastStep)
+	}
+}

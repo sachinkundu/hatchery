@@ -1346,6 +1346,7 @@ func escalateCIFailure(
 		return "", fmt.Errorf("ci-and-fix: move issue to Needs Human: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:Needs Human")
+	rt.emitNeedsHumanWaiting(ctx, state.IssueID, "build", "ci-and-fix", "CI checks failed")
 
 	gate, err := waitHumanGate(ctx, in, state.IssueID, "ci-escalation", &state.Trace)
 	if err != nil {
@@ -1363,6 +1364,7 @@ func escalateCIFailure(
 		return "", fmt.Errorf("ci-and-fix: restore issue state %s: %w", restoreState, err)
 	}
 	state.Trace = append(state.Trace, "linear:"+restoreState)
+	rt.emitPhaseTransition(ctx, state.IssueID, "build", "running", "Verifying CI & demo", "ci-and-fix", "")
 	return gate.Feedback, nil
 }
 
@@ -1585,15 +1587,15 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 		state.PRApproved = true
 		state.Trace = append(state.Trace, "gate:pr:auto-approve", "pr:merged")
 		codeRT.recordHumanPRRevisions(ctx, state)
-		codeRT.emitPhaseTransition(ctx, state.IssueID, "final_pr", "done", "PR merged", "pr-review", "")
+		codeRT.emitPhaseTransitionWithPR(ctx, state.IssueID, "final_pr", "done", "PR merged", "pr-review", "", state.PRNumber, state.PRURL)
 		return state, nil
 	}
 
-	codeRT.emitPhaseTransition(ctx, state.IssueID, "final_pr", "waiting", "Awaiting PR Approval", "pr-review", "")
+	codeRT.emitPRGateWaiting(ctx, state.IssueID, "final_pr", "PR", "pr-review", state.PRNumber, state.PRURL)
 	outState, err := observePRSurface(ctx, codeRT, in, provider, state, resolveBotUsername(in, state))
 	if err == nil {
 		codeRT.recordHumanPRRevisions(ctx, outState)
-		codeRT.emitPhaseTransition(ctx, outState.IssueID, "final_pr", "done", "PR merged", "pr-review", "")
+		codeRT.emitPhaseTransitionWithPR(ctx, outState.IssueID, "final_pr", "done", "PR merged", "pr-review", "", outState.PRNumber, outState.PRURL)
 	}
 	return outState, err
 }

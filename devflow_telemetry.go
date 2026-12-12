@@ -76,6 +76,15 @@ func (rt devFlowRuntime) publishCockpitEvent(ctx hatchet.Context, runID string, 
 }
 
 func (rt devFlowRuntime) emitPhaseTransition(ctx hatchet.Context, issueID, phase, state, status, task, message string) {
+	rt.emitPhaseTransitionWithPR(ctx, issueID, phase, state, status, task, message, 0, "")
+}
+
+func (rt devFlowRuntime) emitPhaseTransitionWithPR(
+	ctx hatchet.Context,
+	issueID, phase, state, status, task, message string,
+	prNumber int,
+	prURL string,
+) {
 	if rt.cockpit == nil {
 		return
 	}
@@ -84,11 +93,46 @@ func (rt devFlowRuntime) emitPhaseTransition(ctx hatchet.Context, issueID, phase
 		IssueID: strings.TrimSpace(issueID),
 		Phase:   phase,
 		PhaseTransition: &cockpit.PhaseTransitionPayload{
-			Phase:   phase,
-			State:   state,
-			Status:  trajectory.Sanitize(status),
-			Task:    task,
-			Message: trajectory.Sanitize(message),
+			Phase:    phase,
+			State:    state,
+			Status:   trajectory.Sanitize(status),
+			Task:     task,
+			Message:  trajectory.Sanitize(message),
+			PRNumber: prNumber,
+			PRURL:    trajectory.Sanitize(strings.TrimSpace(prURL)),
+		},
+	})
+}
+
+func (rt devFlowRuntime) emitPRGateWaiting(
+	ctx hatchet.Context,
+	issueID, phase, label, task string,
+	prNumber int,
+	prURL string,
+) {
+	rt.emitPhaseTransitionWithPR(ctx, issueID, phase, "waiting", "Awaiting "+label+" Approval", task, "", prNumber, prURL)
+}
+
+func (rt devFlowRuntime) emitNeedsHumanWaiting(
+	ctx hatchet.Context,
+	issueID, phase, task, reason string,
+) {
+	if rt.cockpit == nil {
+		return
+	}
+	cleanReason := trajectory.Sanitize(strings.TrimSpace(reason))
+	rt.publishCockpitEvent(ctx, "", cockpit.StreamEnvelope{
+		Type:    cockpit.EventPhaseTransition,
+		IssueID: strings.TrimSpace(issueID),
+		Phase:   phase,
+		PhaseTransition: &cockpit.PhaseTransitionPayload{
+			Phase:            phase,
+			State:            "waiting",
+			Status:           "Needs Human",
+			Task:             task,
+			Message:          cleanReason,
+			NeedsHuman:       true,
+			NeedsHumanReason: cleanReason,
 		},
 	})
 }

@@ -1,6 +1,8 @@
 package cockpit
 
 import (
+	"cmp"
+	"maps"
 	"strings"
 	"time"
 
@@ -68,11 +70,15 @@ type HeartbeatPayload struct {
 
 // PhaseTransitionPayload describes a workflow entering or finishing a Factory phase.
 type PhaseTransitionPayload struct {
-	Phase   string `json:"phase"`
-	State   string `json:"state"`
-	Status  string `json:"status,omitempty"`
-	Task    string `json:"task,omitempty"`
-	Message string `json:"message,omitempty"`
+	Phase            string `json:"phase"`
+	State            string `json:"state"`
+	Status           string `json:"status,omitempty"`
+	Task             string `json:"task,omitempty"`
+	Message          string `json:"message,omitempty"`
+	PRNumber         int    `json:"pr_number,omitempty"`
+	PRURL            string `json:"pr_url,omitempty"`
+	NeedsHuman       bool   `json:"needs_human,omitempty"`
+	NeedsHumanReason string `json:"needs_human_reason,omitempty"`
 }
 
 // LedgerStepPayload updates a phase ledger step with model, token, and USD cost telemetry.
@@ -139,4 +145,131 @@ func ClassifyHeartbeat(idleFor time.Duration, vmHealthy, queued bool) HeartbeatS
 		return HeartbeatThinking
 	}
 	return HeartbeatLive
+}
+
+// FoldStreamEnvelopesIntoRun enriches an in-flight RawRun's Metadata and LastHeartbeatAt
+// from retained Hatchet Durable Stream envelopes so human PR approval gates, mid-task PR
+// URLs/numbers, Needs Human escalations, and present-tense phase statuses are projected
+// accurately even before the durable Hatchet task finishes and writes its Output.
+func FoldStreamEnvelopesIntoRun(run *RawRun, envelopes []StreamEnvelope) {
+	if run == nil || len(envelopes) == 0 || isTerminalStatus(run.Status) {
+		return
+	}
+	meta := make(map[string]any, len(run.Metadata)+8)
+	maps.Copy(meta, run.Metadata)
+
+	var latest time.Time
+	if run.LastHeartbeatAt != nil {
+		latest = *run.LastHeartbeatAt
+	}
+
+	for _, env := range envelopes {
+		if env.Timestamp.After(latest) {
+			latest = env.Timestamp
+		}
+		if env.Type == EventPhaseTransition && env.PhaseTransition != nil {
+			foldPhaseTransitionIntoMeta(meta, env)
+		}
+	}
+
+	if !latest.IsZero() {
+		ts := latest.UTC()
+		run.LastHeartbeatAt = &ts
+	}
+	run.Metadata = meta
+}
+
+func foldPhaseTransitionIntoMeta(meta map[string]any, env StreamEnvelope) {
+	pt := env.PhaseTransition
+	phase := strings.ToLower(strings.TrimSpace(cmp.Or(pt.Phase, env.Phase)))
+	applyPhaseTransitionPRMeta(meta, phase, pt.PRNumber, pt.PRURL)
+
+	switch strings.ToLower(strings.TrimSpace(pt.State)) {
+	case "waiting":
+		applyWaitingGateMeta(meta, phase, pt, env.Timestamp)
+	case "running", "active", "in_progress":
+		clearWaitingGateMeta(meta)
+		meta["awaiting_approval"] = "none"
+		if status := strings.TrimSpace(pt.Status); status != "" {
+			meta["current_status"] = status
+		}
+	case "done", "completed", "succeeded":
+		clearWaitingGateMeta(meta)
+		delete(meta, "current_status")
+	}
+}
+
+func applyPhaseTransitionPRMeta(meta map[string]any, phase string, prNum int, rawURL string) {
+	prURL := sanitizeProductURL(rawURL)
+	if prNum <= 0 && prURL == "" {
+		return
+	}
+	switch phase {
+	case "proposal":
+		if prNum > 0 {
+			meta["proposal_pr_number"] = prNum
+		}
+		if prURL != "" {
+			meta["proposal_pr_url"] = prURL
+		}
+	case "design":
+		if prNum > 0 {
+			meta["design_pr_number"] = prNum
+		}
+		if prURL != "" {
+			meta["design_pr_url"] = prURL
+		}
+	default:
+		if prNum > 0 {
+			meta["pr_number"] = prNum
+		}
+		if prURL != "" {
+			meta["pr_url"] = prURL
+		}
+	}
+}
+
+func applyWaitingGateMeta(meta map[string]any, phase string, pt *PhaseTransitionPayload, ts time.Time) {
+	status := strings.TrimSpace(pt.Status)
+	if status != "" {
+		meta["current_status"] = status
+	}
+	if pt.NeedsHuman || strings.Contains(strings.ToLower(status), "needs human") {
+		meta["needs_human"] = true
+		if reason := strings.TrimSpace(cmp.Or(pt.NeedsHumanReason, pt.Message)); reason != "" {
+			meta["needs_human_reason"] = reason
+		}
+		delete(meta, "awaiting_approval")
+		return
+	}
+	gateKind := gateKindForPhase(phase)
+	if gateKind == "" {
+		return
+	}
+	meta["awaiting_approval"] = gateKind
+	meta["needs_human"] = false
+	delete(meta, "needs_human_reason")
+	if !ts.IsZero() {
+		meta["pr_opened_at"] = ts.UTC().Format(time.RFC3339)
+	}
+}
+
+func clearWaitingGateMeta(meta map[string]any) {
+	delete(meta, "awaiting_approval")
+	meta["needs_human"] = false
+	delete(meta, "needs_human_reason")
+	delete(meta, "pr_opened_at")
+}
+
+func gateKindForPhase(phase string) string {
+	switch phase {
+	case "proposal":
+		return "proposal"
+	case "design":
+		return "design"
+	case "final_pr", "ci_and_merge", "ci_merge", "pr", "code":
+		return "code"
+	default:
+		return ""
+	}
 }

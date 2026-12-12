@@ -52,12 +52,14 @@ func handleSpecsAndTasks(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 type artifactStageConfig struct {
 	kind          string // "proposal" or "design"
 	label         string // "Proposal" or "Design"
+	taskName      string // "propose-and-review" or "design-and-review"
 	branch        string
 	artifactFile  string
 	allowedPaths  []string
 	runReviewLoop func(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState, feedback string) (reviewVerdict, error)
 	setPR         func(state *devFlowState, num int, url string)
 	getPRNumber   func(state devFlowState) int
+	getPRURL      func(state devFlowState) string
 	incFeedback   func(state *devFlowState) int
 }
 
@@ -66,6 +68,7 @@ func proposalStageConfig(state *devFlowState) artifactStageConfig {
 	return artifactStageConfig{
 		kind:         "proposal",
 		label:        "Proposal",
+		taskName:     "propose-and-review",
 		branch:       state.ProposalBranch,
 		artifactFile: state.ChangeDir + "/proposal.md",
 		allowedPaths: []string{
@@ -81,6 +84,7 @@ func proposalStageConfig(state *devFlowState) artifactStageConfig {
 			s.PlanPRURL = u
 		},
 		getPRNumber: func(s devFlowState) int { return s.ProposalPRNumber },
+		getPRURL:    func(s devFlowState) string { return s.ProposalPRURL },
 		incFeedback: func(s *devFlowState) int {
 			s.ProposalFeedbackCycles++
 			s.PlanFeedbackCycles++
@@ -94,6 +98,7 @@ func designStageConfig(state *devFlowState) artifactStageConfig {
 	return artifactStageConfig{
 		kind:         "design",
 		label:        "Design",
+		taskName:     "design-and-review",
 		branch:       state.DesignBranch,
 		artifactFile: state.ChangeDir + "/design.md",
 		allowedPaths: []string{
@@ -107,6 +112,7 @@ func designStageConfig(state *devFlowState) artifactStageConfig {
 			s.PlanPRURL = u
 		},
 		getPRNumber: func(s devFlowState) int { return s.DesignPRNumber },
+		getPRURL:    func(s devFlowState) string { return s.DesignPRURL },
 		incFeedback: func(s *devFlowState) int {
 			s.DesignFeedbackCycles++
 			s.PlanFeedbackCycles++
@@ -271,11 +277,11 @@ func executeArtifactPRStage(
 		if err := maybeSnapshotApprovedDesign(ctx, rt, &state, cfg); err != nil {
 			return state, fmt.Errorf("%s: snapshot approved design bundle: %w", cfg.kind, err)
 		}
-		rt.emitPhaseTransition(ctx, state.IssueID, cfg.kind, "done", cfg.label+" approved", cfg.kind+"-and-review", "")
+		rt.emitPhaseTransitionWithPR(ctx, state.IssueID, cfg.kind, "done", cfg.label+" approved", cmp.Or(cfg.taskName, cfg.kind+"-and-review"), "", pr.Number, pr.HTMLURL)
 		return state, nil
 	}
 
-	rt.emitPhaseTransition(ctx, state.IssueID, cfg.kind, "waiting", "Awaiting "+cfg.label+" Approval", cfg.kind+"-and-review", "")
+	rt.emitPRGateWaiting(ctx, state.IssueID, cfg.kind, cfg.label, cmp.Or(cfg.taskName, cfg.kind+"-and-review"), pr.Number, pr.HTMLURL)
 	return observeArtifactPRSurface(ctx, rt, in, provider, state, cfg, resolveBotUsername(in, state))
 }
 
@@ -675,8 +681,12 @@ func completeApprovedArtifactPR(
 	if err := maybeSnapshotApprovedDesign(ctx, rt, state, cfg); err != nil {
 		return fmt.Errorf("%s-review: snapshot approved design bundle: %w", cfg.kind, err)
 	}
+	var prURL string
+	if cfg.getPRURL != nil {
+		prURL = cfg.getPRURL(*state)
+	}
 	ctx.Log(fmt.Sprintf("[%s-review] %s; advancing workflow", cfg.kind, summary))
-	rt.emitPhaseTransition(ctx, state.IssueID, cfg.kind, "done", cfg.label+" approved", cfg.kind+"-and-review", summary)
+	rt.emitPhaseTransitionWithPR(ctx, state.IssueID, cfg.kind, "done", cfg.label+" approved", cmp.Or(cfg.taskName, cfg.kind+"-and-review"), summary, prNumber, prURL)
 	return nil
 }
 
@@ -800,6 +810,8 @@ func handleArtifactPRFeedbackRound(
 		return fmt.Errorf("%s-review: move issue back to Planning: %w", cfg.kind, err)
 	}
 	state.Trace = append(state.Trace, "linear:Planning")
+	taskName := cmp.Or(cfg.taskName, cfg.kind+"-and-review")
+	rt.emitPhaseTransition(ctx, state.IssueID, cfg.kind, "running", "Revising "+cfg.kind+".md", taskName, decision.Summary)
 
 	lastVerdict, err := cfg.runReviewLoop(ctx, rt, in, state, decision.Feedback)
 	if err != nil {
@@ -835,6 +847,11 @@ func handleArtifactPRFeedbackRound(
 		return fmt.Errorf("%s-review: move issue back to Plan Review: %w", cfg.kind, err)
 	}
 	state.Trace = append(state.Trace, "linear:Plan Review")
+	var prURL string
+	if cfg.getPRURL != nil {
+		prURL = cfg.getPRURL(*state)
+	}
+	rt.emitPRGateWaiting(ctx, state.IssueID, cfg.kind, cfg.label, taskName, prNumber, prURL)
 	return nil
 }
 

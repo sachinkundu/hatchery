@@ -198,12 +198,60 @@ func appendBoundedRecord(records []StreamRecord, rec StreamRecord, limit int) []
 }
 
 func (s *cockpitServer) loadFloor(ctx context.Context, filter cockpit.FloorFilter) (cockpit.FloorResponse, error) {
-	resp, err := s.store.Floor(ctx, filter)
+	resp, err := s.store.FloorWithEnricher(ctx, filter, s.enrichFloorRuns)
 	if err != nil {
 		return cockpit.FloorResponse{}, err
 	}
 	s.hydrateFloorStreamHeartbeats(ctx, filter.Env, &resp)
 	return resp, nil
+}
+
+func (s *cockpitServer) enrichFloorRuns(ctx context.Context, env string, runs []cockpit.RawRun) {
+	if s.streams == nil || len(runs) == 0 {
+		return
+	}
+	for i := range runs {
+		if isTerminalRawStatus(runs[i].Status) || strings.TrimSpace(runs[i].RunID) == "" {
+			continue
+		}
+		records, err := s.streams.RecentRunEvents(ctx, env, runs[i].RunID, maxRecentFoldEvents)
+		if err != nil || len(records) == 0 {
+			continue
+		}
+		envelopes := decodeStreamRecordsForRun(runs[i].RunID, records)
+		cockpit.FoldStreamEnvelopesIntoRun(&runs[i], envelopes)
+	}
+}
+
+func isTerminalRawStatus(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "COMPLETED", "FAILED", "CANCELLED":
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeStreamRecordsForRun(runID string, records []StreamRecord) []cockpit.StreamEnvelope {
+	if len(records) == 0 {
+		return nil
+	}
+	targetID := strings.TrimSpace(runID)
+	out := make([]cockpit.StreamEnvelope, 0, len(records))
+	for _, rec := range records {
+		var env cockpit.StreamEnvelope
+		if err := json.Unmarshal(rec.Payload, &env); err != nil {
+			continue
+		}
+		if envRunID := strings.TrimSpace(env.WorkflowRunID); envRunID != "" && targetID != "" && envRunID != targetID {
+			continue
+		}
+		if env.Timestamp.IsZero() && !rec.CreatedAt.IsZero() {
+			env.Timestamp = rec.CreatedAt
+		}
+		out = append(out, env)
+	}
+	return out
 }
 
 func (s *cockpitServer) hydrateFloorStreamHeartbeats(ctx context.Context, env string, resp *cockpit.FloorResponse) {
@@ -616,7 +664,7 @@ func applyActivityEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope
 }
 
 func applyHeartbeatEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope, now time.Time) {
-	if env.Heartbeat == nil {
+	if env.Heartbeat == nil || strings.EqualFold(detail.RunState, "needs_you") {
 		return
 	}
 	if state := strings.TrimSpace(string(env.Heartbeat.State)); state != "" {
@@ -682,6 +730,7 @@ func applyLedgerStepEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelo
 			return
 		}
 	}
+	phase.Steps = pruneSynthesizedWrapperSteps(phase.Steps)
 	phase.Steps = append(phase.Steps, cockpit.LedgerStepView{
 		ID:              stepID,
 		Title:           cockpit.StripRoundClutter(ls.Title),
@@ -691,6 +740,40 @@ func applyLedgerStepEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelo
 		Model:           ls.Model,
 		CostUSD:         math.Round(ls.CostUSD*100) / 100,
 	})
+}
+
+var synthesizedTaskTitles = map[string]bool{
+	"Proposal & adversary review": true,
+	"Design & adversary review":   true,
+	"Author specs & tasks":        true,
+	"Author demo plan":            true,
+	"Implement changes":           true,
+	"Adversary code review":       true,
+	"Verify CI & demo":            true,
+	"Final PR review":             true,
+	"Reproduce bug":               true,
+	"Implement bug fix":           true,
+}
+
+func pruneSynthesizedWrapperSteps(steps []cockpit.LedgerStepView) []cockpit.LedgerStepView {
+	if len(steps) == 0 {
+		return steps
+	}
+	out := steps[:0]
+	for _, s := range steps {
+		if isSynthesizedWrapperStep(s) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func isSynthesizedWrapperStep(s cockpit.LedgerStepView) bool {
+	return synthesizedTaskTitles[s.Title] &&
+		s.CostUSD == 0 &&
+		len(s.Findings) == 0 &&
+		s.FailureSummary == ""
 }
 
 func updateLedgerStep(dst *cockpit.LedgerStepView, src *cockpit.LedgerStepPayload, state string) {
@@ -760,12 +843,131 @@ func applyPhaseTransitionEnvelope(detail *cockpit.RunDetail, env cockpit.StreamE
 	if phase == nil {
 		return
 	}
+	applyFoldedPRArtifact(detail, phase.Key, pt.PRNumber, pt.PRURL)
+
+	rawState := strings.ToLower(strings.TrimSpace(pt.State))
+	if rawState == "waiting" {
+		applyWaitingPhaseTransition(detail, phase, pt)
+		return
+	}
+
 	state := normalizeFoldedStepState(pt.State)
 	if state != "" {
 		phase.Status = state
 	}
 	if state == "active" {
 		detail.ActivePhase = phase.Key
+		if strings.EqualFold(detail.RunState, "needs_you") {
+			detail.RunState = "active"
+		}
+		removeGateWaitStep(phase)
+	}
+	if state == "done" {
+		completeGateWaitStep(phase, pt.Status)
+	}
+}
+
+func applyWaitingPhaseTransition(
+	detail *cockpit.RunDetail,
+	phase *cockpit.PhaseDetail,
+	pt *cockpit.PhaseTransitionPayload,
+) {
+	phase.Status = "active"
+	detail.ActivePhase = phase.Key
+	detail.RunState = "needs_you"
+	detail.HeartbeatState = "idle"
+	detail.HeartbeatAgeSeconds = 0
+
+	phase.Steps = pruneSynthesizedWrapperSteps(phase.Steps)
+	gateID := "gate-wait-" + phase.Key
+	title := cmp.Or(cockpit.StripRoundClutter(pt.Status), "Awaiting Approval")
+	subtitle := waitingTransitionSubtitle(pt)
+
+	for i := range phase.Steps {
+		if phase.Steps[i].ID == gateID {
+			phase.Steps[i].Title = title
+			phase.Steps[i].Subtitle = subtitle
+			phase.Steps[i].State = "pending"
+			return
+		}
+	}
+	phase.Steps = append(phase.Steps, cockpit.LedgerStepView{
+		ID:       gateID,
+		Title:    title,
+		Subtitle: subtitle,
+		State:    "pending",
+	})
+}
+
+func waitingTransitionSubtitle(pt *cockpit.PhaseTransitionPayload) string {
+	if pt.NeedsHuman {
+		return cockpit.StripRoundClutter(cmp.Or(pt.NeedsHumanReason, pt.Message))
+	}
+	if pt.PRNumber > 0 {
+		return fmt.Sprintf("PR #%d ready for review", pt.PRNumber)
+	}
+	return cockpit.StripRoundClutter(pt.Message)
+}
+
+func removeGateWaitStep(phase *cockpit.PhaseDetail) {
+	gateID := "gate-wait-" + phase.Key
+	out := phase.Steps[:0]
+	for _, s := range phase.Steps {
+		if s.ID == gateID {
+			continue
+		}
+		out = append(out, s)
+	}
+	phase.Steps = out
+}
+
+func completeGateWaitStep(phase *cockpit.PhaseDetail, status string) {
+	gateID := "gate-wait-" + phase.Key
+	for i := range phase.Steps {
+		if phase.Steps[i].ID == gateID {
+			phase.Steps[i].State = "done"
+			if title := cockpit.StripRoundClutter(status); title != "" {
+				phase.Steps[i].Title = title
+			}
+			return
+		}
+	}
+}
+
+func applyFoldedPRArtifact(detail *cockpit.RunDetail, phaseKey string, prNum int, prURL string) {
+	trimmedURL := strings.TrimSpace(prURL)
+	if prNum <= 0 && trimmedURL == "" {
+		return
+	}
+	kind, prefix := artifactKindForPhase(phaseKey)
+	if kind == "" {
+		return
+	}
+	for i := range detail.Artifacts {
+		if !strings.EqualFold(detail.Artifacts[i].Kind, kind) {
+			continue
+		}
+		if trimmedURL != "" {
+			detail.Artifacts[i].URL = trimmedURL
+			detail.Artifacts[i].Available = true
+		}
+		if prNum > 0 && detail.Artifacts[i].Available {
+			detail.Artifacts[i].Label = fmt.Sprintf("%s #%d", prefix, prNum)
+		}
+		return
+	}
+}
+
+func artifactKindForPhase(phaseKey string) (kind, prefix string) {
+	switch strings.ToLower(strings.TrimSpace(phaseKey)) {
+	case "proposal":
+		return "proposal", "Proposal"
+	case "design":
+		return "design", "Design"
+	case "final_pr", "ci_merge", "ci_and_merge", "build", "fix":
+		return "code", "Code"
+	default:
+		return "", ""
 	}
 }
 

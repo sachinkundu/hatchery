@@ -368,8 +368,12 @@
           steps: Array.isArray(phase.steps) ? phase.steps.map((step) => ({ ...step })) : [],
         }))
       : [];
+    const artifacts = Array.isArray(detail.artifacts)
+      ? detail.artifacts.map((art) => ({ ...art }))
+      : undefined;
     return {
       ...detail,
+      ...(artifacts !== undefined ? { artifacts } : {}),
       phases,
     };
   }
@@ -502,6 +506,85 @@
     return { changed: true, completedStepIds: [] };
   }
 
+  function artifactKindForPhaseKey(phaseKey) {
+    const key = String(phaseKey || '').trim().toLowerCase();
+    if (key === 'proposal') {
+      return { kind: 'proposal', prefix: 'Proposal' };
+    }
+    if (key === 'design') {
+      return { kind: 'design', prefix: 'Design' };
+    }
+    if (key === 'final_pr' || key === 'ci_merge' || key === 'ci_and_merge' || key === 'build' || key === 'fix') {
+      return { kind: 'code', prefix: 'Code' };
+    }
+    return null;
+  }
+
+  function isSafeWebURL(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) {
+      return false;
+    }
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    } catch {
+      return false;
+    }
+  }
+
+  function patchDetailArtifactFromTransition(nextDetail, phaseKey, pt) {
+    if (!Array.isArray(nextDetail.artifacts)) {
+      return;
+    }
+    const prNum = Number(pt.pr_number) || 0;
+    const prURL = isSafeWebURL(pt.pr_url) ? String(pt.pr_url).trim() : '';
+    if (prNum <= 0 && !prURL) {
+      return;
+    }
+    const spec = artifactKindForPhaseKey(phaseKey);
+    if (!spec) {
+      return;
+    }
+    for (const art of nextDetail.artifacts) {
+      if (String(art.kind || '').toLowerCase() !== spec.kind) {
+        continue;
+      }
+      if (prURL) {
+        art.url = prURL;
+        art.available = true;
+      }
+      if (prNum > 0 && art.available) {
+        art.label = `${spec.prefix} #${prNum}`;
+      }
+      return;
+    }
+  }
+
+  function upsertWaitingGateStep(phase, pt) {
+    const gateId = `gate-wait-${phase.key}`;
+    const title = String(pt.status || 'Awaiting Approval').trim();
+    let subtitle = '';
+    if (pt.needs_human) {
+      subtitle = String(pt.needs_human_reason || pt.message || '').trim();
+    } else if (Number(pt.pr_number) > 0) {
+      subtitle = `PR #${Number(pt.pr_number)} ready for review`;
+    }
+    const existing = findMatchingStep(phase.steps, gateId, '');
+    if (existing) {
+      existing.title = title;
+      existing.subtitle = subtitle;
+      existing.state = 'pending';
+      return;
+    }
+    phase.steps.push({
+      id: gateId,
+      title,
+      subtitle,
+      state: 'pending',
+    });
+  }
+
   function applyPhaseTransitionToDetail(nextDetail, envelope) {
     const pt = envelope.phase_transition;
     if (!pt || typeof pt !== 'object') {
@@ -511,12 +594,38 @@
     if (!phase) {
       return { changed: false, completedStepIds: [] };
     }
+    patchDetailArtifactFromTransition(nextDetail, phase.key, pt);
+
+    const rawState = String(pt.state || '').trim().toLowerCase();
+    if (rawState === 'waiting') {
+      phase.status = 'active';
+      nextDetail.active_phase = phase.key;
+      nextDetail.run_state = 'needs_you';
+      nextDetail.heartbeat_state = 'idle';
+      nextDetail.heartbeat_age_seconds = 0;
+      upsertWaitingGateStep(phase, pt);
+      return { changed: true, completedStepIds: [] };
+    }
+
     const state = normalizeStepState(pt.state);
     if (state) {
       phase.status = state;
     }
     if (state === 'active') {
       nextDetail.active_phase = phase.key;
+      if (nextDetail.run_state === 'needs_you') {
+        nextDetail.run_state = 'active';
+      }
+      phase.steps = phase.steps.filter((s) => s.id !== `gate-wait-${phase.key}`);
+    }
+    if (state === 'done') {
+      const gateStep = findMatchingStep(phase.steps, `gate-wait-${phase.key}`, '');
+      if (gateStep) {
+        gateStep.state = 'done';
+        if (pt.status) {
+          gateStep.title = String(pt.status).trim();
+        }
+      }
     }
     return { changed: true, completedStepIds: [] };
   }

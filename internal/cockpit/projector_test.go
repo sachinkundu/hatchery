@@ -1009,3 +1009,247 @@ func TestProjectFloor_MultiSlotLinuxPoolProdVsStaging(t *testing.T) {
 		t.Errorf("staging ActiveQueued = %+v", stgFloor.ActiveQueued)
 	}
 }
+
+func TestFoldStreamEnvelopesIntoRun_InFlightProposalGateSlotAndElapsed(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 12, 14, 4, 0, 0, time.UTC)
+	started := time.Date(2026, 12, 12, 13, 44, 51, 0, time.UTC)
+	intakeFinished := started.Add(8 * time.Second)
+	waitingAt := time.Date(2026, 12, 12, 13, 58, 17, 0, time.UTC)
+
+	projects := []ProjectMeta{
+		{
+			Name:        "polestr",
+			Repo:        "sachin/polestr",
+			Env:         "prod",
+			CodeRunner:  "macos",
+			GitProvider: "forgejo",
+			GitRemote:   "https://token@homedesktop.tailde98db.ts.net:8460/sachin/polestr.git",
+		},
+	}
+
+	// Mirrors SAC-349: Hatchet sets run.FinishedAt to completed intake's finishedAt even while
+	// run.Status == RUNNING and propose-and-review is RUNNING (durably waiting on waitForgePREvent)
+	// with Output == nil.
+	makeBaseRun := func() RawRun {
+		return RawRun{
+			RunID:      "0b720e10-4d97-430a-b7e7-9b3aa5fbbb4e",
+			Workflow:   workflowDevFlow,
+			Status:     statusRunning,
+			CreatedAt:  started,
+			StartedAt:  &started,
+			FinishedAt: &intakeFinished,
+			Input: map[string]any{
+				"issue_id": "SAC-349",
+				"title":    "Slice 2.1: Bundled POSA 2026 Move Catalog",
+				"repo":     "sachin/polestr",
+			},
+			Tasks: []RawTaskRun{
+				{
+					TaskID:     "t-intake",
+					TaskName:   "intake",
+					Status:     statusCompleted,
+					CreatedAt:  started,
+					StartedAt:  &started,
+					FinishedAt: &intakeFinished,
+					Output: map[string]any{
+						"issue_id":     "SAC-349",
+						"issue_url":    "https://linear.app/sachinkundu/issue/SAC-349",
+						"repo":         "sachin/polestr",
+						"code_runner":  "macos",
+						"git_provider": "forgejo",
+						"git_remote":   "https://token@homedesktop.tailde98db.ts.net:8460/sachin/polestr.git",
+					},
+				},
+				{
+					TaskID:    "t-prop",
+					TaskName:  "propose-and-review",
+					Status:    statusRunning,
+					CreatedAt: intakeFinished,
+					StartedAt: &intakeFinished,
+				},
+			},
+		}
+	}
+
+	t.Run("active planning on macos project occupies linux_vm and reports true elapsed time", func(t *testing.T) {
+		t.Parallel()
+		run := makeBaseRun()
+		floor := ProjectFloor([]RawRun{run}, "prod", true, projects, FloorFilter{}, now)
+		if floor.Slots.MacOSIOS.Busy {
+			t.Fatalf("expected MacOSIOS slot idle during Linux planning, got %+v", floor.Slots.MacOSIOS)
+		}
+		if !floor.Slots.LinuxVM.Busy || floor.Slots.LinuxVM.ActiveIssueID != "SAC-349" {
+			t.Fatalf("expected LinuxVM slot busy with SAC-349 during planning, got %+v", floor.Slots.LinuxVM)
+		}
+		if len(floor.ActiveQueued) != 1 || floor.ActiveQueued[0].ElapsedSeconds < 1100 {
+			t.Fatalf("expected true elapsed >1100s (not frozen at intake 8s), got %+v", floor.ActiveQueued)
+		}
+	})
+
+	t.Run("legacy waiting phase_transition without PR fields routes to NeedsYou with stripped-cred fallback pulls URL", func(t *testing.T) {
+		t.Parallel()
+		run := makeBaseRun()
+		FoldStreamEnvelopesIntoRun(&run, []StreamEnvelope{
+			{
+				Type:      EventPhaseTransition,
+				IssueID:   "SAC-349",
+				Phase:     "proposal",
+				Timestamp: waitingAt,
+				PhaseTransition: &PhaseTransitionPayload{
+					Phase:  "proposal",
+					State:  "waiting",
+					Status: "Awaiting Proposal Approval",
+					Task:   "proposal-and-review",
+				},
+			},
+		})
+
+		floor := ProjectFloor([]RawRun{run}, "prod", true, projects, FloorFilter{}, now)
+		if len(floor.ActiveQueued) != 0 || floor.Slots.MacOSIOS.Busy || floor.Slots.LinuxVM.Busy {
+			t.Fatalf("expected zero active rows and zero busy slots while awaiting approval, got rows=%+v slots=%+v", floor.ActiveQueued, floor.Slots)
+		}
+		if len(floor.NeedsYou) != 1 {
+			t.Fatalf("len(NeedsYou) = %d, want 1", len(floor.NeedsYou))
+		}
+		card := floor.NeedsYou[0]
+		if card.Badge != "Awaiting Proposal Approval" || card.CTAURL != "https://homedesktop.tailde98db.ts.net:8460/sachin/polestr/pulls" {
+			t.Fatalf("unexpected legacy NeedsYou card: %+v", card)
+		}
+
+		detail := ProjectRunDetail(run, "prod", projects[0], now)
+		if detail.RunState != "needs_you" || detail.HeartbeatState != hbIdle || detail.ElapsedSeconds < 1100 {
+			t.Fatalf("unexpected RunDetail state/hb/elapsed: state=%q hb=%q elapsed=%.1f", detail.RunState, detail.HeartbeatState, detail.ElapsedSeconds)
+		}
+		if len(detail.Artifacts) < 2 || !detail.Artifacts[1].Available || detail.Artifacts[1].URL != "https://homedesktop.tailde98db.ts.net:8460/sachin/polestr/pulls" {
+			t.Fatalf("expected Proposal fallback pulls link in Artifacts, got %+v", detail.Artifacts)
+		}
+	})
+
+	t.Run("enriched waiting, feedback running, Needs Human, and done lifecycle", func(t *testing.T) {
+		t.Parallel()
+		run := makeBaseRun()
+		prURL := "https://homedesktop.tailde98db.ts.net:8460/sachin/polestr/pulls/17"
+
+		// 1. Enriched Proposal PR gate.
+		FoldStreamEnvelopesIntoRun(&run, []StreamEnvelope{
+			{
+				Type:      EventPhaseTransition,
+				Phase:     "proposal",
+				Timestamp: waitingAt,
+				PhaseTransition: &PhaseTransitionPayload{
+					Phase:    "proposal",
+					State:    "waiting",
+					Status:   "Awaiting Proposal Approval",
+					Task:     "propose-and-review",
+					PRNumber: 17,
+					PRURL:    prURL,
+				},
+			},
+		})
+		floor := ProjectFloor([]RawRun{run}, "prod", true, projects, FloorFilter{}, now)
+		if len(floor.NeedsYou) != 1 || floor.NeedsYou[0].CTALabel != "Review PR #17" || floor.NeedsYou[0].CTAURL != prURL {
+			t.Fatalf("enriched NeedsYou = %+v", floor.NeedsYou)
+		}
+		detail := ProjectRunDetail(run, "prod", projects[0], now)
+		if detail.Artifacts[1].Label != "Proposal #17" || detail.Artifacts[1].URL != prURL {
+			t.Fatalf("enriched Proposal artifact = %+v", detail.Artifacts[1])
+		}
+
+		// 2. Feedback round transitions back to running on linux_vm while preserving Proposal #17 link.
+		FoldStreamEnvelopesIntoRun(&run, []StreamEnvelope{
+			{
+				Type:      EventPhaseTransition,
+				Phase:     "proposal",
+				Timestamp: now.Add(-5 * time.Second),
+				PhaseTransition: &PhaseTransitionPayload{
+					Phase:  "proposal",
+					State:  "running",
+					Status: "Revising proposal.md",
+					Task:   "propose-and-review",
+				},
+			},
+		})
+		floor = ProjectFloor([]RawRun{run}, "prod", true, projects, FloorFilter{}, now)
+		if len(floor.NeedsYou) != 0 || len(floor.ActiveQueued) != 1 || floor.ActiveQueued[0].CurrentStatus != "Revising proposal.md" {
+			t.Fatalf("feedback running floor = needs:%+v active:%+v", floor.NeedsYou, floor.ActiveQueued)
+		}
+
+		// 3. Mid-task Needs Human escalation (e.g., Mobbin OAuth expired).
+		FoldStreamEnvelopesIntoRun(&run, []StreamEnvelope{
+			{
+				Type:      EventPhaseTransition,
+				Phase:     "proposal",
+				Timestamp: now.Add(-3 * time.Second),
+				PhaseTransition: &PhaseTransitionPayload{
+					Phase:            "proposal",
+					State:            "waiting",
+					Status:           "Needs Human",
+					NeedsHuman:       true,
+					NeedsHumanReason: "Mobbin OAuth Expired",
+				},
+			},
+		})
+		floor = ProjectFloor([]RawRun{run}, "prod", true, projects, FloorFilter{}, now)
+		if len(floor.NeedsYou) != 1 || floor.NeedsYou[0].Badge != "Needs Human · Mobbin OAuth Expired" || floor.NeedsYou[0].CTAKind != ctaKindLinear {
+			t.Fatalf("NeedsHuman floor = %+v", floor.NeedsYou)
+		}
+
+		// 4. Design and Code PR gates + GitLab fallback URL + terminal no-op guard.
+		FoldStreamEnvelopesIntoRun(&run, []StreamEnvelope{
+			{
+				Type:      EventPhaseTransition,
+				Phase:     "design",
+				Timestamp: now.Add(-2 * time.Second),
+				PhaseTransition: &PhaseTransitionPayload{
+					Phase:    "design",
+					State:    "waiting",
+					Status:   "Awaiting Design Approval",
+					PRNumber: 18,
+					PRURL:    "https://homedesktop.tailde98db.ts.net:8460/sachin/polestr/pulls/18",
+				},
+			},
+			{
+				Type:      EventPhaseTransition,
+				Phase:     "design",
+				Timestamp: now.Add(-time.Second),
+				PhaseTransition: &PhaseTransitionPayload{
+					Phase:  "design",
+					State:  "done",
+					Status: "Design approved",
+				},
+			},
+			{
+				Type:      EventPhaseTransition,
+				Phase:     "final_pr",
+				Timestamp: now,
+				PhaseTransition: &PhaseTransitionPayload{
+					Phase:    "final_pr",
+					State:    "waiting",
+					Status:   "Awaiting PR Approval",
+					PRNumber: 19,
+					PRURL:    "https://homedesktop.tailde98db.ts.net:8460/sachin/polestr/pulls/19",
+				},
+			},
+		})
+		detail = ProjectRunDetail(run, "prod", projects[0], now)
+		if detail.Artifacts[2].Label != "Design #18" || detail.Artifacts[3].Label != "Code #19" || detail.RunState != "needs_you" {
+			t.Fatalf("multi-gate artifacts = %+v state=%q", detail.Artifacts, detail.RunState)
+		}
+
+		glURL := deriveRepoPullsURL(runContext{gitProvider: "gitlab", gitRemote: "https://gitlab.example.com/team/app.git", repo: "team/app"})
+		if glURL != "https://gitlab.example.com/team/app/-/merge_requests" {
+			t.Errorf("gitlab pulls URL = %q", glURL)
+		}
+		if got := deriveRepoPullsURL(runContext{gitRemote: "git@github.com:team/app.git"}); got != "" {
+			t.Errorf("expected SSH remote to return empty URL, got %q", got)
+		}
+
+		termRun := RawRun{RunID: "done-1", Status: statusCompleted}
+		FoldStreamEnvelopesIntoRun(&termRun, []StreamEnvelope{{Type: EventPhaseTransition, PhaseTransition: &PhaseTransitionPayload{Phase: "proposal", State: "waiting"}}})
+		if len(termRun.Metadata) != 0 {
+			t.Errorf("expected terminal run metadata untouched, got %+v", termRun.Metadata)
+		}
+	})
+}

@@ -238,6 +238,7 @@ func escalateBugReproGate(
 		return "", fmt.Errorf("reproduce: move issue to Needs Human: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:Needs Human")
+	codeRT.emitNeedsHumanWaiting(ctx, state.IssueID, "reproduce", "reproduce", "Reproduction needs guidance")
 
 	gate, err := waitHumanGate(ctx, in, state.IssueID, "repro", &state.Trace)
 	if err != nil {
@@ -252,6 +253,7 @@ func escalateBugReproGate(
 		return "", fmt.Errorf("reproduce: restore issue to In Progress: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:In Progress")
+	codeRT.emitPhaseTransition(ctx, state.IssueID, "reproduce", "running", "Reproducing bug", "reproduce", "")
 	return gate.Feedback, nil
 }
 
@@ -555,10 +557,10 @@ func handleBugMergePR(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 	if !hasForge || state.PRNumber <= 0 {
 		return state, errors.New("merge-pr: forge PR is required for human PR review fallback")
 	}
-	codeRT.emitPhaseTransition(ctx, state.IssueID, "ci_and_merge", "waiting", "Awaiting PR Approval", "merge-pr", "")
+	codeRT.emitPRGateWaiting(ctx, state.IssueID, "ci_and_merge", "PR", "merge-pr", state.PRNumber, state.PRURL)
 	outState, err := runBugPRHumanReviewFallback(ctx, codeRT, in, provider, state)
 	if err == nil {
-		codeRT.emitPhaseTransition(ctx, outState.IssueID, "ci_and_merge", "done", "PR merged", "merge-pr", "")
+		codeRT.emitPhaseTransitionWithPR(ctx, outState.IssueID, "ci_and_merge", "done", "PR merged", "merge-pr", "", outState.PRNumber, outState.PRURL)
 	}
 	return outState, err
 }

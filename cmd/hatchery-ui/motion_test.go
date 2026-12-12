@@ -385,6 +385,51 @@ assert.equal(rollupAdv.changed, true);
 assert.equal(rollupAdv.costIncreased, true);
 assert.equal(rollupAdv.detail.total_cost_usd, 0.47);
 
+// 7c. Waiting PR gate transition updates artifacts, run_state, heartbeat, and gate step
+const gateStartDetail = {
+  run_id: 'run-prop-gate',
+  run_state: 'active',
+  heartbeat_state: 'live',
+  heartbeat_age_seconds: 3,
+  active_phase: 'proposal',
+  artifacts: [
+    { kind: 'linear', label: 'Linear', available: true },
+    { kind: 'proposal', label: 'Proposal —', available: false },
+  ],
+  phases: [
+    { key: 'proposal', label: 'PROPOSAL', status: 'active', steps: [{ id: 'propose', title: 'Draft proposal', state: 'done' }] },
+  ],
+};
+const prLink = 'https:' + '//forgejo.example.com/sachin/polestr/pulls/17';
+const waitRes = m.applyEnvelopeToDetail(
+  gateStartDetail,
+  {
+    type: 'phase_transition',
+    phase: 'proposal',
+    phase_transition: { phase: 'proposal', state: 'waiting', status: 'Awaiting Proposal Approval', pr_number: 17, pr_url: prLink },
+  },
+  '30'
+);
+assert.equal(waitRes.detail.run_state, 'needs_you');
+assert.equal(waitRes.detail.heartbeat_state, 'idle');
+assert.equal(waitRes.detail.artifacts[1].available, true);
+assert.equal(waitRes.detail.artifacts[1].label, 'Proposal #17');
+assert.equal(waitRes.detail.artifacts[1].url, prLink);
+assert.equal(waitRes.detail.phases[0].steps[1].id, 'gate-wait-proposal');
+assert.equal(waitRes.detail.phases[0].steps[1].state, 'pending');
+
+const resumeRes = m.applyEnvelopeToDetail(
+  waitRes.detail,
+  {
+    type: 'phase_transition',
+    phase: 'proposal',
+    phase_transition: { phase: 'proposal', state: 'running', status: 'Revising proposal.md' },
+  },
+  '31'
+);
+assert.equal(resumeRes.detail.run_state, 'active');
+assert.equal(resumeRes.detail.phases[0].steps.length, 1);
+
 // 8. Live SSE wiring, cursor reconnect & clean teardown using mock EventSource
 delete require.cache[require.resolve(modPath)];
 const openedSockets = [];

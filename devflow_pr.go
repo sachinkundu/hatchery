@@ -366,6 +366,7 @@ func handlePRFeedbackRound(
 	rt = rt.withProjectImage(state.effectiveRootfsImage())
 	state.Trace = append(state.Trace, fmt.Sprintf("pr:feedback:%d:%s", round, decision.Summary))
 	ctx.Log(fmt.Sprintf("[pr-review] round %d (%s); running agent update loop", round, decision.Summary))
+	rt.emitPhaseTransition(ctx, state.IssueID, "final_pr", "running", "Addressing PR feedback", "pr-review", decision.Summary)
 
 	replySummary, err := runPRFeedbackLoop(ctx, rt, in, state, decision.Feedback, round)
 	if err != nil {
@@ -410,6 +411,7 @@ func handlePRFeedbackRound(
 	if _, err := provider.CreatePRComment(ctx, state.Repo, state.PRNumber, prReply); err != nil {
 		return fmt.Errorf("pr-review: post reply comment on PR #%d: %w", state.PRNumber, err)
 	}
+	rt.emitPRGateWaiting(ctx, state.IssueID, "final_pr", "PR", "pr-review", state.PRNumber, state.PRURL)
 	return nil
 }
 
