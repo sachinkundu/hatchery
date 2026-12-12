@@ -204,3 +204,172 @@ func TestStreamEnvelopeJSONRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestFoldStreamEnvelopesIntoRun_PostGateLedgerStepLifecycle(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 12, 12, 14, 53, 43, 0, time.UTC)
+	prURL := "https://forgejo.example.com/sachin/polestr/pulls/18"
+
+	makeBaseRun := func() RawRun {
+		return RawRun{
+			RunID:     "0b720e10-4d97-430a-b7e7-9b3aa5fbbb4e",
+			Workflow:  "dev-flow",
+			Status:    "RUNNING",
+			CreatedAt: t0.Add(-20 * time.Minute),
+		}
+	}
+
+	waitEnv := StreamEnvelope{
+		Type:      EventPhaseTransition,
+		Phase:     "design",
+		Timestamp: t0,
+		PhaseTransition: &PhaseTransitionPayload{
+			Phase:    "design",
+			State:    "waiting",
+			Status:   "Awaiting Design Approval",
+			Task:     "design-and-review",
+			PRNumber: 18,
+			PRURL:    prURL,
+		},
+	}
+
+	// 1. Post-gate running ledger_step unlatches waiting gate and sets Revising design.md.
+	runRevising := makeBaseRun()
+	FoldStreamEnvelopesIntoRun(&runRevising, []StreamEnvelope{
+		// Untracked done step before waiting gate is ignored cleanly.
+		{
+			Type:      EventLedgerStep,
+			Phase:     "design",
+			Timestamp: t0.Add(-time.Minute),
+			LedgerStep: &LedgerStepPayload{
+				Phase:  "design",
+				StepID: "design",
+				Title:  "Draft design",
+				State:  "done",
+			},
+		},
+		waitEnv,
+		{
+			Type:      EventLedgerStep,
+			Phase:     "design",
+			Timestamp: t0.Add(22 * time.Minute),
+			LedgerStep: &LedgerStepPayload{
+				Phase:  "design",
+				StepID: "design",
+				Title:  "Draft design",
+				State:  "running",
+			},
+		},
+	})
+	if got := runRevising.Metadata["awaiting_approval"]; got != "none" {
+		t.Fatalf("awaiting_approval while design-2 running = %v, want \"none\"", got)
+	}
+	if got := runRevising.Metadata["current_status"]; got != "Revising design.md" {
+		t.Fatalf("current_status while design-2 running = %v, want \"Revising design.md\"", got)
+	}
+	if got := runRevising.Metadata["design_pr_number"]; got != 18 {
+		t.Fatalf("design_pr_number = %v, want 18", got)
+	}
+
+	// 2. Sequential design -> design-review stays active while design-review runs, then re-latches waiting when done.
+	doneAt := t0.Add(40 * time.Minute)
+	runRoundDone := makeBaseRun()
+	FoldStreamEnvelopesIntoRun(&runRoundDone, []StreamEnvelope{
+		waitEnv,
+		{
+			Type:      EventLedgerStep,
+			Phase:     "design",
+			Timestamp: t0.Add(22 * time.Minute),
+			LedgerStep: &LedgerStepPayload{
+				Phase:  "design",
+				StepID: "design",
+				Title:  "Draft design",
+				State:  "running",
+			},
+		},
+		{
+			Type:      EventLedgerStep,
+			Phase:     "design",
+			Timestamp: t0.Add(37 * time.Minute),
+			LedgerStep: &LedgerStepPayload{
+				Phase:  "design",
+				StepID: "design-review",
+				Title:  "Review design",
+				State:  "running",
+			},
+		},
+		{
+			Type:      EventLedgerStep,
+			Phase:     "design",
+			Timestamp: t0.Add(37*time.Minute + time.Second),
+			LedgerStep: &LedgerStepPayload{
+				Phase:  "design",
+				StepID: "design",
+				Title:  "Draft design",
+				State:  "done",
+			},
+		},
+		{
+			Type:      EventLedgerStep,
+			Phase:     "design",
+			Timestamp: doneAt,
+			LedgerStep: &LedgerStepPayload{
+				Phase:  "design",
+				StepID: "design-review",
+				Title:  "Review design",
+				State:  "done",
+			},
+		},
+	})
+	if got := runRoundDone.Metadata["awaiting_approval"]; got != "design" {
+		t.Fatalf("awaiting_approval after post-gate steps finish = %v, want \"design\"", got)
+	}
+	if got := runRoundDone.Metadata["pr_opened_at"]; got != doneAt.UTC().Format(time.RFC3339) {
+		t.Fatalf("pr_opened_at = %v, want %q", got, doneAt.UTC().Format(time.RFC3339))
+	}
+
+	// 3. Proposal phase post-gate step maps "propose" -> "Revising proposal.md" and closes cleanly on phase_transition done.
+	runProposal := makeBaseRun()
+	FoldStreamEnvelopesIntoRun(&runProposal, []StreamEnvelope{
+		{
+			Type:      EventPhaseTransition,
+			Phase:     "proposal",
+			Timestamp: t0,
+			PhaseTransition: &PhaseTransitionPayload{
+				Phase:  "proposal",
+				State:  "waiting",
+				Status: "Awaiting Proposal Approval",
+			},
+		},
+		{
+			Type:      EventLedgerStep,
+			Phase:     "proposal",
+			Timestamp: t0.Add(5 * time.Minute),
+			LedgerStep: &LedgerStepPayload{
+				Phase:  "proposal",
+				StepID: "propose",
+				Title:  "Draft proposal",
+				State:  "running",
+			},
+		},
+	})
+	if got := runProposal.Metadata["current_status"]; got != "Revising proposal.md" {
+		t.Fatalf("proposal post-gate status = %v, want \"Revising proposal.md\"", got)
+	}
+	FoldStreamEnvelopesIntoRun(&runProposal, []StreamEnvelope{
+		{
+			Type:      EventPhaseTransition,
+			Phase:     "proposal",
+			Timestamp: t0.Add(10 * time.Minute),
+			PhaseTransition: &PhaseTransitionPayload{
+				Phase:  "proposal",
+				State:  "done",
+				Status: "Proposal approved",
+			},
+		},
+	})
+	if _, exists := runProposal.Metadata["awaiting_approval"]; exists {
+		t.Fatalf("expected awaiting_approval cleared on done, got %v", runProposal.Metadata["awaiting_approval"])
+	}
+}

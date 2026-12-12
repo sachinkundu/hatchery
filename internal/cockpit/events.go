@@ -147,16 +147,33 @@ func ClassifyHeartbeat(idleFor time.Duration, vmHealthy, queued bool) HeartbeatS
 	return HeartbeatLive
 }
 
+type waitingGateSnapshot struct {
+	phase string
+	pt    PhaseTransitionPayload
+	ts    time.Time
+}
+
+type streamFoldState struct {
+	meta            map[string]any
+	waiting         *waitingGateSnapshot
+	activePostSteps map[string]string
+}
+
 // FoldStreamEnvelopesIntoRun enriches an in-flight RawRun's Metadata and LastHeartbeatAt
 // from retained Hatchet Durable Stream envelopes so human PR approval gates, mid-task PR
-// URLs/numbers, Needs Human escalations, and present-tense phase statuses are projected
-// accurately even before the durable Hatchet task finishes and writes its Output.
+// URLs/numbers, Needs Human escalations, post-gate revision rounds, and present-tense phase
+// statuses are projected accurately even before the durable Hatchet task finishes.
 func FoldStreamEnvelopesIntoRun(run *RawRun, envelopes []StreamEnvelope) {
 	if run == nil || len(envelopes) == 0 || isTerminalStatus(run.Status) {
 		return
 	}
 	meta := make(map[string]any, len(run.Metadata)+8)
 	maps.Copy(meta, run.Metadata)
+
+	fold := streamFoldState{
+		meta:            meta,
+		activePostSteps: make(map[string]string),
+	}
 
 	var latest time.Time
 	if run.LastHeartbeatAt != nil {
@@ -167,9 +184,7 @@ func FoldStreamEnvelopesIntoRun(run *RawRun, envelopes []StreamEnvelope) {
 		if env.Timestamp.After(latest) {
 			latest = env.Timestamp
 		}
-		if env.Type == EventPhaseTransition && env.PhaseTransition != nil {
-			foldPhaseTransitionIntoMeta(meta, env)
-		}
+		fold.apply(env)
 	}
 
 	if !latest.IsZero() {
@@ -179,23 +194,95 @@ func FoldStreamEnvelopesIntoRun(run *RawRun, envelopes []StreamEnvelope) {
 	run.Metadata = meta
 }
 
-func foldPhaseTransitionIntoMeta(meta map[string]any, env StreamEnvelope) {
+func (s *streamFoldState) apply(env StreamEnvelope) {
+	switch env.Type {
+	case EventPhaseTransition:
+		if env.PhaseTransition != nil {
+			s.applyPhaseTransition(env)
+		}
+	case EventLedgerStep:
+		if env.LedgerStep != nil {
+			s.applyPostGateLedgerStep(env)
+		}
+	}
+}
+
+func (s *streamFoldState) applyPhaseTransition(env StreamEnvelope) {
 	pt := env.PhaseTransition
 	phase := strings.ToLower(strings.TrimSpace(cmp.Or(pt.Phase, env.Phase)))
-	applyPhaseTransitionPRMeta(meta, phase, pt.PRNumber, pt.PRURL)
+	applyPhaseTransitionPRMeta(s.meta, phase, pt.PRNumber, pt.PRURL)
+	clear(s.activePostSteps)
 
 	switch strings.ToLower(strings.TrimSpace(pt.State)) {
 	case "waiting":
-		applyWaitingGateMeta(meta, phase, pt, env.Timestamp)
+		s.waiting = &waitingGateSnapshot{phase: phase, pt: *pt, ts: env.Timestamp}
+		applyWaitingGateMeta(s.meta, phase, pt, env.Timestamp)
 	case "running", "active", "in_progress":
-		clearWaitingGateMeta(meta)
-		meta["awaiting_approval"] = "none"
+		s.waiting = nil
+		clearWaitingGateMeta(s.meta)
+		s.meta["awaiting_approval"] = "none"
 		if status := strings.TrimSpace(pt.Status); status != "" {
-			meta["current_status"] = status
+			s.meta["current_status"] = status
 		}
 	case "done", "completed", "succeeded":
-		clearWaitingGateMeta(meta)
-		delete(meta, "current_status")
+		s.waiting = nil
+		clearWaitingGateMeta(s.meta)
+		delete(s.meta, "current_status")
+	}
+}
+
+func (s *streamFoldState) applyPostGateLedgerStep(env StreamEnvelope) {
+	if s.waiting == nil {
+		return
+	}
+	ls := env.LedgerStep
+	stepKey := cmp.Or(strings.TrimSpace(ls.StepID), strings.TrimSpace(ls.Title))
+	if stepKey == "" {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(ls.State)) {
+	case "running", "active", "in_progress":
+		status := postGateRevisionStatus(s.waiting.phase, stepKey, ls.Title)
+		s.activePostSteps[stepKey] = status
+		clearWaitingGateMeta(s.meta)
+		s.meta["awaiting_approval"] = "none"
+		if status != "" {
+			s.meta["current_status"] = status
+		}
+	case "done", "completed", "succeeded", "failed", "error":
+		s.finishPostGateLedgerStep(stepKey, env.Timestamp)
+	}
+}
+
+func (s *streamFoldState) finishPostGateLedgerStep(stepKey string, ts time.Time) {
+	if _, tracked := s.activePostSteps[stepKey]; !tracked {
+		return
+	}
+	delete(s.activePostSteps, stepKey)
+	if len(s.activePostSteps) > 0 {
+		for _, status := range s.activePostSteps {
+			if status != "" {
+				s.meta["current_status"] = status
+				break
+			}
+		}
+		return
+	}
+	reopenTS := ts
+	if reopenTS.IsZero() {
+		reopenTS = s.waiting.ts
+	}
+	applyWaitingGateMeta(s.meta, s.waiting.phase, &s.waiting.pt, reopenTS)
+}
+
+func postGateRevisionStatus(waitingPhase, stepKey, rawTitle string) string {
+	switch {
+	case waitingPhase == "proposal" && strings.EqualFold(stepKey, "propose"):
+		return "Revising proposal.md"
+	case waitingPhase == "design" && strings.EqualFold(stepKey, "design"):
+		return "Revising design.md"
+	default:
+		return StripRoundClutter(rawTitle)
 	}
 }
 

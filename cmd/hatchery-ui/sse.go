@@ -21,14 +21,15 @@ import (
 )
 
 const (
-	defaultFloorPollInterval = 3 * time.Second
-	defaultHeartbeatInterval = 15 * time.Second
-	sseFrameWriteTimeout     = 10 * time.Second
-	floorMetaTimeout         = 750 * time.Millisecond
-	recentEventsMetaTimeout  = 1500 * time.Millisecond
-	recentEventsReadTimeout  = 2 * time.Second
-	maxRecentFoldEvents      = 500
-	maxLiveActivityEntries   = 200
+	defaultFloorPollInterval  = 3 * time.Second
+	defaultHeartbeatInterval  = 15 * time.Second
+	sseFrameWriteTimeout      = 10 * time.Second
+	floorMetaTimeout          = 750 * time.Millisecond
+	recentEventsMetaTimeout   = 1500 * time.Millisecond
+	recentEventsReadTimeout   = 2 * time.Second
+	maxRecentFoldEvents       = 500
+	maxPinnedStructuralEvents = 256
+	maxLiveActivityEntries    = 200
 )
 
 // StreamRecord represents one durable stream event with its resume cursor.
@@ -142,21 +143,21 @@ func (h *hatchetStreamSubscriber) RecentRunEvents(
 	readCtx, cancelRead := context.WithTimeout(ctx, recentEventsReadTimeout)
 	defer cancelRead()
 
-	var records []StreamRecord
+	collector := newStreamHistoryCollector(limit)
 	for ev, subErr := range api.Subscribe(readCtx, topic) {
 		if subErr != nil {
 			break
 		}
-		records = appendBoundedRecord(records, StreamRecord{
+		collector.add(StreamRecord{
 			Cursor:    ev.Cursor,
 			Payload:   ev.Payload,
 			CreatedAt: ev.CreatedAt,
-		}, limit)
+		})
 		if ev.Cursor == targetCursor {
 			break
 		}
 	}
-	return records, nil
+	return collector.records(), nil
 }
 
 func (h *hatchetStreamSubscriber) LatestRunPublishTime(ctx context.Context, env, runID string) (time.Time, bool) {
@@ -195,6 +196,86 @@ func appendBoundedRecord(records []StreamRecord, rec StreamRecord, limit int) []
 		return records[len(records)-limit:]
 	}
 	return records
+}
+
+type sequencedStreamRecord struct {
+	seq uint64
+	rec StreamRecord
+}
+
+type streamHistoryCollector struct {
+	seq            uint64
+	structural     []sequencedStreamRecord
+	ephemeral      []sequencedStreamRecord
+	ephemeralLimit int
+}
+
+func newStreamHistoryCollector(ephemeralLimit int) *streamHistoryCollector {
+	if ephemeralLimit <= 0 {
+		ephemeralLimit = maxRecentFoldEvents
+	}
+	return &streamHistoryCollector{ephemeralLimit: ephemeralLimit}
+}
+
+func (c *streamHistoryCollector) add(rec StreamRecord) {
+	c.seq++
+	entry := sequencedStreamRecord{seq: c.seq, rec: rec}
+	if isStructuralStreamPayload(rec.Payload) {
+		c.structural = appendBoundedSequenced(c.structural, entry, maxPinnedStructuralEvents)
+		return
+	}
+	c.ephemeral = appendBoundedSequenced(c.ephemeral, entry, c.ephemeralLimit)
+}
+
+func (c *streamHistoryCollector) records() []StreamRecord {
+	total := len(c.structural) + len(c.ephemeral)
+	if total == 0 {
+		return nil
+	}
+	out := make([]StreamRecord, 0, total)
+	i, j := 0, 0
+	for i < len(c.structural) && j < len(c.ephemeral) {
+		if c.structural[i].seq < c.ephemeral[j].seq {
+			out = append(out, c.structural[i].rec)
+			i++
+		} else {
+			out = append(out, c.ephemeral[j].rec)
+			j++
+		}
+	}
+	for ; i < len(c.structural); i++ {
+		out = append(out, c.structural[i].rec)
+	}
+	for ; j < len(c.ephemeral); j++ {
+		out = append(out, c.ephemeral[j].rec)
+	}
+	return out
+}
+
+func appendBoundedSequenced(records []sequencedStreamRecord, entry sequencedStreamRecord, limit int) []sequencedStreamRecord {
+	records = append(records, entry)
+	if limit > 0 && len(records) > limit {
+		return records[len(records)-limit:]
+	}
+	return records
+}
+
+func isStructuralStreamPayload(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	var header struct {
+		Type cockpit.EnvelopeType `json:"type"`
+	}
+	if err := json.Unmarshal(payload, &header); err != nil {
+		return false
+	}
+	switch header.Type {
+	case cockpit.EventPhaseTransition, cockpit.EventLedgerStep, cockpit.EventAdversaryFindings:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *cockpitServer) loadFloor(ctx context.Context, filter cockpit.FloorFilter) (cockpit.FloorResponse, error) {
@@ -575,6 +656,7 @@ func foldStreamEvents(detail *cockpit.RunDetail, records []StreamRecord, now tim
 		return
 	}
 	stepTokens := make(map[string]int)
+	unclosedWait := make(map[string]cockpit.PhaseTransitionPayload)
 	for _, rec := range records {
 		if cursor := strings.TrimSpace(rec.Cursor); cursor != "" {
 			detail.LatestCursor = cursor
@@ -583,7 +665,7 @@ func foldStreamEvents(detail *cockpit.RunDetail, records []StreamRecord, now tim
 		if err := json.Unmarshal(rec.Payload, &env); err != nil {
 			continue
 		}
-		applyEnvelopeToRunDetail(detail, env, now)
+		applyEnvelopeToRunDetail(detail, env, now, unclosedWait)
 		recordStepTokens(stepTokens, env)
 	}
 	reconcileFoldedTotals(detail, stepTokens)
@@ -593,11 +675,22 @@ func foldStreamEvents(detail *cockpit.RunDetail, records []StreamRecord, now tim
 }
 
 func recordStepTokens(stepTokens map[string]int, env cockpit.StreamEnvelope) {
-	if env.Type != cockpit.EventCostUpdate || env.CostUpdate == nil {
-		return
-	}
-	if stepID := strings.TrimSpace(env.CostUpdate.StepID); stepID != "" && env.CostUpdate.TotalTokens > stepTokens[stepID] {
-		stepTokens[stepID] = env.CostUpdate.TotalTokens
+	switch env.Type {
+	case cockpit.EventCostUpdate:
+		if env.CostUpdate == nil {
+			return
+		}
+		if stepID := strings.TrimSpace(env.CostUpdate.StepID); stepID != "" && env.CostUpdate.TotalTokens > stepTokens[stepID] {
+			stepTokens[stepID] = env.CostUpdate.TotalTokens
+		}
+	case cockpit.EventLedgerStep:
+		if env.LedgerStep == nil || env.LedgerStep.Usage == nil {
+			return
+		}
+		stepID := cmp.Or(strings.TrimSpace(env.LedgerStep.StepID), strings.TrimSpace(env.LedgerStep.Title))
+		if stepID != "" && env.LedgerStep.Usage.TotalTokens > stepTokens[stepID] {
+			stepTokens[stepID] = env.LedgerStep.Usage.TotalTokens
+		}
 	}
 }
 
@@ -625,7 +718,12 @@ func reconcileFoldedTotals(detail *cockpit.RunDetail, stepTokens map[string]int)
 	}
 }
 
-func applyEnvelopeToRunDetail(detail *cockpit.RunDetail, env cockpit.StreamEnvelope, now time.Time) {
+func applyEnvelopeToRunDetail(
+	detail *cockpit.RunDetail,
+	env cockpit.StreamEnvelope,
+	now time.Time,
+	unclosedWait map[string]cockpit.PhaseTransitionPayload,
+) {
 	switch env.Type {
 	case cockpit.EventActivity:
 		applyActivityEnvelope(detail, env)
@@ -634,11 +732,11 @@ func applyEnvelopeToRunDetail(detail *cockpit.RunDetail, env cockpit.StreamEnvel
 	case cockpit.EventCostUpdate:
 		applyCostEnvelope(detail, env)
 	case cockpit.EventLedgerStep:
-		applyLedgerStepEnvelope(detail, env)
+		applyLedgerStepEnvelope(detail, env, unclosedWait)
 	case cockpit.EventAdversaryFindings:
 		applyAdversaryFindingsEnvelope(detail, env)
 	case cockpit.EventPhaseTransition:
-		applyPhaseTransitionEnvelope(detail, env)
+		applyPhaseTransitionEnvelope(detail, env, unclosedWait)
 	}
 }
 
@@ -713,7 +811,11 @@ func applyCostEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope) {
 	}
 }
 
-func applyLedgerStepEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope) {
+func applyLedgerStepEnvelope(
+	detail *cockpit.RunDetail,
+	env cockpit.StreamEnvelope,
+	unclosedWait map[string]cockpit.PhaseTransitionPayload,
+) {
 	if env.LedgerStep == nil {
 		return
 	}
@@ -724,22 +826,59 @@ func applyLedgerStepEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelo
 	}
 	stepState := normalizeFoldedStepState(ls.State)
 	stepID := cmp.Or(strings.TrimSpace(ls.StepID), strings.TrimSpace(ls.Title))
+	updated := false
 	for i := range phase.Steps {
 		if phase.Steps[i].ID == stepID || (stepID != "" && strings.EqualFold(phase.Steps[i].Title, ls.Title)) {
 			updateLedgerStep(&phase.Steps[i], ls, stepState)
-			return
+			updated = true
+			break
 		}
 	}
-	phase.Steps = pruneSynthesizedWrapperSteps(phase.Steps)
-	phase.Steps = append(phase.Steps, cockpit.LedgerStepView{
-		ID:              stepID,
-		Title:           cockpit.StripRoundClutter(ls.Title),
-		Subtitle:        cockpit.StripRoundClutter(ls.Subtitle),
-		State:           stepState,
-		DurationSeconds: ls.DurationSeconds,
-		Model:           ls.Model,
-		CostUSD:         math.Round(ls.CostUSD*100) / 100,
-	})
+	if !updated {
+		phase.Steps = pruneSynthesizedWrapperSteps(phase.Steps)
+		phase.Steps = append(phase.Steps, cockpit.LedgerStepView{
+			ID:              stepID,
+			Title:           cockpit.StripRoundClutter(ls.Title),
+			Subtitle:        cockpit.StripRoundClutter(ls.Subtitle),
+			State:           stepState,
+			DurationSeconds: ls.DurationSeconds,
+			Model:           ls.Model,
+			CostUSD:         math.Round(ls.CostUSD*100) / 100,
+		})
+	}
+	reconcilePostGateLedgerStep(detail, phase, stepState, unclosedWait)
+}
+
+func reconcilePostGateLedgerStep(
+	detail *cockpit.RunDetail,
+	phase *cockpit.PhaseDetail,
+	stepState string,
+	unclosedWait map[string]cockpit.PhaseTransitionPayload,
+) {
+	if stepState == "active" {
+		phase.Status = "active"
+		detail.ActivePhase = phase.Key
+		if strings.EqualFold(detail.RunState, "needs_you") {
+			detail.RunState = "active"
+		}
+		removeGateWaitStep(phase)
+		return
+	}
+	if unclosedWait == nil {
+		return
+	}
+	if waitPT, ok := unclosedWait[phase.Key]; ok && !hasActivePhaseStep(phase.Steps) {
+		applyWaitingPhaseTransition(detail, phase, &waitPT)
+	}
+}
+
+func hasActivePhaseStep(steps []cockpit.LedgerStepView) bool {
+	for _, s := range steps {
+		if s.State == "active" {
+			return true
+		}
+	}
+	return false
 }
 
 var synthesizedTaskTitles = map[string]bool{
@@ -834,7 +973,11 @@ func applyAdversaryFindingsEnvelope(detail *cockpit.RunDetail, env cockpit.Strea
 	})
 }
 
-func applyPhaseTransitionEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelope) {
+func applyPhaseTransitionEnvelope(
+	detail *cockpit.RunDetail,
+	env cockpit.StreamEnvelope,
+	unclosedWait map[string]cockpit.PhaseTransitionPayload,
+) {
 	if env.PhaseTransition == nil {
 		return
 	}
@@ -847,8 +990,14 @@ func applyPhaseTransitionEnvelope(detail *cockpit.RunDetail, env cockpit.StreamE
 
 	rawState := strings.ToLower(strings.TrimSpace(pt.State))
 	if rawState == "waiting" {
+		if unclosedWait != nil {
+			unclosedWait[phase.Key] = *pt
+		}
 		applyWaitingPhaseTransition(detail, phase, pt)
 		return
+	}
+	if unclosedWait != nil {
+		delete(unclosedWait, phase.Key)
 	}
 
 	state := normalizeFoldedStepState(pt.State)

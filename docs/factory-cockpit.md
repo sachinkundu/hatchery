@@ -102,7 +102,7 @@ A teammate with access **only** to **Linear**, **Git PRs (Forgejo/GitHub)**, and
 
 ### HTTP & SSE API Surface (`cmd/hatchery-ui`)
 - `GET /healthz` — process & Hatchet client readiness check.
-- `GET /api/v1/floor?env=prod|staging&project=<repo>&q=<query>` — dispatch sections (`needs_you`, `active_and_queued`, `recently_moved`, folding retained `cockpit:run:<id>` `phase_transition` gate & PR envelopes into in-flight runs and attributing hybrid `code_runner: "macos"` OpenSpec planning tasks to `linux_vm`), worker slot occupancy (`linux_vm`, `macos_ios`), and full project catalog for the 100+ project combobox.
+- `GET /api/v1/floor?env=prod|staging&project=<repo>&q=<query>` — dispatch sections (`needs_you`, `active_and_queued`, `recently_moved`, folding retained `cockpit:run:<id>` `phase_transition` gate & PR envelopes plus post-gate revision `ledger_step` unlatching with pinned structural retention across 500+ `activity`/`heartbeat` streams into in-flight runs and attributing hybrid `code_runner: "macos"` OpenSpec planning tasks to `linux_vm`), worker slot occupancy (`linux_vm`, `macos_ios`), and full project catalog for the 100+ project combobox.
 - `GET /api/v1/runs/{id}?env=prod|staging` — full clickable multi-phase ledger, uniform artifact links, overview cost/token rollup, per-step model/cost entries, and foldable adversary findings.
 - `GET /api/v1/stream/floor?env=prod|staging` — Server-Sent Events pushing slot handoffs, floor status changes, and heartbeat ticks.
 - `GET /api/v1/stream/runs/{id}?env=prod|staging&cursor=<n>` — cursor-resumable SSE bridged directly from Hatchet Durable Stream `cockpit:run:<id>` (honoring `Last-Event-ID` on reconnect).

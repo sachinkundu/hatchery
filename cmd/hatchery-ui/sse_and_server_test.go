@@ -9,6 +9,7 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1357,5 +1358,311 @@ func TestFloorAndRunEndpoints_InFlightProposalPRWaitingGate(t *testing.T) {
 	lastStep := detail.Phases[0].Steps[len(detail.Phases[0].Steps)-1]
 	if detail.Phases[0].Status != "done" || lastStep.ID != "gate-wait-proposal" || lastStep.State != "done" || lastStep.Title != "Proposal approved" {
 		t.Fatalf("after done transition: status=%q lastStep=%+v", detail.Phases[0].Status, lastStep)
+	}
+}
+
+func TestFloorAndRunEndpoints_PostGateLedgerStepUnlatchesAndRelatches(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 12, 15, 20, 0, 0, time.UTC)
+	started := now.Add(-45 * time.Minute)
+	waitingAt := now.Add(-26 * time.Minute)
+	revisingAt := now.Add(-3 * time.Minute)
+
+	mustJSON := func(v any) []byte {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return b
+	}
+
+	run := cockpit.RawRun{
+		RunID:     "0b720e10-4d97-430a-b7e7-9b3aa5fbbb4e",
+		Workflow:  "dev-flow",
+		Status:    "RUNNING",
+		CreatedAt: started,
+		StartedAt: &started,
+		Input: map[string]any{
+			"issue_id": "SAC-349",
+			"repo":     "sachin/polestr",
+			"title":    "Slice 2.1: Bundled POSA 2026 Move Catalog",
+		},
+		Tasks: []cockpit.RawTaskRun{
+			{
+				TaskID:     "t-prop",
+				TaskName:   "propose-and-review",
+				Status:     "COMPLETED",
+				CreatedAt:  started,
+				StartedAt:  &started,
+				FinishedAt: &waitingAt,
+				Output: map[string]any{
+					"issue_id":           "SAC-349",
+					"repo":               "sachin/polestr",
+					"code_runner":        "macos",
+					"git_provider":       "forgejo",
+					"git_remote":         "https://forgejo.example.com/sachin/polestr.git",
+					"proposal_pr_number": 17,
+					"proposal_pr_url":    "https://forgejo.example.com/sachin/polestr/pulls/17",
+				},
+			},
+			{
+				TaskID:    "t-des",
+				TaskName:  "design-and-review",
+				Status:    "RUNNING",
+				CreatedAt: waitingAt.Add(-20 * time.Minute),
+				StartedAt: &waitingAt,
+			},
+		},
+	}
+
+	store := cockpit.NewStore(cockpit.StoreConfig{
+		ProdClient: &fakeTenantClient{
+			runs: []cockpit.RawRun{run},
+			byID: map[string]cockpit.RawRun{run.RunID: run},
+		},
+		ProdProjects: map[string]linear.ProjectConfig{
+			"polestr": {
+				Repo:        "sachin/polestr",
+				CodeRunner:  "macos",
+				Env:         "prod",
+				GitProvider: "forgejo",
+				GitRemote:   "https://forgejo.example.com/sachin/polestr.git",
+			},
+		},
+		Now: func() time.Time { return now },
+	})
+
+	baseStream := []StreamRecord{
+		{
+			Cursor: "1",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:          cockpit.EventLedgerStep,
+				WorkflowRunID: run.RunID,
+				Phase:         "design",
+				Timestamp:     waitingAt.Add(-3 * time.Minute),
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:   "design",
+					StepID:  "design",
+					Title:   "Draft design",
+					State:   "done",
+					Model:   "gemini-4-carbon-high",
+					CostUSD: 3.29,
+					Usage:   &trajectory.TokenUsage{TotalTokens: 409888},
+				},
+			}),
+		},
+		{
+			Cursor: "2",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:          cockpit.EventPhaseTransition,
+				WorkflowRunID: run.RunID,
+				IssueID:       "SAC-349",
+				Phase:         "design",
+				Timestamp:     waitingAt,
+				PhaseTransition: &cockpit.PhaseTransitionPayload{
+					Phase:  "design",
+					State:  "waiting",
+					Status: "Awaiting Design Approval",
+					Task:   "design-and-review",
+				},
+			}),
+		},
+		{
+			Cursor: "3",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:          cockpit.EventLedgerStep,
+				WorkflowRunID: run.RunID,
+				Phase:         "design",
+				Timestamp:     revisingAt,
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:  "design",
+					StepID: "design",
+					Title:  "Draft design",
+					State:  "running",
+					Model:  "gemini-4-carbon-high",
+				},
+			}),
+		},
+		{
+			Cursor: "4",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:          cockpit.EventHeartbeat,
+				WorkflowRunID: run.RunID,
+				Phase:         "design",
+				Timestamp:     now.Add(-2 * time.Second),
+				Heartbeat:     &cockpit.HeartbeatPayload{State: cockpit.HeartbeatLive, VMHealthy: true},
+			}),
+		},
+	}
+
+	innerSub := &fakeRunStreamSubscriber{recent: baseStream}
+	sub := &fakePublishTimeSubscriber{
+		fakeRunStreamSubscriber: innerSub,
+		pubTimes:                map[string]time.Time{"prod:" + run.RunID: now.Add(-2 * time.Second)},
+	}
+	srv := newCockpitServer(cockpitServerOptions{
+		Store:   store,
+		Streams: sub,
+		Auth:    newAuthenticator(nil, nil, true, false),
+		Now:     func() time.Time { return now },
+	})
+	h := srv.handler()
+
+	// 1. While design-2 ledger_step is running, SAC-349 moves out of NeedsYou into ActiveQueued on linux_vm.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/floor?env=prod", http.NoBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/floor = %d", rec.Code)
+	}
+	var floor cockpit.FloorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &floor); err != nil {
+		t.Fatalf("decode floor: %v", err)
+	}
+	if len(floor.NeedsYou) != 0 || len(floor.ActiveQueued) != 1 || !floor.Slots.LinuxVM.Busy {
+		t.Fatalf("expected SAC-349 active on linux_vm, got needs_you=%+v active=%+v slots=%+v", floor.NeedsYou, floor.ActiveQueued, floor.Slots)
+	}
+	if floor.ActiveQueued[0].CurrentStatus != "Revising design.md" || floor.ActiveQueued[0].HeartbeatState != "live" {
+		t.Fatalf("unexpected active row: %+v", floor.ActiveQueued[0])
+	}
+
+	// RunDetail also unlatches needs_you -> active, removes gate-wait-design, and folds live heartbeat + ledger usage tokens.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+run.RunID+"?env=prod", http.NoBody))
+	var detail cockpit.RunDetail
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode run detail: %v", err)
+	}
+	if detail.RunState != "active" || detail.HeartbeatState != "live" || detail.TotalTokens != 409888 {
+		t.Fatalf("detail while revising: state=%q hb=%q tokens=%d", detail.RunState, detail.HeartbeatState, detail.TotalTokens)
+	}
+	for _, s := range detail.Phases[1].Steps {
+		if s.ID == "gate-wait-design" {
+			t.Fatalf("gate-wait-design should be removed while design-2 is running: %+v", detail.Phases[1].Steps)
+		}
+	}
+
+	// 2. Once design-2 finishes (without a new phase_transition on legacy worker), Floor & RunDetail re-latch NeedsYou.
+	innerSub.recent = append(slices.Clone(baseStream), StreamRecord{
+		Cursor: "5",
+		Payload: mustJSON(cockpit.StreamEnvelope{
+			Type:          cockpit.EventLedgerStep,
+			WorkflowRunID: run.RunID,
+			Phase:         "design",
+			Timestamp:     now.Add(-time.Second),
+			LedgerStep: &cockpit.LedgerStepPayload{
+				Phase:  "design",
+				StepID: "design",
+				Title:  "Draft design",
+				State:  "done",
+			},
+		}),
+	})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/floor?env=prod", http.NoBody))
+	if err := json.Unmarshal(rec.Body.Bytes(), &floor); err != nil {
+		t.Fatalf("decode floor after done: %v", err)
+	}
+	if len(floor.NeedsYou) != 1 || len(floor.ActiveQueued) != 0 || floor.NeedsYou[0].Badge != "Awaiting Design Approval" {
+		t.Fatalf("expected SAC-349 back in NeedsYou after revision round completes, got needs_you=%+v active=%+v", floor.NeedsYou, floor.ActiveQueued)
+	}
+}
+
+func TestRecentRunEvents_PreservesStructuralEnvelopesAcrossHighVolumeActivity(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 12, 15, 30, 0, 0, time.UTC)
+	mustJSON := func(v any) []byte {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return b
+	}
+
+	var events []features.StreamEvent
+	events = append(events,
+		features.StreamEvent{
+			Cursor:    "1",
+			CreatedAt: now.Add(-40 * time.Minute),
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:  cockpit.EventPhaseTransition,
+				Phase: "proposal",
+				PhaseTransition: &cockpit.PhaseTransitionPayload{
+					Phase:    "proposal",
+					State:    "done",
+					Status:   "Proposal approved",
+					PRNumber: 17,
+					PRURL:    "https://forgejo.example.com/sachin/polestr/pulls/17",
+				},
+			}),
+		},
+		features.StreamEvent{
+			Cursor:    "2",
+			CreatedAt: now.Add(-39 * time.Minute),
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:  cockpit.EventLedgerStep,
+				Phase: "proposal",
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:   "proposal",
+					StepID:  "propose",
+					Title:   "Draft proposal",
+					State:   "done",
+					CostUSD: 3.43,
+					Usage:   &trajectory.TokenUsage{TotalTokens: 366163},
+				},
+			}),
+		},
+		features.StreamEvent{
+			Cursor:    "3",
+			CreatedAt: now.Add(-20 * time.Minute),
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:  cockpit.EventPhaseTransition,
+				Phase: "design",
+				PhaseTransition: &cockpit.PhaseTransitionPayload{
+					Phase:    "design",
+					State:    "waiting",
+					Status:   "Awaiting Design Approval",
+					PRNumber: 18,
+					PRURL:    "https://forgejo.example.com/sachin/polestr/pulls/18",
+				},
+			}),
+		},
+	)
+
+	// Append 620 ephemeral activity/heartbeat records so a naive 500-tail ring would drop cursors 1..123.
+	for i := range 620 {
+		cursor := fmt.Sprintf("%d", 4+i)
+		events = append(events, features.StreamEvent{
+			Cursor:    cursor,
+			CreatedAt: now.Add(-time.Duration(620-i) * time.Second),
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type: cockpit.EventActivity,
+				Activity: &cockpit.ActivityItem{
+					Kind:    trajectory.SemanticRead,
+					Summary: fmt.Sprintf("read-%d", i),
+				},
+			}),
+		})
+	}
+	latestCursor := events[len(events)-1].Cursor
+	api := &fakeHatchetStreamsAPI{
+		meta: &features.StreamTopicMetadata{
+			Topic:        "cockpit:run:run-big",
+			MessageCount: int64(len(events)),
+			LatestCursor: &latestCursor,
+		},
+		events: events,
+	}
+	sub := &hatchetStreamSubscriber{prod: api}
+	got, err := sub.RecentRunEvents(context.Background(), cockpit.EnvProd, "run-big", maxRecentFoldEvents)
+	if err != nil {
+		t.Fatalf("RecentRunEvents: %v", err)
+	}
+	if len(got) != 3+maxRecentFoldEvents {
+		t.Fatalf("len(RecentRunEvents) = %d, want %d (3 structural + 500 ephemeral)", len(got), 3+maxRecentFoldEvents)
+	}
+	if got[0].Cursor != "1" || got[1].Cursor != "2" || got[2].Cursor != "3" || got[3].Cursor != "124" || got[len(got)-1].Cursor != latestCursor {
+		t.Fatalf("unexpected cursor ordering: [%s, %s, %s, %s .. %s]", got[0].Cursor, got[1].Cursor, got[2].Cursor, got[3].Cursor, got[len(got)-1].Cursor)
 	}
 }

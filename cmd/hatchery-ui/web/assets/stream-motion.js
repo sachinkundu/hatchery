@@ -474,6 +474,18 @@
     }
   }
 
+  function unlatchWaitingGateOnActiveStep(nextDetail, phase, stepState) {
+    if (stepState !== 'active') {
+      return;
+    }
+    phase.status = 'active';
+    nextDetail.active_phase = phase.key;
+    if (nextDetail.run_state === 'needs_you') {
+      nextDetail.run_state = 'active';
+    }
+    phase.steps = phase.steps.filter((s) => s.id !== `gate-wait-${phase.key}`);
+  }
+
   function applyLedgerStepToDetail(nextDetail, envelope) {
     const ls = envelope.ledger_step;
     if (!ls || typeof ls !== 'object') {
@@ -490,6 +502,7 @@
     if (existing) {
       const prevState = normalizeStepState(existing.state);
       patchStepFields(existing, ls, stepState);
+      unlatchWaitingGateOnActiveStep(nextDetail, phase, stepState);
       const completed = prevState === 'active' && stepState === 'done' && existing.id ? [existing.id] : [];
       return { changed: true, completedStepIds: completed };
     }
@@ -503,6 +516,7 @@
       model: ls.model || '',
       cost_usd: Number(ls.cost_usd) > 0 ? roundCents(ls.cost_usd) : 0,
     });
+    unlatchWaitingGateOnActiveStep(nextDetail, phase, stepState);
     return { changed: true, completedStepIds: [] };
   }
 

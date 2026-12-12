@@ -418,6 +418,19 @@ assert.equal(waitRes.detail.artifacts[1].url, prLink);
 assert.equal(waitRes.detail.phases[0].steps[1].id, 'gate-wait-proposal');
 assert.equal(waitRes.detail.phases[0].steps[1].state, 'pending');
 
+const ledgerResumeRes = m.applyEnvelopeToDetail(
+  waitRes.detail,
+  {
+    type: 'ledger_step',
+    phase: 'proposal',
+    ledger_step: { phase: 'proposal', step_id: 'propose', title: 'Draft proposal', state: 'running' },
+  },
+  '30b'
+);
+assert.equal(ledgerResumeRes.detail.run_state, 'active');
+assert.equal(ledgerResumeRes.detail.phases[0].steps.length, 1);
+assert.equal(ledgerResumeRes.detail.phases[0].steps[0].state, 'active');
+
 const resumeRes = m.applyEnvelopeToDetail(
   waitRes.detail,
   {
