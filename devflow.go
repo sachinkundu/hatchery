@@ -48,30 +48,39 @@ type linearClient interface {
 	CreateIssue(ctx context.Context, in linear.CreateIssueInput) (linear.Issue, error)
 }
 
+type devFlowTriggerFunc func(ctx context.Context, payload linear.TriggerPayload) (string, error)
+
 type bugFlowTriggerFunc func(ctx context.Context, payload linear.TriggerPayload) (string, error)
+
+type epicReconcileTriggerFunc func(ctx context.Context, payload linear.EpicReconcilePayload) (string, error)
+
+type exploratoryFlowTriggerFunc func(ctx context.Context, payload exploratoryFlowInput) (string, error)
 
 type forgeFactory func(gitProvider, gitRemote string) (forge.Provider, error)
 
 type devFlowRuntime struct {
-	sandbox            sandboxRunner
-	macosSandbox       sandboxRunner
-	linear             linearClient
-	forge              forgeFactory
-	prompts            prompts.Store
-	tracer             trace.Tracer
-	cockpit            cockpitEventPublisher
-	langfuse           scorePoster
-	langfuseMiner      langfuseFrictionMiner
-	evalGate           harborEvalGateRunner
-	trajectoryDir      string
-	projects           map[string]linear.ProjectConfig
-	modelsFile         string
-	workerEnv          string
-	triggerBugFlow     bugFlowTriggerFunc
-	stagingCD          stagingCDDeployer
-	feedbackSources    map[string]feedback.Source
-	feedbackHTTPClient *http.Client
-	nowFn              func() time.Time
+	sandbox                sandboxRunner
+	macosSandbox           sandboxRunner
+	linear                 linearClient
+	forge                  forgeFactory
+	prompts                prompts.Store
+	tracer                 trace.Tracer
+	cockpit                cockpitEventPublisher
+	langfuse               scorePoster
+	langfuseMiner          langfuseFrictionMiner
+	evalGate               harborEvalGateRunner
+	trajectoryDir          string
+	projects               map[string]linear.ProjectConfig
+	modelsFile             string
+	workerEnv              string
+	triggerDevFlow         devFlowTriggerFunc
+	triggerBugFlow         bugFlowTriggerFunc
+	triggerEpicReconcile   epicReconcileTriggerFunc
+	triggerExploratoryFlow exploratoryFlowTriggerFunc
+	stagingCD              stagingCDDeployer
+	feedbackSources        map[string]feedback.Source
+	feedbackHTTPClient     *http.Client
+	nowFn                  func() time.Time
 }
 
 func (rt devFlowRuntime) effectiveModelsFile() string {
@@ -892,6 +901,8 @@ func registerDevFlowWorkflows(client *hatchet.Client, rt devFlowRuntime) []hatch
 		registerExploratoryFlow(client, rt),
 		registerCompoundFlow(client, rt),
 		registerFeedbackFlow(client, rt),
+		registerEpicLaunchWorkflow(client, rt),
+		registerEpicReconcileWorkflow(client, rt),
 	}
 }
 
@@ -1761,6 +1772,9 @@ func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Done", "Hatchery Concluder", state.Report); err != nil {
 		return state, fmt.Errorf("conclude: move issue to Done: %w", err)
+	}
+	if !state.SkipLinear {
+		maybeTriggerEpicReconcileAfterDone(ctx, rt, state.IssueID, state.Repo, "conclude:"+state.IssueID)
 	}
 	rt.emitPhaseTransition(ctx, state.IssueID, "final_pr", "done", "Done", "conclude", "")
 	return state, nil

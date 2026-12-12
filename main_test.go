@@ -158,3 +158,35 @@ func TestStandaloneSandboxJobMeliousTelemetry(t *testing.T) {
 		t.Fatal("plain text output must not be detected as trajectory stream")
 	}
 }
+
+func TestRuntimeTriggerConstructorsAndExtractWorkflowRunID(t *testing.T) {
+	if id, err := extractWorkflowRunID(nil, nil); err != nil || id != "" {
+		t.Fatalf("extractWorkflowRunID(nil, nil) = (%q, %v), want (\"\", nil)", id, err)
+	}
+
+	if newDevFlowTrigger(nil) != nil ||
+		newBugFlowTrigger(nil) != nil ||
+		newEpicReconcileTrigger(nil) != nil ||
+		newExploratoryFlowTrigger(nil) != nil {
+		t.Fatal("expected nil triggers when Hatchet client is nil")
+	}
+
+	client := newTestHatchetClient(t)
+	t.Setenv("HATCHERY_PROJECTS_FILE", "")
+	t.Setenv("LINEAR_CLIENT_ID", "")
+	t.Setenv("LINEAR_CLIENT_SECRET", "")
+	t.Setenv("FORGEJO_TOKEN", "test-token")
+	t.Setenv("HATCHERY_ENV", "staging")
+
+	rt, err := newDevFlowRuntime(client, &http.Client{}, nil)
+	if err != nil {
+		t.Fatalf("newDevFlowRuntime(non-nil client): %v", err)
+	}
+	if rt.triggerDevFlow == nil || rt.triggerBugFlow == nil || rt.triggerEpicReconcile == nil || rt.triggerExploratoryFlow == nil {
+		t.Fatal("expected all workflow triggers to be wired when Hatchet client is non-nil")
+	}
+	sr, ok := rt.sandbox.(httpSandboxRunner)
+	if !ok || sr.tenantEnv != linear.EnvStaging {
+		t.Fatalf("expected httpSandboxRunner with tenantEnv=%q, got %#v", linear.EnvStaging, rt.sandbox)
+	}
+}

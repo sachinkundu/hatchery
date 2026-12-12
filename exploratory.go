@@ -296,6 +296,7 @@ func applySingleVerifyVerdict(
 		if err := rt.moveLinear(ctx, item.issueID, "Done", "Hatchery QA", body); err != nil {
 			return fmt.Errorf("verify-testing: move %s to Done: %w", item.issueID, err)
 		}
+		maybeTriggerEpicReconcileAfterDone(ctx, rt, item.issueID, sel.Config.Repo, "verify:"+item.issueID)
 		return nil
 	}
 

@@ -59,7 +59,10 @@ func runWorker(ctx context.Context) error {
 		return fmt.Errorf("initialize dev-flow runtime: %w", err)
 	}
 
-	maxRuns := int32(1)
+	workerEnv := devFlowRT.effectiveWorkerEnv()
+	upsertTenantRateLimits(client.RateLimits(), workerEnv)
+
+	maxRuns := sandboxMaxRunsForEnv(workerEnv)
 	strategy := hatchet.GroupRoundRobin
 	sandboxConcurrency := hatchet.WithConcurrency(&hatchet.Concurrency{
 		Expression:    "'firecracker'",
@@ -73,12 +76,13 @@ func runWorker(ctx context.Context) error {
 		hatchet.WithMaxReassignmentsAllowed(3), sandboxConcurrency,
 	)
 
+	slots, durableSlots := workerSlotSizing(workerEnv)
 	workflows := append([]hatchet.WorkflowBase{workspace}, registerDevFlowWorkflows(client, devFlowRT)...)
 	worker, err := client.NewWorker(
 		"software-factory-worker",
 		hatchet.WithWorkflows(workflows...),
-		hatchet.WithSlots(64),
-		hatchet.WithDurableSlots(64),
+		hatchet.WithSlots(slots),
+		hatchet.WithDurableSlots(durableSlots),
 	)
 	if err != nil {
 		return fmt.Errorf("create Hatchet worker: %w", err)
@@ -213,21 +217,24 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 	}
 
 	cockpitPub := newHatchetCockpitPublisher(client)
-	rt := devFlowRuntime{
-		sandbox:        httpSandboxRunner{client: sandbox, publisher: cockpitPub},
-		macosSandbox:   hatchetMacSandboxRunner{client: client, workers: newMacJobWorkerRegistry()},
-		prompts:        promptStore,
-		tracer:         tracer,
-		cockpit:        cockpitPub,
-		evalGate:       runLocalHarborCompare,
-		trajectoryDir:  strings.TrimSpace(os.Getenv("HATCHERY_TRAJECTORY_DIR")),
-		triggerBugFlow: newBugFlowTrigger(client),
-	}
 	workerEnv, err := resolveWorkerEnv()
 	if err != nil {
 		return devFlowRuntime{}, err
 	}
-	rt.workerEnv = workerEnv
+	rt := devFlowRuntime{
+		sandbox:                httpSandboxRunner{client: sandbox, tenantEnv: workerEnv, publisher: cockpitPub},
+		macosSandbox:           hatchetMacSandboxRunner{client: client, workers: newMacJobWorkerRegistry()},
+		prompts:                promptStore,
+		tracer:                 tracer,
+		cockpit:                cockpitPub,
+		evalGate:               runLocalHarborCompare,
+		trajectoryDir:          strings.TrimSpace(os.Getenv("HATCHERY_TRAJECTORY_DIR")),
+		workerEnv:              workerEnv,
+		triggerDevFlow:         newDevFlowTrigger(client),
+		triggerBugFlow:         newBugFlowTrigger(client),
+		triggerEpicReconcile:   newEpicReconcileTrigger(client),
+		triggerExploratoryFlow: newExploratoryFlowTrigger(client),
+	}
 	rt.modelsFile = resolveModelsFilePath()
 	projects, err := loadRuntimeProjectsForEnv(workerEnv)
 	if err != nil {
@@ -268,19 +275,49 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 	return rt, nil
 }
 
+func extractWorkflowRunID(ref *hatchet.WorkflowRunRef, err error) (string, error) {
+	if err != nil {
+		return "", err
+	}
+	if ref == nil {
+		return "", nil
+	}
+	return ref.RunId, nil
+}
+
+func newDevFlowTrigger(client *hatchet.Client) devFlowTriggerFunc {
+	if client == nil {
+		return nil
+	}
+	return func(ctx context.Context, payload linear.TriggerPayload) (string, error) {
+		return extractWorkflowRunID(client.RunNoWait(ctx, "dev-flow", payload))
+	}
+}
+
 func newBugFlowTrigger(client *hatchet.Client) bugFlowTriggerFunc {
 	if client == nil {
 		return nil
 	}
 	return func(ctx context.Context, payload linear.TriggerPayload) (string, error) {
-		ref, err := client.RunNoWait(ctx, "bug-flow", payload)
-		if err != nil {
-			return "", err
-		}
-		if ref == nil {
-			return "", nil
-		}
-		return ref.RunId, nil
+		return extractWorkflowRunID(client.RunNoWait(ctx, "bug-flow", payload))
+	}
+}
+
+func newEpicReconcileTrigger(client *hatchet.Client) epicReconcileTriggerFunc {
+	if client == nil {
+		return nil
+	}
+	return func(ctx context.Context, payload linear.EpicReconcilePayload) (string, error) {
+		return extractWorkflowRunID(client.RunNoWait(ctx, epicReconcileWorkflowName, payload))
+	}
+}
+
+func newExploratoryFlowTrigger(client *hatchet.Client) exploratoryFlowTriggerFunc {
+	if client == nil {
+		return nil
+	}
+	return func(ctx context.Context, payload exploratoryFlowInput) (string, error) {
+		return extractWorkflowRunID(client.RunNoWait(ctx, exploratoryFlowWorkflowName, payload))
 	}
 }
 

@@ -646,6 +646,9 @@ func handleBugConclude(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Ta
 	if err := rt.moveLinear(ctx, state.IssueID, "Testing", "Hatchery Concluder", state.Report); err != nil {
 		return state, fmt.Errorf("conclude: move issue to Testing: %w", err)
 	}
+	if !state.SkipLinear {
+		maybeTriggerEpicBugVerification(ctx, rt, state.IssueID, state.Repo)
+	}
 	rt.emitPhaseTransition(ctx, state.IssueID, "testing", "done", "Ready for Testing", "conclude", "")
 	return state, nil
 }
