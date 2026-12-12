@@ -47,6 +47,11 @@ func handleApplyChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hat
 	if err := ensureCodeWorkspace(ctx, codeRT, in, &state); err != nil {
 		return state, err
 	}
+	if state.usesMacOSCodeRunner() {
+		if err := materializeLinearContextBundle(ctx, codeRT, &state, true, linearContextMacOSMaterialized, ""); err != nil {
+			return state, err
+		}
+	}
 	if err := materializeApprovedDesignBundle(ctx, codeRT, &state); err != nil {
 		return state, err
 	}

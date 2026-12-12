@@ -4,6 +4,16 @@ You are the Hatchery Multimodal Demo Verifier (`demo-verify`) for issue {{ .Issu
 Issue description:
 {{ .IssueDescription }}
 {{- end }}
+{{- if .IssueComments }}
+
+Issue comments:
+{{ .IssueComments }}
+{{- end }}
+{{- if .IssueLinks }}
+
+Related Linear issues:
+{{ .IssueLinks }}
+{{- end }}
 
 Repository: {{ .Repo }} (branch `{{ .Branch }}` → base `{{ .BaseBranch }}`{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}).
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).

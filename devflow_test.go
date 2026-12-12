@@ -100,11 +100,12 @@ type recordedEnsureState struct {
 }
 
 type fakeLinearClient struct {
-	issue    linear.Issue
-	getErr   error
-	getCalls int
-	moveErr  error
-	moves    []recordedLinearMove
+	issue        linear.Issue
+	issueContext *linear.IssueContext
+	getErr       error
+	getCalls     int
+	moveErr      error
+	moves        []recordedLinearMove
 
 	projectIssuesFn func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error)
 	listFilters     []linear.ListProjectIssuesFilter
@@ -134,6 +135,25 @@ func (f *fakeLinearClient) GetIssue(_ context.Context, idOrIdentifier string) (l
 		f.issue.Identifier = idOrIdentifier
 	}
 	return f.issue, nil
+}
+
+func (f *fakeLinearClient) GetIssueContext(ctx context.Context, idOrIdentifier string) (linear.IssueContext, error) {
+	if f.issueContext != nil {
+		f.getCalls++
+		if f.getErr != nil {
+			return linear.IssueContext{}, f.getErr
+		}
+		ic := *f.issueContext
+		if ic.Issue.Identifier == "" {
+			ic.Issue.Identifier = idOrIdentifier
+		}
+		return ic, nil
+	}
+	issue, err := f.GetIssue(ctx, idOrIdentifier)
+	if err != nil {
+		return linear.IssueContext{}, err
+	}
+	return linear.IssueContext{Issue: issue}, nil
 }
 
 func (f *fakeLinearClient) MoveAndComment(_ context.Context, issueIDOrIdentifier, stateName string, comment linear.CommentInput) error {

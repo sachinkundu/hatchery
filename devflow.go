@@ -537,6 +537,8 @@ type devFlowInput struct {
 type devFlowState struct {
 	IssueID                  string                `json:"issue_id"`
 	IssueDescription         string                `json:"issue_description,omitempty"`
+	IssueComments            string                `json:"issue_comments,omitempty"`
+	IssueLinks               string                `json:"issue_links,omitempty"`
 	IssueURL                 string                `json:"issue_url,omitempty"`
 	Title                    string                `json:"title"`
 	GitProvider              string                `json:"git_provider,omitempty"`
@@ -577,6 +579,9 @@ type devFlowState struct {
 	ApprovedDesignBundleKey  string                `json:"approved_design_bundle_key,omitempty"`
 	ApprovedDesignBundleB64  string                `json:"approved_design_bundle_b64,omitempty"`
 	HasApprovedDesignMockups bool                  `json:"has_approved_design_mockups,omitempty"`
+	LinearContextBundleKey   string                `json:"linear_context_bundle_key,omitempty"`
+	LinearContextBundleB64   string                `json:"linear_context_bundle_b64,omitempty"`
+	HasLinearContextFiles    bool                  `json:"has_linear_context_files,omitempty"`
 	SpecTasksCycles          int                   `json:"spec_tasks_cycles,omitempty"`
 	DemoPlanCycles           int                   `json:"demo_plan_cycles,omitempty"`
 	PlanPRNumber             int                   `json:"plan_pr_number,omitempty"`
@@ -1030,15 +1035,13 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 
 	rt = rt.withLinearFor(state.SkipLinear)
 	if lin := rt.linearFor(state.SkipLinear); lin != nil {
-		issue, err := lin.GetIssue(ctx, in.IssueID)
+		ic, err := fetchLinearIssueContext(ctx, lin, in.IssueID)
 		if err != nil {
 			return devFlowState{}, fmt.Errorf("intake: fetch linear issue %s: %w", in.IssueID, err)
 		}
-		if strings.TrimSpace(issue.Title) != "" {
-			state.Title = issue.Title
+		if err := applyLinearIssueContext(rt, &state, ic); err != nil {
+			return devFlowState{}, fmt.Errorf("intake: prepare linear context %s: %w", in.IssueID, err)
 		}
-		state.IssueDescription = issue.Description
-		state.IssueURL = issue.URL
 	} else if state.SkipLinear {
 		ctx.Log(fmt.Sprintf("[linear] skip_linear=true; skipping Linear API calls for %s", state.IssueID))
 	}
@@ -1059,6 +1062,9 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 
 	if err := ensureIntakeRootfsImage(ctx, rt, &state); err != nil {
 		return state, err
+	}
+	if err := materializeLinearContextBundle(ctx, rt, &state, false, linearContextMaterializedTrace, state.planningRootfsImage()); err != nil {
+		return state, fmt.Errorf("intake: %w", err)
 	}
 
 	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {

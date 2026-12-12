@@ -1,0 +1,370 @@
+package linear
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+const (
+	RelationEpic         = "epic"
+	RelationParent       = "parent"
+	RelationBlockedBy    = "blocked_by"
+	RelationBlocks       = "blocks"
+	RelationRelated      = "related"
+	RelationDuplicates   = "duplicates"
+	RelationDuplicatedBy = "duplicated_by"
+)
+
+// RelatedIssue captures a linked Linear issue (parent/epic, blocking, blocked-by, or related).
+type RelatedIssue struct {
+	ID           string        `json:"id"`
+	Identifier   string        `json:"identifier"`
+	Title        string        `json:"title"`
+	Description  string        `json:"description,omitempty"`
+	URL          string        `json:"url,omitempty"`
+	State        WorkflowState `json:"state"`
+	Labels       []IssueLabel  `json:"labels,omitempty"`
+	Comments     []Comment     `json:"comments,omitempty"`
+	RelationKind string        `json:"relation_kind"`
+}
+
+// IssueContext holds an issue together with its chronological comments, parent/epic ancestry,
+// and linked issue relations (blocking, blocked-by, related, duplicate).
+type IssueContext struct {
+	Issue    Issue          `json:"issue"`
+	Comments []Comment      `json:"comments,omitempty"`
+	Parent   *RelatedIssue  `json:"parent,omitempty"`
+	Epic     *RelatedIssue  `json:"epic,omitempty"`
+	Related  []RelatedIssue `json:"related,omitempty"`
+}
+
+type gqlCommentConnection struct {
+	Nodes []Comment `json:"nodes"`
+}
+
+type gqlLabelConnection struct {
+	Nodes []IssueLabel `json:"nodes"`
+}
+
+type gqlParentIssue struct {
+	ID          string                `json:"id"`
+	Identifier  string                `json:"identifier"`
+	Title       string                `json:"title"`
+	Description string                `json:"description"`
+	URL         string                `json:"url"`
+	State       WorkflowState         `json:"state"`
+	Labels      *gqlLabelConnection   `json:"labels"`
+	Comments    *gqlCommentConnection `json:"comments"`
+	Parent      *gqlParentIssue       `json:"parent"`
+}
+
+type gqlLinkedIssue struct {
+	ID          string        `json:"id"`
+	Identifier  string        `json:"identifier"`
+	Title       string        `json:"title"`
+	Description string        `json:"description"`
+	URL         string        `json:"url"`
+	State       WorkflowState `json:"state"`
+}
+
+type gqlIssueRelation struct {
+	Type         string          `json:"type"`
+	RelatedIssue *gqlLinkedIssue `json:"relatedIssue"`
+	Issue        *gqlLinkedIssue `json:"issue"`
+}
+
+type gqlIssueContext struct {
+	gqlIssue
+	Comments  *gqlCommentConnection `json:"comments"`
+	Parent    *gqlParentIssue       `json:"parent"`
+	Relations *struct {
+		Nodes []gqlIssueRelation `json:"nodes"`
+	} `json:"relations"`
+	InverseRelations *struct {
+		Nodes []gqlIssueRelation `json:"nodes"`
+	} `json:"inverseRelations"`
+}
+
+const getIssueContextQuery = `query GetIssueContext($id: String!) {
+	issue(id: $id) {
+		id
+		identifier
+		title
+		description
+		url
+		updatedAt
+		state { id name type }
+		team { id key name }
+		project { id name }
+		labels(first: 25) { nodes { id name } }
+		comments(first: 100) {
+			nodes {
+				id
+				body
+				url
+				createdAt
+				user { id name }
+				botActor { id name }
+			}
+		}
+		parent {
+			id
+			identifier
+			title
+			description
+			url
+			state { id name type }
+			labels(first: 20) { nodes { id name } }
+			comments(first: 30) {
+				nodes {
+					id
+					body
+					url
+					createdAt
+					user { id name }
+					botActor { id name }
+				}
+			}
+			parent {
+				id
+				identifier
+				title
+				description
+				url
+				state { id name type }
+				labels(first: 20) { nodes { id name } }
+				comments(first: 30) {
+					nodes {
+						id
+						body
+						url
+						createdAt
+						user { id name }
+						botActor { id name }
+					}
+				}
+			}
+		}
+		relations(first: 25) {
+			nodes {
+				type
+				relatedIssue {
+					id
+					identifier
+					title
+					description
+					url
+					state { id name type }
+				}
+			}
+		}
+		inverseRelations(first: 25) {
+			nodes {
+				type
+				issue {
+					id
+					identifier
+					title
+					description
+					url
+					state { id name type }
+				}
+			}
+		}
+	}
+}`
+
+// GetIssueContext fetches an issue by UUID or identifier together with its chronological comments,
+// parent/epic ancestry (up to two levels), and outbound/inbound issue relations.
+func (c *Client) GetIssueContext(ctx context.Context, idOrIdentifier string) (IssueContext, error) {
+	idOrIdentifier = strings.TrimSpace(idOrIdentifier)
+	if idOrIdentifier == "" {
+		return IssueContext{}, errors.New("linear: issue id is required")
+	}
+
+	var resp struct {
+		Issue *gqlIssueContext `json:"issue"`
+	}
+	if err := c.doGraphQL(ctx, getIssueContextQuery, map[string]any{"id": idOrIdentifier}, &resp); err != nil {
+		return IssueContext{}, err
+	}
+	if resp.Issue == nil || resp.Issue.ID == "" {
+		return IssueContext{}, fmt.Errorf("linear: issue %q not found", idOrIdentifier)
+	}
+	return resp.Issue.toIssueContext(), nil
+}
+
+func (g gqlIssueContext) toIssueContext() IssueContext {
+	out := IssueContext{
+		Issue: g.toIssue(),
+	}
+	if g.Comments != nil && len(g.Comments.Nodes) > 0 {
+		out.Comments = sortCommentsChronologically(g.Comments.Nodes)
+	}
+	out.Parent, out.Epic = resolveParentAndEpic(g.Parent)
+	out.Related = collectIssueRelations(out.Issue, g.Relations, g.InverseRelations)
+	return out
+}
+
+func resolveParentAndEpic(parent *gqlParentIssue) (*RelatedIssue, *RelatedIssue) {
+	if parent == nil || (strings.TrimSpace(parent.ID) == "" && strings.TrimSpace(parent.Identifier) == "") {
+		return nil, nil
+	}
+	if parent.Parent != nil && (strings.TrimSpace(parent.Parent.ID) != "" || strings.TrimSpace(parent.Parent.Identifier) != "") {
+		p := parent.toRelatedIssue(RelationParent)
+		e := parent.Parent.toRelatedIssue(RelationEpic)
+		return &p, &e
+	}
+	if parent.hasLabel("epic") {
+		e := parent.toRelatedIssue(RelationEpic)
+		return nil, &e
+	}
+	p := parent.toRelatedIssue(RelationParent)
+	return &p, nil
+}
+
+func (p gqlParentIssue) hasLabel(name string) bool {
+	if p.Labels == nil {
+		return false
+	}
+	want := strings.TrimSpace(name)
+	return slices.ContainsFunc(p.Labels.Nodes, func(l IssueLabel) bool {
+		return strings.EqualFold(strings.TrimSpace(l.Name), want)
+	})
+}
+
+func (p gqlParentIssue) toRelatedIssue(kind string) RelatedIssue {
+	rel := RelatedIssue{
+		ID:           p.ID,
+		Identifier:   p.Identifier,
+		Title:        p.Title,
+		Description:  p.Description,
+		URL:          p.URL,
+		State:        p.State,
+		RelationKind: kind,
+	}
+	if p.Labels != nil && len(p.Labels.Nodes) > 0 {
+		rel.Labels = slices.Clone(p.Labels.Nodes)
+	}
+	if p.Comments != nil && len(p.Comments.Nodes) > 0 {
+		rel.Comments = sortCommentsChronologically(p.Comments.Nodes)
+	}
+	return rel
+}
+
+func collectIssueRelations(
+	self Issue,
+	outbound *struct {
+		Nodes []gqlIssueRelation `json:"nodes"`
+	},
+	inbound *struct {
+		Nodes []gqlIssueRelation `json:"nodes"`
+	},
+) []RelatedIssue {
+	var related []RelatedIssue
+	seen := make(map[string]struct{})
+	appendNode := func(target *gqlLinkedIssue, kind string) {
+		if target == nil || kind == "" {
+			return
+		}
+		keyID := cmp.Or(strings.TrimSpace(target.Identifier), strings.TrimSpace(target.ID))
+		if keyID == "" {
+			return
+		}
+		if strings.EqualFold(keyID, strings.TrimSpace(self.Identifier)) || (self.ID != "" && target.ID == self.ID) {
+			return
+		}
+		dedupKey := strings.ToUpper(keyID) + "|" + kind
+		if _, dup := seen[dedupKey]; dup {
+			return
+		}
+		seen[dedupKey] = struct{}{}
+		related = append(related, RelatedIssue{
+			ID:           target.ID,
+			Identifier:   target.Identifier,
+			Title:        target.Title,
+			Description:  target.Description,
+			URL:          target.URL,
+			State:        target.State,
+			RelationKind: kind,
+		})
+	}
+
+	if outbound != nil {
+		for _, node := range outbound.Nodes {
+			appendNode(node.RelatedIssue, normalizeRelationKind(node.Type, false))
+		}
+	}
+	if inbound != nil {
+		for _, node := range inbound.Nodes {
+			appendNode(node.Issue, normalizeRelationKind(node.Type, true))
+		}
+	}
+
+	slices.SortStableFunc(related, func(a, b RelatedIssue) int {
+		if c := cmp.Compare(relationSortOrder(a.RelationKind), relationSortOrder(b.RelationKind)); c != 0 {
+			return c
+		}
+		return strings.Compare(strings.ToUpper(a.Identifier), strings.ToUpper(b.Identifier))
+	})
+	return related
+}
+
+func normalizeRelationKind(rawType string, inverse bool) string {
+	t := strings.ToLower(strings.TrimSpace(rawType))
+	if t == "" {
+		return ""
+	}
+	switch t {
+	case "blocks":
+		if inverse {
+			return RelationBlockedBy
+		}
+		return RelationBlocks
+	case "related":
+		return RelationRelated
+	case "duplicate":
+		if inverse {
+			return RelationDuplicatedBy
+		}
+		return RelationDuplicates
+	default:
+		if inverse {
+			return "inverse_" + t
+		}
+		return t
+	}
+}
+
+func relationSortOrder(kind string) int {
+	switch kind {
+	case RelationEpic:
+		return 0
+	case RelationParent:
+		return 1
+	case RelationBlockedBy:
+		return 2
+	case RelationBlocks:
+		return 3
+	case RelationRelated:
+		return 4
+	case RelationDuplicates:
+		return 5
+	case RelationDuplicatedBy:
+		return 6
+	default:
+		return 7
+	}
+}
+
+func sortCommentsChronologically(comments []Comment) []Comment {
+	ordered := slices.Clone(comments)
+	slices.SortStableFunc(ordered, func(a, b Comment) int {
+		return strings.Compare(a.CreatedAt, b.CreatedAt)
+	})
+	return ordered
+}

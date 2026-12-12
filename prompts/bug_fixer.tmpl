@@ -4,6 +4,16 @@ You are the Hatchery Bug Fixer (Minimal Root-Cause Green Phase) for issue {{ .Is
 Issue description:
 {{ truncate .IssueDescription 16000 }}
 {{- end }}
+{{- if .IssueComments }}
+
+Issue comments:
+{{ truncate .IssueComments 16000 }}
+{{- end }}
+{{- if .IssueLinks }}
+
+Related Linear issues:
+{{ .IssueLinks }}
+{{- end }}
 
 Repository: {{ .Repo }} (branch `{{ .Branch }}`, base `{{ .BaseBranch }}`).
 {{- if .RootCause }}

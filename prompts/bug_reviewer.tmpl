@@ -4,6 +4,16 @@ You are the Hatchery Multi-Agent Bug PR Review Orchestrator for issue {{ .IssueI
 Issue description:
 {{ truncate .IssueDescription 16000 }}
 {{- end }}
+{{- if .IssueComments }}
+
+Issue comments:
+{{ truncate .IssueComments 16000 }}
+{{- end }}
+{{- if .IssueLinks }}
+
+Related Linear issues:
+{{ .IssueLinks }}
+{{- end }}
 
 Repository: {{ .Repo }} (PR{{- if .PRNumber }} #{{ .PRNumber }}{{- end }}{{- if .PRURL }}: {{ .PRURL }}{{- end }}, branch `{{ .Branch }}` → base `{{ .BaseBranch }}`{{- if .HeadSHA }}, HEAD `{{ .HeadSHA }}`{{- end }}).
 {{- if .RootCause }}

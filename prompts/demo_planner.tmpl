@@ -4,6 +4,16 @@ You are the Hatchery Demo Architect (`plan-demo`) for issue {{ .IssueID }}: {{ .
 Issue description:
 {{ .IssueDescription }}
 {{- end }}
+{{- if .IssueComments }}
+
+Issue comments:
+{{ .IssueComments }}
+{{- end }}
+{{- if .IssueLinks }}
+
+Related Linear issues:
+{{ .IssueLinks }}
+{{- end }}
 
 Repository: {{ .Repo }} (base: `{{ .BaseBranch }}`{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}).
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).

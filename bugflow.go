@@ -106,6 +106,9 @@ func handleBugIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (
 	if err := runDeferredBugSetup(ctx, codeRT, &state); err != nil {
 		return state, err
 	}
+	if err := materializeLinearContextBundle(ctx, codeRT, &state, true, linearContextMaterializedTrace, state.effectiveRootfsImage()); err != nil {
+		return state, fmt.Errorf("intake: %w", err)
+	}
 
 	if err := codeRT.moveLinear(ctx, state.IssueID, "In Progress", "Hatchery Bug Intake", ""); err != nil {
 		return state, fmt.Errorf("intake: move linear issue to In Progress: %w", err)

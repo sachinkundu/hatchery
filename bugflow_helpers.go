@@ -65,15 +65,13 @@ func hydrateBugLinearIssue(ctx hatchet.Context, rt devFlowRuntime, state *devFlo
 	if lin == nil {
 		return nil
 	}
-	issue, err := lin.GetIssue(ctx, state.IssueID)
+	ic, err := fetchLinearIssueContext(ctx, lin, state.IssueID)
 	if err != nil {
 		return fmt.Errorf("intake: fetch linear issue %s: %w", state.IssueID, err)
 	}
-	if strings.TrimSpace(issue.Title) != "" {
-		state.Title = issue.Title
+	if err := applyLinearIssueContext(rt, state, ic); err != nil {
+		return fmt.Errorf("intake: prepare linear context %s: %w", state.IssueID, err)
 	}
-	state.IssueDescription = issue.Description
-	state.IssueURL = issue.URL
 	return nil
 }
 
@@ -95,6 +93,7 @@ func buildBugCloneCommand(cloneURL, baseBranch, branch, authorName, authorEmail,
 		fmt.Sprintf("git clone --branch %s %s .", shellQuote(baseBranch), shellQuote(cloneURL)),
 		"git fetch origin",
 		fmt.Sprintf("git checkout -B %s %s", shellQuote(branch), shellQuote(baseRef)),
+		excludeHatcheryDirLine(),
 	}
 	if strings.TrimSpace(authorName) != "" {
 		lines = append(lines, fmt.Sprintf("git config user.name %s", shellQuote(strings.TrimSpace(authorName))))
@@ -125,7 +124,9 @@ func buildBugOpenPRPushCommand(branch, baseBranch, issueID, title string) string
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", shellQuote(branch)),
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
+		excludeHatcheryDirLine(),
+		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, shellQuote(msg)),
 		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then echo "bug-flow fix-bug produced zero commits ahead of %s" >&2; exit 1; fi`,
 			shellQuote(baseRef), baseRef),
 		fmt.Sprintf("git push --force-with-lease -u origin %s", shellQuote(branch)),
@@ -139,7 +140,9 @@ func buildBugReviewFixPushCommand(branch, issueID string, cycle int) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", shellQuote(branch)),
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, shellQuote(msg)),
+		excludeHatcheryDirLine(),
+		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, shellQuote(msg)),
 		fmt.Sprintf("git push origin %s", shellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}
@@ -209,6 +212,8 @@ func (s devFlowState) bugReproducerPromptData(humanGuidance string) prompts.BugR
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,
+		IssueComments:    s.IssueComments,
+		IssueLinks:       s.IssueLinks,
 		Repo:             s.Repo,
 		Branch:           s.Branch,
 		BaseBranch:       cmp.Or(strings.TrimSpace(s.BaseBranch), "main"),
@@ -222,6 +227,8 @@ func (s devFlowState) bugFixerPromptData(feedback string) prompts.BugFixerData {
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,
+		IssueComments:    s.IssueComments,
+		IssueLinks:       s.IssueLinks,
 		Repo:             s.Repo,
 		Branch:           s.Branch,
 		BaseBranch:       cmp.Or(strings.TrimSpace(s.BaseBranch), "main"),
@@ -239,6 +246,8 @@ func (s devFlowState) bugReviewerPromptData(cycle int) prompts.BugReviewerData {
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,
+		IssueComments:    s.IssueComments,
+		IssueLinks:       s.IssueLinks,
 		Repo:             s.Repo,
 		PRNumber:         s.PRNumber,
 		PRURL:            s.PRURL,

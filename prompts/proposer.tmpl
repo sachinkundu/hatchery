@@ -4,6 +4,16 @@ You are the Hatchery OpenSpec Proposer for issue {{ .IssueID }}: {{ .Title }}.
 Issue description:
 {{ .IssueDescription }}
 {{- end }}
+{{- if .IssueComments }}
+
+Issue comments:
+{{ .IssueComments }}
+{{- end }}
+{{- if .IssueLinks }}
+
+Related Linear issues:
+{{ .IssueLinks }}
+{{- end }}
 
 Repository: {{ .Repo }} (branch: {{ .ProposalBranch }}, base: {{ .BaseBranch }}{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}{{- if .VerifyCommand }}, verify command: `{{ .VerifyCommand }}`{{- end }}).
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).

@@ -2092,3 +2092,54 @@ func TestCompounder_IOSUIDesignTasteCompounding(t *testing.T) {
 		})
 	})
 }
+
+func TestAllIssuePrompts_IncludeCommentsAndRelatedLinks(t *testing.T) {
+	promptsDir := filepath.Join("..", "..", "prompts")
+	r, err := NewDirRenderer(promptsDir)
+	if err != nil {
+		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
+	}
+	if err := r.Validate(); err != nil {
+		t.Fatalf("Renderer.Validate() failed: %v", err)
+	}
+
+	const (
+		comments = "- **Sachin** (2026-12-12 07:00 UTC):\n  Keep API backwards compatible."
+		links    = "- **Epic:** `SAC-400` — Offline Engine (`In Progress`) — `.hatchery/linear/SAC-400.md`"
+	)
+
+	cases := []struct {
+		name Name
+		data any
+	}{
+		{Proposer, ProposerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{ProposalReviewer, ProposalReviewerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{Designer, DesignerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{DesignReviewer, DesignReviewerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{SpecTasks, SpecTasksData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{SpecTasksReviewer, SpecTasksReviewerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{DemoPlanner, DemoPlannerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{Implementer, ImplementerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{CodeReviewer, CodeReviewerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{DemoVerifier, DemoVerifierData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{PRFeedback, PRFeedbackData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{BugReproducer, BugReproducerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{BugFixer, BugFixerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+		{BugReviewer, BugReviewerData{IssueID: "SAC-500", Title: "T", IssueComments: comments, IssueLinks: links}},
+	}
+
+	for _, tc := range cases {
+		t.Run(string(tc.name), func(t *testing.T) {
+			out, err := r.Render(tc.name, tc.data)
+			if err != nil {
+				t.Fatalf("Render(%s): %v", tc.name, err)
+			}
+			assertContainsAll(t, string(tc.name), out, []string{
+				"Issue comments:",
+				"Keep API backwards compatible.",
+				"Related Linear issues:",
+				".hatchery/linear/SAC-400.md",
+			})
+		})
+	}
+}

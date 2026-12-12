@@ -1,0 +1,735 @@
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"cmp"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
+	"hatchery/internal/linear"
+	"hatchery/internal/microvm"
+)
+
+const (
+	linearContextDirPath             = ".hatchery/linear"
+	linearContextPartFile            = linearContextDirPath + "/.bundle.b64.part"
+	linearContextBundlesSubdir       = "linear-context"
+	linearContextMaterializedTrace   = "linear:context-materialized"
+	linearContextMacOSMaterialized   = "linear:context-materialized-macos"
+	maxLinearContextBundleBytes      = 2 << 20
+	maxLinearContextUncompressedSize = 8 << 20
+	maxLinearContextFiles            = 60
+	maxIssueCommentsBytes            = 24000
+	maxRelatedIssueFileBytes         = 64000
+)
+
+type issueContextFetcher interface {
+	GetIssueContext(ctx context.Context, idOrIdentifier string) (linear.IssueContext, error)
+}
+
+func fetchLinearIssueContext(ctx context.Context, lin linearClient, issueID string) (linear.IssueContext, error) {
+	if fetcher, ok := lin.(issueContextFetcher); ok {
+		return fetcher.GetIssueContext(ctx, issueID)
+	}
+	issue, err := lin.GetIssue(ctx, issueID)
+	if err != nil {
+		return linear.IssueContext{}, err
+	}
+	return linear.IssueContext{Issue: issue}, nil
+}
+
+func applyLinearIssueContext(rt devFlowRuntime, state *devFlowState, ic linear.IssueContext) error {
+	if strings.TrimSpace(ic.Issue.Title) != "" {
+		state.Title = ic.Issue.Title
+	}
+	state.IssueDescription = ic.Issue.Description
+	state.IssueURL = ic.Issue.URL
+	state.IssueComments = formatLinearComments(ic.Comments, maxIssueCommentsBytes)
+	state.IssueLinks = formatLinearRelatedLinks(ic)
+
+	files := buildLinearContextFiles(ic)
+	if len(files) == 0 {
+		state.HasLinearContextFiles = false
+		state.LinearContextBundleKey = ""
+		state.LinearContextBundleB64 = ""
+		return nil
+	}
+
+	rawTarGz, err := packLinearContextBundleBytes(files)
+	if err != nil {
+		return fmt.Errorf("pack linear context bundle: %w", err)
+	}
+	if dir := strings.TrimSpace(rt.trajectoryDir); dir != "" {
+		key, saveErr := saveLinearContextBundleFile(dir, rawTarGz)
+		if saveErr != nil {
+			return fmt.Errorf("save linear context bundle: %w", saveErr)
+		}
+		state.LinearContextBundleKey = key
+		state.LinearContextBundleB64 = ""
+	} else {
+		state.LinearContextBundleKey = ""
+		state.LinearContextBundleB64 = base64.StdEncoding.EncodeToString(rawTarGz)
+	}
+	state.HasLinearContextFiles = true
+	return nil
+}
+
+func formatLinearComments(comments []linear.Comment, maxBytes int) string {
+	var formatted []string
+	for _, c := range comments {
+		body := strings.TrimSpace(c.Body)
+		if body == "" {
+			continue
+		}
+		formatted = append(formatted, formatSingleLinearComment(c, body))
+	}
+	if len(formatted) == 0 {
+		return ""
+	}
+	joined := strings.Join(formatted, "\n\n")
+	if maxBytes <= 0 || len(joined) <= maxBytes {
+		return joined
+	}
+	return keepMostRecentComments(formatted, maxBytes)
+}
+
+func formatSingleLinearComment(c linear.Comment, body string) string {
+	author := linearCommentAuthor(c)
+	ts := formatLinearTimestamp(c.CreatedAt)
+	var header string
+	if ts != "" {
+		header = fmt.Sprintf("- **%s** (%s):", author, ts)
+	} else {
+		header = fmt.Sprintf("- **%s**:", author)
+	}
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	var b strings.Builder
+	b.WriteString(header)
+	for _, line := range lines {
+		b.WriteByte('\n')
+		if strings.TrimSpace(line) != "" {
+			b.WriteString("  ")
+			b.WriteString(line)
+		}
+	}
+	return b.String()
+}
+
+func linearCommentAuthor(c linear.Comment) string {
+	if c.BotActor != nil && strings.TrimSpace(c.BotActor.Name) != "" {
+		return strings.TrimSpace(c.BotActor.Name) + " (bot)"
+	}
+	if c.User != nil && strings.TrimSpace(c.User.Name) != "" {
+		return strings.TrimSpace(c.User.Name)
+	}
+	return "Unknown"
+}
+
+func formatLinearTimestamp(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		return parsed.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	if parsed, err := time.Parse(time.RFC3339, trimmed); err == nil {
+		return parsed.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	return trimmed
+}
+
+func keepMostRecentComments(formatted []string, maxBytes int) string {
+	const notice = "_(earlier comments omitted to fit context budget)_\n\n"
+	budget := maxBytes - len(notice)
+	if budget <= 0 {
+		return truncateText(formatted[len(formatted)-1], maxBytes)
+	}
+	var kept []string
+	used := 0
+	for _, entry := range slices.Backward(formatted) {
+		extra := len(entry)
+		if len(kept) > 0 {
+			extra += 2
+		}
+		if used+extra > budget {
+			break
+		}
+		kept = append(kept, entry)
+		used += extra
+	}
+	if len(kept) == 0 {
+		return notice + truncateText(formatted[len(formatted)-1], budget)
+	}
+	slices.Reverse(kept)
+	return notice + strings.Join(kept, "\n\n")
+}
+
+type linkedIssueEntry struct {
+	label string
+	issue linear.RelatedIssue
+}
+
+func collectLinkedIssueEntries(ic linear.IssueContext) []linkedIssueEntry {
+	var entries []linkedIssueEntry
+	if ic.Epic != nil {
+		entries = append(entries, linkedIssueEntry{
+			label: "Epic",
+			issue: *ic.Epic,
+		})
+	}
+	if ic.Parent != nil {
+		label := "Parent"
+		if ic.Epic == nil {
+			label = "Parent / Epic"
+		}
+		entries = append(entries, linkedIssueEntry{
+			label: label,
+			issue: *ic.Parent,
+		})
+	}
+	for _, rel := range ic.Related {
+		entries = append(entries, linkedIssueEntry{
+			label: relationDisplayLabel(rel.RelationKind),
+			issue: rel,
+		})
+	}
+	return entries
+}
+
+func relationDisplayLabel(kind string) string {
+	switch kind {
+	case linear.RelationEpic:
+		return "Epic"
+	case linear.RelationParent:
+		return "Parent"
+	case linear.RelationBlockedBy:
+		return "Blocked by (prerequisite)"
+	case linear.RelationBlocks:
+		return "Blocks (unblocked when this issue is done)"
+	case linear.RelationRelated:
+		return "Related"
+	case linear.RelationDuplicates:
+		return "Duplicates"
+	case linear.RelationDuplicatedBy:
+		return "Duplicated by"
+	default:
+		trimmed := strings.TrimSpace(kind)
+		if trimmed == "" {
+			return "Related"
+		}
+		return trimmed
+	}
+}
+
+func formatLinearRelatedLinks(ic linear.IssueContext) string {
+	entries := collectLinkedIssueEntries(ic)
+	if len(entries) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Full details for each linked issue are saved locally under `.hatchery/linear/<ID>.md` — read those files if you need their full description, acceptance criteria, or comments.\n")
+	for _, entry := range entries {
+		filename := linearIssueContextFilename(entry.issue)
+		if filename == "" {
+			continue
+		}
+		id := cmp.Or(strings.TrimSpace(entry.issue.Identifier), strings.TrimSpace(entry.issue.ID))
+		title := strings.TrimSpace(entry.issue.Title)
+		stateName := strings.TrimSpace(entry.issue.State.Name)
+		fmt.Fprintf(&b, "\n- **%s:** `%s`", entry.label, id)
+		if title != "" {
+			fmt.Fprintf(&b, " — %s", title)
+		}
+		if stateName != "" {
+			fmt.Fprintf(&b, " (`%s`)", stateName)
+		}
+		fmt.Fprintf(&b, " — `%s/%s`", linearContextDirPath, filename)
+		if url := strings.TrimSpace(entry.issue.URL); url != "" {
+			fmt.Fprintf(&b, " ([Linear](%s))", url)
+		}
+	}
+	return b.String()
+}
+
+func linearIssueContextFilename(rel linear.RelatedIssue) string {
+	raw := cmp.Or(strings.TrimSpace(rel.Identifier), strings.TrimSpace(rel.ID))
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	base := strings.Trim(b.String(), "._")
+	if base == "" {
+		return ""
+	}
+	return base + ".md"
+}
+
+type mergedRelatedIssue struct {
+	labels []string
+	issue  linear.RelatedIssue
+}
+
+func buildLinearContextFiles(ic linear.IssueContext) map[string][]byte {
+	entries := collectLinkedIssueEntries(ic)
+	if len(entries) == 0 {
+		return nil
+	}
+	byFile := make(map[string]*mergedRelatedIssue, len(entries))
+	for _, entry := range entries {
+		mergeLinearContextEntry(byFile, entry)
+	}
+
+	files := make(map[string][]byte, len(byFile))
+	for _, filename := range slices.Sorted(maps.Keys(byFile)) {
+		item := byFile[filename]
+		files[filename] = []byte(renderRelatedIssueMarkdown(item.issue, item.labels))
+	}
+	return files
+}
+
+func mergeLinearContextEntry(byFile map[string]*mergedRelatedIssue, entry linkedIssueEntry) {
+	filename := linearIssueContextFilename(entry.issue)
+	if filename == "" {
+		return
+	}
+	existing, ok := byFile[filename]
+	if !ok {
+		if len(byFile) < maxLinearContextFiles {
+			byFile[filename] = &mergedRelatedIssue{
+				labels: []string{entry.label},
+				issue:  entry.issue,
+			}
+		}
+		return
+	}
+	if !slices.Contains(existing.labels, entry.label) {
+		existing.labels = append(existing.labels, entry.label)
+	}
+	if strings.TrimSpace(existing.issue.Description) == "" && strings.TrimSpace(entry.issue.Description) != "" {
+		existing.issue.Description = entry.issue.Description
+	}
+	if len(existing.issue.Comments) == 0 && len(entry.issue.Comments) > 0 {
+		existing.issue.Comments = entry.issue.Comments
+	}
+	if len(existing.issue.Labels) == 0 && len(entry.issue.Labels) > 0 {
+		existing.issue.Labels = entry.issue.Labels
+	}
+}
+
+func renderRelatedIssueMarkdown(rel linear.RelatedIssue, relationships []string) string {
+	id := cmp.Or(strings.TrimSpace(rel.Identifier), strings.TrimSpace(rel.ID))
+	title := strings.TrimSpace(rel.Title)
+
+	var b strings.Builder
+	if title != "" {
+		fmt.Fprintf(&b, "# %s: %s\n\n", id, title)
+	} else {
+		fmt.Fprintf(&b, "# %s\n\n", id)
+	}
+	if len(relationships) > 0 {
+		fmt.Fprintf(&b, "- **Relationship:** %s\n", strings.Join(relationships, ", "))
+	}
+	if state := strings.TrimSpace(rel.State.Name); state != "" {
+		fmt.Fprintf(&b, "- **State:** %s\n", state)
+	}
+	if len(rel.Labels) > 0 {
+		labelNames := make([]string, 0, len(rel.Labels))
+		for _, l := range rel.Labels {
+			if name := strings.TrimSpace(l.Name); name != "" {
+				labelNames = append(labelNames, name)
+			}
+		}
+		if len(labelNames) > 0 {
+			fmt.Fprintf(&b, "- **Labels:** %s\n", strings.Join(labelNames, ", "))
+		}
+	}
+	if u := strings.TrimSpace(rel.URL); u != "" {
+		fmt.Fprintf(&b, "- **URL:** %s\n", u)
+	}
+
+	b.WriteString("\n## Description\n\n")
+	if desc := strings.TrimSpace(rel.Description); desc != "" {
+		b.WriteString(desc)
+		b.WriteByte('\n')
+	} else {
+		b.WriteString("_No description provided._\n")
+	}
+
+	if comments := formatLinearComments(rel.Comments, maxIssueCommentsBytes); comments != "" {
+		b.WriteString("\n## Comments\n\n")
+		b.WriteString(comments)
+		b.WriteByte('\n')
+	}
+
+	return truncateText(b.String(), maxRelatedIssueFileBytes)
+}
+
+func packLinearContextBundleBytes(files map[string][]byte) ([]byte, error) {
+	if len(files) == 0 {
+		return nil, errors.New("linear context bundle has no files")
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if !isSafeLinearContextFilename(name) {
+			_ = tw.Close()
+			_ = gz.Close()
+			return nil, fmt.Errorf("unsafe linear context filename %q", name)
+		}
+		content := files[name]
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(content)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			_ = tw.Close()
+			_ = gz.Close()
+			return nil, fmt.Errorf("write tar header %s: %w", name, err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			_ = tw.Close()
+			_ = gz.Close()
+			return nil, fmt.Errorf("write tar entry %s: %w", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		_ = gz.Close()
+		return nil, fmt.Errorf("close tar writer: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		return nil, fmt.Errorf("close gzip writer: %w", err)
+	}
+	if int64(buf.Len()) > maxLinearContextBundleBytes {
+		return nil, fmt.Errorf("linear context bundle exceeds %d byte limit (%d bytes)", maxLinearContextBundleBytes, buf.Len())
+	}
+	return buf.Bytes(), nil
+}
+
+func isSafeLinearContextFilename(name string) bool {
+	if !strings.HasSuffix(name, ".md") || len(name) <= 3 {
+		return false
+	}
+	if strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
+		return false
+	}
+	return isSafeFlatArchiveFilename(name)
+}
+
+func saveLinearContextBundleFile(trajectoryDir string, rawTarGz []byte) (string, error) {
+	cleanDir := strings.TrimSpace(trajectoryDir)
+	if cleanDir == "" {
+		return "", errors.New("trajectory directory is empty")
+	}
+	if len(rawTarGz) == 0 {
+		return "", errors.New("linear context bundle is empty")
+	}
+	if int64(len(rawTarGz)) > maxLinearContextBundleBytes {
+		return "", fmt.Errorf("linear context bundle exceeds %d byte limit (%d bytes)", maxLinearContextBundleBytes, len(rawTarGz))
+	}
+
+	sum := sha256.Sum256(rawTarGz)
+	key := hex.EncodeToString(sum[:])
+
+	bundleDir := filepath.Join(cleanDir, linearContextBundlesSubdir)
+	if err := os.MkdirAll(bundleDir, 0o700); err != nil {
+		return "", fmt.Errorf("create linear context bundle directory %q: %w", bundleDir, err)
+	}
+	tmp, err := os.CreateTemp(bundleDir, ".linear-context-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp linear context bundle file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("chmod temp linear context bundle file: %w", err)
+	}
+	if _, err := tmp.Write(rawTarGz); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("write temp linear context bundle file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close temp linear context bundle file: %w", err)
+	}
+
+	target := filepath.Join(bundleDir, key+".tar.gz")
+	if err := os.Rename(tmpPath, target); err != nil {
+		return "", fmt.Errorf("commit linear context bundle %q: %w", target, err)
+	}
+	cleanup = false
+	return key, nil
+}
+
+func loadLinearContextBundleB64(trajectoryDir string, state devFlowState) (string, error) {
+	key := strings.TrimSpace(state.LinearContextBundleKey)
+	if key == "" {
+		return strings.TrimSpace(state.LinearContextBundleB64), nil
+	}
+	if !isValidApprovedDesignBundleKey(key) {
+		return "", fmt.Errorf("invalid linear context bundle key %q", key)
+	}
+	cleanDir := strings.TrimSpace(trajectoryDir)
+	if cleanDir == "" {
+		return "", errors.New("trajectory directory is not configured for linear context bundle")
+	}
+
+	bundleDir := filepath.Join(cleanDir, linearContextBundlesSubdir)
+	f, err := os.OpenInRoot(bundleDir, key+".tar.gz")
+	if err != nil {
+		return "", fmt.Errorf("open linear context bundle %s: %w", key, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	rawBytes, err := io.ReadAll(io.LimitReader(f, maxLinearContextBundleBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read linear context bundle %s: %w", key, err)
+	}
+	if int64(len(rawBytes)) > maxLinearContextBundleBytes {
+		return "", fmt.Errorf("linear context bundle %s exceeds %d byte limit", key, maxLinearContextBundleBytes)
+	}
+	sum := sha256.Sum256(rawBytes)
+	if gotKey := hex.EncodeToString(sum[:]); gotKey != key {
+		return "", fmt.Errorf("linear context bundle %s SHA-256 mismatch (got %s)", key, gotKey)
+	}
+	return base64.StdEncoding.EncodeToString(rawBytes), nil
+}
+
+func validateLinearContextArchive(rawB64 string) error {
+	rawBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rawB64))
+	if err != nil {
+		return fmt.Errorf("decode linear context bundle base64: %w", err)
+	}
+	if len(rawBytes) == 0 {
+		return errors.New("linear context bundle is empty")
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(rawBytes))
+	if err != nil {
+		return fmt.Errorf("open linear context gzip: %w", err)
+	}
+	defer func() { _ = gz.Close() }()
+
+	tr := tar.NewReader(gz)
+	var (
+		fileCount  int
+		totalBytes int64
+	)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read linear context tar: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			return fmt.Errorf("linear context archive contains non-regular entry %q", hdr.Name)
+		}
+		if !isSafeLinearContextFilename(hdr.Name) {
+			return fmt.Errorf("linear context archive contains unsafe entry %q", hdr.Name)
+		}
+		fileCount++
+		if fileCount > maxLinearContextFiles {
+			return fmt.Errorf("linear context archive exceeds %d file limit", maxLinearContextFiles)
+		}
+		n, copyErr := io.Copy(io.Discard, io.LimitReader(tr, maxLinearContextUncompressedSize-totalBytes+1))
+		if copyErr != nil {
+			return fmt.Errorf("read linear context entry %q: %w", hdr.Name, copyErr)
+		}
+		totalBytes += n
+		if totalBytes > maxLinearContextUncompressedSize {
+			return fmt.Errorf("linear context archive exceeds %d uncompressed byte limit", maxLinearContextUncompressedSize)
+		}
+	}
+	if fileCount == 0 {
+		return errors.New("linear context archive contains no markdown files")
+	}
+	return nil
+}
+
+func materializeLinearContextBundle(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	state *devFlowState,
+	useCodeWorkspace bool,
+	traceMarker string,
+	image string,
+) error {
+	if !state.HasLinearContextFiles ||
+		slices.Contains(state.Trace, traceMarker) ||
+		(strings.TrimSpace(state.LinearContextBundleKey) == "" && strings.TrimSpace(state.LinearContextBundleB64) == "") {
+		return nil
+	}
+	if rt.sandbox == nil {
+		return errors.New("materialize-linear-context: sandbox runner is not configured")
+	}
+	rawB64, err := loadLinearContextBundleB64(rt.trajectoryDir, *state)
+	if err != nil {
+		return fmt.Errorf("materialize-linear-context: %w", err)
+	}
+	if err := validateLinearContextArchive(rawB64); err != nil {
+		return fmt.Errorf("materialize-linear-context: %w", err)
+	}
+	if err := runMaterializeLinearContextSteps(ctx, rt, state, rawB64, useCodeWorkspace, image); err != nil {
+		return err
+	}
+	state.Trace = append(state.Trace, traceMarker)
+	if useCodeWorkspace || !state.usesMacOSCodeRunner() {
+		state.LinearContextBundleB64 = ""
+	}
+	return nil
+}
+
+func runMaterializeLinearContextSteps(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	state *devFlowState,
+	rawB64 string,
+	useCodeWorkspace bool,
+	image string,
+) error {
+	resumeID := func() string {
+		if useCodeWorkspace {
+			return state.codeWorkspaceID()
+		}
+		return state.WorkspaceJobID
+	}
+	setWorkspaceID := func(id string) {
+		if useCodeWorkspace {
+			state.setCodeWorkspaceID(id)
+			return
+		}
+		state.WorkspaceJobID = id
+	}
+
+	if len(rawB64) <= maxMaterializeDesignChunkB64Bytes {
+		res, err := rt.sandbox.RunStep(ctx, "materialize-linear-context", 1, microvm.Request{
+			Command:    buildMaterializeLinearContextCommand(rawB64),
+			ResumeFrom: resumeID(),
+			Image:      image,
+		})
+		if err != nil {
+			return fmt.Errorf("materialize-linear-context: %w", err)
+		}
+		setWorkspaceID(res.ID)
+		return nil
+	}
+
+	chunks := splitMaterializeDesignChunks(rawB64, maxMaterializeDesignChunkB64Bytes)
+	for i := range chunks {
+		res, err := rt.sandbox.RunStep(ctx, "materialize-linear-context", i+1, microvm.Request{
+			Command:    materializeLinearContextChunkCommand(chunks, i),
+			ResumeFrom: resumeID(),
+			Image:      image,
+		})
+		if err != nil {
+			return fmt.Errorf("materialize-linear-context chunk %d/%d: %w", i+1, len(chunks), err)
+		}
+		setWorkspaceID(res.ID)
+	}
+	return nil
+}
+
+func buildMaterializeLinearContextCommand(rawB64 string) string {
+	trimmedB64 := strings.TrimSpace(rawB64)
+	lines := []string{
+		"set -eu",
+		excludeHatcheryDirLine(),
+		`pre_status=$(git status --porcelain)`,
+		`tmp_tar="${TMPDIR:-/tmp}/hatchery-linear-context-$$.tar.gz"`,
+		`trap 'rm -f "$tmp_tar"' EXIT`,
+		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, shellQuote(linearContextDirPath), shellQuote(linearContextDirPath)),
+		`base64 -d <<'HATCHERY_LINEAR_CONTEXT_EOF' > "$tmp_tar"`,
+		trimmedB64,
+		`HATCHERY_LINEAR_CONTEXT_EOF`,
+		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, shellQuote(linearContextDirPath)),
+		`post_status=$(git status --porcelain)`,
+		`if [ "$pre_status" != "$post_status" ]; then echo "linear context materialization modified tracked git status:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func materializeLinearContextChunkCommand(chunks []string, idx int) string {
+	switch idx {
+	case 0:
+		return buildMaterializeLinearContextChunkStartCommand(chunks[idx])
+	case len(chunks) - 1:
+		return buildMaterializeLinearContextChunkFinishCommand(chunks[idx])
+	default:
+		return buildMaterializeLinearContextChunkAppendCommand(chunks[idx])
+	}
+}
+
+func buildMaterializeLinearContextChunkStartCommand(chunk string) string {
+	lines := []string{
+		"set -eu",
+		excludeHatcheryDirLine(),
+		`pre_status=$(git status --porcelain)`,
+		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, shellQuote(linearContextDirPath), shellQuote(linearContextDirPath)),
+		fmt.Sprintf(`cat <<'HATCHERY_LINEAR_CONTEXT_EOF' > %s`, shellQuote(linearContextPartFile)),
+		chunk,
+		`HATCHERY_LINEAR_CONTEXT_EOF`,
+		`post_status=$(git status --porcelain)`,
+		`if [ "$pre_status" != "$post_status" ]; then echo "linear context materialization modified tracked git status:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildMaterializeLinearContextChunkAppendCommand(chunk string) string {
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf(`cat <<'HATCHERY_LINEAR_CONTEXT_EOF' >> %s`, shellQuote(linearContextPartFile)),
+		chunk,
+		`HATCHERY_LINEAR_CONTEXT_EOF`,
+	}
+	return strings.Join(lines, "\n")
+}
+
+func buildMaterializeLinearContextChunkFinishCommand(chunk string) string {
+	lines := []string{
+		"set -eu",
+		`pre_status=$(git status --porcelain)`,
+		`tmp_tar="${TMPDIR:-/tmp}/hatchery-linear-context-$$.tar.gz"`,
+		fmt.Sprintf(`part_file=%s`, shellQuote(linearContextPartFile)),
+		`trap 'rm -f "$tmp_tar" "$part_file"' EXIT`,
+		fmt.Sprintf(`cat <<'HATCHERY_LINEAR_CONTEXT_EOF' >> %s`, shellQuote(linearContextPartFile)),
+		chunk,
+		`HATCHERY_LINEAR_CONTEXT_EOF`,
+		fmt.Sprintf(`tr -d '\r\n' < %s | base64 -d > "$tmp_tar"`, shellQuote(linearContextPartFile)),
+		fmt.Sprintf(`rm -f %s`, shellQuote(linearContextPartFile)),
+		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, shellQuote(linearContextDirPath)),
+		`post_status=$(git status --porcelain)`,
+		`if [ "$pre_status" != "$post_status" ]; then echo "linear context materialization modified tracked git status:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
+	}
+	return strings.Join(lines, "\n")
+}
