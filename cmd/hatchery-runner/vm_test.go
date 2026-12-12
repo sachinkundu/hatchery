@@ -18,11 +18,17 @@ import (
 func TestWriteInputDisk(t *testing.T) {
 	dir := t.TempDir()
 
-	// Without bundle, with secrets.
+	// Without bundle, with secrets and per-slot GuestNetConfig.
 	diskPath := filepath.Join(dir, "source-nobundle.img")
-	req := microvm.Request{Command: "echo hi", Model: "gemini-4-neon-medium", Credentials: []string{microvm.CredentialAgy}}
+	req := microvm.Request{
+		Command:     "echo hi",
+		Model:       "gemini-4-neon-medium",
+		Credentials: []string{microvm.CredentialAgy},
+		TenantEnv:   microvm.TenantEnvStaging,
+	}
 	secrets := map[string]string{"AGY_OAUTH_TOKEN": "super-secret-oauth"}
-	if err := writeInputDisk(diskPath, req, "", secrets); err != nil {
+	slot1Net := runnerSlots[1].GuestNet
+	if err := writeInputDisk(diskPath, req, "", secrets, &slot1Net); err != nil {
 		t.Fatalf("writeInputDisk without bundle: %v", err)
 	}
 	info0, err := os.Stat(diskPath)
@@ -45,8 +51,16 @@ func TestWriteInputDisk(t *testing.T) {
 	if err := json.Unmarshal(frame, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Command != "echo hi" || got.Model != "gemini-4-neon-medium" || got.BundleBytes != 0 || got.Secrets["AGY_OAUTH_TOKEN"] != "super-secret-oauth" {
-		t.Fatalf("got input = %+v", got)
+	if got.Command != "echo hi" || got.Model != "gemini-4-neon-medium" || got.TenantEnv != microvm.TenantEnvStaging ||
+		got.BundleBytes != 0 || got.Secrets["AGY_OAUTH_TOKEN"] != "super-secret-oauth" ||
+		got.GuestNet == nil || *got.GuestNet != slot1Net {
+		t.Fatalf("got input = %+v (guest_net=%+v)", got, got.GuestNet)
+	}
+
+	// Invalid GuestNetConfig rejected before creating disk.
+	badNet := microvm.GuestNetConfig{CIDR: "10.200.0.6/30", Gateway: "10.200.0.1"}
+	if err := writeInputDisk(filepath.Join(dir, "source-badnet.img"), req, "", nil, &badNet); err == nil {
+		t.Fatal("expected error for invalid GuestNetConfig")
 	}
 
 	// With bundle.
@@ -56,7 +70,7 @@ func TestWriteInputDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	diskWithBundle := filepath.Join(dir, "source-bundle.img")
-	if err := writeInputDisk(diskWithBundle, microvm.Request{Command: "ls", Bundle: "bundle.tar.gz"}, bundleFile, nil); err != nil {
+	if err := writeInputDisk(diskWithBundle, microvm.Request{Command: "ls", Bundle: "bundle.tar.gz"}, bundleFile, nil, nil); err != nil {
 		t.Fatalf("writeInputDisk with bundle: %v", err)
 	}
 	fb, err := os.Open(diskWithBundle)
@@ -80,7 +94,7 @@ func TestWriteInputDisk(t *testing.T) {
 	}
 
 	// Missing bundle returns error.
-	if err := writeInputDisk(filepath.Join(dir, "source-missing.img"), microvm.Request{Command: "ls"}, filepath.Join(dir, "nope.tar.gz"), nil); err == nil {
+	if err := writeInputDisk(filepath.Join(dir, "source-missing.img"), microvm.Request{Command: "ls"}, filepath.Join(dir, "nope.tar.gz"), nil, nil); err == nil {
 		t.Fatal("expected error for missing bundle file")
 	}
 }
@@ -264,13 +278,7 @@ func TestWaitForVMAndDiagnosticOutput(t *testing.T) {
 }
 
 func TestVMConfigNetworkInterface(t *testing.T) {
-	var cfg struct {
-		NetworkInterfaces []struct {
-			IfaceID     string `json:"iface_id"`
-			GuestMAC    string `json:"guest_mac"`
-			HostDevName string `json:"host_dev_name"`
-		} `json:"network-interfaces"`
-	}
+	var cfg firecrackerVMConfig
 	if err := json.Unmarshal(vmConfig, &cfg); err != nil {
 		t.Fatalf("unmarshal vm.json: %v", err)
 	}
@@ -280,6 +288,46 @@ func TestVMConfigNetworkInterface(t *testing.T) {
 	nic := cfg.NetworkInterfaces[0]
 	if nic.IfaceID != "eth0" || nic.GuestMAC != "02:fc:00:00:00:01" || nic.HostDevName != "hatchery-tap0" {
 		t.Fatalf("unexpected network interface: %+v", nic)
+	}
+
+	wantTAPs := []string{"hatchery-tap0", "hatchery-tap1", "hatchery-tap2"}
+	wantMACs := []string{"02:fc:00:00:00:01", "02:fc:00:00:00:02", "02:fc:00:00:00:03"}
+	wantCIDRs := []string{"10.200.0.2/30", "10.200.0.6/30", "10.200.0.10/30"}
+	wantGateways := []string{"10.200.0.1", "10.200.0.5", "10.200.0.9"}
+
+	for idx, slot := range runnerSlots {
+		if slot.Index != idx || slot.HostDev != wantTAPs[idx] || slot.GuestMAC != wantMACs[idx] ||
+			slot.GuestNet.CIDR != wantCIDRs[idx] || slot.GuestNet.Gateway != wantGateways[idx] {
+			t.Fatalf("runnerSlots[%d] = %+v", idx, slot)
+		}
+		rendered, err := renderSlotVMConfig(slot)
+		if err != nil {
+			t.Fatalf("renderSlotVMConfig(slot %d): %v", idx, err)
+		}
+		var parsed firecrackerVMConfig
+		if err := json.Unmarshal(rendered, &parsed); err != nil {
+			t.Fatalf("unmarshal rendered slot %d vm.json: %v", idx, err)
+		}
+		if len(parsed.NetworkInterfaces) != 1 ||
+			parsed.NetworkInterfaces[0].IfaceID != "eth0" ||
+			parsed.NetworkInterfaces[0].HostDevName != wantTAPs[idx] ||
+			parsed.NetworkInterfaces[0].GuestMAC != wantMACs[idx] {
+			t.Fatalf("rendered slot %d nic = %+v", idx, parsed.NetworkInterfaces)
+		}
+		if parsed.MachineConfig.VCPUCount != 2 || parsed.MachineConfig.MemSizeMiB != 4096 {
+			t.Fatalf("rendered slot %d machine-config = %+v", idx, parsed.MachineConfig)
+		}
+	}
+
+	if _, err := renderSlotVMConfig(tapSlotSpec{}); err == nil {
+		t.Fatal("expected empty tapSlotSpec to fail renderSlotVMConfig")
+	}
+	if _, err := renderSlotVMConfig(tapSlotSpec{
+		HostDev:  "hatchery-tap1",
+		GuestMAC: "02:fc:00:00:00:02",
+		GuestNet: microvm.GuestNetConfig{CIDR: "10.200.0.6/30", Gateway: "10.200.0.1"},
+	}); err == nil {
+		t.Fatal("expected mismatched slot GuestNet to fail renderSlotVMConfig")
 	}
 }
 
@@ -330,7 +378,7 @@ func TestPrepareJailRootfsLinking(t *testing.T) {
 	t.Run("default rootfs hard-linked when Image is empty", func(t *testing.T) {
 		artifacts := t.TempDir()
 		root := filepath.Join(t.TempDir(), "root")
-		disk, err := srv.prepareJail(context.Background(), artifacts, root, microvm.Request{Command: "echo hi"}, "", nil)
+		disk, err := srv.prepareJail(context.Background(), runnerSlots[0], artifacts, root, microvm.Request{Command: "echo hi"}, "", nil)
 		if err != nil {
 			t.Fatalf("prepareJail default: %v", err)
 		}
@@ -346,10 +394,10 @@ func TestPrepareJailRootfsLinking(t *testing.T) {
 		}
 	})
 
-	t.Run("custom rootfs hard-linked from stateDir/images when Image is set", func(t *testing.T) {
+	t.Run("custom rootfs and slot 2 networking written into jail", func(t *testing.T) {
 		artifacts := t.TempDir()
 		root := filepath.Join(t.TempDir(), "root")
-		disk, err := srv.prepareJail(context.Background(), artifacts, root, microvm.Request{Command: "echo hi", Image: "custom-go.ext4"}, "", nil)
+		disk, err := srv.prepareJail(context.Background(), runnerSlots[2], artifacts, root, microvm.Request{Command: "echo hi", Image: "custom-go.ext4", TenantEnv: microvm.TenantEnvProd}, "", nil)
 		if err != nil {
 			t.Fatalf("prepareJail custom: %v", err)
 		}
@@ -366,12 +414,42 @@ func TestPrepareJailRootfsLinking(t *testing.T) {
 		if os.SameFile(defaultRootfsInfo, gotRootfs) {
 			t.Fatal("rootfs.ext4 unexpectedly linked to default rootfs.ext4")
 		}
+
+		vmBytes, err := os.ReadFile(filepath.Join(root, "vm.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsedVM firecrackerVMConfig
+		if err := json.Unmarshal(vmBytes, &parsedVM); err != nil {
+			t.Fatal(err)
+		}
+		if parsedVM.NetworkInterfaces[0].HostDevName != "hatchery-tap2" ||
+			parsedVM.NetworkInterfaces[0].GuestMAC != "02:fc:00:00:00:03" {
+			t.Fatalf("jail vm.json nic = %+v, want hatchery-tap2 / 02:fc:00:00:00:03", parsedVM.NetworkInterfaces[0])
+		}
+
+		srcFile, err := os.Open(filepath.Join(root, "source.img"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srcFile.Close()
+		rawFrame, err := microvm.ReadFrame(srcFile, microvm.MaxRequestBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotInput microvm.GuestInput
+		if err := json.Unmarshal(rawFrame, &gotInput); err != nil {
+			t.Fatal(err)
+		}
+		if gotInput.GuestNet == nil || *gotInput.GuestNet != runnerSlots[2].GuestNet {
+			t.Fatalf("jail source.img guest_net = %+v, want %+v", gotInput.GuestNet, runnerSlots[2].GuestNet)
+		}
 	})
 
 	t.Run("missing custom image returns errRootfsImage", func(t *testing.T) {
 		artifacts := t.TempDir()
 		root := filepath.Join(t.TempDir(), "root")
-		if _, err := srv.prepareJail(context.Background(), artifacts, root, microvm.Request{Command: "echo hi", Image: "missing.ext4"}, "", nil); !errors.Is(err, errRootfsImage) {
+		if _, err := srv.prepareJail(context.Background(), runnerSlots[0], artifacts, root, microvm.Request{Command: "echo hi", Image: "missing.ext4"}, "", nil); !errors.Is(err, errRootfsImage) {
 			t.Fatalf("prepareJail missing image err = %v, want errRootfsImage", err)
 		}
 	})
@@ -379,7 +457,7 @@ func TestPrepareJailRootfsLinking(t *testing.T) {
 	t.Run("symlink custom image returns errRootfsImage", func(t *testing.T) {
 		artifacts := t.TempDir()
 		root := filepath.Join(t.TempDir(), "root")
-		if _, err := srv.prepareJail(context.Background(), artifacts, root, microvm.Request{Command: "echo hi", Image: "symlink.ext4"}, "", nil); !errors.Is(err, errRootfsImage) {
+		if _, err := srv.prepareJail(context.Background(), runnerSlots[0], artifacts, root, microvm.Request{Command: "echo hi", Image: "symlink.ext4"}, "", nil); !errors.Is(err, errRootfsImage) {
 			t.Fatalf("prepareJail symlink image err = %v, want errRootfsImage", err)
 		}
 	})

@@ -190,6 +190,20 @@ func executeSandboxWithID(ctx hatchet.Context, client *http.Client, id string, r
 	return executeSandboxWithIDAndStream(ctx, client, id, request, nil)
 }
 
+func resolveRunnerTenantEnv(runnerTenantEnv string) string {
+	if trimmed := strings.ToLower(strings.TrimSpace(runnerTenantEnv)); trimmed != "" {
+		return microvm.EffectiveTenantEnv(trimmed)
+	}
+	return microvm.EffectiveTenantEnv(strings.ToLower(strings.TrimSpace(os.Getenv("HATCHERY_ENV"))))
+}
+
+func applyDefaultSandboxTenantEnv(req microvm.Request) microvm.Request {
+	if strings.TrimSpace(req.TenantEnv) == "" {
+		req.TenantEnv = resolveRunnerTenantEnv("")
+	}
+	return req
+}
+
 func executeSandboxWithIDAndStream(
 	ctx hatchet.Context,
 	client *http.Client,
@@ -198,6 +212,7 @@ func executeSandboxWithIDAndStream(
 	stream *sandboxStreamContext,
 ) (microvm.Result, error) {
 	var result microvm.Result
+	request = applyDefaultSandboxTenantEnv(request)
 	if err := request.Validate(); err != nil {
 		return result, err
 	}

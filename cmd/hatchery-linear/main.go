@@ -30,41 +30,43 @@ const (
 	shutdownTimeout      = 10 * time.Second
 )
 
+type hatchetRunClient interface {
+	RunNoWait(ctx context.Context, workflowName string, input any, opts ...hatchet.RunOptFunc) (*hatchet.WorkflowRunRef, error)
+	Events() hatchet.EventClient
+}
+
 type hatchetAdapter struct {
-	client *hatchet.Client
+	client hatchetRunClient
+}
+
+func runRefID(ref *hatchet.WorkflowRunRef, err error) (string, error) {
+	if err != nil {
+		return "", err
+	}
+	if ref == nil {
+		return "", nil
+	}
+	return ref.RunId, nil
 }
 
 func (a hatchetAdapter) TriggerDevFlow(ctx context.Context, payload linear.TriggerPayload) (string, error) {
-	ref, err := a.client.RunNoWait(ctx, devFlowWorkflowName, payload)
-	if err != nil {
-		return "", err
-	}
-	if ref == nil {
-		return "", nil
-	}
-	return ref.RunId, nil
+	return runRefID(a.client.RunNoWait(ctx, devFlowWorkflowName, payload))
 }
 
 func (a hatchetAdapter) TriggerBugFlow(ctx context.Context, payload linear.TriggerPayload) (string, error) {
-	ref, err := a.client.RunNoWait(ctx, bugFlowWorkflowName, payload)
-	if err != nil {
-		return "", err
-	}
-	if ref == nil {
-		return "", nil
-	}
-	return ref.RunId, nil
+	return runRefID(a.client.RunNoWait(ctx, bugFlowWorkflowName, payload))
+}
+
+func (a hatchetAdapter) TriggerEpicLaunch(ctx context.Context, payload linear.TriggerPayload) (string, error) {
+	return runRefID(a.client.RunNoWait(ctx, epicLaunchWorkflowName, payload))
+}
+
+func (a hatchetAdapter) TriggerEpicReconcile(ctx context.Context, payload linear.EpicReconcilePayload) (string, error) {
+	return runRefID(a.client.RunNoWait(ctx, epicReconcileWorkflowName, payload))
 }
 
 func (a hatchetAdapter) TriggerFeedbackFlow(ctx context.Context, payload feedback.TriggerPayload) (string, error) {
-	ref, err := a.client.RunNoWait(ctx, feedback.WorkflowName, payload)
-	if err != nil {
-		return "", err
-	}
-	if ref == nil {
-		return "", nil
-	}
-	return ref.RunId, nil
+	return runRefID(a.client.RunNoWait(ctx, feedback.WorkflowName, payload))
 }
 
 func (a hatchetAdapter) PushHumanResponse(ctx context.Context, payload linear.HumanResponsePayload) error {

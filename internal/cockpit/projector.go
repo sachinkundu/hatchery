@@ -228,7 +228,7 @@ func ProjectFloor(
 		slotCandidates = append(slotCandidates, cand)
 	}
 
-	slots, assignments := ResolveSlots(slotCandidates, now)
+	slots, assignments := ResolveSlotsForEnv(env, slotCandidates, now)
 	applyActiveCounts(projectItems, activeCountByRepo)
 
 	needsYou := sortAndFilterNeedsYou(needsYouCards, filter, projIndex)
@@ -1580,7 +1580,7 @@ func buildActiveFloorRow(rc runContext, phases []PhaseDetail, assign SlotAssignm
 	elapsed := computeRunElapsed(rc.run, now)
 
 	if !assign.Active {
-		status := formatQueuedCurrentStatus(assign.QueuePosition, rc.workflow, rc.verifyingIssueID, assign.BlockingIssueID)
+		status := formatQueuedCurrentStatus(assign.QueuePosition, rc.workflow, rc.verifyingIssueID, assign.BlockingIssueID, assign.AdditionalBlockers)
 		return FloorRow{
 			RunID:           rc.run.RunID,
 			IssueID:         rc.issueID,
@@ -1753,12 +1753,15 @@ func presentTenseStatusForTask(taskName string) string {
 	return "Running " + strings.ReplaceAll(taskName, "-", " ")
 }
 
-func formatQueuedCurrentStatus(pos int, workflow, verifyingIssueID, blockingIssueID string) string {
+func formatQueuedCurrentStatus(pos int, workflow, verifyingIssueID, blockingIssueID string, additionalBlockers int) string {
 	if workflow == workflowExploratoryFlow && strings.TrimSpace(verifyingIssueID) != "" {
 		return fmt.Sprintf("Queued #%d · Verifying %s", pos, strings.TrimSpace(verifyingIssueID))
 	}
-	if strings.TrimSpace(blockingIssueID) != "" {
-		return fmt.Sprintf("Queued #%d · Behind %s", pos, strings.TrimSpace(blockingIssueID))
+	if blocker := strings.TrimSpace(blockingIssueID); blocker != "" {
+		if additionalBlockers > 0 {
+			return fmt.Sprintf("Queued #%d · Behind %s +%d", pos, blocker, additionalBlockers)
+		}
+		return fmt.Sprintf("Queued #%d · Behind %s", pos, blocker)
 	}
 	return fmt.Sprintf("Queued #%d", pos)
 }

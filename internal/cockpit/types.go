@@ -15,19 +15,33 @@ type FloorResponse struct {
 	RecentlyMoved []FloorRow    `json:"recently_moved"`
 }
 
-// SlotOccupancy reports live single-slot execution occupancy across Linux and macOS workers.
+// SlotOccupancy reports live execution pool occupancy across Linux and macOS workers.
 type SlotOccupancy struct {
 	LinuxVM  SlotState `json:"linux_vm"`
 	MacOSIOS SlotState `json:"macos_ios"`
 }
 
-// SlotState describes whether a single-slot worker is busy and how many runs are queued behind it.
+// ActiveSlotRun describes one actively executing run occupying a worker pool slot.
+type ActiveSlotRun struct {
+	SlotIndex int    `json:"slot_index"`
+	IssueID   string `json:"issue_id,omitempty"`
+	RunID     string `json:"run_id,omitempty"`
+}
+
+// SlotState describes worker pool capacity, active occupancy, and FIFO queue depth.
+// Single-active fields (ActiveIssueID, ActiveRunID) remain populated from the primary
+// (earliest-started) active run for backward compatibility with existing UI consumers.
 type SlotState struct {
-	Slot          string `json:"slot"`
-	Busy          bool   `json:"busy"`
-	ActiveIssueID string `json:"active_issue_id,omitempty"`
-	ActiveRunID   string `json:"active_run_id,omitempty"`
-	QueueDepth    int    `json:"queue_depth"`
+	Slot          string          `json:"slot"`
+	Busy          bool            `json:"busy"`
+	Capacity      int             `json:"capacity"`
+	ActiveCount   int             `json:"active_count"`
+	ActiveIssueID string          `json:"active_issue_id,omitempty"`
+	ActiveRunID   string          `json:"active_run_id,omitempty"`
+	ActiveIssues  []string        `json:"active_issues,omitempty"`
+	ActiveRunIDs  []string        `json:"active_run_ids,omitempty"`
+	ActiveSlots   []ActiveSlotRun `json:"active_slots,omitempty"`
+	QueueDepth    int             `json:"queue_depth"`
 }
 
 // ProjectItem describes a configured project in the 100+ project filter combobox.

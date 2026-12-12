@@ -56,6 +56,7 @@ var stageToModelRole = map[string]string{
 	"plan-demo":          models.RoleDemoPlanner,
 	"implement":          models.RoleImplementer,
 	"pr-feedback":        models.RoleImplementer,
+	"resolve-conflict":   models.RoleImplementer,
 	"code-review":        models.RoleCodeReviewer,
 	"demo-verify":        models.RoleDemoVerifier,
 	"openspec-archive":   models.RoleArchiver,
@@ -79,6 +80,7 @@ type sandboxImageEnsurer interface {
 type httpSandboxRunner struct {
 	client    *http.Client
 	image     string
+	tenantEnv string
 	publisher cockpitEventPublisher
 	issueID   string
 	repo      string
@@ -91,9 +93,17 @@ func (r httpSandboxRunner) withImage(image string) httpSandboxRunner {
 	return r
 }
 
+func (r httpSandboxRunner) withTenantEnv(tenantEnv string) httpSandboxRunner {
+	r.tenantEnv = strings.TrimSpace(tenantEnv)
+	return r
+}
+
 func (r httpSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycle int, req microvm.Request) (microvm.Result, error) {
 	if req.Image == "" && r.image != "" {
 		req.Image = r.image
+	}
+	if strings.TrimSpace(req.TenantEnv) == "" {
+		req.TenantEnv = resolveRunnerTenantEnv(r.tenantEnv)
 	}
 	if r.publisher != nil {
 		stream := &sandboxStreamContext{
@@ -658,19 +668,58 @@ func buildBootstrapOpenSpecCommand(baseBranch, proposalBranch, changeID string) 
 	return strings.Join(lines, "\n")
 }
 
-func buildSyncOpenSpecBranchCommand(baseBranch, nextBranch string) string {
+func scopedOpenSpecChangeDir(changeID, fallbackIssueID string) (string, bool) {
+	id := strings.TrimSpace(changeID)
+	if id == "" {
+		id = openSpecChangeID(fallbackIssueID)
+	}
+	if id == "" || id == "." || id == ".." || id == "archive" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+		return "", false
+	}
+	return openSpecChangeDir(id), true
+}
+
+func scopedOpenSpecSyncLines(baseBranch, targetBranch, changeDir string, hasChangeDir, excludeHatchery bool) []string {
 	lines := []string{
 		"set -eu",
-		`carry_dir="${TMPDIR:-/tmp}/hatchery-openspec-carry"`,
-		`rm -rf "$carry_dir"`,
-		`if [ -d openspec ]; then mkdir -p "$carry_dir" && cp -a openspec/. "$carry_dir/"; fi`,
+		`carry_dir="${TMPDIR:-/tmp}/hatchery-openspec-carry-$$"`,
+		`carry_cfg="${TMPDIR:-/tmp}/hatchery-openspec-config-$$.yaml"`,
+		`rm -rf "$carry_dir" "$carry_cfg"`,
+		`trap 'rm -rf "$carry_dir" "$carry_cfg"' EXIT`,
+	}
+	if hasChangeDir {
+		lines = append(lines,
+			fmt.Sprintf(`if [ -d %s ]; then mkdir -p "$carry_dir" && cp -a %s "$carry_dir/"; fi`,
+				shellQuote(changeDir), shellQuote(changeDir+"/.")),
+		)
+	}
+	lines = append(lines,
+		`if [ -f openspec/config.yaml ]; then cp -a openspec/config.yaml "$carry_cfg"; fi`,
 		fmt.Sprintf("git fetch origin %s", shellQuote(baseBranch)),
 		"git reset --hard",
 		"git clean -fd",
-		fmt.Sprintf("git checkout -B %s %s", shellQuote(nextBranch), shellQuote("origin/"+baseBranch)),
-		`if [ -d "$carry_dir" ]; then mkdir -p openspec && cp -a "$carry_dir/." openspec/ && rm -rf "$carry_dir"; fi`,
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+		fmt.Sprintf("git checkout -B %s %s", shellQuote(targetBranch), shellQuote("origin/"+baseBranch)),
+	)
+	if excludeHatchery {
+		lines = append(lines, excludeHatcheryDirLine())
 	}
+	if hasChangeDir {
+		lines = append(lines,
+			fmt.Sprintf(`if [ -d "$carry_dir" ]; then mkdir -p %s && cp -a "$carry_dir/." %s && rm -rf "$carry_dir"; fi`,
+				shellQuote(changeDir), shellQuote(changeDir+"/")),
+		)
+	}
+	lines = append(lines,
+		`if [ ! -f openspec/config.yaml ]; then if [ -f "$carry_cfg" ]; then mkdir -p openspec && cp -a "$carry_cfg" openspec/config.yaml; fi; fi`,
+		`rm -f "$carry_cfg"`,
+	)
+	return lines
+}
+
+func buildSyncOpenSpecBranchCommand(baseBranch, nextBranch, changeID string) string {
+	changeDir, hasChangeDir := scopedOpenSpecChangeDir(changeID, "")
+	lines := scopedOpenSpecSyncLines(baseBranch, nextBranch, changeDir, hasChangeDir, false)
+	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
 	return strings.Join(lines, "\n")
 }
 
@@ -717,26 +766,22 @@ func buildValidateOpenSpecCommand(changeID, changeDir string) string {
 	return strings.Join(lines, "\n")
 }
 
-func buildOpenPRPushCommand(baseBranch, branch, issueID, title string) string {
+func buildOpenPRPushCommand(baseBranch, branch, issueID, title, changeID string) string {
 	msg := fmt.Sprintf("chore(%s): add OpenSpec specs and tasks for %s", issueID, title)
-	lines := []string{
-		"set -eu",
-		`carry_dir="${TMPDIR:-/tmp}/hatchery-openspec-carry"`,
-		`rm -rf "$carry_dir"`,
-		`if [ -d openspec ]; then mkdir -p "$carry_dir" && cp -a openspec/. "$carry_dir/"; fi`,
-		fmt.Sprintf("git fetch origin %s", shellQuote(baseBranch)),
-		"git reset --hard",
-		"git clean -fd",
-		fmt.Sprintf("git checkout -B %s %s", shellQuote(branch), shellQuote("origin/"+baseBranch)),
-		excludeHatcheryDirLine(),
-		`if [ -d "$carry_dir" ]; then mkdir -p openspec && cp -a "$carry_dir/." openspec/ && rm -rf "$carry_dir"; fi`,
-		`if [ -d openspec ]; then git add -- openspec; fi`,
+	changeDir, hasChangeDir := scopedOpenSpecChangeDir(changeID, issueID)
+	lines := scopedOpenSpecSyncLines(baseBranch, branch, changeDir, hasChangeDir, true)
+	if hasChangeDir {
+		quotedDir := shellQuote(changeDir)
+		lines = append(lines, fmt.Sprintf(`if [ -d %s ]; then git add -- %s; fi`, quotedDir, quotedDir))
+	}
+	lines = append(lines,
+		`if [ -f openspec/config.yaml ]; then git add -- openspec/config.yaml; fi`,
 		fmt.Sprintf(`if ! git diff --cached --quiet; then git commit -m %s; fi`, shellQuote(msg)),
 		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then git commit --allow-empty -m %s; fi`,
 			shellQuote("origin/"+baseBranch), shellQuote(msg)),
 		fmt.Sprintf("git push -u origin %s", shellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	}
+	)
 	return strings.Join(lines, "\n")
 }
 

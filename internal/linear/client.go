@@ -74,16 +74,20 @@ type IssueLabel struct {
 
 // Issue contains the core fields Hatchery needs from Linear.
 type Issue struct {
-	ID          string        `json:"id"`
-	Identifier  string        `json:"identifier"`
-	Title       string        `json:"title"`
-	Description string        `json:"description"`
-	URL         string        `json:"url"`
-	UpdatedAt   string        `json:"updatedAt,omitempty"`
-	State       WorkflowState `json:"state"`
-	Team        Team          `json:"team"`
-	Project     *Project      `json:"project,omitempty"`
-	Labels      []IssueLabel  `json:"labels,omitempty"`
+	ID          string         `json:"id"`
+	Identifier  string         `json:"identifier"`
+	Title       string         `json:"title"`
+	Description string         `json:"description"`
+	URL         string         `json:"url"`
+	UpdatedAt   string         `json:"updatedAt,omitempty"`
+	State       WorkflowState  `json:"state"`
+	Team        Team           `json:"team"`
+	Project     *Project       `json:"project,omitempty"`
+	Labels      []IssueLabel   `json:"labels,omitempty"`
+	Parent      *RelatedIssue  `json:"parent,omitempty"`
+	ChildCount  int            `json:"childCount,omitempty"`
+	Blocks      []RelatedIssue `json:"blocks,omitempty"`
+	BlockedBy   []RelatedIssue `json:"blockedBy,omitempty"`
 }
 
 // HasLabel reports whether the issue carries a label matching target (case-insensitive, trimmed).
@@ -254,7 +258,8 @@ func (c *Client) Viewer(ctx context.Context) (Actor, error) {
 	return resp.Viewer, nil
 }
 
-// GetIssue fetches an issue by UUID or identifier (e.g. "SAC-297").
+// GetIssue fetches an issue by UUID or identifier (e.g. "SAC-297"), including its immediate
+// parent, child count, and outbound/inbound blocking relations.
 func (c *Client) GetIssue(ctx context.Context, idOrIdentifier string) (Issue, error) {
 	idOrIdentifier = strings.TrimSpace(idOrIdentifier)
 	if idOrIdentifier == "" {
@@ -273,10 +278,48 @@ func (c *Client) GetIssue(ctx context.Context, idOrIdentifier string) (Issue, er
 			team { id key name }
 			project { id name }
 			labels { nodes { id name } }
+			parent {
+				id
+				identifier
+				title
+				description
+				url
+				state { id name type }
+				labels { nodes { id name } }
+			}
+			children(first: 250) {
+				nodes { id identifier }
+			}
+			relations(first: 100) {
+				nodes {
+					type
+					relatedIssue {
+						id
+						identifier
+						title
+						description
+						url
+						state { id name type }
+					}
+				}
+			}
+			inverseRelations(first: 100) {
+				nodes {
+					type
+					issue {
+						id
+						identifier
+						title
+						description
+						url
+						state { id name type }
+					}
+				}
+			}
 		}
 	}`
 	var resp struct {
-		Issue *gqlIssue `json:"issue"`
+		Issue *gqlHydratedIssue `json:"issue"`
 	}
 	if err := c.doGraphQL(ctx, query, map[string]any{"id": idOrIdentifier}, &resp); err != nil {
 		return Issue{}, err
@@ -284,7 +327,13 @@ func (c *Client) GetIssue(ctx context.Context, idOrIdentifier string) (Issue, er
 	if resp.Issue == nil || resp.Issue.ID == "" {
 		return Issue{}, fmt.Errorf("linear: issue %q not found", idOrIdentifier)
 	}
-	return resp.Issue.toIssue(), nil
+	return resp.Issue.toHydratedIssue(), nil
+}
+
+// GetIssueWithHierarchy fetches an issue along with its immediate parent, child count,
+// and blocking/blocked-by relations in a single GraphQL call.
+func (c *Client) GetIssueWithHierarchy(ctx context.Context, idOrIdentifier string) (Issue, error) {
+	return c.GetIssue(ctx, idOrIdentifier)
 }
 
 // ListTeamStates returns the workflow states configured for a team.
@@ -994,42 +1043,6 @@ func compareUpdatedAtDesc(a, b Issue) int {
 		return 1
 	}
 	return strings.Compare(strings.TrimSpace(b.UpdatedAt), strings.TrimSpace(a.UpdatedAt))
-}
-
-// CreateIssueRelation creates a relation (e.g. RelationRelated = "related") between two Linear issues.
-func (c *Client) CreateIssueRelation(ctx context.Context, issueID, relatedIssueID, relationType string) error {
-	issueID = strings.TrimSpace(issueID)
-	relatedIssueID = strings.TrimSpace(relatedIssueID)
-	if issueID == "" || relatedIssueID == "" {
-		return errors.New("linear: issue_id and related_issue_id are required")
-	}
-	relType := strings.TrimSpace(relationType)
-	if relType == "" {
-		relType = RelationRelated
-	}
-
-	const mutation = `mutation CreateIssueRelation($input: IssueRelationCreateInput!) {
-		issueRelationCreate(input: $input) {
-			success
-		}
-	}`
-	input := map[string]any{
-		"issueId":        issueID,
-		"relatedIssueId": relatedIssueID,
-		"type":           relType,
-	}
-	var resp struct {
-		IssueRelationCreate struct {
-			Success bool `json:"success"`
-		} `json:"issueRelationCreate"`
-	}
-	if err := c.doGraphQL(ctx, mutation, map[string]any{"input": input}, &resp); err != nil {
-		return err
-	}
-	if !resp.IssueRelationCreate.Success {
-		return fmt.Errorf("linear: issueRelationCreate returned success=false (%s -> %s)", issueID, relatedIssueID)
-	}
-	return nil
 }
 
 func (c *Client) doGraphQL(ctx context.Context, query string, variables map[string]any, out any) error {

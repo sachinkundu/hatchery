@@ -18,8 +18,8 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
 	}
 
-	if got := len(AllNames()); got != 20 {
-		t.Fatalf("len(AllNames()) = %d, want 20", got)
+	if got := len(AllNames()); got != 21 {
+		t.Fatalf("len(AllNames()) = %d, want 21", got)
 	}
 
 	t.Run("proposer & proposal_reviewer", func(t *testing.T) {
@@ -1121,6 +1121,58 @@ func TestJSONSchemas(t *testing.T) {
 		}
 		if gotProps := len(s.Properties); gotProps != 15 {
 			t.Fatalf("len(properties) = %d, want 15", gotProps)
+		}
+	})
+
+	t.Run("EpicPlanSchema", func(t *testing.T) {
+		var s jsonSchemaNode
+		if err := json.Unmarshal([]byte(EpicPlanSchema), &s); err != nil {
+			t.Fatalf("unmarshal EpicPlanSchema: %v", err)
+		}
+		if s.Type != "object" {
+			t.Fatalf("type = %q, want object", s.Type)
+		}
+		if wantReq := []string{"summary", "edges", "leaves"}; !slices.Equal(s.Required, wantReq) {
+			t.Fatalf("required = %v, want %v", s.Required, wantReq)
+		}
+		if s.Properties["summary"].Type != "string" {
+			t.Fatalf("summary.type = %q, want string", s.Properties["summary"].Type)
+		}
+
+		edges := s.Properties["edges"]
+		if edges.Type != "array" || edges.Items == nil || edges.Items.Type != "object" {
+			t.Fatalf("edges = %+v, want array of objects", edges)
+		}
+		wantEdgeReq := []string{"from", "to", "kind", "reason"}
+		if !slices.Equal(edges.Items.Required, wantEdgeReq) {
+			t.Fatalf("edges.items.required = %v, want %v", edges.Items.Required, wantEdgeReq)
+		}
+		for _, prop := range wantEdgeReq {
+			if p, ok := edges.Items.Properties[prop]; !ok || p.Type != "string" {
+				t.Errorf("edges.items.properties[%q] = %+v (ok=%v)", prop, p, ok)
+			}
+		}
+		wantEdgeKinds := []string{"logical", "file_collision", "bug_after_feature"}
+		if !slices.Equal(edges.Items.Properties["kind"].Enum, wantEdgeKinds) {
+			t.Fatalf("edges.items.kind.enum = %v, want %v", edges.Items.Properties["kind"].Enum, wantEdgeKinds)
+		}
+
+		leaves := s.Properties["leaves"]
+		if leaves.Type != "array" || leaves.Items == nil || leaves.Items.Type != "object" {
+			t.Fatalf("leaves = %+v, want array of objects", leaves)
+		}
+		wantLeafReq := []string{"issue_id", "mode", "scope_boundary"}
+		if !slices.Equal(leaves.Items.Required, wantLeafReq) {
+			t.Fatalf("leaves.items.required = %v, want %v", leaves.Items.Required, wantLeafReq)
+		}
+		for _, prop := range wantLeafReq {
+			if p, ok := leaves.Items.Properties[prop]; !ok || p.Type != "string" {
+				t.Errorf("leaves.items.properties[%q] = %+v (ok=%v)", prop, p, ok)
+			}
+		}
+		wantLeafModes := []string{"dev_flow", "bug_verify_after_features", "bug_flow", "manual_ops", "skip_done"}
+		if !slices.Equal(leaves.Items.Properties["mode"].Enum, wantLeafModes) {
+			t.Fatalf("leaves.items.mode.enum = %v, want %v", leaves.Items.Properties["mode"].Enum, wantLeafModes)
 		}
 	})
 }
@@ -2345,6 +2397,146 @@ func TestFeedbackTriager_ZeroValueFullAndTruncation(t *testing.T) {
 		}
 		if !strings.Contains(out, strings.Repeat("i", 32000)+"...") || strings.Contains(out, strings.Repeat("i", 32001)) {
 			t.Error("FeedbackTriager did not truncate ExistingIssuesJSON to 32000")
+		}
+	})
+}
+
+func TestEpicPlanner_ZeroValueFullTruncationAndPythonParity(t *testing.T) {
+	promptsDir := filepath.Join("..", "..", "prompts")
+	r, err := NewDirRenderer(promptsDir)
+	if err != nil {
+		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
+	}
+	if err := r.Validate(); err != nil {
+		t.Fatalf("Renderer.Validate() failed: %v", err)
+	}
+
+	t.Run("zero-value minimal rendering uses safe defaults", func(t *testing.T) {
+		out, err := r.Render(EpicPlanner, EpicPlannerData{})
+		if err != nil {
+			t.Fatalf("Render(EpicPlanner zero): %v", err)
+		}
+		assertContainsAll(t, "zero EpicPlanner", out, []string{
+			"Base branch: `origin/main`.",
+			"Materialized Linear issue context directory: `.hatchery/linear`.",
+			"STRICTLY READ-ONLY",
+			"ZERO NETWORK / ZERO CREDENTIALS",
+			"(no root epic description provided — inspect materialized context files)",
+			"(no subtree summary provided — inspect materialized context files)",
+			`"logical"`,
+			`"file_collision"`,
+			`"bug_after_feature"`,
+			`"dev_flow"`,
+			`"bug_verify_after_features"`,
+			`"bug_flow"`,
+			`"manual_ops"`,
+			`"skip_done"`,
+			"scope_boundary",
+		})
+		assertContainsNone(t, "zero EpicPlanner", out, []string{"{{"})
+	})
+
+	t.Run("populated rendering and truncation", func(t *testing.T) {
+		full := EpicPlannerData{
+			EpicID:          "SAC-500",
+			EpicTitle:       "[Epic] Native Multi-Task Feature Orchestration",
+			EpicDescription: "Coordinate multi-slice epics natively in Linear and Hatchet.",
+			Repo:            "sachinkundu/hatchery-test",
+			BaseBranch:      "develop",
+			SubtreeSummary:  "- SAC-501 (Todo): TokenStore\n- SAC-502 (Todo, Bug): Fix expired token panic\n- SAC-503 (Todo, [Ops]): Provision production key",
+			ContextDir:      ".hatchery/linear-epic",
+		}
+		out, err := r.Render(EpicPlanner, full)
+		if err != nil {
+			t.Fatalf("Render(EpicPlanner full): %v", err)
+		}
+		assertContainsAll(t, "full EpicPlanner", out, []string{
+			"for Epic `SAC-500`: [Epic] Native Multi-Task Feature Orchestration in repository `sachinkundu/hatchery-test`.",
+			"Base branch: `origin/develop`.",
+			"Materialized Linear issue context directory: `.hatchery/linear-epic`.",
+			"Coordinate multi-slice epics natively in Linear and Hatchet.",
+			"- SAC-501 (Todo): TokenStore",
+			"`.hatchery/linear-epic/<ISSUE-ID>.md`",
+			"immutable hard constraint",
+		})
+
+		truncOut, err := r.Render(EpicPlanner, EpicPlannerData{
+			EpicID:          "SAC-500",
+			EpicDescription: strings.Repeat("d", 17000),
+			SubtreeSummary:  strings.Repeat("s", 33000),
+		})
+		if err != nil {
+			t.Fatalf("Render(EpicPlanner truncate): %v", err)
+		}
+		if !strings.Contains(truncOut, strings.Repeat("d", 16000)+"...") || strings.Contains(truncOut, strings.Repeat("d", 16001)) {
+			t.Error("EpicPlanner did not truncate EpicDescription to 16000")
+		}
+		if !strings.Contains(truncOut, strings.Repeat("s", 32000)+"...") || strings.Contains(truncOut, strings.Repeat("s", 32001)) {
+			t.Error("EpicPlanner did not truncate SubtreeSummary to 32000")
+		}
+	})
+
+	t.Run("python render_go_prompt_template parity", func(t *testing.T) {
+		pythonBin, err := exec.LookPath("python3")
+		if err != nil {
+			t.Skip("python3 not installed; skipping Python parity check")
+		}
+		agyAgentPath := filepath.Join("..", "..", "evals", "hatchery_evals", "agy_agent.py")
+		if _, err := os.Stat(agyAgentPath); err != nil {
+			t.Skipf("evals/hatchery_evals/agy_agent.py unavailable: %v", err)
+		}
+		pyHelper := `
+import ast, json, shlex, sys
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+agy_path, tmpl_path, vars_json = sys.argv[1], sys.argv[2], sys.argv[3]
+tree = ast.parse(Path(agy_path).read_text(encoding="utf-8"), filename=agy_path)
+wanted = {
+    "_go_truthy",
+    "_tokenize_go_template",
+    "render_go_prompt_template",
+    "_eval_go_atom",
+    "_coerce_numeric_zero",
+    "_eval_go_condition",
+    "_lookup_field",
+}
+mod = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted], type_ignores=[])
+ns = {"shlex": shlex, "Mapping": Mapping, "Any": Any}
+exec(compile(mod, agy_path, "exec"), ns)
+tmpl = Path(tmpl_path).read_text(encoding="utf-8")
+data = json.loads(vars_json)
+sys.stdout.write(ns["render_go_prompt_template"](tmpl, data))
+`
+		for _, sample := range []EpicPlannerData{
+			{},
+			{
+				EpicID:          "SAC-500",
+				EpicTitle:       "Epic Title",
+				EpicDescription: "Desc",
+				Repo:            "sachin/hatchery-test",
+				BaseBranch:      "main",
+				SubtreeSummary:  "SAC-501 | Todo",
+				ContextDir:      ".hatchery/linear",
+			},
+		} {
+			goOut, err := r.Render(EpicPlanner, sample)
+			if err != nil {
+				t.Fatalf("Go Render(EpicPlanner): %v", err)
+			}
+			rawVars, err := json.Marshal(sample)
+			if err != nil {
+				t.Fatalf("marshal sample: %v", err)
+			}
+			cmd := exec.Command(pythonBin, "-c", pyHelper, agyAgentPath, filepath.Join(promptsDir, EpicPlanner.Filename()), string(rawVars))
+			pyBytes, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("Python render failed: %v\n%s", err, string(pyBytes))
+			}
+			if string(pyBytes) != goOut {
+				t.Errorf("EpicPlanner Python render diverged from Go:\n--- GO ---\n%s\n--- PY ---\n%s", goOut, string(pyBytes))
+			}
 		}
 	})
 }

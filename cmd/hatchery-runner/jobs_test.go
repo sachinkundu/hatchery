@@ -10,8 +10,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +29,10 @@ const (
 	testJobIDOrphan = "55555555-5555-5555-5555-555555555555"
 	testJobIDStale  = "66666666-6666-6666-6666-666666666666"
 	testJobIDDone   = "77777777-7777-7777-7777-777777777777"
+	testJobID8      = "88888888-8888-8888-8888-888888888888"
+	testJobID9      = "99999999-9999-9999-9999-999999999999"
+	testJobIDA      = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	testJobIDB      = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 )
 
 func setupRunnerDirs(t *testing.T) {
@@ -57,6 +64,22 @@ func newTestMux(s *jobServer) *http.ServeMux {
 	return mux
 }
 
+func waitForJobState(t *testing.T, mux *http.ServeMux, jobID, wantState string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/"+jobID, nil))
+		var res microvm.Result
+		_ = json.NewDecoder(rec.Body).Decode(&res)
+		if res.State == wantState {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for job %s to reach state %q", jobID, wantState)
+}
+
 func TestSubmitValidationAndIdempotency(t *testing.T) {
 	setupRunnerDirs(t)
 
@@ -64,7 +87,7 @@ func TestSubmitValidationAndIdempotency(t *testing.T) {
 	release := make(chan struct{})
 	srv := &jobServer{
 		checkSpaceFn: func() error { return nil },
-		runVMFn: func(ctx context.Context, res *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
+		runVMFn: func(ctx context.Context, _ tapSlotSpec, res *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
 			close(started)
 			select {
 			case <-release:
@@ -107,9 +130,16 @@ func TestSubmitValidationAndIdempotency(t *testing.T) {
 		t.Fatalf("empty request status = %d, want 400", rec.Code)
 	}
 
-	// Valid submit starts job.
+	// Invalid tenant_env fails Validate() with 400.
 	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok"}`)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","tenant_env":"invalid"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid tenant_env status = %d, want 400", rec.Code)
+	}
+
+	// Valid submit starts job in slot 0 (as staging).
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","tenant_env":"staging"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("valid submit status = %d (%s), want 200", rec.Code, rec.Body.String())
 	}
@@ -117,39 +147,295 @@ func TestSubmitValidationAndIdempotency(t *testing.T) {
 
 	// Idempotent re-submit with same request returns 200.
 	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok"}`)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","tenant_env":"staging"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("idempotent submit status = %d, want 200", rec.Code)
 	}
 
 	// Re-submit same ID with different request returns 409 conflict.
 	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo different"}`)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo different","tenant_env":"staging"}`)))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("conflicting submit status = %d, want 409", rec.Code)
 	}
 
-	// Different ID while runner is busy returns 409 busy.
+	// 2nd staging job while 1 staging job is active returns 409 busy.
 	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID2, strings.NewReader(`{"command":"echo ok"}`)))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID2, strings.NewReader(`{"command":"echo ok","tenant_env":"staging"}`)))
 	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "runner is busy") {
-		t.Fatalf("busy submit: code=%d body=%q", rec.Code, rec.Body.String())
+		t.Fatalf("busy staging submit: code=%d body=%q", rec.Code, rec.Body.String())
 	}
 
 	// Release VM and wait for completion.
 	close(release)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		rec = httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/"+testJobID1, nil))
-		var res microvm.Result
-		_ = json.NewDecoder(rec.Body).Decode(&res)
-		if res.State == "completed" {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	waitForJobState(t, mux, testJobID1, "completed")
+}
+
+func TestThreeSlotTenantLeasingStatusAndReuse(t *testing.T) {
+	setupRunnerDirs(t)
+
+	type activeHarness struct {
+		slot    tapSlotSpec
+		started chan struct{}
+		release chan struct{}
 	}
-	t.Fatal("timed out waiting for job-1 to complete")
+	var mu sync.Mutex
+	harnesses := make(map[string]*activeHarness)
+	getHarness := func(id string) *activeHarness {
+		mu.Lock()
+		defer mu.Unlock()
+		h, ok := harnesses[id]
+		if !ok {
+			h = &activeHarness{started: make(chan struct{}), release: make(chan struct{})}
+			harnesses[id] = h
+		}
+		return h
+	}
+
+	srv := &jobServer{
+		checkSpaceFn: func() error { return nil },
+		runVMFn: func(ctx context.Context, slot tapSlotSpec, res *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
+			h := getHarness(res.ID)
+			mu.Lock()
+			h.slot = slot
+			mu.Unlock()
+			close(h.started)
+			select {
+			case <-h.release:
+				code := 0
+				res.ExitStatus = &code
+				res.Stage = "run"
+				return nil
+			case <-ctx.Done():
+				return nil
+			}
+		},
+	}
+	mux := newTestMux(srv)
+
+	getStatus := func() runnerStatusResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /status code = %d, want 200", rec.Code)
+		}
+		var out runnerStatusResponse
+		if err := json.NewDecoder(rec.Body).Decode(&out); err != nil {
+			t.Fatalf("decode /status: %v", err)
+		}
+		return out
+	}
+
+	// 1. Lease all 3 slots with prod jobs (testJobID1 -> slot 0, testJobID2 -> slot 1, testJobID8 -> slot 2).
+	for _, id := range []string{testJobID1, testJobID2, testJobID8} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+id, strings.NewReader(`{"command":"echo prod"}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("submit prod %s = %d (%s), want 200", id, rec.Code, rec.Body.String())
+		}
+		<-getHarness(id).started
+	}
+
+	mu.Lock()
+	if harnesses[testJobID1].slot.Index != 0 || harnesses[testJobID1].slot.HostDev != "hatchery-tap0" ||
+		harnesses[testJobID2].slot.Index != 1 || harnesses[testJobID2].slot.HostDev != "hatchery-tap1" ||
+		harnesses[testJobID8].slot.Index != 2 || harnesses[testJobID8].slot.HostDev != "hatchery-tap2" {
+		t.Fatalf("unexpected slot assignments: s0=%+v s1=%+v s2=%+v", harnesses[testJobID1].slot, harnesses[testJobID2].slot, harnesses[testJobID8].slot)
+	}
+	mu.Unlock()
+
+	st := getStatus()
+	if !st.Busy || st.Capacity != 3 || st.ActiveCount != 3 || st.ProdActiveCount != 3 || st.StagingActiveCount != 0 ||
+		st.ActiveJobID != testJobID1 || len(st.ActiveJobs) != 3 {
+		t.Fatalf("3-prod status = %+v", st)
+	}
+
+	// 2. 4th prod job rejected with 409 busy.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID9, strings.NewReader(`{"command":"echo fourth","tenant_env":"prod"}`)))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "sandbox runner is busy") {
+		t.Fatalf("4th prod status = %d (%s), want 409 busy", rec.Code, rec.Body.String())
+	}
+
+	// 3. Release slot 0 (testJobID1) and slot 1 (testJobID2), leaving slot 2 (testJobID8) active.
+	close(getHarness(testJobID1).release)
+	close(getHarness(testJobID2).release)
+	waitForJobState(t, mux, testJobID1, "completed")
+	waitForJobState(t, mux, testJobID2, "completed")
+
+	st = getStatus()
+	if st.Busy || st.ActiveCount != 1 || st.ProdActiveCount != 1 || st.StagingActiveCount != 0 ||
+		st.ActiveJobID != testJobID8 || len(st.ActiveJobs) != 1 || st.ActiveJobs[0].Slot != 2 {
+		t.Fatalf("slot-2-only status = %+v", st)
+	}
+
+	// 4. ResumeFrom referencing still-running testJobID8 in slot 2 returns 409 busy.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID9, strings.NewReader(`{"command":"echo resume","resume_from":"`+testJobID8+`"}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("resume_from active job = %d (%s), want 409", rec.Code, rec.Body.String())
+	}
+
+	// 5. Submit 1 staging job (testJobID9 -> reuses lowest free slot 0).
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID9, strings.NewReader(`{"command":"echo stg","tenant_env":"staging"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("1st staging submit = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	<-getHarness(testJobID9).started
+	mu.Lock()
+	gotStgSlot := harnesses[testJobID9].slot
+	mu.Unlock()
+	if gotStgSlot.Index != 0 || gotStgSlot.GuestNet.CIDR != "10.200.0.2/30" {
+		t.Fatalf("staging slot = %+v, want slot 0", gotStgSlot)
+	}
+
+	// 6. 2nd staging job rejected with 409 busy even though slot 1 is free!
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobIDA, strings.NewReader(`{"command":"echo stg2","tenant_env":"staging"}`)))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "sandbox runner is busy") {
+		t.Fatalf("2nd staging submit = %d (%s), want 409 busy", rec.Code, rec.Body.String())
+	}
+
+	// 7. Prod job CAN still lease free slot 1 (1 staging + 2 prod = 3 total active).
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobIDA, strings.NewReader(`{"command":"echo prod2","tenant_env":"prod"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("2nd prod alongside staging = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	<-getHarness(testJobIDA).started
+	mu.Lock()
+	gotProd2Slot := harnesses[testJobIDA].slot
+	mu.Unlock()
+	if gotProd2Slot.Index != 1 || gotProd2Slot.HostDev != "hatchery-tap1" {
+		t.Fatalf("prod2 slot = %+v, want slot 1", gotProd2Slot)
+	}
+
+	st = getStatus()
+	if !st.Busy || st.ActiveCount != 3 || st.ProdActiveCount != 2 || st.StagingActiveCount != 1 || st.ActiveJobID != testJobID9 {
+		t.Fatalf("1-staging + 2-prod status = %+v", st)
+	}
+
+	// 8. Cancelling slot 0 (staging) stops only testJobID9 while slots 1 and 2 keep running.
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/jobs/"+testJobID9+"/cancel", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cancel staging status = %d", rec.Code)
+	}
+	waitForJobState(t, mux, testJobID9, "cancelled")
+
+	st = getStatus()
+	if st.Busy || st.ActiveCount != 2 || st.ProdActiveCount != 2 || st.StagingActiveCount != 0 || st.ActiveJobID != testJobIDA {
+		t.Fatalf("after staging cancel status = %+v", st)
+	}
+
+	// Clean up remaining 2 prod jobs.
+	close(getHarness(testJobIDA).release)
+	close(getHarness(testJobID8).release)
+	waitForJobState(t, mux, testJobIDA, "completed")
+	waitForJobState(t, mux, testJobID8, "completed")
+}
+
+func TestScaledFreeDiskAdmission(t *testing.T) {
+	setupRunnerDirs(t)
+
+	if requiredFreeBytes(-1) != 12<<30 || requiredFreeBytes(0) != 12<<30 ||
+		requiredFreeBytes(1) != 20<<30 || requiredFreeBytes(2) != 28<<30 {
+		t.Fatalf("unexpected requiredFreeBytes scaling: 0=%d 1=%d 2=%d", requiredFreeBytes(0), requiredFreeBytes(1), requiredFreeBytes(2))
+	}
+
+	var availGiB atomic.Uint64
+	availGiB.Store(15) // 15 GiB: enough for 1st VM (12 GiB), insufficient for 2nd VM (20 GiB).
+
+	started1 := make(chan struct{})
+	started2 := make(chan struct{})
+	started3 := make(chan struct{})
+	releaseAll := make(chan struct{})
+
+	srv := &jobServer{
+		freeBytesFn: func(string) (uint64, error) {
+			return availGiB.Load() << 30, nil
+		},
+		runVMFn: func(ctx context.Context, slot tapSlotSpec, res *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
+			switch slot.Index {
+			case 0:
+				close(started1)
+			case 1:
+				close(started2)
+			case 2:
+				close(started3)
+			}
+			select {
+			case <-releaseAll:
+				code := 0
+				res.ExitStatus = &code
+				res.Stage = "run"
+				return nil
+			case <-ctx.Done():
+				return nil
+			}
+		},
+	}
+	mux := newTestMux(srv)
+
+	// 1st VM admitted with 15 GiB (>= 12 GiB).
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo 1"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("1st VM with 15 GiB = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	<-started1
+
+	// 2nd VM rejected with 507 when free disk is 15 GiB (< 20 GiB).
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID2, strings.NewReader(`{"command":"echo 2"}`)))
+	if rec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("2nd VM with 15 GiB = %d (%s), want 507", rec.Code, rec.Body.String())
+	}
+
+	// Raise free disk to 24 GiB: 2nd VM admitted (>= 20 GiB), 3rd VM rejected (< 28 GiB).
+	availGiB.Store(24)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID2, strings.NewReader(`{"command":"echo 2"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("2nd VM with 24 GiB = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	<-started2
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID8, strings.NewReader(`{"command":"echo 3"}`)))
+	if rec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("3rd VM with 24 GiB = %d (%s), want 507", rec.Code, rec.Body.String())
+	}
+
+	// Raise free disk to 28 GiB: 3rd VM admitted.
+	availGiB.Store(28)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID8, strings.NewReader(`{"command":"echo 3"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("3rd VM with 28 GiB = %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+	<-started3
+
+	close(releaseAll)
+	waitForJobState(t, mux, testJobID1, "completed")
+	waitForJobState(t, mux, testJobID2, "completed")
+	waitForJobState(t, mux, testJobID8, "completed")
+
+	// Slot helper guard branches and freeBytesFn error propagation.
+	if srv.findActiveSlotLocked("") != nil || srv.findActiveSlotLocked(testJobIDB) != nil {
+		t.Fatal("expected nil for empty or inactive job ID")
+	}
+	srv.releaseSlotLocked(-1, testJobID1)
+	srv.releaseSlotLocked(runnerSlotCapacity, testJobID1)
+	srvStatErr := &jobServer{freeBytesFn: func(string) (uint64, error) { return 0, errors.New("statfs failed") }}
+	if err := srvStatErr.checkSpaceForActiveCount(0); err == nil {
+		t.Fatal("expected statfs error propagation")
+	}
+	if _, err := statfsFreeBytes(filepath.Join(jobsDir, "does-not-exist")); err == nil {
+		t.Fatal("expected statfsFreeBytes error on missing path")
+	}
 }
 
 func TestCancelActiveJob(t *testing.T) {
@@ -158,7 +444,7 @@ func TestCancelActiveJob(t *testing.T) {
 	started := make(chan struct{})
 	srv := &jobServer{
 		checkSpaceFn: func() error { return nil },
-		runVMFn: func(ctx context.Context, _ *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
+		runVMFn: func(ctx context.Context, _ tapSlotSpec, _ *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
 			close(started)
 			<-ctx.Done()
 			return nil
@@ -179,18 +465,7 @@ func TestCancelActiveJob(t *testing.T) {
 		t.Fatalf("cancel status = %d", rec.Code)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		rec = httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/"+testJobIDCancel, nil))
-		var res microvm.Result
-		_ = json.NewDecoder(rec.Body).Decode(&res)
-		if res.State == "cancelled" {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("timed out waiting for cancelled state")
+	waitForJobState(t, mux, testJobIDCancel, "cancelled")
 }
 
 func TestRunStateTransitions(t *testing.T) {
@@ -200,7 +475,7 @@ func TestRunStateTransitions(t *testing.T) {
 		dir := filepath.Join(jobsDir, "job-fail")
 		_ = os.MkdirAll(dir, 0700)
 		srv := &jobServer{
-			runVMFn: func(_ context.Context, res *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
+			runVMFn: func(_ context.Context, _ tapSlotSpec, res *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
 				code := 3
 				res.ExitStatus = &code
 				res.Stage = "run"
@@ -208,10 +483,11 @@ func TestRunStateTransitions(t *testing.T) {
 			},
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		srv.run(ctx, cancel, jobRecord{Result: microvm.Result{ID: "job-fail", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "false"}, "", nil)
+		srv.slots[0] = &activeSlot{slot: 0, jobID: "job-fail", tenantEnv: microvm.TenantEnvProd, stop: cancel}
+		srv.run(ctx, cancel, runnerSlots[0], jobRecord{Result: microvm.Result{ID: "job-fail", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "false"}, "", nil)
 		rec, err := readRecord(dir)
-		if err != nil || rec.State != "failed" || rec.FinishedAt == nil {
-			t.Fatalf("record = %+v err = %v, want failed with FinishedAt", rec, err)
+		if err != nil || rec.State != "failed" || rec.FinishedAt == nil || srv.slots[0] != nil {
+			t.Fatalf("record = %+v err = %v slot0=%+v, want failed with released slot", rec, err, srv.slots[0])
 		}
 	})
 
@@ -219,15 +495,16 @@ func TestRunStateTransitions(t *testing.T) {
 		dir := filepath.Join(jobsDir, "job-err")
 		_ = os.MkdirAll(dir, 0700)
 		srv := &jobServer{
-			runVMFn: func(_ context.Context, _ *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
+			runVMFn: func(_ context.Context, _ tapSlotSpec, _ *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
 				return errors.New("jailer crashed")
 			},
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		srv.run(ctx, cancel, jobRecord{Result: microvm.Result{ID: "job-err", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "echo hi"}, "", nil)
+		srv.slots[1] = &activeSlot{slot: 1, jobID: "job-err", tenantEnv: microvm.TenantEnvProd, stop: cancel}
+		srv.run(ctx, cancel, runnerSlots[1], jobRecord{Result: microvm.Result{ID: "job-err", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "echo hi"}, "", nil)
 		rec, err := readRecord(dir)
-		if err != nil || rec.State != "failed" || !strings.Contains(rec.Error, "jailer crashed") {
-			t.Fatalf("record = %+v err = %v", rec, err)
+		if err != nil || rec.State != "failed" || !strings.Contains(rec.Error, "jailer crashed") || srv.slots[1] != nil {
+			t.Fatalf("record = %+v err = %v slot1=%+v", rec, err, srv.slots[1])
 		}
 	})
 
@@ -235,16 +512,17 @@ func TestRunStateTransitions(t *testing.T) {
 		dir := filepath.Join(jobsDir, "job-timeout")
 		_ = os.MkdirAll(dir, 0700)
 		srv := &jobServer{
-			runVMFn: func(ctx context.Context, _ *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
+			runVMFn: func(ctx context.Context, _ tapSlotSpec, _ *microvm.Result, _ microvm.Request, _ string, _ map[string]string) error {
 				<-ctx.Done()
 				return nil
 			},
 		}
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		srv.run(ctx, cancel, jobRecord{Result: microvm.Result{ID: "job-timeout", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "sleep 60"}, "", nil)
+		srv.slots[2] = &activeSlot{slot: 2, jobID: "job-timeout", tenantEnv: microvm.TenantEnvStaging, stop: cancel}
+		srv.run(ctx, cancel, runnerSlots[2], jobRecord{Result: microvm.Result{ID: "job-timeout", State: "running", ArtifactDir: dir}}, microvm.Request{Command: "sleep 60"}, "", nil)
 		rec, err := readRecord(dir)
-		if err != nil || !rec.TimedOut || rec.State != "failed" {
-			t.Fatalf("record = %+v err = %v, want TimedOut=true and State=failed", rec, err)
+		if err != nil || !rec.TimedOut || rec.State != "failed" || srv.slots[2] != nil {
+			t.Fatalf("record = %+v err = %v slot2=%+v, want TimedOut=true and State=failed", rec, err, srv.slots[2])
 		}
 	})
 }
@@ -259,7 +537,7 @@ func TestArtifactEndpointAndPathSafety(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "stdout.log"), []byte("hello stdout\n"), 0600)
 	_ = os.WriteFile(filepath.Join(dir, "workspace.ext4"), []byte("diskdata"), 0600)
 	_ = writeRecord(dir, jobRecord{Result: microvm.Result{ID: testJobIDArt, State: "running", ArtifactDir: dir}})
-	srv.activeID = testJobIDArt
+	srv.slots[1] = &activeSlot{slot: 1, jobID: testJobIDArt, tenantEnv: microvm.TenantEnvProd}
 
 	// Disallowed file (job.json) returns 404.
 	rec := httptest.NewRecorder()
@@ -290,7 +568,7 @@ func TestArtifactEndpointAndPathSafety(t *testing.T) {
 	}
 
 	// workspace.ext4 allowed once completed.
-	srv.activeID = ""
+	srv.slots[1] = nil
 	_ = writeRecord(dir, jobRecord{Result: microvm.Result{ID: testJobIDArt, State: "completed", ArtifactDir: dir}})
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/"+testJobIDArt+"/artifacts/workspace.ext4", nil))
@@ -365,17 +643,17 @@ func TestBundlePathAndErrorResponses(t *testing.T) {
 
 	// validateStartResources covers disk space error, missing bundle, and missing/wrong-size ResumeFrom.
 	srvErrSpace := &jobServer{checkSpaceFn: func() error { return errDiskSpace }}
-	if _, _, err := srvErrSpace.validateStartResources(microvm.Request{Command: "echo ok"}); !errors.Is(err, errDiskSpace) {
+	if _, _, err := srvErrSpace.validateStartResources(microvm.Request{Command: "echo ok"}, 0); !errors.Is(err, errDiskSpace) {
 		t.Fatalf("disk space err = %v, want errDiskSpace", err)
 	}
 	srvOKSpace := &jobServer{checkSpaceFn: func() error { return nil }}
-	if _, _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", Bundle: "missing.tar.gz"}); !errors.Is(err, errWorkspace) {
+	if _, _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", Bundle: "missing.tar.gz"}, 0); !errors.Is(err, errWorkspace) {
 		t.Fatalf("missing bundle err = %v, want errWorkspace", err)
 	}
-	if _, _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", ResumeFrom: testJobID1}); !errors.Is(err, errWorkspace) {
+	if _, _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", ResumeFrom: testJobID1}, 0); !errors.Is(err, errWorkspace) {
 		t.Fatalf("missing resume workspace err = %v, want errWorkspace", err)
 	}
-	if _, _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", Bundle: "good.tar.gz"}); err != nil {
+	if _, _, err := srvOKSpace.validateStartResources(microvm.Request{Command: "echo ok", Bundle: "good.tar.gz"}, 0); err != nil {
 		t.Fatalf("valid start resources err = %v", err)
 	}
 	// Default checkFreeSpace runs against temp jobsDir without panicking.
@@ -423,7 +701,7 @@ func TestStepJobIDChainingAndCredentialInjection(t *testing.T) {
 	srv := &jobServer{
 		credentialsDir: credDir,
 		checkSpaceFn:   func() error { return nil },
-		runVMFn: func(_ context.Context, res *microvm.Result, req microvm.Request, _ string, secrets map[string]string) error {
+		runVMFn: func(_ context.Context, _ tapSlotSpec, res *microvm.Result, req microvm.Request, _ string, secrets map[string]string) error {
 			seenReq = req
 			seenSecrets = secrets
 			code := 0
@@ -441,17 +719,7 @@ func TestStepJobIDChainingAndCredentialInjection(t *testing.T) {
 		t.Fatalf("step1 submit status = %d (%s), want 200", rec.Code, rec.Body.String())
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		rec = httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/"+step1, nil))
-		var res microvm.Result
-		_ = json.NewDecoder(rec.Body).Decode(&res)
-		if res.State == "completed" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForJobState(t, mux, step1, "completed")
 
 	if seenReq.Model != "gemini-4-neon-medium" || seenSecrets["AGY_OAUTH_TOKEN"] != "oauth-live-secret" || seenSecrets["FORGEJO_TOKEN"] != "forgejo-live-secret" {
 		t.Fatalf("unexpected vm inputs: req=%+v secrets=%+v", seenReq, seenSecrets)
@@ -490,7 +758,6 @@ func TestCustomRootfsImageValidationAndRunnerStatus(t *testing.T) {
 	if err := os.Symlink(targetFile, filepath.Join(imagesPath(), "link.ext4")); err != nil {
 		t.Fatal(err)
 	}
-	// Regular custom image.
 	const customImg = "proj-go-1.26.ext4"
 	if err := os.WriteFile(filepath.Join(imagesPath(), customImg), []byte("ext4-bytes"), 0600); err != nil {
 		t.Fatal(err)
@@ -501,7 +768,7 @@ func TestCustomRootfsImageValidationAndRunnerStatus(t *testing.T) {
 	var seenImage string
 	srv := &jobServer{
 		checkSpaceFn: func() error { return nil },
-		runVMFn: func(ctx context.Context, res *microvm.Result, req microvm.Request, _ string, _ map[string]string) error {
+		runVMFn: func(ctx context.Context, _ tapSlotSpec, res *microvm.Result, req microvm.Request, _ string, _ map[string]string) error {
 			seenImage = req.Image
 			close(started)
 			select {
@@ -523,51 +790,35 @@ func TestCustomRootfsImageValidationAndRunnerStatus(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("idle /status code = %d, want 200", rec.Code)
 	}
-	if got := strings.TrimSpace(rec.Body.String()); got != `{"status":"ok","busy":false,"active_job_id":"","active_image":""}` {
-		t.Fatalf("idle /status body = %s", got)
+	var idleStatus runnerStatusResponse
+	if err := json.NewDecoder(rec.Body).Decode(&idleStatus); err != nil {
+		t.Fatalf("decode idle /status: %v", err)
+	}
+	if idleStatus.Status != "ok" || idleStatus.Busy || idleStatus.Capacity != 3 ||
+		idleStatus.ActiveCount != 0 || idleStatus.ProdActiveCount != 0 || idleStatus.StagingActiveCount != 0 ||
+		idleStatus.ActiveJobID != "" || idleStatus.ActiveImage != "" || len(idleStatus.ActiveJobs) != 0 {
+		t.Fatalf("idle /status = %+v", idleStatus)
 	}
 
-	// Missing custom image -> 404.
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"missing.ext4"}`)))
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("missing image status = %d (%s), want 404", rec.Code, rec.Body.String())
+	// Missing, directory, empty, symlink, and invalid custom images rejected.
+	for _, img := range []string{"missing.ext4", "dir.ext4", "empty.ext4", "link.ext4"} {
+		rec = httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"`+img+`"}`)))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("image %q status = %d (%s), want 404", img, rec.Code, rec.Body.String())
+		}
 	}
 
-	// Directory as custom image -> 404.
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"dir.ext4"}`)))
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("directory image status = %d (%s), want 404", rec.Code, rec.Body.String())
-	}
-
-	// Empty (0-byte) file as custom image -> 404.
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"empty.ext4"}`)))
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("empty image status = %d (%s), want 404", rec.Code, rec.Body.String())
-	}
-
-	// Symlink as custom image -> 404.
-	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"link.ext4"}`)))
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("symlink image status = %d (%s), want 404", rec.Code, rec.Body.String())
-	}
-
-	// Invalid image name via HTTP -> 400.
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"../outside.ext4"}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid image name status = %d (%s), want 400", rec.Code, rec.Body.String())
 	}
-
-	// Direct rootfsSourcePath rejects invalid name.
 	if _, err := rootfsSourcePath("../outside.ext4"); !errors.Is(err, errRootfsImage) {
 		t.Fatalf("rootfsSourcePath traversal err = %v, want errRootfsImage", err)
 	}
 
-	// Valid custom image starts job and populates GET /status while running.
+	// Valid custom image starts job and populates GET /status while running (1 of 3 slots -> busy=false, active_job_id set).
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/jobs/"+testJobID1, strings.NewReader(`{"command":"echo ok","image":"`+customImg+`"}`)))
 	if rec.Code != http.StatusOK {
@@ -578,37 +829,35 @@ func TestCustomRootfsImageValidationAndRunnerStatus(t *testing.T) {
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("busy /status code = %d, want 200", rec.Code)
+		t.Fatalf("active /status code = %d, want 200", rec.Code)
 	}
-	var busyStatus runnerStatusResponse
-	if err := json.NewDecoder(rec.Body).Decode(&busyStatus); err != nil {
-		t.Fatalf("decode busy /status: %v", err)
+	var activeStatus runnerStatusResponse
+	if err := json.NewDecoder(rec.Body).Decode(&activeStatus); err != nil {
+		t.Fatalf("decode active /status: %v", err)
 	}
-	if busyStatus.Status != "ok" || !busyStatus.Busy || busyStatus.ActiveJobID != testJobID1 || busyStatus.ActiveImage != customImg {
-		t.Fatalf("busy /status = %+v, want busy with id=%s image=%s", busyStatus, testJobID1, customImg)
+	if activeStatus.Status != "ok" || activeStatus.Busy || activeStatus.Capacity != 3 ||
+		activeStatus.ActiveCount != 1 || activeStatus.ProdActiveCount != 1 || activeStatus.StagingActiveCount != 0 ||
+		activeStatus.ActiveJobID != testJobID1 || activeStatus.ActiveImage != customImg ||
+		len(activeStatus.ActiveJobs) != 1 || activeStatus.ActiveJobs[0].Slot != 0 ||
+		activeStatus.ActiveJobs[0].TenantEnv != microvm.TenantEnvProd || activeStatus.ActiveJobs[0].Image != customImg {
+		t.Fatalf("active /status = %+v", activeStatus)
 	}
 
 	// Release VM and wait for completion; /status returns idle again.
 	close(release)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		rec = httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/jobs/"+testJobID1, nil))
-		var res microvm.Result
-		_ = json.NewDecoder(rec.Body).Decode(&res)
-		if res.State == "completed" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForJobState(t, mux, testJobID1, "completed")
 	if seenImage != customImg {
 		t.Fatalf("runVMFn saw image = %q, want %q", seenImage, customImg)
 	}
 
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
-	if got := strings.TrimSpace(rec.Body.String()); got != `{"status":"ok","busy":false,"active_job_id":"","active_image":""}` {
-		t.Fatalf("post-completion /status body = %s", got)
+	var postStatus runnerStatusResponse
+	if err := json.NewDecoder(rec.Body).Decode(&postStatus); err != nil {
+		t.Fatalf("decode post /status: %v", err)
+	}
+	if postStatus.Busy || postStatus.ActiveCount != 0 || postStatus.ActiveJobID != "" || len(postStatus.ActiveJobs) != 0 {
+		t.Fatalf("post-completion /status = %+v", postStatus)
 	}
 }
 
@@ -680,7 +929,7 @@ func TestWorkspaceSizeCompatibilityAndDescribeArtifacts(t *testing.T) {
 			_, _, err := srv.validateStartResources(microvm.Request{
 				Command:    "echo ok",
 				ResumeFrom: tc.jobID,
-			})
+			}, 0)
 			if tc.wantOK && err != nil {
 				t.Fatalf("validateStartResources(ResumeFrom=%s) unexpected error: %v", tc.jobID, err)
 			}
@@ -700,7 +949,7 @@ func TestWorkspaceSizeCompatibilityAndDescribeArtifacts(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dirJob, "workspace.ext4"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := srv.validateStartResources(microvm.Request{Command: "echo ok", ResumeFrom: testJobIDDone}); !errors.Is(err, errWorkspace) {
+	if _, _, err := srv.validateStartResources(microvm.Request{Command: "echo ok", ResumeFrom: testJobIDDone}, 0); !errors.Is(err, errWorkspace) {
 		t.Fatalf("directory workspace validateStartResources err = %v, want errWorkspace", err)
 	}
 	if res := describeArtifacts(microvm.Result{ArtifactDir: dirJob}); res.Workspace != "" {
@@ -733,5 +982,118 @@ func TestWorkspaceSizeCompatibilityAndDescribeArtifacts(t *testing.T) {
 	warnWorkspaceTemplateSize(tplDir, capture)
 	if len(warnings) != 0 {
 		t.Fatalf("unexpected warning for 8 GiB template: %v", warnings)
+	}
+}
+
+func TestHatcheryNetScriptThreeSlotPoolAndIsolation(t *testing.T) {
+	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "deploy", "hatchery-net.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "calls.log")
+	stateDirMock := filepath.Join(binDir, "state")
+	if err := os.MkdirAll(stateDirMock, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	writeMockBin := func(name, body string) {
+		t.Helper()
+		p := filepath.Join(binDir, name)
+		if err := os.WriteFile(p, []byte("#!/usr/bin/env bash\nset -euo pipefail\n"+body+"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeMockBin("ip", `
+echo "ip $*" >> "`+logFile+`"
+if [[ "${1:-}" == "-4" && "${2:-}" == "route" ]]; then
+  echo "default via 192.168.1.1 dev eth9 proto dhcp"
+  exit 0
+fi
+if [[ "${1:-}" == "link" && "${2:-}" == "show" ]]; then
+  [[ -f "`+stateDirMock+`/tap-${3}" ]] && exit 0 || exit 1
+fi
+if [[ "${1:-}" == "tuntap" && "${2:-}" == "add" ]]; then
+  touch "`+stateDirMock+`/tap-${4}"
+  exit 0
+fi
+if [[ "${1:-}" == "link" && "${2:-}" == "delete" ]]; then
+  rm -f "`+stateDirMock+`/tap-${4}"
+  exit 0
+fi
+exit 0`)
+
+	writeMockBin("sysctl", `echo "sysctl $*" >> "`+logFile+`"`)
+
+	mockTables := `
+bin_name="$(basename "$0")"
+echo "${bin_name} $*" >> "` + logFile + `"
+if [[ "$*" == *" -C "* ]]; then
+  key="$(printf '%s' "${bin_name}:$*" | tr -cd 'a-zA-Z0-9_-')"
+  [[ -f "` + stateDirMock + `/jump-${key}" ]] && exit 0 || exit 1
+fi
+if [[ "$*" == *" -I "* || "$*" == *" -A "* ]]; then
+  if [[ "$*" == *" PREROUTING "* || "$*" == *" POSTROUTING "* || "$*" == *" INPUT "* || "$*" == *" FORWARD "* ]]; then
+    norm="$(printf '%s' "$*" | sed 's/ -I \([A-Z]*\) 1 / -C \1 /; s/ -A \([A-Z]*\) / -C \1 /')"
+    key="$(printf '%s' "${bin_name}:${norm}" | tr -cd 'a-zA-Z0-9_-')"
+    touch "` + stateDirMock + `/jump-${key}"
+  fi
+fi
+if [[ "$*" == *" -D "* ]]; then
+  norm="$(printf '%s' "$*" | sed 's/ -D \([A-Z]*\) / -C \1 /')"
+  key="$(printf '%s' "${bin_name}:${norm}" | tr -cd 'a-zA-Z0-9_-')"
+  rm -f "` + stateDirMock + `/jump-${key}"
+fi
+exit 0`
+	writeMockBin("iptables", mockTables)
+	writeMockBin("ip6tables", mockTables)
+
+	runNetScript := func(action string) string {
+		t.Helper()
+		cmd := exec.Command("bash", scriptPath, action)
+		cmd.Env = []string{
+			"PATH=" + binDir + ":" + os.Getenv("PATH"),
+			"HATCHERY_TAP_DEV=hatchery-legacy0",
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("hatchery-net.sh %s failed: %v\n%s", action, err, out)
+		}
+		data, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	upLog := runNetScript("up")
+	mustContain := []string{
+		"ip tuntap add dev hatchery-tap0 mode tap user hatchery-vmm",
+		"ip tuntap add dev hatchery-tap1 mode tap user hatchery-vmm",
+		"ip tuntap add dev hatchery-tap2 mode tap user hatchery-vmm",
+		"ip addr replace 10.200.0.1/30 dev hatchery-tap0",
+		"ip addr replace 10.200.0.5/30 dev hatchery-tap1",
+		"ip addr replace 10.200.0.9/30 dev hatchery-tap2",
+		"-A HATCHERY-FORWARD -i hatchery-tap0 -o hatchery-tap1 -j DROP",
+		"-A HATCHERY-FORWARD -i hatchery-tap1 -o hatchery-tap2 -j DROP",
+		"-A HATCHERY-FORWARD -i hatchery-tap2 -o hatchery-tap0 -j DROP",
+		"-A HATCHERY-PREROUTING -i hatchery-tap1 -s 10.200.0.6/32 -d 10.200.0.5 -p udp --dport 53 -j DNAT --to-destination 10.200.0.1:53",
+		"-A HATCHERY-PREROUTING -i hatchery-tap2 -s 10.200.0.10/32 -d 10.200.0.1 -p tcp --dport 8098 -j DNAT --to-destination 127.0.0.1:8098",
+		"-A HATCHERY-POSTROUTING -s 10.200.0.0/30 -o eth9 -j MASQUERADE",
+		"-A HATCHERY-POSTROUTING -s 10.200.0.4/30 -o eth9 -j MASQUERADE",
+		"-A HATCHERY-POSTROUTING -s 10.200.0.8/30 -o eth9 -j MASQUERADE",
+	}
+	for _, needle := range mustContain {
+		if !strings.Contains(upLog, needle) {
+			t.Errorf("hatchery-net.sh up missing rule %q", needle)
+		}
+	}
+
+	downLog := runNetScript("down")
+	for _, tap := range []string{"hatchery-tap0", "hatchery-tap1", "hatchery-tap2"} {
+		if !strings.Contains(downLog, "ip link delete dev "+tap) {
+			t.Errorf("hatchery-net.sh down did not delete %s", tap)
+		}
 	}
 }

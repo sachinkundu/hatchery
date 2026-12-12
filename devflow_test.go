@@ -244,7 +244,9 @@ type fakeForgeProvider struct {
 	markReadyResp  forge.PullRequest
 	markReadyErr   error
 	mergedPRs      []int
+	mergeCalls     int
 	mergeErr       error
+	mergeErrs      []error
 
 	ciResponses []forge.CIStatus
 	ciErrs      []error
@@ -345,6 +347,15 @@ func (f *fakeForgeProvider) MarkPRReady(_ context.Context, _ string, number int)
 }
 
 func (f *fakeForgeProvider) MergePR(_ context.Context, _ string, number int) error {
+	idx := f.mergeCalls
+	f.mergeCalls++
+	if idx < len(f.mergeErrs) {
+		if err := f.mergeErrs[idx]; err != nil {
+			return err
+		}
+		f.mergedPRs = append(f.mergedPRs, number)
+		return nil
+	}
 	if f.mergeErr != nil {
 		return f.mergeErr
 	}
@@ -2373,6 +2384,54 @@ func TestDevFlowDAGRegistersOpenWIPPR(t *testing.T) {
 	}
 	if slices.Contains(got, "open-pr") {
 		t.Fatalf("dev-flow DAG must not register open-pr: %v", got)
+	}
+
+	// Verify per-repo serialization is attached strictly to archive-change on dev-flow.
+	archConc := archiveChangeConcurrency()
+	if archConc == nil || archConc.Expression != bugFlowRepoConcurrencyExpr {
+		t.Fatalf("archiveChangeConcurrency expression = %+v, want %q", archConc, bugFlowRepoConcurrencyExpr)
+	}
+	if archConc.MaxRuns == nil || *archConc.MaxRuns != 1 {
+		t.Fatalf("archiveChangeConcurrency MaxRuns = %v, want 1", archConc.MaxRuns)
+	}
+	if archConc.LimitStrategy == nil || *archConc.LimitStrategy != hatchet.GroupRoundRobin {
+		t.Fatalf("archiveChangeConcurrency LimitStrategy = %v, want %v", archConc.LimitStrategy, hatchet.GroupRoundRobin)
+	}
+	dumpReq, _, _, _ := wf.Dump()
+	dumpJSON, err := json.Marshal(dumpReq)
+	if err != nil {
+		t.Fatalf("marshal dev-flow Dump(): %v", err)
+	}
+	var dumped struct {
+		Tasks []struct {
+			ReadableID  string `json:"readable_id"`
+			Concurrency []struct {
+				Expression    string `json:"expression"`
+				MaxRuns       int32  `json:"max_runs"`
+				LimitStrategy int32  `json:"limit_strategy"`
+			} `json:"concurrency"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(dumpJSON, &dumped); err != nil {
+		t.Fatalf("unmarshal dev-flow Dump(): %v", err)
+	}
+	foundArchiveTask := false
+	for _, task := range dumped.Tasks {
+		if task.ReadableID == "archive-change" {
+			foundArchiveTask = true
+			if len(task.Concurrency) != 1 ||
+				task.Concurrency[0].Expression != bugFlowRepoConcurrencyExpr ||
+				task.Concurrency[0].MaxRuns != 1 {
+				t.Fatalf("archive-change dumped concurrency = %+v (raw=%s)", task.Concurrency, string(dumpJSON))
+			}
+			continue
+		}
+		if len(task.Concurrency) != 0 {
+			t.Fatalf("expected non-archive dev-flow task %q to run concurrently without per-repo lock, got %+v", task.ReadableID, task.Concurrency)
+		}
+	}
+	if !foundArchiveTask {
+		t.Fatalf("archive-change task not found in dumped dev-flow proto: %s", string(dumpJSON))
 	}
 
 	// Verify bug-flow retains its post-fix open-pr node and sandbox stage.

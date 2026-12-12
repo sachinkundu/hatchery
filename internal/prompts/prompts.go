@@ -36,6 +36,7 @@ const (
 	ExploratoryTester Name = "exploratory_tester"
 	Compounder        Name = "compounder"
 	FeedbackTriager   Name = "feedback_triager"
+	EpicPlanner       Name = "epic_planner"
 )
 
 // AllNames returns all required agent prompt template names in canonical order.
@@ -61,6 +62,7 @@ func AllNames() []Name {
 		ExploratoryTester,
 		Compounder,
 		FeedbackTriager,
+		EpicPlanner,
 	}
 }
 
@@ -85,6 +87,7 @@ var knownNames = map[Name]any{
 	ExploratoryTester: ExploratoryTesterData{},
 	Compounder:        CompounderData{},
 	FeedbackTriager:   FeedbackTriagerData{},
+	EpicPlanner:       EpicPlannerData{},
 }
 
 // IsKnown reports whether name is a recognized prompt identifier.
@@ -460,6 +463,17 @@ type FeedbackTriagerData struct {
 	DesignSystemPath   string
 	ScreensPath        string
 	ExistingIssuesJSON string
+}
+
+// EpicPlannerData holds variables for epic_planner.tmpl (epic-launch read-only DAG & cross-slice scope planner).
+type EpicPlannerData struct {
+	EpicID          string
+	EpicTitle       string
+	EpicDescription string
+	Repo            string
+	BaseBranch      string
+	SubtreeSummary  string
+	ContextDir      string
 }
 
 // Loader fetches raw prompt template text by name.

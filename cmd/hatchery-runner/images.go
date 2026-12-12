@@ -46,13 +46,14 @@ func pinnedImagesMap() map[string]struct{} {
 }
 
 func (s *jobServer) activeImageMap() map[string]struct{} {
-	s.mu.Lock()
-	active := s.activeImage
-	s.mu.Unlock()
 	pinned := pinnedImagesMap()
-	if active != "" {
-		pinned[active] = struct{}{}
+	s.mu.Lock()
+	for _, lease := range s.slots {
+		if lease != nil && lease.image != "" {
+			pinned[lease.image] = struct{}{}
+		}
 	}
+	s.mu.Unlock()
 	return pinned
 }
 
@@ -142,11 +143,10 @@ func (s *jobServer) ensureImage(w http.ResponseWriter, r *http.Request) {
 var errJobRunning = errors.New("workspace archive is still being written by a running job")
 
 func (s *jobServer) checkEnsurePrerequisites(jobID string) error {
-	spaceCheck := checkFreeSpace
-	if s.checkSpaceFn != nil {
-		spaceCheck = s.checkSpaceFn
-	}
-	if err := spaceCheck(); err != nil {
+	s.mu.Lock()
+	activeCount, _, _ := s.inspectSlotsLocked()
+	s.mu.Unlock()
+	if err := s.checkSpaceForActiveCount(activeCount); err != nil {
 		return err
 	}
 	if result, err := s.lookup(jobID); err == nil && result.State == "running" {

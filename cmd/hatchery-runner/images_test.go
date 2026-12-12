@@ -110,7 +110,10 @@ func TestEnsureImageEndpoint(t *testing.T) {
 	runner := &stubRootfsRunner{}
 	srv := &jobServer{
 		checkSpaceFn: func() error { return nil },
-		activeImage:  "active-running-0123456789abcdef.ext4",
+		slots: [runnerSlotCapacity]*activeSlot{
+			0: {slot: 0, jobID: testJobID1, tenantEnv: microvm.TenantEnvProd, image: "active-running-0123456789abcdef.ext4"},
+			2: {slot: 2, jobID: testJobID2, tenantEnv: microvm.TenantEnvStaging, image: "active-staging-fedcba9876543210.ext4"},
+		},
 		imageBuilder: &rootfs.Builder{
 			ImagesDir:    imagesPath(),
 			HarnessDir:   hDir,
@@ -121,10 +124,16 @@ func TestEnsureImageEndpoint(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /images/ensure", srv.ensureImage)
 
-	// Verify activeImageMap reflects active VM image.
+	// Verify activeImageMap reflects all active VM slot images plus pinned images.
 	active := srv.activeImageMap()
-	if _, ok := active["active-running-0123456789abcdef.ext4"]; !ok {
-		t.Fatalf("activeImageMap missing active image: %+v", active)
+	for _, wantPinned := range []string{
+		"active-running-0123456789abcdef.ext4",
+		"active-staging-fedcba9876543210.ext4",
+		pinnedIOSPlanningImage,
+	} {
+		if _, ok := active[wantPinned]; !ok {
+			t.Fatalf("activeImageMap missing %q: %+v", wantPinned, active)
+		}
 	}
 
 	// 1. Explicit Dockerfile builds on miss, then hits cache on second call.
@@ -295,7 +304,7 @@ func TestActiveImageMapPinsIOSPlanningImageFromLRU(t *testing.T) {
 		t.Fatalf("idle activeImageMap missing %s: %+v", pinnedIOSPlanningImage, idleActive)
 	}
 
-	srv.activeImage = "active-running-0123456789abcdef.ext4"
+	srv.slots[1] = &activeSlot{slot: 1, jobID: testJobID1, tenantEnv: microvm.TenantEnvProd, image: "active-running-0123456789abcdef.ext4"}
 	busyActive := srv.activeImageMap()
 	if _, ok := busyActive[pinnedIOSPlanningImage]; !ok {
 		t.Fatalf("busy activeImageMap missing %s: %+v", pinnedIOSPlanningImage, busyActive)

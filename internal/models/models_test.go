@@ -57,6 +57,7 @@ func TestDefaultAndFallbackConfigs(t *testing.T) {
 		RoleBugVerifier:       "ultra/gemini-4-neon-high",
 		RoleCompounder:        "ultra/gemini-4-neon-high",
 		RoleFeedbackTriager:   "ultra/gemini-4-neon-high",
+		RoleEpicPlanner:       "ultra/gemini-4-carbon-high",
 	}
 	for _, role := range AllRoles() {
 		got, err := ResolveRole(fb, ResolveInput{Env: EnvProd, Role: role})
@@ -439,6 +440,29 @@ func TestResolveRoleSixLayerPrecedence(t *testing.T) {
 	if got.ID != "ultra/claude-opus-5-5-high" || got.Runner != RunnerAgy {
 		t.Fatalf("zero Config Layer 6 got %+v", got)
 	}
+
+	// Epic planner defaults to primary high-reasoning planner model across DefaultConfig, legacy profiles omitting epic_planner, and overrides.
+	defCfg := DefaultConfig()
+	epicDefault, err := ResolveRole(defCfg, ResolveInput{Env: EnvProd, Role: RoleEpicPlanner})
+	if err != nil {
+		t.Fatalf("ResolveRole(DefaultConfig, epic_planner) error: %v", err)
+	}
+	if epicDefault.ID != "ultra/gemini-4-carbon-high" || epicDefault.Runner != RunnerAgy || epicDefault.Credential != CredentialAgy {
+		t.Fatalf("DefaultConfig epic_planner = %+v, want ultra/gemini-4-carbon-high", epicDefault)
+	}
+	delete(defCfg.Profiles[ProfileMeliousReviews], RoleEpicPlanner)
+	epicFallback, err := ResolveRole(defCfg, ResolveInput{Env: EnvProd, Role: RoleEpicPlanner})
+	if err != nil || epicFallback.ID != "ultra/gemini-4-carbon-high" {
+		t.Fatalf("legacy profile omitting epic_planner = (%+v, %v), want ultra/gemini-4-carbon-high", epicFallback, err)
+	}
+	epicOverride, err := ResolveRole(DefaultConfig(), ResolveInput{
+		Env:              EnvProd,
+		Role:             RoleEpicPlanner,
+		PayloadOverrides: map[string]string{RoleEpicPlanner: "melious/glm-5.3"},
+	})
+	if err != nil || epicOverride.ID != "melious/glm-5.3" || epicOverride.Runner != RunnerOpenCode {
+		t.Fatalf("epic_planner text-only override = (%+v, %v), want melious/glm-5.3 via opencode", epicOverride, err)
+	}
 }
 
 func TestResolveRoleLeafParentInheritance(t *testing.T) {
@@ -686,6 +710,12 @@ func TestSaveAtomicVersioningPermissionsAndConflict(t *testing.T) {
 	// Creating a non-existent file with expectedVersion != 0 returns ErrVersionConflict.
 	if _, err := SaveAtomic(path, DefaultConfig(), 1); !errors.Is(err, ErrVersionConflict) {
 		t.Fatalf("SaveAtomic(missing, expected=1) error = %v, want ErrVersionConflict", err)
+	}
+	if _, err := SaveAtomic("   ", DefaultConfig(), 0); err == nil {
+		t.Fatalf("SaveAtomic(blank path) succeeded, want error")
+	}
+	if _, err := SaveAtomic(path, DefaultConfig(), -1); err == nil {
+		t.Fatalf("SaveAtomic(negative expectedVersion) succeeded, want error")
 	}
 
 	// Creating with expectedVersion == 0 succeeds and sets Version = 1 with mode 0644.

@@ -617,3 +617,405 @@ func TestClassifyIssueEvent_UIDesignPropagation(t *testing.T) {
 		t.Fatalf("expected zero UIDesign to be omitted via omitzero, got %s", encodedNonIOS)
 	}
 }
+
+func TestHasEpicTitlePrefixAndIsContainer(t *testing.T) {
+	prefixCases := []struct {
+		title string
+		want  bool
+	}{
+		{"[Epic] Native Epic Orchestration", true},
+		{"  [epic]: Multi-task feature", true},
+		{"[EPIC]", true},
+		{"Epic: without brackets", false},
+		{"[Epicurean] recipe", false},
+		{"", false},
+	}
+	for _, tc := range prefixCases {
+		if got := HasEpicTitlePrefix(tc.title); got != tc.want {
+			t.Fatalf("HasEpicTitlePrefix(%q) = %v, want %v", tc.title, got, tc.want)
+		}
+	}
+
+	containerCases := []struct {
+		name  string
+		issue WebhookIssueData
+		want  bool
+	}{
+		{
+			name:  "child count > 0",
+			issue: WebhookIssueData{Title: "Feature container", ChildCount: 2},
+			want:  true,
+		},
+		{
+			name:  "Epic label case-insensitive",
+			issue: WebhookIssueData{Title: "Wave launch", Labels: []IssueLabel{{Name: " epic "}}},
+			want:  true,
+		},
+		{
+			name:  "[Epic] title prefix",
+			issue: WebhookIssueData{Title: " [Epic] Launch V2"},
+			want:  true,
+		},
+		{
+			name:  "regular leaf issue",
+			issue: WebhookIssueData{Title: "Fix parser edge case", Labels: []IssueLabel{{Name: "Bug"}}},
+			want:  false,
+		},
+	}
+	for _, tc := range containerCases {
+		if got := tc.issue.IsContainer(); got != tc.want {
+			t.Fatalf("%s: WebhookIssueData.IsContainer() = %v, want %v", tc.name, got, tc.want)
+		}
+		full := Issue{
+			Title:      tc.issue.Title,
+			Labels:     tc.issue.Labels,
+			ChildCount: tc.issue.ChildCount,
+		}
+		if got := full.IsContainer(); got != tc.want {
+			t.Fatalf("%s: Issue.IsContainer() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestClassifyIssueEventWithContext_EpicOrchestrationRouting(t *testing.T) {
+	cfg := RouterConfig{
+		AppActorID:    "app-1",
+		TriggerStates: []string{"Ready", "Todo"},
+		Projects: map[string]ProjectConfig{
+			"hatchery-test": {
+				Repo: "sachin/hatchery-test",
+				Env:  EnvStaging,
+			},
+		},
+	}
+	humanActor := &WebhookActor{ID: "human-1", Name: "Sachin", Type: "user"}
+	proj := &Project{ID: "p-1", Name: "hatchery-test"}
+
+	updateEv := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       humanActor,
+		UpdatedFrom: map[string]any{"stateId": "st-prev"},
+	}
+	createEv := WebhookEvent{
+		Action: "create",
+		Type:   "Issue",
+		Actor:  humanActor,
+	}
+
+	tests := []struct {
+		name          string
+		event         WebhookEvent
+		issue         WebhookIssueData
+		prevStateName string
+		wantKind      ActionKind
+		check         func(t *testing.T, res ClassifiedAction)
+	}{
+		{
+			name:  "container moving to In Progress triggers epic-launch (even with Bug label)",
+			event: updateEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-470",
+				Identifier: "SAC-470",
+				Title:      "[Epic] Multi-slice feature",
+				ChildCount: 3,
+				Labels:     []IssueLabel{{Name: "Epic"}, {Name: "Bug"}},
+				State:      &WorkflowState{ID: "st-ip", Name: "In Progress", Type: "started"},
+				Project:    proj,
+			},
+			wantKind: ActionTriggerEpicLaunch,
+			check: func(t *testing.T, res ClassifiedAction) {
+				if res.Env != EnvStaging || res.Trigger == nil || res.Trigger.IssueID != "SAC-470" || res.Trigger.Repo != "sachin/hatchery-test" {
+					t.Fatalf("unexpected epic-launch result: %+v trigger=%+v", res, res.Trigger)
+				}
+				if res.Trigger.AutoMerge != nil {
+					t.Fatalf("expected AutoMerge=nil on container launch, got %v", res.Trigger.AutoMerge)
+				}
+			},
+		},
+		{
+			name:  "container moving to Ready or Todo triggers epic-launch",
+			event: updateEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-471",
+				Identifier: "SAC-471",
+				Title:      "Feature with children",
+				ChildCount: 2,
+				State:      &WorkflowState{ID: "st-ready", Name: "Ready", Type: "unstarted"},
+				Project:    proj,
+			},
+			wantKind: ActionTriggerEpicLaunch,
+		},
+		{
+			name:  "top-level container created directly in In Progress triggers epic-launch",
+			event: createEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-472",
+				Identifier: "SAC-472",
+				Title:      "Epic label container",
+				Labels:     []IssueLabel{{Name: "Epic"}},
+				State:      &WorkflowState{ID: "st-ip", Name: "In Progress", Type: "started"},
+				Project:    proj,
+			},
+			wantKind: ActionTriggerEpicLaunch,
+		},
+		{
+			name: "container updated with identical stateId in updatedFrom is ignored",
+			event: WebhookEvent{
+				Action:      "update",
+				Type:        "Issue",
+				Actor:       humanActor,
+				UpdatedFrom: map[string]any{"stateId": "st-ip"},
+			},
+			issue: WebhookIssueData{
+				ID:         "uuid-470",
+				Identifier: "SAC-470",
+				Title:      "[Epic] Same state edit",
+				StateID:    "st-ip",
+				State:      &WorkflowState{ID: "st-ip", Name: "In Progress", Type: "started"},
+				Project:    proj,
+			},
+			wantKind: ActionIgnore,
+		},
+		{
+			name:  "container moved to non-trigger state Backlog or Done is ignored",
+			event: updateEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-470",
+				Identifier: "SAC-470",
+				Title:      "[Epic] Paused epic",
+				ChildCount: 4,
+				State:      &WorkflowState{ID: "st-done", Name: "Done", Type: "completed"},
+				Project:    proj,
+			},
+			wantKind: ActionIgnore,
+		},
+		{
+			name:  "safe epic authoring ignores child created under Backlog parent",
+			event: createEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-501",
+				Identifier: "SAC-501",
+				Title:      "Child slice 1",
+				State:      &WorkflowState{ID: "st-todo", Name: "Todo", Type: "unstarted"},
+				Parent:     &RelatedIssue{ID: "uuid-470", Identifier: "SAC-470", State: WorkflowState{Name: "Backlog"}},
+				Project:    proj,
+			},
+			wantKind: ActionIgnore,
+			check: func(t *testing.T, res ClassifiedAction) {
+				if res.Reason != "child created under unstarted parent container" {
+					t.Fatalf("Reason = %q, want unstarted parent reason", res.Reason)
+				}
+			},
+		},
+		{
+			name:  "safe epic authoring ignores child created under parent with empty state",
+			event: createEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-501",
+				Identifier: "SAC-501",
+				Title:      "[Epic] Nested sub-container",
+				State:      &WorkflowState{ID: "st-todo", Name: "Todo"},
+				Parent:     &RelatedIssue{ID: "uuid-470", Identifier: "SAC-470"},
+				Project:    proj,
+			},
+			wantKind: ActionIgnore,
+		},
+		{
+			name:  "child created in Todo under an active In Progress parent triggers dev-flow",
+			event: createEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-501",
+				Identifier: "SAC-501",
+				Title:      "Hot-added slice",
+				State:      &WorkflowState{ID: "st-todo", Name: "Todo", Type: "unstarted"},
+				Parent:     &RelatedIssue{ID: "uuid-470", Identifier: "SAC-470", State: WorkflowState{Name: "In Progress", Type: "started"}},
+				Project:    proj,
+			},
+			wantKind: ActionTriggerFlow,
+		},
+		{
+			name:  "human completing child under parent triggers epic-reconcile",
+			event: updateEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-504",
+				Identifier: "SAC-504",
+				Title:      "[Ops] Provision TAP rules",
+				State:      &WorkflowState{ID: "st-done", Name: "Done", Type: "completed"},
+				Parent:     &RelatedIssue{ID: "uuid-470", Identifier: "SAC-470"},
+				Project:    proj,
+			},
+			wantKind: ActionTriggerEpicReconcile,
+			check: func(t *testing.T, res ClassifiedAction) {
+				if res.Env != EnvStaging || res.EpicReconcile == nil {
+					t.Fatalf("unexpected reconcile action: %+v", res)
+				}
+				if res.EpicReconcile.EpicID != "SAC-470" || res.EpicReconcile.Trigger != "webhook:SAC-504" ||
+					res.EpicReconcile.Project != "hatchery-test" || res.EpicReconcile.Repo != "sachin/hatchery-test" {
+					t.Fatalf("unexpected EpicReconcile payload: %+v", res.EpicReconcile)
+				}
+			},
+		},
+		{
+			name:  "human canceling external blocker without parent triggers epic-reconcile with sorted BlockedIDs",
+			event: updateEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-499",
+				Identifier: "SAC-499",
+				Title:      "External migration prerequisite",
+				State:      &WorkflowState{ID: "st-canc", Name: "Canceled", Type: "canceled"},
+				Blocks: []RelatedIssue{
+					{ID: "u-503", Identifier: "SAC-503"},
+					{ID: "u-502", Identifier: "SAC-502"},
+					{ID: "u-502", Identifier: "sac-502"},
+				},
+				Project: proj,
+			},
+			wantKind: ActionTriggerEpicReconcile,
+			check: func(t *testing.T, res ClassifiedAction) {
+				if res.EpicReconcile == nil || res.EpicReconcile.EpicID != "" || res.EpicReconcile.Trigger != "webhook:SAC-499" {
+					t.Fatalf("unexpected external blocker EpicReconcile: %+v", res.EpicReconcile)
+				}
+				if !slices.Equal(res.EpicReconcile.BlockedIDs, []string{"SAC-502", "SAC-503"}) {
+					t.Fatalf("BlockedIDs = %v, want [SAC-502 SAC-503]", res.EpicReconcile.BlockedIDs)
+				}
+			},
+		},
+		{
+			name:  "parent with UUID only falls back to Parent.ID in EpicReconcilePayload",
+			event: updateEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-505",
+				Identifier: "SAC-505",
+				Title:      "Child completed",
+				State:      &WorkflowState{ID: "st-done", Name: "Done"},
+				Parent:     &RelatedIssue{ID: "parent-uuid-only"},
+				Project:    proj,
+			},
+			wantKind: ActionTriggerEpicReconcile,
+			check: func(t *testing.T, res ClassifiedAction) {
+				if res.EpicReconcile == nil || res.EpicReconcile.EpicID != "parent-uuid-only" {
+					t.Fatalf("EpicID = %v, want parent-uuid-only", res.EpicReconcile)
+				}
+			},
+		},
+		{
+			name:  "standalone leaf without parent or outbound blocks moved to Done is ignored",
+			event: updateEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-800",
+				Identifier: "SAC-800",
+				Title:      "Standalone task",
+				State:      &WorkflowState{ID: "st-done", Name: "Done", Type: "completed"},
+				Project:    proj,
+			},
+			wantKind: ActionIgnore,
+		},
+		{
+			name:          "epic child dragged from Plan Review to In Progress preserves plan approve gate",
+			event:         updateEv,
+			prevStateName: "Plan Review",
+			issue: WebhookIssueData{
+				ID:         "uuid-501",
+				Identifier: "SAC-501",
+				Title:      "Child slice in plan review",
+				State:      &WorkflowState{ID: "st-ip", Name: "In Progress", Type: "started"},
+				Parent:     &RelatedIssue{ID: "uuid-470", Identifier: "SAC-470"},
+				Project:    proj,
+			},
+			wantKind: ActionHumanResponse,
+			check: func(t *testing.T, res ClassifiedAction) {
+				if res.HumanResponse == nil || res.HumanResponse.Gate != "plan" || res.HumanResponse.Action != "approve" {
+					t.Fatalf("unexpected plan gate response: %+v", res.HumanResponse)
+				}
+			},
+		},
+		{
+			name:          "epic child dragged from Plan Review to Canceled preserves plan abort gate",
+			event:         updateEv,
+			prevStateName: "Plan Review",
+			issue: WebhookIssueData{
+				ID:         "uuid-501",
+				Identifier: "SAC-501",
+				Title:      "Child slice aborted in plan review",
+				State:      &WorkflowState{ID: "st-canc", Name: "Canceled", Type: "canceled"},
+				Parent:     &RelatedIssue{ID: "uuid-470", Identifier: "SAC-470"},
+				Project:    proj,
+			},
+			wantKind: ActionHumanResponse,
+			check: func(t *testing.T, res ClassifiedAction) {
+				if res.HumanResponse == nil || res.HumanResponse.Gate != "plan" || res.HumanResponse.Action != "abort" {
+					t.Fatalf("unexpected plan abort response: %+v", res.HumanResponse)
+				}
+			},
+		},
+		{
+			name:  "blocked leaf entering Todo with incomplete blockers returns hold_blocked_leaf",
+			event: updateEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-503",
+				Identifier: "SAC-503",
+				Title:      "Wave 2 slice",
+				State:      &WorkflowState{ID: "st-todo", Name: "Todo", Type: "unstarted"},
+				BlockedBy: []RelatedIssue{
+					{ID: "u-502", Identifier: "SAC-502", State: WorkflowState{Name: "In Progress", Type: "started"}},
+					{ID: "u-500", Identifier: "SAC-500", State: WorkflowState{Name: "Done", Type: "completed"}},
+					{ID: "u-501", Identifier: "SAC-501", State: WorkflowState{Name: "Todo", Type: "unstarted"}},
+					{ID: "u-498", Identifier: "SAC-498", State: WorkflowState{Name: "Canceled", Type: "canceled"}},
+				},
+				Project: proj,
+			},
+			wantKind: ActionHoldBlockedLeaf,
+			check: func(t *testing.T, res ClassifiedAction) {
+				if res.Env != EnvStaging || res.BlockedLeaf == nil || res.BlockedLeaf.IssueID != "SAC-503" {
+					t.Fatalf("unexpected BlockedLeaf action: %+v", res)
+				}
+				if !slices.Equal(res.BlockedLeaf.BlockerIDs, []string{"SAC-501", "SAC-502"}) {
+					t.Fatalf("BlockerIDs = %v, want [SAC-501 SAC-502]", res.BlockedLeaf.BlockerIDs)
+				}
+			},
+		},
+		{
+			name:  "leaf entering Todo with only completed and canceled blockers triggers dev-flow",
+			event: updateEv,
+			issue: WebhookIssueData{
+				ID:         "uuid-503",
+				Identifier: "SAC-503",
+				Title:      "Unblocked Wave 2 slice",
+				State:      &WorkflowState{ID: "st-todo", Name: "Todo", Type: "unstarted"},
+				BlockedBy: []RelatedIssue{
+					{ID: "u-501", Identifier: "SAC-501", State: WorkflowState{Name: "Done", Type: "completed"}},
+					{ID: "u-502", Identifier: "SAC-502", State: WorkflowState{Name: "Canceled", Type: "canceled"}},
+				},
+				Project: proj,
+			},
+			wantKind: ActionTriggerFlow,
+		},
+		{
+			name: "unsupported remove action is ignored",
+			event: WebhookEvent{
+				Action: "remove",
+				Type:   "Issue",
+				Actor:  humanActor,
+			},
+			issue: WebhookIssueData{
+				ID:         "uuid-503",
+				Identifier: "SAC-503",
+				Project:    proj,
+			},
+			wantKind: ActionIgnore,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res := ClassifyIssueEventWithContext(tc.event, tc.issue, cfg, tc.prevStateName, "")
+			if res.Kind != tc.wantKind {
+				t.Fatalf("Kind = %s (reason=%q), want %s", res.Kind, res.Reason, tc.wantKind)
+			}
+			if tc.check != nil {
+				tc.check(t, res)
+			}
+		})
+	}
+}

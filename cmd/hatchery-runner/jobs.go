@@ -23,35 +23,107 @@ import (
 	"hatchery/internal/rootfs"
 )
 
-// minimumFreeBytes enforces a 12 GiB admission floor so a single 8 GiB sparse
-// workspace.ext4 can fill completely while leaving ~4 GiB of host headroom.
-const minimumFreeBytes = 12 << 30
+const (
+	hostHeadroomBytes uint64 = 4 << 30
+	// minimumFreeBytes enforces a 12 GiB baseline admission floor so a single 8 GiB
+	// sparse workspace.ext4 can fill completely while leaving ~4 GiB of host headroom.
+	minimumFreeBytes uint64 = hostHeadroomBytes + uint64(microvm.WorkspaceBytes)
+)
+
+// requiredFreeBytes scales the free-disk admission floor with the number of active
+// VM slots: 12 GiB for the 1st VM, 20 GiB for the 2nd VM, and 28 GiB for the 3rd VM.
+func requiredFreeBytes(activeCount int) uint64 {
+	if activeCount < 0 {
+		activeCount = 0
+	}
+	return hostHeadroomBytes + uint64(activeCount+1)*uint64(microvm.WorkspaceBytes)
+}
 
 type jobRecord struct {
 	microvm.Result
 	RequestHash [32]byte `json:"request_hash"`
 }
 
+type activeSlot struct {
+	slot      int
+	jobID     string
+	tenantEnv string
+	image     string
+	stop      context.CancelFunc
+}
+
 type jobServer struct {
 	vmmUID, vmmGID int
 	credentialsDir string
-	runVMFn        func(ctx context.Context, result *microvm.Result, request microvm.Request, bundle string, secrets map[string]string) error
+	runVMFn        func(ctx context.Context, slot tapSlotSpec, result *microvm.Result, request microvm.Request, bundle string, secrets map[string]string) error
 	checkSpaceFn   func() error
+	freeBytesFn    func(path string) (uint64, error)
 	imageBuilder   *rootfs.Builder
 
-	mu          sync.Mutex
-	activeID    string
-	activeImage string
-	stop        context.CancelFunc
+	mu    sync.Mutex
+	slots [runnerSlotCapacity]*activeSlot
 }
 
 var (
 	errBusy        = errors.New("sandbox runner is busy")
 	errConflict    = errors.New("job ID was submitted with a different request")
-	errDiskSpace   = errors.New("sandbox storage has less than 12 GiB available")
+	errDiskSpace   = errors.New("sandbox storage has insufficient free space")
 	errWorkspace   = errors.New("workspace bundle or saved workspace disk was not found")
 	errRootfsImage = errors.New("rootfs image was not found")
 )
+
+func (s *jobServer) findActiveSlotLocked(jobID string) *activeSlot {
+	if jobID == "" {
+		return nil
+	}
+	for _, lease := range s.slots {
+		if lease != nil && lease.jobID == jobID {
+			return lease
+		}
+	}
+	return nil
+}
+
+func (s *jobServer) isJobActiveLocked(jobID string) bool {
+	return s.findActiveSlotLocked(jobID) != nil
+}
+
+func (s *jobServer) inspectSlotsLocked() (activeCount, stagingCount, firstFree int) {
+	firstFree = -1
+	for i, lease := range s.slots {
+		if lease == nil {
+			if firstFree < 0 {
+				firstFree = i
+			}
+			continue
+		}
+		activeCount++
+		if lease.tenantEnv == microvm.TenantEnvStaging {
+			stagingCount++
+		}
+	}
+	return activeCount, stagingCount, firstFree
+}
+
+func (s *jobServer) canLeaseSlotLocked(effectiveEnv string) (int, int, error) {
+	activeCount, stagingCount, freeIdx := s.inspectSlotsLocked()
+	if freeIdx < 0 || activeCount >= runnerSlotCapacity {
+		return 0, 0, errBusy
+	}
+	if effectiveEnv == microvm.TenantEnvStaging && stagingCount >= maxStagingActiveSlots {
+		return 0, 0, errBusy
+	}
+	return freeIdx, activeCount, nil
+}
+
+func (s *jobServer) releaseSlotLocked(slotIdx int, jobID string) {
+	if slotIdx < 0 || slotIdx >= runnerSlotCapacity {
+		return
+	}
+	if cur := s.slots[slotIdx]; cur != nil && cur.jobID == jobID {
+		s.slots[slotIdx] = nil
+	}
+}
 
 func (s *jobServer) submit(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -97,23 +169,23 @@ func (s *jobServer) start(id string, request microvm.Request) (microvm.Result, e
 	hash := sha256.Sum256(payload)
 	dir := filepath.Join(jobsDir, id)
 	record, err := readRecord(dir)
-	switch {
-	case err == nil:
-		if record.RequestHash != hash {
-			return microvm.Result{}, errConflict
-		}
-		if record.State == "running" && s.activeID != id {
-			// A VM has already stopped, but its terminal status could not be saved.
-			return microvm.Result{}, errors.New("sandbox stopped without a saved status")
-		}
-		return record.Result, nil
-	case !errors.Is(err, os.ErrNotExist):
+	if err == nil {
+		return s.resolveExistingRecordLocked(id, hash, record)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
 		return microvm.Result{}, err
-	case s.activeID != "":
+	}
+
+	effectiveEnv := microvm.EffectiveTenantEnv(request.TenantEnv)
+	freeIdx, activeCount, err := s.canLeaseSlotLocked(effectiveEnv)
+	if err != nil {
+		return microvm.Result{}, err
+	}
+	if request.ResumeFrom != "" && s.isJobActiveLocked(request.ResumeFrom) {
 		return microvm.Result{}, errBusy
 	}
 
-	bundle, secrets, err := s.validateStartResources(request)
+	bundle, secrets, err := s.validateStartResources(request, activeCount)
 	if err != nil {
 		return microvm.Result{}, err
 	}
@@ -131,18 +203,33 @@ func (s *jobServer) start(id string, request microvm.Request) (microvm.Result, e
 		_ = os.RemoveAll(dir) //nolint:gosec // dir is jobsDir + validated JobID
 		return microvm.Result{}, err
 	}
+
+	slotSpec := runnerSlots[freeIdx]
 	ctx, cancel := context.WithCancel(context.Background())
-	s.activeID, s.activeImage, s.stop = id, request.Image, cancel
-	go s.run(ctx, cancel, record, request, bundle, secrets)
+	s.slots[freeIdx] = &activeSlot{
+		slot:      freeIdx,
+		jobID:     id,
+		tenantEnv: effectiveEnv,
+		image:     request.Image,
+		stop:      cancel,
+	}
+	go s.run(ctx, cancel, slotSpec, record, request, bundle, secrets)
 	return record.Result, nil
 }
 
-func (s *jobServer) validateStartResources(request microvm.Request) (string, map[string]string, error) {
-	spaceCheck := checkFreeSpace
-	if s.checkSpaceFn != nil {
-		spaceCheck = s.checkSpaceFn
+func (s *jobServer) resolveExistingRecordLocked(id string, hash [32]byte, record jobRecord) (microvm.Result, error) {
+	if record.RequestHash != hash {
+		return microvm.Result{}, errConflict
 	}
-	if err := spaceCheck(); err != nil {
+	if record.State == "running" && !s.isJobActiveLocked(id) {
+		// A VM has already stopped, but its terminal status could not be saved.
+		return microvm.Result{}, errors.New("sandbox stopped without a saved status")
+	}
+	return record.Result, nil
+}
+
+func (s *jobServer) validateStartResources(request microvm.Request, activeCount int) (string, map[string]string, error) {
+	if err := s.checkSpaceForActiveCount(activeCount); err != nil {
 		return "", nil, err
 	}
 	bundle, err := bundlePath(request.Bundle)
@@ -165,6 +252,25 @@ func (s *jobServer) validateStartResources(request microvm.Request) (string, map
 		return "", nil, err
 	}
 	return bundle, secrets, nil
+}
+
+func (s *jobServer) checkSpaceForActiveCount(activeCount int) error {
+	if s.checkSpaceFn != nil {
+		return s.checkSpaceFn()
+	}
+	freeFn := statfsFreeBytes
+	if s.freeBytesFn != nil {
+		freeFn = s.freeBytesFn
+	}
+	free, err := freeFn(jobsDir)
+	if err != nil {
+		return err
+	}
+	needed := requiredFreeBytes(activeCount)
+	if free < needed {
+		return fmt.Errorf("%w: need at least %d GiB free for %d concurrent VM(s)", errDiskSpace, needed>>30, activeCount+1)
+	}
+	return nil
 }
 
 func bundlePath(name string) (string, error) {
@@ -197,19 +303,35 @@ func rootfsSourcePath(image string) (string, error) {
 	return path, nil
 }
 
-func checkFreeSpace() error {
+func statfsFreeBytes(path string) (uint64, error) {
 	var stat unix.Statfs_t
-	if err := unix.Statfs(jobsDir, &stat); err != nil {
+	if err := unix.Statfs(path, &stat); err != nil {
+		return 0, err
+	}
+	if stat.Bsize <= 0 {
+		return 0, errDiskSpace
+	}
+	return stat.Bavail * uint64(stat.Bsize), nil
+}
+
+func checkFreeSpace() error {
+	free, err := statfsFreeBytes(jobsDir)
+	if err != nil {
 		return err
 	}
-	if stat.Bsize <= 0 || stat.Bavail*uint64(stat.Bsize) < minimumFreeBytes {
+	if free < minimumFreeBytes {
 		return errDiskSpace
 	}
 	return nil
 }
 
-func (s *jobServer) run(ctx context.Context, cancel context.CancelFunc, record jobRecord, request microvm.Request, bundle string, secrets map[string]string) {
-	defer cancel()
+func (s *jobServer) run(ctx context.Context, cancel context.CancelFunc, slot tapSlotSpec, record jobRecord, request microvm.Request, bundle string, secrets map[string]string) {
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		s.releaseSlotLocked(slot.Index, record.ID)
+		s.mu.Unlock()
+	}()
 	limit := microvm.RunLimit
 	if request.Fixture {
 		limit = microvm.TimeoutFixture
@@ -220,10 +342,10 @@ func (s *jobServer) run(ctx context.Context, cancel context.CancelFunc, record j
 	if s.runVMFn != nil {
 		runVM = s.runVMFn
 	}
-	if err := runVM(vmCtx, &record.Result, request, bundle, secrets); err != nil {
+	if err := runVM(vmCtx, slot, &record.Result, request, bundle, secrets); err != nil {
 		redact := secretValuesForRedaction(secrets)
 		redactedErr := microvm.RedactString(err.Error(), redact)
-		log.Printf("job %s: %s", record.ID, redactedErr)
+		log.Printf("job %s (slot=%d): %s", record.ID, slot.Index, redactedErr)
 		record.Error = errors.Join(textError(record.Error), errors.New(redactedErr)).Error()
 	}
 	switch vmCtx.Err() {
@@ -249,8 +371,8 @@ func (s *jobServer) run(ctx context.Context, cancel context.CancelFunc, record j
 	if err := writeRecord(record.ArtifactDir, record); err != nil {
 		log.Printf("job %s: save terminal status: %v", record.ID, err)
 	}
-	s.activeID, s.activeImage, s.stop = "", "", nil
-	log.Printf("job %s finished (state=%s timed_out=%t stdout=%d stderr=%d)", record.ID, record.State, record.TimedOut, record.StdoutBytes, record.StderrBytes)
+	s.releaseSlotLocked(slot.Index, record.ID)
+	log.Printf("job %s finished (slot=%d state=%s timed_out=%t stdout=%d stderr=%d)", record.ID, slot.Index, record.State, record.TimedOut, record.StdoutBytes, record.StderrBytes)
 }
 
 func textError(s string) error {
@@ -276,7 +398,7 @@ func (s *jobServer) lookupLocked(id string) (microvm.Result, error) {
 	}
 	if record.State == "running" {
 		record.Result = describeArtifacts(record.Result)
-		if s.activeID != id {
+		if !s.isJobActiveLocked(id) {
 			record.State = "interrupted"
 			record.Error = "sandbox stopped before saving its terminal status"
 		}
@@ -284,21 +406,58 @@ func (s *jobServer) lookupLocked(id string) (microvm.Result, error) {
 	return record.Result, nil
 }
 
+type activeJobSummary struct {
+	Slot      int    `json:"slot"`
+	JobID     string `json:"job_id"`
+	TenantEnv string `json:"tenant_env"`
+	Image     string `json:"image"`
+}
+
 type runnerStatusResponse struct {
-	Status      string `json:"status"`
-	Busy        bool   `json:"busy"`
-	ActiveJobID string `json:"active_job_id"`
-	ActiveImage string `json:"active_image"`
+	Status             string             `json:"status"`
+	Busy               bool               `json:"busy"`
+	Capacity           int                `json:"capacity"`
+	ActiveCount        int                `json:"active_count"`
+	ProdActiveCount    int                `json:"prod_active_count"`
+	StagingActiveCount int                `json:"staging_active_count"`
+	ActiveJobID        string             `json:"active_job_id"`
+	ActiveImage        string             `json:"active_image"`
+	ActiveJobs         []activeJobSummary `json:"active_jobs,omitempty"`
+}
+
+func (s *jobServer) snapshotStatusLocked() runnerStatusResponse {
+	resp := runnerStatusResponse{
+		Status:   "ok",
+		Capacity: runnerSlotCapacity,
+	}
+	for i, lease := range s.slots {
+		if lease == nil {
+			continue
+		}
+		resp.ActiveCount++
+		if lease.tenantEnv == microvm.TenantEnvStaging {
+			resp.StagingActiveCount++
+		} else {
+			resp.ProdActiveCount++
+		}
+		if resp.ActiveJobID == "" {
+			resp.ActiveJobID = lease.jobID
+			resp.ActiveImage = lease.image
+		}
+		resp.ActiveJobs = append(resp.ActiveJobs, activeJobSummary{
+			Slot:      i,
+			JobID:     lease.jobID,
+			TenantEnv: lease.tenantEnv,
+			Image:     lease.image,
+		})
+	}
+	resp.Busy = resp.ActiveCount >= runnerSlotCapacity
+	return resp
 }
 
 func (s *jobServer) runnerStatus(w http.ResponseWriter, _ *http.Request) {
 	s.mu.Lock()
-	resp := runnerStatusResponse{
-		Status:      "ok",
-		Busy:        s.activeID != "",
-		ActiveJobID: s.activeID,
-		ActiveImage: s.activeImage,
-	}
+	resp := s.snapshotStatusLocked()
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
@@ -322,8 +481,8 @@ func (s *jobServer) cancel(w http.ResponseWriter, r *http.Request) {
 	if handleLookupError(w, err) {
 		return
 	}
-	if id == s.activeID {
-		s.stop()
+	if lease := s.findActiveSlotLocked(id); lease != nil && lease.stop != nil {
+		lease.stop()
 	}
 	writeStatus(w, result)
 }

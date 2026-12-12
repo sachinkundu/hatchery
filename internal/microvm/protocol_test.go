@@ -189,6 +189,28 @@ func TestRequestValidate(t *testing.T) {
 			req:  Request{Command: "go test ./...", Image: "proj-go-1.26.ext4"},
 		},
 		{
+			name: "command with prod tenant_env",
+			req:  Request{Command: "echo hi", TenantEnv: TenantEnvProd},
+		},
+		{
+			name: "command with staging tenant_env",
+			req:  Request{Command: "echo hi", TenantEnv: TenantEnvStaging},
+		},
+		{
+			name: "source with staging tenant_env",
+			req:  Request{Source: "package main\nfunc main() {}\n", TenantEnv: TenantEnvStaging},
+		},
+		{
+			name:    "command with invalid tenant_env",
+			req:     Request{Command: "echo hi", TenantEnv: "dev"},
+			wantErr: true,
+		},
+		{
+			name:    "command with uppercase tenant_env",
+			req:     Request{Command: "echo hi", TenantEnv: "PROD"},
+			wantErr: true,
+		},
+		{
 			name: "timeout fixture with built-in source",
 			req:  Request{Source: FixtureSource, Fixture: true},
 		},
@@ -649,5 +671,175 @@ func TestStepInputAndResultCloudFieldsJSON(t *testing.T) {
 	}
 	if gotRes.WorkerID != res.WorkerID || gotRes.WorkerTier != res.WorkerTier {
 		t.Fatalf("round-trip Result = %+v, want %+v", gotRes, res)
+	}
+}
+
+func TestTenantEnvHelpers(t *testing.T) {
+	validCases := []struct {
+		env           string
+		wantValid     bool
+		wantEffective string
+	}{
+		{"", true, TenantEnvProd},
+		{TenantEnvProd, true, TenantEnvProd},
+		{TenantEnvStaging, true, TenantEnvStaging},
+		{"PROD", false, TenantEnvProd},
+		{"STAGING", false, TenantEnvProd},
+		{"dev", false, TenantEnvProd},
+		{" prod ", false, TenantEnvProd},
+	}
+	for _, tc := range validCases {
+		if got := ValidTenantEnv(tc.env); got != tc.wantValid {
+			t.Errorf("ValidTenantEnv(%q) = %v, want %v", tc.env, got, tc.wantValid)
+		}
+		if got := EffectiveTenantEnv(tc.env); got != tc.wantEffective {
+			t.Errorf("EffectiveTenantEnv(%q) = %q, want %q", tc.env, got, tc.wantEffective)
+		}
+	}
+}
+
+func TestGuestNetConfigAndGuestInputValidate(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     GuestNetConfig
+		wantErr bool
+	}{
+		{
+			name: "slot 0 /30",
+			cfg:  GuestNetConfig{CIDR: "10.200.0.2/30", Gateway: "10.200.0.1"},
+		},
+		{
+			name: "slot 1 /30",
+			cfg:  GuestNetConfig{CIDR: "10.200.0.6/30", Gateway: "10.200.0.5"},
+		},
+		{
+			name: "slot 2 /30",
+			cfg:  GuestNetConfig{CIDR: "10.200.0.10/30", Gateway: "10.200.0.9"},
+		},
+		{
+			name: "wider /24 subnet",
+			cfg:  GuestNetConfig{CIDR: "192.168.10.2/24", Gateway: "192.168.10.1"},
+		},
+		{
+			name:    "empty cidr",
+			cfg:     GuestNetConfig{CIDR: "", Gateway: "10.200.0.1"},
+			wantErr: true,
+		},
+		{
+			name:    "invalid cidr format",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.2", Gateway: "10.200.0.1"},
+			wantErr: true,
+		},
+		{
+			name:    "ipv6 cidr rejected",
+			cfg:     GuestNetConfig{CIDR: "2001:db8::2/64", Gateway: "2001:db8::1"},
+			wantErr: true,
+		},
+		{
+			name:    "/31 cidr rejected",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.2/31", Gateway: "10.200.0.3"},
+			wantErr: true,
+		},
+		{
+			name:    "/32 cidr rejected",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.2/32", Gateway: "10.200.0.1"},
+			wantErr: true,
+		},
+		{
+			name:    "too-wide /4 cidr rejected",
+			cfg:     GuestNetConfig{CIDR: "10.0.0.2/4", Gateway: "10.0.0.1"},
+			wantErr: true,
+		},
+		{
+			name:    "invalid gateway ip",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.2/30", Gateway: "not-an-ip"},
+			wantErr: true,
+		},
+		{
+			name:    "ipv6 gateway rejected",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.2/30", Gateway: "::1"},
+			wantErr: true,
+		},
+		{
+			name:    "gateway outside subnet",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.6/30", Gateway: "10.200.0.1"},
+			wantErr: true,
+		},
+		{
+			name:    "gateway equals guest ip",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.6/30", Gateway: "10.200.0.6"},
+			wantErr: true,
+		},
+		{
+			name:    "guest ip is network address",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.4/30", Gateway: "10.200.0.5"},
+			wantErr: true,
+		},
+		{
+			name:    "guest ip is broadcast address",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.7/30", Gateway: "10.200.0.5"},
+			wantErr: true,
+		},
+		{
+			name:    "gateway is network address",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.6/30", Gateway: "10.200.0.4"},
+			wantErr: true,
+		},
+		{
+			name:    "gateway is broadcast address",
+			cfg:     GuestNetConfig{CIDR: "10.200.0.6/30", Gateway: "10.200.0.7"},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cfg.Validate()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("GuestNetConfig.Validate() err = %v, wantErr = %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	// GuestInput validation with nil and non-nil GuestNet + JSON round-trip.
+	validInput := GuestInput{
+		Request: Request{Command: "echo ok", TenantEnv: TenantEnvStaging},
+		GuestNet: &GuestNetConfig{
+			CIDR:    "10.200.0.6/30",
+			Gateway: "10.200.0.5",
+		},
+	}
+	if err := validInput.Validate(); err != nil {
+		t.Fatalf("valid GuestInput.Validate(): %v", err)
+	}
+	encoded, err := json.Marshal(validInput)
+	if err != nil {
+		t.Fatalf("marshal GuestInput: %v", err)
+	}
+	var decoded GuestInput
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("unmarshal GuestInput: %v", err)
+	}
+	if decoded.TenantEnv != TenantEnvStaging || decoded.GuestNet == nil ||
+		decoded.GuestNet.CIDR != "10.200.0.6/30" || decoded.GuestNet.Gateway != "10.200.0.5" {
+		t.Fatalf("round-trip GuestInput = %+v (guest_net=%+v)", decoded, decoded.GuestNet)
+	}
+
+	nilNetInput := GuestInput{Request: Request{Command: "echo ok"}}
+	if err := nilNetInput.Validate(); err != nil {
+		t.Fatalf("nil GuestNet GuestInput.Validate(): %v", err)
+	}
+
+	badReqInput := GuestInput{Request: Request{Command: "echo ok", TenantEnv: "invalid"}}
+	if err := badReqInput.Validate(); err == nil {
+		t.Fatal("expected invalid Request.TenantEnv to fail GuestInput.Validate()")
+	}
+
+	badNetInput := GuestInput{
+		Request:  Request{Command: "echo ok"},
+		GuestNet: &GuestNetConfig{CIDR: "10.200.0.6/30", Gateway: "10.200.0.1"},
+	}
+	if err := badNetInput.Validate(); err == nil {
+		t.Fatal("expected invalid GuestNet to fail GuestInput.Validate()")
 	}
 }
