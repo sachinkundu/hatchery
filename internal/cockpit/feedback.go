@@ -177,10 +177,7 @@ func deriveFeedbackCompletedStatus(rc runContext) string {
 		}
 		return "Filed to Backlog"
 	case "duplicate":
-		if rc.recordedIssueID != "" {
-			return "Appended to " + rc.recordedIssueID
-		}
-		return "Appended to existing issue"
+		return deriveDuplicateFeedbackStatus(rc)
 	case "already_fixed":
 		return "Already fixed"
 	case "non_actionable":
@@ -193,6 +190,20 @@ func deriveFeedbackCompletedStatus(rc runContext) string {
 		return "Filed to Backlog"
 	}
 	return "Completed"
+}
+
+func deriveDuplicateFeedbackStatus(rc runContext) string {
+	intake := strings.TrimSpace(rc.intakeState)
+	if intake == "" || strings.EqualFold(intake, "Backlog") {
+		intake = "Backlog"
+	}
+	if rc.matchedIssueID != "" && rc.recordedIssueID != "" && !strings.EqualFold(rc.recordedIssueID, rc.matchedIssueID) {
+		return fmt.Sprintf("Filed to %s · Linked %s", intake, rc.matchedIssueID)
+	}
+	if rc.recordedIssueID != "" {
+		return "Appended to " + rc.recordedIssueID
+	}
+	return "Appended to existing issue"
 }
 
 func isFeedbackShortCircuited(rc runContext) bool {

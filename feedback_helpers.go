@@ -59,10 +59,15 @@ type linearCommentCreator interface {
 	CreateComment(ctx context.Context, input linear.CommentInput) (linear.Comment, error)
 }
 
+type linearRelationCreator interface {
+	CreateIssueRelation(ctx context.Context, issueID, relatedIssueID, relationType string) error
+}
+
 var (
-	_ linearFileUploader   = (*linear.Client)(nil)
-	_ linearMarkerFinder   = (*linear.Client)(nil)
-	_ linearCommentCreator = (*linear.Client)(nil)
+	_ linearFileUploader    = (*linear.Client)(nil)
+	_ linearMarkerFinder    = (*linear.Client)(nil)
+	_ linearCommentCreator  = (*linear.Client)(nil)
+	_ linearRelationCreator = (*linear.Client)(nil)
 )
 
 type feedbackArchiveManifest struct {
@@ -880,6 +885,7 @@ func parseFeedbackTriageVerdict(raw string) (feedbackTriageVerdict, error) {
 
 func normalizeFeedbackTriageVerdict(v feedbackTriageVerdict) feedbackTriageVerdict {
 	v.Disposition = strings.ToLower(strings.TrimSpace(v.Disposition))
+	v.Category = normalizeFeedbackCategory(v.Category)
 	v.MatchedIssueID = strings.TrimSpace(v.MatchedIssueID)
 	v.Title = strings.TrimSpace(v.Title)
 	v.Severity = cmp.Or(strings.ToLower(strings.TrimSpace(v.Severity)), "medium")
@@ -926,6 +932,19 @@ func isValidFeedbackSeverity(sev string) bool {
 	}
 }
 
+func normalizeFeedbackCategory(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "bug":
+		return "bug"
+	case "feature":
+		return "feature"
+	case "improvement":
+		return "improvement"
+	default:
+		return ""
+	}
+}
+
 func applyValidatedTriageVerdict(
 	state *feedbackFlowState,
 	verdict feedbackTriageVerdict,
@@ -948,7 +967,7 @@ func applyValidatedTriageVerdict(
 	state.MatchedIssueID = verdict.MatchedIssueID
 	state.Summary = verdict.Summary
 	state.Title = verdict.Title
-	if state.Title == "" && isNewIssueDisposition(state.Disposition) {
+	if state.Title == "" && (isNewIssueDisposition(state.Disposition) || state.Disposition == feedbackDispositionDuplicate) {
 		state.Title = synthesizeFeedbackFallbackTitle(*state)
 		state.Verdict.Title = state.Title
 	}
@@ -970,6 +989,14 @@ func matchExistingLinearIssue(issues []linear.Issue, rawID string) (linear.Issue
 }
 
 func fallbackDispositionForUnmatchedDuplicate(kind string, v feedbackTriageVerdict) string {
+	switch v.Category {
+	case "bug":
+		return feedbackDispositionNewBug
+	case "feature":
+		return feedbackDispositionNewFeature
+	case "improvement":
+		return feedbackDispositionNewImprovement
+	}
 	if strings.EqualFold(strings.TrimSpace(kind), feedback.KindCrash) ||
 		v.CrashAnalysis != "" ||
 		v.ReproSteps != "" ||
@@ -980,6 +1007,36 @@ func fallbackDispositionForUnmatchedDuplicate(kind string, v feedbackTriageVerdi
 		return feedbackDispositionNewImprovement
 	}
 	return feedbackDispositionNewBug
+}
+
+func resolveDuplicateFeedbackDisposition(kind string, v feedbackTriageVerdict, matched linear.Issue) string {
+	switch v.Category {
+	case "bug":
+		return feedbackDispositionNewBug
+	case "feature":
+		return feedbackDispositionNewFeature
+	case "improvement":
+		return feedbackDispositionNewImprovement
+	}
+	if strings.EqualFold(strings.TrimSpace(kind), feedback.KindCrash) ||
+		v.CrashAnalysis != "" ||
+		v.ReproSteps != "" ||
+		v.Actual != "" {
+		return feedbackDispositionNewBug
+	}
+	if v.UserProblem != "" {
+		return feedbackDispositionNewImprovement
+	}
+	switch {
+	case matched.HasLabel("Bug"):
+		return feedbackDispositionNewBug
+	case matched.HasLabel("Improvement"):
+		return feedbackDispositionNewImprovement
+	case matched.HasLabel("Feature"):
+		return feedbackDispositionNewFeature
+	default:
+		return feedbackDispositionNewBug
+	}
 }
 
 func isNewIssueDisposition(disp string) bool {
@@ -1095,29 +1152,57 @@ func createFeedbackIntakeIssue(
 	return nil
 }
 
-func postFeedbackDuplicateComment(
+func createLinkedFeedbackIntakeIssue(
 	ctx context.Context,
 	lin linearClient,
+	cfg linear.ProjectConfig,
+	intakeState string,
 	matched linear.Issue,
 	marker string,
 	state *feedbackFlowState,
 ) error {
-	commenter, ok := lin.(linearCommentCreator)
-	if lin == nil || !ok {
-		return errors.New("record-triage: linear comment client is not configured")
+	if lin == nil {
+		return errors.New("record-triage: linear client is not configured")
 	}
-	targetID := cmp.Or(strings.TrimSpace(matched.ID), strings.TrimSpace(matched.Identifier))
-	body := formatFeedbackDuplicateComment(*state, marker)
-	if _, err := commenter.CreateComment(ctx, linear.CommentInput{
-		IssueID:      targetID,
-		Body:         body,
-		CreateAsUser: feedbackTriagePersona,
-	}); err != nil {
-		return fmt.Errorf("record-triage: post duplicate comment on %s: %w", cmp.Or(matched.Identifier, targetID), err)
+	target, err := lin.ResolveProjectTarget(ctx, state.Project)
+	if err != nil {
+		return fmt.Errorf("record-triage: resolve Linear project %q: %w", state.Project, err)
 	}
-	state.IssueID = cmp.Or(strings.TrimSpace(matched.Identifier), targetID)
-	state.IssueURL = strings.TrimSpace(matched.URL)
-	state.Trace = append(state.Trace, "record:duplicate-comment:"+state.IssueID)
+	effectiveDisp := resolveDuplicateFeedbackDisposition(state.Kind, state.Verdict, matched)
+	title := cmp.Or(strings.TrimSpace(state.Title), synthesizeFeedbackFallbackTitle(*state))
+	body := formatLinkedFeedbackIssueBody(*state, intakeState, matched, effectiveDisp, marker)
+	labels := buildFeedbackIssueLabels(cfg.Feedback, effectiveDisp)
+
+	created, err := lin.CreateIssue(ctx, linear.CreateIssueInput{
+		TeamID:      target.TeamID,
+		ProjectID:   target.ProjectID,
+		Title:       title,
+		Description: body,
+		StateName:   intakeState,
+		LabelNames:  labels,
+		Assignee:    strings.TrimSpace(cfg.Feedback.Assignee),
+		Priority:    mapBugSeverityToLinearPriority(state.Verdict.Severity),
+	})
+	if err != nil {
+		return fmt.Errorf("record-triage: create linked Linear intake issue: %w", err)
+	}
+
+	createdID := cmp.Or(strings.TrimSpace(created.ID), strings.TrimSpace(created.Identifier))
+	matchedID := cmp.Or(strings.TrimSpace(matched.ID), strings.TrimSpace(matched.Identifier))
+	matchedIdent := cmp.Or(strings.TrimSpace(matched.Identifier), matchedID)
+	relCreator, ok := lin.(linearRelationCreator)
+	if !ok {
+		return errors.New("record-triage: linear relation client is not configured")
+	}
+	if err := relCreator.CreateIssueRelation(ctx, createdID, matchedID, linear.RelationRelated); err != nil {
+		return fmt.Errorf("record-triage: link %s to %s: %w", cmp.Or(created.Identifier, createdID), matchedIdent, err)
+	}
+
+	state.Title = cmp.Or(strings.TrimSpace(created.Title), title)
+	state.IssueID = cmp.Or(strings.TrimSpace(created.Identifier), createdID)
+	state.IssueURL = strings.TrimSpace(created.URL)
+	state.MatchedIssueID = matchedIdent
+	state.Trace = append(state.Trace, "record:created:"+state.IssueID, "record:linked:"+matchedIdent)
 	return nil
 }
 
@@ -1170,28 +1255,49 @@ func formatFeedbackIssueBody(state feedbackFlowState, intakeState, marker string
 	return strings.TrimSpace(b.String())
 }
 
-func formatFeedbackDuplicateComment(state feedbackFlowState, marker string) string {
+func formatLinkedFeedbackIssueBody(
+	state feedbackFlowState,
+	intakeState string,
+	matched linear.Issue,
+	effectiveDisp, marker string,
+) string {
 	var b strings.Builder
-	b.WriteString("## +1 User Feedback Report\n\n")
+	targetFlow := "dev-flow"
+	if effectiveDisp == feedbackDispositionNewBug {
+		targetFlow = "bug-flow"
+	}
+	matchedIdent := cmp.Or(strings.TrimSpace(matched.Identifier), strings.TrimSpace(matched.ID))
+	matchedRef := formatMatchedIssueMarkdownRef(matched)
+
+	fmt.Fprintf(&b, "> [!NOTE]\n> **Triaged User Feedback (`%s`) — Linked to %s:** Filed as a dedicated feedback issue so follow-ups and tester context stay trackable. Close once **%s** covers it, or move directly to **Todo** to trigger **%s** independently.\n\n",
+		intakeState, matchedRef, matchedIdent, targetFlow)
+
 	writeFeedbackTesterQuote(&b, state.Submission.Comment)
-	if state.Verdict.Summary != "" {
-		fmt.Fprintf(&b, "**Triage Summary:** %s\n\n", state.Verdict.Summary)
-	}
-	if state.Verdict.Evidence != "" {
-		fmt.Fprintf(&b, "**Corroborating Evidence:** %s\n\n", state.Verdict.Evidence)
-	}
-	if state.Verdict.VisualFindings != "" {
-		fmt.Fprintf(&b, "**Visual Findings:** %s\n\n", state.Verdict.VisualFindings)
-	}
-	if state.Verdict.CrashAnalysis != "" {
-		fmt.Fprintf(&b, "**Crash Analysis:** %s\n\n", state.Verdict.CrashAnalysis)
-	}
+	fmt.Fprintf(&b, "### Agent Triage Summary\n\n- **Disposition:** `%s` (related to %s)\n- **Severity:** `%s`\n\n%s\n\n",
+		state.Disposition, matchedRef, cmp.Or(state.Verdict.Severity, "medium"), state.Verdict.Summary)
+
+	writeFeedbackAnalysisSections(&b, effectiveDisp, state.Verdict)
+	writeFeedbackSuspectedFiles(&b, state.Verdict.SuspectedFiles)
 	writeFeedbackScreenshotsSection(&b, state.Submission.Screenshots)
 	writeFeedbackCrashLogDetails(&b, state.Submission.CrashLog)
 	writeFeedbackTraceabilityTable(&b, state)
 	b.WriteString("\n")
 	b.WriteString(marker)
 	return strings.TrimSpace(b.String())
+}
+
+func formatMatchedIssueMarkdownRef(matched linear.Issue) string {
+	ident := cmp.Or(strings.TrimSpace(matched.Identifier), strings.TrimSpace(matched.ID))
+	title := strings.TrimSpace(matched.Title)
+	url := strings.TrimSpace(matched.URL)
+	label := ident
+	if title != "" {
+		label = fmt.Sprintf("%s (%s)", ident, title)
+	}
+	if url != "" {
+		return fmt.Sprintf("[%s](%s)", ident, url)
+	}
+	return "**" + label + "**"
 }
 
 func formatFeedbackAlreadyFixedComment(state feedbackFlowState, marker string) string {

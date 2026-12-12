@@ -1086,12 +1086,17 @@ func TestJSONSchemas(t *testing.T) {
 		if !slices.Equal(s.Properties["disposition"].Enum, wantDispositions) {
 			t.Fatalf("disposition.enum = %v, want %v", s.Properties["disposition"].Enum, wantDispositions)
 		}
+		wantCategories := []string{"bug", "feature", "improvement"}
+		if !slices.Equal(s.Properties["category"].Enum, wantCategories) {
+			t.Fatalf("category.enum = %v, want %v", s.Properties["category"].Enum, wantCategories)
+		}
 		wantSeverities := []string{"critical", "high", "medium", "low"}
 		if !slices.Equal(s.Properties["severity"].Enum, wantSeverities) {
 			t.Fatalf("severity.enum = %v, want %v", s.Properties["severity"].Enum, wantSeverities)
 		}
 		for _, prop := range []string{
 			"disposition",
+			"category",
 			"matched_issue_id",
 			"title",
 			"severity",
@@ -1114,8 +1119,8 @@ func TestJSONSchemas(t *testing.T) {
 		if suspected.Type != "array" || suspected.Items == nil || suspected.Items.Type != "string" {
 			t.Fatalf("suspected_files = %+v, want array of strings", suspected)
 		}
-		if gotProps := len(s.Properties); gotProps != 14 {
-			t.Fatalf("len(properties) = %d, want 14", gotProps)
+		if gotProps := len(s.Properties); gotProps != 15 {
+			t.Fatalf("len(properties) = %d, want 15", gotProps)
 		}
 	})
 }

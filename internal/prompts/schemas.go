@@ -147,6 +147,10 @@ const (
       "type": "string",
       "enum": ["new_bug", "new_feature", "new_improvement", "duplicate", "already_fixed", "non_actionable"]
     },
+    "category": {
+      "type": "string",
+      "enum": ["bug", "feature", "improvement"]
+    },
     "matched_issue_id": {
       "type": "string"
     },

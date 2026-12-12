@@ -32,6 +32,7 @@ const (
 
 type feedbackTriageVerdict struct {
 	Disposition    string   `json:"disposition,omitempty"`
+	Category       string   `json:"category,omitempty"`
 	MatchedIssueID string   `json:"matched_issue_id,omitempty"`
 	Title          string   `json:"title,omitempty"`
 	Severity       string   `json:"severity,omitempty"`
@@ -453,7 +454,7 @@ func recordFeedbackDispositionInLinear(
 	case feedbackDispositionNewBug, feedbackDispositionNewFeature, feedbackDispositionNewImprovement:
 		return createFeedbackIntakeIssue(ctx, rt.linear, cfg, intakeState, marker, state)
 	case feedbackDispositionDuplicate:
-		return postFeedbackDuplicateComment(ctx, rt.linear, matchedIssue, marker, state)
+		return createLinkedFeedbackIntakeIssue(ctx, rt.linear, cfg, intakeState, matchedIssue, marker, state)
 	case feedbackDispositionAlreadyFixed:
 		if hasMatched {
 			return postFeedbackAlreadyFixedComment(ctx, rt.linear, matchedIssue, marker, state)

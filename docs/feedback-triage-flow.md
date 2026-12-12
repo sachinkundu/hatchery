@@ -38,7 +38,7 @@ flowchart LR
     subgraph FF["Hatchet Workflow: feedback-flow (1 concurrent run per project)"]
         N1["1. ingest-and-persist\n(Host Go: Idempotency gate -> Fetch ASC API\n-> Upload screenshots via Linear fileUpload\n-> Pack out-of-band feedback tar.gz)"]
         N2["2. triage-submission\n(Firecracker 2a: git clone BaseBranch\nFirecracker 2b: zero-Git/Linear-token vision agent\nfeedback_triager + JSON schema)"]
-        N3["3. record-triage\n(Host Go: Create Backlog issue / +1 dedup comment /\nAlready-fixed note / Skip spam + Assignee & Notify)"]
+        N3["3. record-triage\n(Host Go: Create Backlog issue / Linked Backlog issue /\nAlready-fixed note / Skip spam + Assignee & Notify)"]
         N1 --> N2 --> N3
     end
 
