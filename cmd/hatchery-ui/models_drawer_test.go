@@ -591,7 +591,16 @@ function createHarness(userLogin) {
   assert.match(verifierBlock, /value="melious\/glm-5\.3-flash"(?![^>]*disabled)/, 'vision-capable glm-5.3-flash must remain enabled on demo_verifier');
   assert.doesNotMatch(verifierBlock, /· \$\d+\.\d+\/\$\d+\.\d+/, 'option labels must not duplicate pricing inside select');
 
-  // Client-side guardrail rejects text-only demo_verifier and allows vision-capable model.
+  // Verify Feedback Triager row renders human label, VISION REQUIRED chip, and disabled text-only options.
+  assert.match(h.root.innerHTML, /data-role-row="feedback_triager"/);
+  assert.match(h.root.innerHTML, /Feedback Triager/);
+  const triagerRow = h.root.innerHTML.split('data-role-row="feedback_triager"')[1].split('data-role-select="feedback_triager"')[0];
+  assert.match(triagerRow, /VISION REQUIRED/, 'feedback_triager row must render VISION REQUIRED badge');
+  const triagerSelect = h.root.innerHTML.split('data-role-select="feedback_triager"')[1].split('</select>')[0];
+  assert.match(triagerSelect, /value="melious\/glm-5\.3"[^>]*disabled/, 'text-only glm-5.3 must be disabled on feedback_triager');
+  assert.match(triagerSelect, /value="melious\/glm-5\.3-flash"(?![^>]*disabled)/, 'vision-capable glm-5.3-flash must remain enabled on feedback_triager');
+
+  // Client-side guardrail rejects text-only demo_verifier & feedback_triager (global + project) and allows vision-capable model.
   const badGuard = h.mod.validateDraftVisionGuardrail(initial, {
     activeProfile: 'melious-reviews',
     roleOverrides: { demo_verifier: 'melious/glm-5.3' },
@@ -599,18 +608,33 @@ function createHarness(userLogin) {
   });
   assert.ok(badGuard.includes('text-only'), 'client-side guardrail must reject melious/glm-5.3 on demo_verifier');
 
-  const okGuard = h.mod.validateDraftVisionGuardrail(initial, {
+  const badTriagerGlobal = h.mod.validateDraftVisionGuardrail(initial, {
     activeProfile: 'melious-reviews',
-    roleOverrides: { demo_verifier: 'melious/glm-5.3-flash' },
+    roleOverrides: { feedback_triager: 'melious/glm-5.3' },
     projectOverrides: {},
   });
-  assert.equal(okGuard, '', 'client-side guardrail must allow melious/glm-5.3-flash on demo_verifier');
+  assert.ok(badTriagerGlobal.includes('Feedback Triager') && badTriagerGlobal.includes('text-only'), 'client-side guardrail must reject melious/glm-5.3 on feedback_triager');
+
+  const badTriagerProject = h.mod.validateDraftVisionGuardrail(initial, {
+    activeProfile: 'melious-reviews',
+    roleOverrides: {},
+    projectOverrides: { 'sachinkundu/polestr': { feedback_triager: 'melious/glm-5.3' } },
+  });
+  assert.ok(badTriagerProject.includes('Feedback Triager') && badTriagerProject.includes('sachinkundu/polestr'), 'client-side guardrail must reject per-project text-only feedback_triager');
+
+  const okGuard = h.mod.validateDraftVisionGuardrail(initial, {
+    activeProfile: 'melious-reviews',
+    roleOverrides: { demo_verifier: 'melious/glm-5.3-flash', feedback_triager: 'melious/glm-5.3-flash' },
+    projectOverrides: {},
+  });
+  assert.equal(okGuard, '', 'client-side guardrail must allow melious/glm-5.3-flash on demo_verifier and feedback_triager');
 
   // Switch PROD preset to melious-reviews via preset pill click and save -> v1.
   const meliousBtn = h.controls.profileButtons.find((b) => b.dataset.profile === 'melious-reviews');
   assert.ok(meliousBtn, 'MELIOUS REVIEWS preset button must exist');
   meliousBtn.dispatch('click');
   assert.match(h.root.innerHTML, /data-runner-badge="demo_verifier"[^>]*>OPENCODE</);
+  assert.match(h.root.innerHTML, /data-runner-badge="feedback_triager"[^>]*>OPENCODE</);
 
   const savedProd = await h.mod.saveModels();
   assert.equal(savedProd.version, 1);

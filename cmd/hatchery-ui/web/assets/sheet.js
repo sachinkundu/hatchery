@@ -126,6 +126,9 @@
       return cockpit.formatWorkflowBadge(workflow);
     }
     const normalized = String(workflow || '').trim().toLowerCase();
+    if (normalized === 'feedback-flow') {
+      return 'TRIAGE';
+    }
     return normalized ? normalized.toUpperCase() : '';
   }
 

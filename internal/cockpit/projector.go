@@ -17,6 +17,7 @@ const (
 	workflowBugFlow         = "bug-flow"
 	workflowExploratoryFlow = "exploratory-flow"
 	workflowCompoundFlow    = "compound-flow"
+	workflowFeedbackFlow    = "feedback-flow"
 
 	statusQueued    = "QUEUED"
 	statusRunning   = "RUNNING"
@@ -99,34 +100,44 @@ type phaseSpec struct {
 }
 
 type runContext struct {
-	run              RawRun
-	workflow         string
-	issueID          string
-	issueURL         string
-	repo             string
-	title            string
-	codeRunner       string
-	changeDir        string
-	proposalPRNumber int
-	proposalPRURL    string
-	designPRNumber   int
-	designPRURL      string
-	codePRNumber     int
-	codePRURL        string
-	finalState       string
-	autoMerged       bool
-	shortCircuited   bool
-	prApproved       bool
-	verifyingIssueID string
-	explicitStatus   string
-	needsHuman       bool
-	needsHumanReason string
-	awaitingApproval string
-	prOpenedAt       time.Time
-	trace            []string
-	modelsByRole     map[string]string
-	tasksByName      map[string]RawTaskRun
-	projectName      string
+	run               RawRun
+	workflow          string
+	issueID           string
+	issueURL          string
+	repo              string
+	title             string
+	codeRunner        string
+	changeDir         string
+	proposalPRNumber  int
+	proposalPRURL     string
+	designPRNumber    int
+	designPRURL       string
+	codePRNumber      int
+	codePRURL         string
+	finalState        string
+	autoMerged        bool
+	shortCircuited    bool
+	prApproved        bool
+	verifyingIssueID  string
+	explicitStatus    string
+	needsHuman        bool
+	needsHumanReason  string
+	awaitingApproval  string
+	prOpenedAt        time.Time
+	trace             []string
+	modelsByRole      map[string]string
+	tasksByName       map[string]RawTaskRun
+	projectName       string
+	recordedIssueID   string
+	outputCodeRunner  string
+	feedbackSource    string
+	submissionID      string
+	feedbackKind      string
+	disposition       string
+	matchedIssueID    string
+	duplicateDelivery bool
+	feedbackSummary   string
+	intakeState       string
 }
 
 var (
@@ -393,7 +404,7 @@ func extractRunContext(run RawRun, idx projectIndex) runContext {
 
 	applyPayloadToContext(&rc, run.Input)
 	applyPayloadToContext(&rc, run.Metadata)
-	applyPayloadToContext(&rc, run.Output)
+	applyOutputPayloadToContext(&rc, run.Output)
 
 	sortedTasks := slices.Clone(run.Tasks)
 	slices.SortFunc(sortedTasks, compareTaskChrono)
@@ -404,7 +415,7 @@ func extractRunContext(run RawRun, idx projectIndex) runContext {
 		}
 		applyPayloadToContext(&rc, t.Input)
 		applyPayloadToContext(&rc, t.Metadata)
-		applyPayloadToContext(&rc, t.Output)
+		applyOutputPayloadToContext(&rc, t.Output)
 	}
 
 	applyContextFallbacks(&rc, idx)
@@ -412,15 +423,18 @@ func extractRunContext(run RawRun, idx projectIndex) runContext {
 }
 
 func applyContextFallbacks(rc *runContext, idx projectIndex) {
-	if p, ok := idx.lookup(rc.repo); ok {
-		rc.projectName = p.Name
+	if p, ok := idx.lookup(cmp.Or(rc.repo, rc.projectName)); ok {
+		if p.Name != "" {
+			rc.projectName = p.Name
+		}
 		if rc.repo == "" {
 			rc.repo = p.Repo
 		}
-		if rc.codeRunner == "" {
+		if rc.codeRunner == "" && rc.workflow != workflowFeedbackFlow {
 			rc.codeRunner = p.CodeRunner
 		}
 	}
+	applyFeedbackContextFallbacks(rc)
 	if rc.issueID == "" {
 		rc.issueID = fallbackIssueID(*rc)
 	}
@@ -465,13 +479,8 @@ func applyIdentityFields(rc *runContext, m map[string]any) {
 	if v := getString(m, "change_dir"); v != "" {
 		rc.changeDir = v
 	}
-	if modelsMap, ok := m["models"].(map[string]any); ok {
-		for k, val := range modelsMap {
-			if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
-				rc.modelsByRole[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(s)
-			}
-		}
-	}
+	applyModelsMap(rc, m["models"])
+	applyModelsMap(rc, m["models_by_role"])
 }
 
 func applyPRFields(rc *runContext, m map[string]any) {
@@ -547,6 +556,7 @@ func applyTraceField(rc *runContext, m map[string]any) {
 }
 
 func applyWorkflowSpecificFields(rc *runContext, m map[string]any) {
+	applyFeedbackFields(rc, m)
 	if rawProjects, ok := m["projects"].([]any); ok && len(rawProjects) > 0 {
 		applyExploratoryProjects(rc, rawProjects)
 	}
@@ -614,6 +624,9 @@ func detectTraceSignals(rc *runContext) {
 		if state, ok := strings.CutPrefix(entry, "linear:"); ok {
 			lastLinearState = strings.TrimSpace(state)
 		}
+		if rc.workflow == workflowFeedbackFlow && strings.Contains(strings.ToLower(entry), "duplicate_delivery") {
+			rc.duplicateDelivery = true
+		}
 	}
 	if strings.EqualFold(lastLinearState, "Needs Human") {
 		rc.needsHuman = true
@@ -629,6 +642,8 @@ func fallbackIssueID(rc runContext) string {
 		return "QA SWEEP"
 	case workflowCompoundFlow:
 		return "COMPOUND"
+	case workflowFeedbackFlow:
+		return feedbackFallbackIssueID(rc)
 	default:
 		if len(rc.run.RunID) >= 8 {
 			return strings.ToUpper(rc.run.RunID[:8])
@@ -643,6 +658,8 @@ func fallbackRunTitle(rc runContext) string {
 		return "Verify Testing queue & adversarial QA pass"
 	case workflowCompoundFlow:
 		return "Daily trace friction mining & instruction compounding"
+	case workflowFeedbackFlow:
+		return feedbackFallbackTitle(rc)
 	default:
 		return cmp.Or(StripRoundClutter(rc.run.DisplayName), rc.workflow)
 	}
@@ -660,6 +677,8 @@ func normalizeWorkflowName(raw, displayName string) string {
 			return workflowExploratoryFlow
 		case strings.Contains(lower, workflowCompoundFlow):
 			return workflowCompoundFlow
+		case strings.Contains(lower, workflowFeedbackFlow):
+			return workflowFeedbackFlow
 		}
 	}
 	return cmp.Or(strings.ToLower(strings.TrimSpace(raw)), "run")
@@ -703,6 +722,12 @@ func phaseSpecsForWorkflow(workflow string) []phaseSpec {
 	case workflowCompoundFlow:
 		return []phaseSpec{
 			{key: "compound", label: "COMPOUND", title: "Compound Phase Ledger", tasks: []string{"mine-traces", "propose-compound", "eval-gate", "open-compound-pr"}},
+		}
+	case workflowFeedbackFlow:
+		return []phaseSpec{
+			{key: "ingest", label: "INGEST", title: "Ingest & Persist Media", tasks: []string{"ingest-and-persist"}},
+			{key: "triage", label: "TRIAGE", title: "Multimodal Agent Triage", tasks: []string{"triage-submission"}},
+			{key: "record", label: "RECORD", title: "Record Linear Intake", tasks: []string{"record-triage"}},
 		}
 	default:
 		return []phaseSpec{
@@ -831,6 +856,16 @@ func buildConcretePhase(rc runContext, spec phaseSpec, now time.Time) (PhaseDeta
 	for _, name := range taskNames {
 		task, exists := rc.tasksByName[name]
 		if !exists {
+			if isFeedbackShortCircuited(rc) {
+				hasDone = true
+				pd.Steps = append(pd.Steps, LedgerStepView{
+					ID:       name,
+					Title:    taskDisplayTitle(name, statePending),
+					State:    stateDone,
+					Subtitle: "Skipped (duplicate webhook)",
+				})
+				continue
+			}
 			hasPending = true
 			pd.Steps = append(pd.Steps, LedgerStepView{
 				ID:    name,
@@ -1085,7 +1120,7 @@ func synthesizeSingleTaskStep(rc runContext, taskName string, task RawTaskRun, n
 		Title:           taskDisplayTitle(taskName, state),
 		State:           state,
 		DurationSeconds: computeTaskDurationSeconds(task, now),
-		Subtitle:        resolveTaskSubtitle(taskName, task, state),
+		Subtitle:        resolveTaskSubtitle(rc, taskName, task, state),
 		Path:            path,
 		LinesAdded:      max(getInt(task.Metadata, "lines_added"), getInt(task.Output, "lines_added")),
 		LinesDeleted:    max(getInt(task.Metadata, "lines_deleted"), getInt(task.Output, "lines_deleted")),
@@ -1134,6 +1169,8 @@ func defaultRoleForTask(workflow, taskName string) string {
 		return "bug_reproducer"
 	case "fix-bug":
 		return "bug_fixer"
+	case "triage-submission":
+		return "feedback_triager"
 	default:
 		return ""
 	}
@@ -1159,7 +1196,7 @@ func resolveTaskArtifactPath(rc runContext, taskName string, task RawTaskRun) st
 	}
 }
 
-func resolveTaskSubtitle(taskName string, task RawTaskRun, state string) string {
+func resolveTaskSubtitle(rc runContext, taskName string, task RawTaskRun, state string) string {
 	if sub := StripRoundClutter(cmp.Or(getString(task.Metadata, "subtitle"), getString(task.Output, "subtitle"))); sub != "" {
 		return sub
 	}
@@ -1169,11 +1206,11 @@ func resolveTaskSubtitle(taskName string, task RawTaskRun, state string) string 
 		}
 	}
 	if taskName == "reproduce" && state == stateDone {
-		if rc := StripRoundClutter(getString(task.Output, "root_cause")); rc != "" {
-			return rc
+		if rootCause := StripRoundClutter(getString(task.Output, "root_cause")); rootCause != "" {
+			return rootCause
 		}
 	}
-	return ""
+	return resolveFeedbackTaskSubtitle(rc, taskName, task, state)
 }
 
 func resolveTaskFailure(task RawTaskRun) string {
@@ -1249,6 +1286,9 @@ var taskDisplayTitles = map[string][2]string{
 	"propose-compound":   {"Proposed instruction improvements", "Propose improvements"},
 	"eval-gate":          {"Evaluated Harbor candidate gate", "Run Harbor eval gate"},
 	"open-compound-pr":   {"Opened Compound PR", "Open Compound PR"},
+	"ingest-and-persist": {"Ingested feedback & persisted media", "Ingest feedback & persist media"},
+	"triage-submission":  {"Completed multimodal triage", "Multimodal agent triage"},
+	"record-triage":      {"Recorded Linear intake", "Record Linear intake"},
 }
 
 func taskDisplayTitle(taskName, state string) string {
@@ -1284,6 +1324,11 @@ func buildArtifacts(rc runContext) []ArtifactMicro {
 		return []ArtifactMicro{
 			makePRArtifact("code", "Code", rc.codePRNumber, codeURL),
 		}
+	case workflowFeedbackFlow:
+		if linearURL != "" {
+			return []ArtifactMicro{makeLinearArtifact(linearURL)}
+		}
+		return []ArtifactMicro{}
 	default:
 		if linearURL != "" {
 			return []ArtifactMicro{makeLinearArtifact(linearURL)}
@@ -1630,6 +1675,9 @@ func deriveRecentStatus(rc runContext, rowState string, phases []PhaseDetail) st
 		}
 		return "Moved to Testing"
 	default:
+		if rc.workflow == workflowFeedbackFlow {
+			return deriveFeedbackCompletedStatus(rc)
+		}
 		if rc.workflow == workflowCompoundFlow && rc.codePRNumber > 0 {
 			return fmt.Sprintf("Compound PR #%d opened", rc.codePRNumber)
 		}
@@ -1652,6 +1700,8 @@ func deriveActiveCurrentStatus(rc runContext) string {
 		return "Running exploratory QA"
 	case workflowCompoundFlow:
 		return "Mining trace friction"
+	case workflowFeedbackFlow:
+		return "Ingesting feedback"
 	default:
 		return "Executing workflow"
 	}
@@ -1691,6 +1741,9 @@ var taskPresentTenseStatus = map[string]string{
 	"propose-compound":   "Proposing improvements",
 	"eval-gate":          "Running Harbor eval gate",
 	"open-compound-pr":   "Opening Compound PR",
+	"ingest-and-persist": "Ingesting feedback",
+	"triage-submission":  "Triaging submission",
+	"record-triage":      "Recording Linear intake",
 }
 
 func presentTenseStatusForTask(taskName string) string {

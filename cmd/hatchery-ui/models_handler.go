@@ -81,6 +81,7 @@ var orderedRoleDescriptors = []roleDescriptor{
 	{Role: models.RoleExploratoryTester, Label: "Exploratory QA"},
 	{Role: models.RoleBugVerifier, Label: "Bug Verifier"},
 	{Role: models.RoleCompounder, Label: "Compounder"},
+	{Role: models.RoleFeedbackTriager, Label: "Feedback Triager"},
 }
 
 func (s *cockpitServer) handleGetModels(w http.ResponseWriter, r *http.Request) {
