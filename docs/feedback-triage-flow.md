@@ -13,7 +13,7 @@
    - Primary adapter (`source = "testflight"`) verifies Apple's `X-Apple-SIGNATURE: hmacsha256=<hex>` header, handles `WEBHOOK_PING_CREATED`, and hydrates full TestFlight screenshot feedback (`betaFeedbackScreenshotSubmissions`) and crash reports (`betaFeedbackCrashSubmissions` + `crashLog`) via App Store Connect REST API v1 using short-lived `ES256` JWTs.
    - Generic signed webhook adapter (`source = "webhook"`, `X-Hatchery-Signature: sha256=<hex>`) supports custom channels (email forwarders such as `polestr@voxdez.com`, web forms, Play Console bridges, and Staging E2E verification) through the exact same `feedback.Source` interface.
 3. **Permanent Linear Media Persistence:**
-   - App Store Connect screenshot download URLs expire rapidly. Node 1 (`ingest-and-persist`) downloads attached screenshots immediately and uploads them to Linear cloud storage via Linear's two-step `fileUpload` GraphQL mutation + presigned `PUT`, embedding permanent `https://uploads.linear.app/...` URLs in Linear issues and deduplication comments.
+   - App Store Connect screenshot download URLs expire rapidly. Node 1 (`ingest-and-persist`) downloads attached screenshots immediately and uploads them to Linear cloud storage via Linear's two-step `fileUpload` GraphQL mutation + presigned `PUT`, embedding permanent `https://uploads.linear.app/...` URLs in standalone `Backlog` Linear issues (and `already_fixed` traceability notes).
 4. **Hardware & Capability Isolation Against Prompt Injection:**
    - Beta tester comments, crash logs, and screenshots are **untrusted external input**.
    - **Two-step credential isolation in Node 2 (`triage-submission`):**
@@ -22,7 +22,7 @@
    - Even `code_runner: "macos"` repositories (`polestr`, `hatchery-ios-test`) execute read-only codebase + multimodal screenshot triage in **Linux Firecracker on `homedesktop`** (`24/7` availability, `$0` cloud macOS spend while laptop is closed).
    - **Non-Executing Intake Boundary:** Config validation (`internal/linear`) rejects any `feedback.intake_state` that overlaps `trigger_states` (`Ready`, `Todo`). Pure-Go Node 3 (`record-triage`) lands actionable items strictly in `Backlog` (or an operator-configured non-trigger state such as `Triage`) with the `"User Feedback"` label plus `"Bug"`, `"Feature"`, or `"Improvement"`, auto-assigning the configured maintainer (`feedback.assignee`) to trigger native Linear notification. A human promotes approved items to `Todo` to launch `bug-flow` or `dev-flow`.
 5. **Multi-Layer Idempotency & Zero Clutter:**
-   - Per-project workflow concurrency (`MaxRuns: 1`, `GroupRoundRobin` keyed on `input.project`) serializes simultaneous reports for the same project so back-to-back tester reports cleanly deduplicate onto newly created issues instead of racing.
+   - Per-project workflow concurrency (`MaxRuns: 1`, `GroupRoundRobin` keyed on `input.project`) serializes simultaneous reports for the same project so back-to-back tester reports cleanly link (`Related to`) onto newly created issues instead of racing.
    - Node 1 checks both a durable local ledger (`<trajectoryDir>/feedback-seen/<sha256>.json`) and recent project Linear issues/comments for deterministic HTML comment markers (`<!-- hatchery:feedback:<source>:<submission_id> -->`), guaranteeing at-most-once processing across webhook retries.
    - Already-fixed reports matching a known `Done`/`Testing` Linear issue append a traceability note there; completely non-actionable/spam submissions (or historical fixes with no Linear issue) record their verdict in Hatchet/Cockpit and the seen-ledger without cluttering Linear.
 
@@ -43,7 +43,7 @@ flowchart LR
     end
 
     N1 -->|"fileUpload + PUT"| LIN["Linear API & Storage\n(uploads.linear.app)"]
-    N3 -->|"Backlog + User Feedback\n+ Assignee"| LIN
+    N3 -->|"Backlog + User Feedback\n+ Related Relation + Assignee"| LIN
 ```
 
 ---
@@ -208,6 +208,7 @@ type FeedbackConfig struct {
   - `UploadFile(ctx context.Context, filename, contentType string, data []byte) (string, error)`
   - `CreateIssueInput.Assignee string` (resolved to `assigneeId` via UUID or case-insensitive user `email` / `name` / `displayName` query)
   - `FindIssueWithMarker(ctx context.Context, projectName, marker string, since time.Time) (*Issue, bool, error)`
+  - `CreateIssueRelation(ctx context.Context, issueID, relatedIssueID, relationType string) error` (defaults `relationType` to `RelationRelated = "related"` so linked `Backlog` feedback tickets remain open rather than auto-closing into Linear's `Duplicate` state)
 
 ### 3.3 `internal/models` & `internal/prompts` — Vision Role `feedback_triager`
 
@@ -218,7 +219,7 @@ type FeedbackConfig struct {
 - `prompts.FeedbackTriager Name = "feedback_triager"` (`prompts/feedback_triager.tmpl` + `prompts.FeedbackTriageVerdictSchema`):
   - Enforces strict JSON output:
     - `disposition`: `"new_bug"` | `"new_feature"` | `"new_improvement"` | `"duplicate"` | `"already_fixed"` | `"non_actionable"`
-    - `matched_issue_id`, `title`, `severity` (`"critical"` | `"high"` | `"medium"` | `"low"`), `summary`, `visual_findings`, `crash_analysis`, `repro_steps`, `expected`, `actual`, `user_problem`, `evidence`, `suspected_files`, `fixed_in_ref`.
+    - `category` (`"bug"` | `"feature"` | `"improvement"`), `matched_issue_id`, `title`, `severity` (`"critical"` | `"high"` | `"medium"` | `"low"`), `summary`, `visual_findings`, `crash_analysis`, `repro_steps`, `expected`, `actual`, `user_problem`, `evidence`, `suspected_files`, `fixed_in_ref`.
 
 ### 3.4 `cmd/hatchery-linear` — Webhook Endpoint Routing
 

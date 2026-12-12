@@ -1,6 +1,6 @@
 # External Project Onboarding Runbook
 
-This runbook captures the end-to-end procedure for bringing a new external repository onto Hatchery's self-hosted software factory (`dev-flow`, `bug-flow`, `exploratory-flow`, and `compound-flow`), distilled from onboarding the first real product repository (`polestr`, `SAC-344`).
+This runbook captures the end-to-end procedure for bringing a new external repository onto Hatchery's self-hosted software factory (`dev-flow`, `bug-flow`, `exploratory-flow`, `compound-flow`, and `feedback-flow`), distilled from onboarding the first real product repository (`polestr`, `SAC-344`).
 
 It serves two purposes:
 1. A repeatable **manual checklist & zero-job smoke test** for onboarding projects today.
@@ -85,7 +85,7 @@ Every repository managed by Hatchery should satisfy these local conventions befo
 ### Layer 4 — Linear Team States & Trigger Hygiene
 
 1. **Required Workflow States:** Confirm the Linear team (`SAC` or target team) has all workflow states used by Hatchery:
-   - `Backlog`, `Todo` (or `Ready`), `Planning`, `Plan Review`, `In Progress`, `CI & Fixing`, `PR Review`, `Concluding`, `Testing` (`started` category — created by a Workspace Admin), `Needs Human`, `Done`, `Canceled`.
+   - `Backlog`, `Todo` (or `Ready`), `Planning`, `Plan Review`, `In Progress`, `CI & Fixing`, `PR Review`, `Concluding`, `Testing` (`started` category — created by a Workspace Admin), `Needs Human`, `Done`, `Canceled` (plus the `"User Feedback"` label alongside `"Bug"`, `"Feature"`, and `"Improvement"` when enabling `feedback-flow`).
 2. **Routing Rules:**
    - Moving an issue in a registered project into `trigger_states` (`["Ready", "Todo"]`) dispatches **`bug-flow`** when the issue carries the `Bug` label, or **`dev-flow`** otherwise.
    - **Leaf-Slice Discipline:** Keep **Parent Epics** (`[Epic] ...`) and **manual bootstrap/ops tasks** out of `Todo`/`Ready` — transition them directly `Backlog → In Progress → Done` so only scoped leaf feature/bug issues trigger Hatchery runs.
@@ -157,7 +157,7 @@ Every repository managed by Hatchery should satisfy these local conventions befo
      - `screens_path` *(optional)*: relative path to the repo's screen inventory / interaction architecture doc.
      - `mobbin_collections` *(optional)*: curated iOS Mobbin collection names/IDs consulted before open Mobbin search (e.g., `["All saved"]`).
      - `mockup_viewport` *(optional)*: logical iPhone viewport matching `^\d{3,4}x\d{3,4}$` (defaults to `"393x852"`).
-   - `feedback`: optional `FeedbackConfig` enabling `feedback-flow` (`POST /webhooks/feedback/{source}/{project}` via Tailscale Funnel; see [`docs/feedback-triage-flow.md`](feedback-triage-flow.md)). Enforces a fail-closed human-in-the-loop intake state (`intake_state` defaults to `"Backlog"` and rejects `"Ready"`/`"Todo"` or any `trigger_states` value), applies `"User Feedback"` + `"Bug"`/`"Feature"`/`"Improvement"` labels, auto-assigns `assignee` for native Linear notification, and configures per-source adapters (`testflight` with numeric `app_id` and `deploy/sync-asc-feedback.sh` provisioning, or generic `webhook`).
+   - `feedback`: optional `FeedbackConfig` enabling `feedback-flow` (`POST /webhooks/feedback/{source}/{project}` via Tailscale Funnel; see [`docs/feedback-triage-flow.md`](feedback-triage-flow.md)). Enforces a fail-closed human-in-the-loop intake state (`intake_state` defaults to `"Backlog"` and rejects `"Ready"`/`"Todo"` or any `trigger_states` value), files standalone `"User Feedback"` + `"Bug"`/`"Feature"`/`"Improvement"` issues (attaching overlapping reports to matched open/`Backlog` issues via Linear `related` relations), auto-assigns `assignee` for native Linear notification, and configures per-source adapters (`testflight` with numeric `app_id` and `deploy/sync-asc-feedback.sh` provisioning, or generic `webhook`).
 
 2. **Restart Affected Systemd Services (Mandatory):**
    [`deploy/hatchery-linear.service`](../deploy/hatchery-linear.service) and [`deploy/hatchery.service`](../deploy/hatchery.service) load `/etc/hatchery/projects.json` via systemd `LoadCredential=projects.json:/etc/hatchery/projects.json` (and [`deploy/hatchery-staging.service`](../deploy/hatchery-staging.service) loads `/etc/hatchery/projects-staging.json`), which snapshots the file into a per-unit private tmpfs at service start. Editing `projects.json` does **not** hot-reload (unlike `/var/lib/hatchery-config/models.json`, which hot-reloads per workflow run with zero restarts). Check that no workflow is mid-flight, then restart `hatchery-linear.service` and `hatchery.service` (plus `hatchery-staging.service` whenever `"env": "staging"` entries change):
@@ -167,9 +167,10 @@ Every repository managed by Hatchery should satisfy these local conventions befo
    ssh homedesktop 'sudo systemctl restart hatchery-staging.service && systemctl is-active hatchery-staging.service'
    ```
 
-3. **Day-2 Background Flows (`exploratory-flow` & `compound-flow`):**
+3. **Day-2 Background & Intake Flows (`exploratory-flow`, `compound-flow` & `feedback-flow`):**
    - **`exploratory-flow` (`0 2 * * *`):** Defaults to disabled (`exploratory.enabled: false`). Leave off during initial scaffolding; enable once the app has real interactive workflows worth adversarial QA (setting `explore_command` and `focus_hints` as needed).
    - **`compound-flow` (`0 3 * * *`):** Mines 24h Langfuse friction digests **strictly per repository** and proposes isolated per-repo `[Compound YYYY-MM-DD]` PRs. Note that `eval-gate` (`compound.go`) currently runs Hatchery's own Go Harbor eval tasks (`/opt/hatchery/evals/tasks` in `hatchery-eval-base:go1.26`). For non-Go repos without `evals/tasks/`, `open_draft_on_fail` defaults to `false` so failed eval gates abort cleanly without opening broken PRs; per-project eval routing is tracked in the automation roadmap below.
+   - **`feedback-flow` (webhook-driven external beta feedback):** Defaults to disabled (`feedback.enabled: false`). For iOS TestFlight apps, add the `feedback` block in `/etc/hatchery/projects.json`, restart `hatchery-linear.service` + `hatchery.service`, and run `./deploy/sync-asc-feedback.sh --project <name> --app-id <asc-app-id>` from macOS to sync zero-echo `/etc/hatchery/asc-*` credentials, install systemd `LoadCredential=` drop-ins, register the App Store Connect webhook, and verify live `webhookPings` delivery (see [`docs/feedback-triage-flow.md`](feedback-triage-flow.md)).
 
 ---
 

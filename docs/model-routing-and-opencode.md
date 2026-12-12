@@ -105,7 +105,8 @@ Hatchery introduces a non-secret, operator- and Cockpit-editable JSON routing fi
       "bug_fixer": "ultra/gemini-4-neon-high",
       "exploratory_tester": "ultra/gemini-4-neon-high",
       "bug_verifier": "ultra/gemini-4-neon-high",
-      "compounder": "ultra/gemini-4-neon-high"
+      "compounder": "ultra/gemini-4-neon-high",
+      "feedback_triager": "melious/glm-5.3-flash"
     },
     "all-ultra": {
       "planner": "ultra/gemini-4-carbon-high",
@@ -121,7 +122,8 @@ Hatchery introduces a non-secret, operator- and Cockpit-editable JSON routing fi
       "bug_fixer": "ultra/gemini-4-neon-high",
       "exploratory_tester": "ultra/gemini-4-neon-high",
       "bug_verifier": "ultra/gemini-4-neon-high",
-      "compounder": "ultra/gemini-4-neon-high"
+      "compounder": "ultra/gemini-4-neon-high",
+      "feedback_triager": "ultra/gemini-4-neon-high"
     }
   },
   "envs": {
@@ -140,7 +142,7 @@ Hatchery introduces a non-secret, operator- and Cockpit-editable JSON routing fi
 ```
 
 ### Dynamic Per-Run Resolution Precedence
-Every workflow (`dev-flow`, `bug-flow`, `exploratory-flow`, `compound-flow`) hot-reads `HATCHERY_MODELS_FILE` at run start (`intake` / stage dispatch) with **zero service restarts**:
+Every workflow (`dev-flow`, `bug-flow`, `exploratory-flow`, `compound-flow`, `feedback-flow`) hot-reads `HATCHERY_MODELS_FILE` at run start (`intake` / stage dispatch) with **zero service restarts**:
 
 1. Explicit Hatchet run input payload override (`in.Models.<role>` or `in.Model`)
 2. `models.json` `envs.<worker_env>.project_overrides[<project>][<role>]`
@@ -152,7 +154,7 @@ Every workflow (`dev-flow`, `bug-flow`, `exploratory-flow`, `compound-flow`) hot
 Legacy unqualified model IDs (e.g. `"gemini-4-neon-high"`) resolve transparently to the default `ultra` (`agy`) provider. Hardcoded `"models"` blocks are removed from `deploy/dev-flow-input.json` and `deploy/bug-flow-input.json` so manual Hatchet dashboard triggers automatically honor the active `models.json` profile.
 
 ### Modality Guardrails & Atomic Persistence
-- **Modality validation (`RequiresVision`):** Roles requiring visual image inspection (`demo_verifier`) fail closed during config validation and Cockpit API writes if assigned a model whose `input_modalities` do not include `"image"` (blocking accidental assignment of text-only `melious/glm-5.3` while allowing `melious/glm-5.3-flash`, `melious/kimi-k2.7-code`, or `ultra/gemini-4-carbon-high`).
+- **Modality validation (`RequiresVision`):** Roles requiring visual image inspection (`demo_verifier`, `feedback_triager`) fail closed during config validation and Cockpit API writes if assigned a model whose `input_modalities` do not include `"image"` (blocking accidental assignment of text-only `melious/glm-5.3` while allowing `melious/glm-5.3-flash`, `melious/kimi-k2.7-code`, or `ultra/gemini-4-carbon-high`).
 - **Atomic writes (`SaveAtomic`):** Writes to a temporary sibling file inside `/var/lib/hatchery-config/`, `fsync`s the file, atomically `os.Rename`s over `models.json` (`0644`), and `fsync`s the parent directory. Optimistic concurrency checks `version` (returning `409 Conflict` in `hatchery-ui` on stale updates).
 - **Shared pricing source:** `internal/cockpit/cost.go` consumes `catalog[*].pricing_usd_per_1m` directly from `internal/models` so Cockpit run cost rollups stay accurate across Gemini, Claude, and Melious models.
 
