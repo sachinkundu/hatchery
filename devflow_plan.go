@@ -156,7 +156,7 @@ func runDesignAndReview(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFl
 	state.Trace = append(state.Trace, "linear:Planning")
 
 	syncRes, err := rt.sandbox.RunStep(ctx, "design-sync-base", 1, microvm.Request{
-		Command:     buildSyncOpenSpecBranchCommand(state.BaseBranch, state.DesignBranch),
+		Command:     buildSyncOpenSpecBranchCommand(state.BaseBranch, state.DesignBranch, state.ChangeID),
 		ResumeFrom:  state.WorkspaceJobID,
 		Image:       state.planningRootfsImage(),
 		Credentials: []string{state.gitCredential()},
@@ -185,7 +185,7 @@ func runSpecsAndTasks(ctx hatchet.DurableContext, rt devFlowRuntime, raw devFlow
 	state.Trace = append(state.Trace, "linear:Planning")
 
 	syncRes, err := rt.sandbox.RunStep(ctx, "specs-sync-base", 1, microvm.Request{
-		Command:     buildSyncOpenSpecBranchCommand(state.BaseBranch, state.Branch),
+		Command:     buildSyncOpenSpecBranchCommand(state.BaseBranch, state.Branch, state.ChangeID),
 		ResumeFrom:  state.WorkspaceJobID,
 		Image:       state.planningRootfsImage(),
 		Credentials: []string{state.gitCredential()},
@@ -264,7 +264,7 @@ func executeArtifactPRStage(
 
 	if !in.WaitForHuman {
 		ctx.Log(fmt.Sprintf("[gate:%s] wait_for_human=false; auto-approving and merging", cfg.kind))
-		if err := provider.MergePR(ctx, state.Repo, pr.Number); err != nil {
+		if err := mergeApprovedArtifactPRWithAutoRebase(ctx, rt, in, provider, &state, cfg, pr.Number); err != nil {
 			return state, fmt.Errorf("%s: auto-merge %s PR #%d: %w", cfg.kind, cfg.label, pr.Number, err)
 		}
 		state.Trace = append(state.Trace, fmt.Sprintf("gate:%s:auto-approve", cfg.kind), fmt.Sprintf("%s-pr:merged", cfg.kind))
@@ -642,7 +642,7 @@ func observeArtifactPRSurface(
 			if cfg.kind == "proposal" {
 				state.ProposalHumanNotes = extractHumanApprovalNotes(activity, botUser)
 			}
-			if err := completeApprovedArtifactPR(ctx, rt, provider, &state, cfg, prNumber, activity.PR.Merged, decision.Summary); err != nil {
+			if err := completeApprovedArtifactPR(ctx, rt, in, provider, &state, cfg, prNumber, activity.PR.Merged, decision.Summary); err != nil {
 				return state, err
 			}
 			return state, nil
@@ -655,8 +655,9 @@ func observeArtifactPRSurface(
 }
 
 func completeApprovedArtifactPR(
-	ctx hatchet.Context,
+	ctx hatchet.DurableContext,
 	rt devFlowRuntime,
+	in devFlowInput,
 	provider forge.Provider,
 	state *devFlowState,
 	cfg artifactStageConfig,
@@ -666,7 +667,7 @@ func completeApprovedArtifactPR(
 ) error {
 	state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:approved", cfg.kind))
 	if !alreadyMerged {
-		if err := provider.MergePR(ctx, state.Repo, prNumber); err != nil {
+		if err := mergeApprovedArtifactPRWithAutoRebase(ctx, rt, in, provider, state, cfg, prNumber); err != nil {
 			return fmt.Errorf("%s-review: merge approved PR #%d: %w", cfg.kind, prNumber, err)
 		}
 		state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:merged", cfg.kind))

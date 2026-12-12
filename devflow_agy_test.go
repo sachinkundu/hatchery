@@ -3,6 +3,9 @@ package main
 import (
 	"errors"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -609,6 +612,189 @@ func TestHatchetMacSandboxRunnerDesiredLabelsAndGitFallback(t *testing.T) {
 			mac.workers != reg {
 			t.Fatalf("wired mac runner = %+v, want remote=%q branch=%q base=%q cred=%q shared registry",
 				mac, state.GitRemote, state.Branch, state.BaseBranch, microvm.CredentialForgejo)
+		}
+	})
+}
+
+func runTestShell(t *testing.T, dir, script string) string {
+	t.Helper()
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Hatchery Test",
+		"GIT_AUTHOR_EMAIL=hatchery@example.com",
+		"GIT_COMMITTER_NAME=Hatchery Test",
+		"GIT_COMMITTER_EMAIL=hatchery@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("shell failed in %s:\nscript:\n%s\noutput:\n%s\nerr: %v", dir, script, string(out), err)
+	}
+	return string(out)
+}
+
+func writeRepoFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+		t.Fatalf("mkdir %s: %v", full, err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", full, err)
+	}
+}
+
+func readRepoFile(t *testing.T, root, rel string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		t.Fatalf("read %s: %v", rel, err)
+	}
+	return string(data)
+}
+
+func TestScopedOpenSpecBranchSyncAndPushCarryOver(t *testing.T) {
+	t.Run("command structure scopes strictly to openspec/changes/<change-id> and conditional config.yaml", func(t *testing.T) {
+		syncCmd := buildSyncOpenSpecBranchCommand("main", "hatchery/sac-475-design", "sac-475")
+		pushCmd := buildOpenPRPushCommand("main", "hatchery/sac-475", "SAC-475", "Concurrent isolation", "")
+
+		for name, cmd := range map[string]string{
+			"sync": syncCmd,
+			"push": pushCmd,
+		} {
+			if strings.Contains(cmd, "cp -a openspec/.") || strings.Contains(cmd, `cp -a "$carry_dir/." openspec/`) {
+				t.Fatalf("%s command must not copy entire openspec/ tree:\n%s", name, cmd)
+			}
+			for _, want := range []string{
+				`'openspec/changes/sac-475'`,
+				`'openspec/changes/sac-475/.'`,
+				`if [ ! -f openspec/config.yaml ]`,
+			} {
+				if !strings.Contains(cmd, want) {
+					t.Fatalf("%s command missing %q:\n%s", name, want, cmd)
+				}
+			}
+		}
+
+		// Unsafe/archive changeIDs are rejected by scopedOpenSpecChangeDir.
+		for _, bad := range []string{"", ".", "..", "archive", "../etc", "a/b", `a\b`} {
+			if dir, ok := scopedOpenSpecChangeDir(bad, ""); ok || dir != "" {
+				t.Fatalf("scopedOpenSpecChangeDir(%q) = (%q, %v), want empty/false", bad, dir, ok)
+			}
+		}
+	})
+
+	t.Run("preserves sibling specs, archives, sibling changes, and existing config.yaml on origin/main", func(t *testing.T) {
+		tmp := t.TempDir()
+		bareDir := filepath.Join(tmp, "remote.git")
+		seedDir := filepath.Join(tmp, "seed")
+		workDir := filepath.Join(tmp, "workspace")
+		siblingDir := filepath.Join(tmp, "sibling")
+
+		for _, d := range []string{bareDir, seedDir} {
+			if err := os.MkdirAll(d, 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runTestShell(t, bareDir, "git init --bare --initial-branch=main")
+
+		// 1. Seed initial origin/main with v1 specs and v1 config.yaml.
+		runTestShell(t, seedDir, "git init --initial-branch=main && git remote add origin "+shellQuote(bareDir))
+		writeRepoFile(t, seedDir, "openspec/config.yaml", "schema: spec-driven\ncontext: v1-base\n")
+		writeRepoFile(t, seedDir, "openspec/specs/auth/spec.md", "# Auth Spec v1 (initial)\n")
+		runTestShell(t, seedDir, "git add -A && git commit -m 'seed v1' && git push -u origin main")
+
+		// 2. Clone Slice B workspace (sac-475) at v1, and simulate stale local edits + sibling remnants.
+		runTestShell(t, tmp, "git clone --branch main "+shellQuote(bareDir)+" "+shellQuote(workDir))
+		writeRepoFile(t, workDir, "openspec/config.yaml", "schema: spec-driven\ncontext: stale-local-override\n")
+		writeRepoFile(t, workDir, "openspec/specs/auth/spec.md", "# STALE LOCAL AUTH SPEC THAT MUST NOT OVERWRITE MAIN\n")
+		writeRepoFile(t, workDir, "openspec/changes/archive/2026-12-01-old/proposal.md", "stale local archive\n")
+		writeRepoFile(t, workDir, "openspec/changes/sac-999/proposal.md", "unmerged local sibling distraction\n")
+		writeRepoFile(t, workDir, "openspec/changes/sac-475/.openspec.yaml", "schema: spec-driven\n")
+		writeRepoFile(t, workDir, "openspec/changes/sac-475/proposal.md", "# SAC-475 Proposal\n")
+		writeRepoFile(t, workDir, "openspec/changes/sac-475/design.md", "# SAC-475 Design\n")
+		writeRepoFile(t, workDir, "openspec/changes/sac-475/tasks.md", "- [ ] 1.1 Scoped sync\n")
+		writeRepoFile(t, workDir, "openspec/changes/sac-475/specs/isolation/spec.md", "## ADDED Requirements\n")
+
+		// 3. Meanwhile, Sibling Slice A (sac-474) archives onto origin/main, updating openspec/specs/auth/spec.md,
+		// adding openspec/specs/billing/spec.md, openspec/changes/archive/2026-12-12-sac-474/, and openspec/config.yaml v2!
+		runTestShell(t, tmp, "git clone --branch main "+shellQuote(bareDir)+" "+shellQuote(siblingDir))
+		writeRepoFile(t, siblingDir, "openspec/config.yaml", "schema: spec-driven\ncontext: v2-from-sibling-on-main\n")
+		writeRepoFile(t, siblingDir, "openspec/specs/auth/spec.md", "# Auth Spec v2 (landed by SAC-474)\n")
+		writeRepoFile(t, siblingDir, "openspec/specs/billing/spec.md", "# Billing Spec v1 (landed by SAC-474)\n")
+		writeRepoFile(t, siblingDir, "openspec/changes/archive/2026-12-12-sac-474/proposal.md", "# Archived SAC-474\n")
+		writeRepoFile(t, siblingDir, "openspec/changes/sac-476/proposal.md", "# Active sibling SAC-476 on main\n")
+		runTestShell(t, siblingDir, "git add -A && git commit -m 'archive SAC-474' && git push origin main")
+
+		// 4. Execute buildSyncOpenSpecBranchCommand in Slice B's workspace.
+		runTestShell(t, workDir, buildSyncOpenSpecBranchCommand("main", "hatchery/sac-475-design", "sac-475"))
+
+		if got := readRepoFile(t, workDir, "openspec/specs/auth/spec.md"); got != "# Auth Spec v2 (landed by SAC-474)\n" {
+			t.Fatalf("openspec/specs/auth/spec.md was overwritten: %q", got)
+		}
+		if got := readRepoFile(t, workDir, "openspec/specs/billing/spec.md"); got != "# Billing Spec v1 (landed by SAC-474)\n" {
+			t.Fatalf("openspec/specs/billing/spec.md missing: %q", got)
+		}
+		if got := readRepoFile(t, workDir, "openspec/config.yaml"); got != "schema: spec-driven\ncontext: v2-from-sibling-on-main\n" {
+			t.Fatalf("existing openspec/config.yaml on origin/main was overwritten: %q", got)
+		}
+		if got := readRepoFile(t, workDir, "openspec/changes/archive/2026-12-12-sac-474/proposal.md"); got != "# Archived SAC-474\n" {
+			t.Fatalf("sibling archive missing: %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(workDir, "openspec/changes/archive/2026-12-01-old")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale local archive should not be carried over, stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(workDir, "openspec/changes/sac-999")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unrelated local change sac-999 should not be carried over, stat err=%v", err)
+		}
+		if got := readRepoFile(t, workDir, "openspec/changes/sac-475/tasks.md"); got != "- [ ] 1.1 Scoped sync\n" {
+			t.Fatalf("active slice change tasks.md not carried: %q", got)
+		}
+		if got := readRepoFile(t, workDir, "openspec/changes/sac-475/.openspec.yaml"); got != "schema: spec-driven\n" {
+			t.Fatalf("active slice dotfile .openspec.yaml not carried: %q", got)
+		}
+
+		// 5. Execute buildOpenPRPushCommand and verify the pushed commit touches ONLY openspec/changes/sac-475/**.
+		runTestShell(t, workDir, buildOpenPRPushCommand("main", "hatchery/sac-475", "SAC-475", "Concurrent isolation", "sac-475"))
+		diffNames := strings.TrimSpace(runTestShell(t, workDir, "git diff --name-only origin/main..HEAD"))
+		for line := range strings.SplitSeq(diffNames, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			if !strings.HasPrefix(trimmed, "openspec/changes/sac-475/") {
+				t.Fatalf("pushed WIP branch modified path outside openspec/changes/sac-475/: %q (all=%s)", trimmed, diffNames)
+			}
+		}
+	})
+
+	t.Run("restores openspec/config.yaml strictly when absent on origin/main", func(t *testing.T) {
+		tmp := t.TempDir()
+		bareDir := filepath.Join(tmp, "remote.git")
+		seedDir := filepath.Join(tmp, "seed")
+		workDir := filepath.Join(tmp, "workspace")
+		for _, d := range []string{bareDir, seedDir} {
+			if err := os.MkdirAll(d, 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runTestShell(t, bareDir, "git init --bare --initial-branch=main")
+		runTestShell(t, seedDir, "git init --initial-branch=main && git remote add origin "+shellQuote(bareDir))
+		writeRepoFile(t, seedDir, "README.md", "# Brand new repo without openspec\n")
+		runTestShell(t, seedDir, "git add -A && git commit -m 'init' && git push -u origin main")
+
+		runTestShell(t, tmp, "git clone --branch main "+shellQuote(bareDir)+" "+shellQuote(workDir))
+		writeRepoFile(t, workDir, "openspec/config.yaml", "schema: spec-driven\n")
+		writeRepoFile(t, workDir, "openspec/changes/sac-475/proposal.md", "# Proposal\n")
+		writeRepoFile(t, workDir, "openspec/changes/sac-475/tasks.md", "- [ ] 1.1 Task\n")
+
+		runTestShell(t, workDir, buildOpenPRPushCommand("main", "hatchery/sac-475", "SAC-475", "Bootstrap repo", "sac-475"))
+		if got := readRepoFile(t, workDir, "openspec/config.yaml"); got != "schema: spec-driven\n" {
+			t.Fatalf("expected openspec/config.yaml restored when absent on origin/main, got %q", got)
+		}
+		diffNames := runTestShell(t, workDir, "git diff --name-only origin/main..HEAD")
+		if !strings.Contains(diffNames, "openspec/config.yaml") || !strings.Contains(diffNames, "openspec/changes/sac-475/tasks.md") {
+			t.Fatalf("expected restored openspec/config.yaml and change files committed, got:\n%s", diffNames)
 		}
 	})
 }

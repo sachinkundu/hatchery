@@ -336,6 +336,9 @@ func (rt devFlowRuntime) now() time.Time {
 
 func (rt devFlowRuntime) withProjectImage(image string) devFlowRuntime {
 	if r, ok := rt.sandbox.(httpSandboxRunner); ok {
+		if strings.TrimSpace(r.tenantEnv) == "" && strings.TrimSpace(rt.workerEnv) != "" {
+			r = r.withTenantEnv(rt.effectiveWorkerEnv())
+		}
 		rt.sandbox = r.withImage(image)
 	}
 	return rt
@@ -910,6 +913,20 @@ func sandboxTaskOpts(parents ...*hatchet.Task) []hatchet.TaskOption {
 	return opts
 }
 
+func archiveChangeConcurrency() *hatchet.Concurrency {
+	one := int32(1)
+	roundRobin := hatchet.GroupRoundRobin
+	return &hatchet.Concurrency{
+		Expression:    bugFlowRepoConcurrencyExpr,
+		MaxRuns:       &one,
+		LimitStrategy: &roundRobin,
+	}
+}
+
+func archiveChangeTaskOpts(parents ...*hatchet.Task) []hatchet.TaskOption {
+	return append(sandboxTaskOpts(parents...), hatchet.WithConcurrency(archiveChangeConcurrency()))
+}
+
 func registerDevFlow(client *hatchet.Client, rt devFlowRuntime) hatchet.WorkflowBase {
 	wf, _ := buildDevFlow(client, rt)
 	return wf
@@ -964,7 +981,7 @@ func buildDevFlow(client *hatchet.Client, rt devFlowRuntime) (hatchet.WorkflowBa
 
 	archiveChange := wf.NewDurableTask("archive-change", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handleArchiveChange(ctx, raw, prReview, rt.withLinearFor(raw.SkipLinear))
-	}, sandboxTaskOpts(prReview)...)
+	}, archiveChangeTaskOpts(prReview)...)
 
 	conclude := wf.NewDurableTask("conclude", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handleConclude(ctx, raw, archiveChange, rt.withLinearFor(raw.SkipLinear))
@@ -1097,10 +1114,11 @@ func handleOpenWIPPR(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Task
 	if err != nil {
 		return devFlowState{}, err
 	}
+	state.ensureOpenSpecDefaults()
 	state.SkipLinear = state.SkipLinear || raw.SkipLinear
 	rt = rt.withLinearFor(state.SkipLinear).withProjectImage(state.effectiveRootfsImage())
 
-	pushCmd := buildOpenPRPushCommand(state.BaseBranch, state.Branch, state.IssueID, state.Title)
+	pushCmd := buildOpenPRPushCommand(state.BaseBranch, state.Branch, state.IssueID, state.Title, state.ChangeID)
 	pushRes, err := rt.sandbox.RunStep(ctx, devFlowOpenWIPPRNode, 1, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.WorkspaceJobID,
@@ -1550,7 +1568,7 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 
 	if !in.WaitForHuman {
 		ctx.Log("[gate:pr] wait_for_human=false; auto-approving and merging PR")
-		if err := provider.MergePR(ctx, state.Repo, state.PRNumber); err != nil {
+		if err := mergeApprovedCodePRWithAutoRebase(ctx, codeRT, in, provider, &state); err != nil {
 			return state, fmt.Errorf("pr-review: auto-merge PR #%d: %w", state.PRNumber, err)
 		}
 		state.PRApproved = true
@@ -1600,7 +1618,7 @@ func observePRSurface(
 			state.PRApproved = true
 			state.Trace = append(state.Trace, "pr:approved")
 			if !activity.PR.Merged {
-				if err := provider.MergePR(ctx, state.Repo, state.PRNumber); err != nil {
+				if err := mergeApprovedCodePRWithAutoRebase(ctx, rt, in, provider, &state); err != nil {
 					return state, fmt.Errorf("pr-review: merge approved PR #%d: %w", state.PRNumber, err)
 				}
 				state.Trace = append(state.Trace, "pr:merged")

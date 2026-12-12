@@ -1117,3 +1117,154 @@ func TestSandboxPollerFailOpenPublisherError(t *testing.T) {
 		t.Fatalf("expected non-fatal cockpit publish warning in logs:\n%s", ctx.allLogs())
 	}
 }
+
+func TestSandboxTenantEnvTagging(t *testing.T) {
+	const runID = "550e8400-e29b-41d4-a716-4466554400cc"
+
+	var (
+		mu       sync.Mutex
+		captured []microvm.Request
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req microvm.Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		captured = append(captured, req)
+		mu.Unlock()
+		jobID := strings.TrimPrefix(r.URL.Path, "/jobs/")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(microvm.Result{ID: jobID, State: "completed"})
+	}))
+	defer srv.Close()
+
+	client := newRedirectClient(t, srv)
+	ctx := newFakeHatchetContext(context.Background(), runID)
+
+	popLast := func(t *testing.T) microvm.Request {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		if len(captured) == 0 {
+			t.Fatal("expected captured microvm.Request, got none")
+		}
+		last := captured[len(captured)-1]
+		return last
+	}
+
+	t.Run("defaults to prod when HATCHERY_ENV is unset", func(t *testing.T) {
+		t.Setenv("HATCHERY_ENV", "")
+
+		if _, err := executeSandbox(ctx, client, microvm.Request{Command: "echo one"}); err != nil {
+			t.Fatalf("executeSandbox: %v", err)
+		}
+		if got := popLast(t).TenantEnv; got != microvm.TenantEnvProd {
+			t.Fatalf("executeSandbox TenantEnv = %q, want %q", got, microvm.TenantEnvProd)
+		}
+
+		runner := httpSandboxRunner{client: client}
+		if _, err := runner.RunStep(ctx, "intake", 1, microvm.Request{Command: "echo two"}); err != nil {
+			t.Fatalf("runner.RunStep: %v", err)
+		}
+		if got := popLast(t).TenantEnv; got != microvm.TenantEnvProd {
+			t.Fatalf("runner.RunStep TenantEnv = %q, want %q", got, microvm.TenantEnvProd)
+		}
+
+		if _, err := runStandaloneSandboxJob(ctx, client, devFlowRuntime{sandbox: runner}, workspaceInput{
+			Command: "echo standalone",
+			Stage:   "smoke",
+			Cycle:   1,
+		}); err != nil {
+			t.Fatalf("runStandaloneSandboxJob: %v", err)
+		}
+		if got := popLast(t).TenantEnv; got != microvm.TenantEnvProd {
+			t.Fatalf("runStandaloneSandboxJob TenantEnv = %q, want %q", got, microvm.TenantEnvProd)
+		}
+	})
+
+	t.Run("resolves staging from HATCHERY_ENV=staging", func(t *testing.T) {
+		t.Setenv("HATCHERY_ENV", "  STAGING  ")
+
+		if _, err := executeSandboxStep(ctx, client, "plan", 1, microvm.Request{Command: "echo stg"}); err != nil {
+			t.Fatalf("executeSandboxStep: %v", err)
+		}
+		if got := popLast(t).TenantEnv; got != microvm.TenantEnvStaging {
+			t.Fatalf("executeSandboxStep TenantEnv = %q, want %q", got, microvm.TenantEnvStaging)
+		}
+
+		runner := httpSandboxRunner{client: client}
+		if _, err := runner.RunStep(ctx, "implement", 1, microvm.Request{Command: "echo stg-runner"}); err != nil {
+			t.Fatalf("runner.RunStep: %v", err)
+		}
+		if got := popLast(t).TenantEnv; got != microvm.TenantEnvStaging {
+			t.Fatalf("runner.RunStep TenantEnv = %q, want %q", got, microvm.TenantEnvStaging)
+		}
+
+		if _, err := runStandaloneSandboxJob(ctx, client, devFlowRuntime{sandbox: runner}, workspaceInput{
+			Command: "echo standalone-stg",
+		}); err != nil {
+			t.Fatalf("runStandaloneSandboxJob: %v", err)
+		}
+		if got := popLast(t).TenantEnv; got != microvm.TenantEnvStaging {
+			t.Fatalf("runStandaloneSandboxJob TenantEnv = %q, want %q", got, microvm.TenantEnvStaging)
+		}
+	})
+
+	t.Run("resolves tenantEnv configured on httpSandboxRunner and runtime workerEnv", func(t *testing.T) {
+		t.Setenv("HATCHERY_ENV", "prod")
+
+		runner := (httpSandboxRunner{client: client}).withTenantEnv("staging")
+		if _, err := runner.RunStep(ctx, "design", 1, microvm.Request{Command: "echo runner-stg"}); err != nil {
+			t.Fatalf("runner.RunStep: %v", err)
+		}
+		if got := popLast(t).TenantEnv; got != microvm.TenantEnvStaging {
+			t.Fatalf("configured runner TenantEnv = %q, want %q", got, microvm.TenantEnvStaging)
+		}
+
+		rt := (devFlowRuntime{
+			sandbox:   httpSandboxRunner{client: client},
+			workerEnv: "staging",
+		}).withProjectImage("")
+		if _, err := rt.sandbox.RunStep(ctx, "design", 2, microvm.Request{Command: "echo rt-stg"}); err != nil {
+			t.Fatalf("rt.sandbox.RunStep: %v", err)
+		}
+		if got := popLast(t).TenantEnv; got != microvm.TenantEnvStaging {
+			t.Fatalf("runtime workerEnv TenantEnv = %q, want %q", got, microvm.TenantEnvStaging)
+		}
+	})
+
+	t.Run("preserves explicit req.TenantEnv and rejects invalid explicit values", func(t *testing.T) {
+		t.Setenv("HATCHERY_ENV", "staging")
+
+		runner := (httpSandboxRunner{client: client}).withTenantEnv("staging")
+		if _, err := runner.RunStep(ctx, "verify", 1, microvm.Request{
+			Command:   "echo explicit-prod",
+			TenantEnv: microvm.TenantEnvProd,
+		}); err != nil {
+			t.Fatalf("explicit prod RunStep: %v", err)
+		}
+		if got := popLast(t).TenantEnv; got != microvm.TenantEnvProd {
+			t.Fatalf("explicit prod TenantEnv = %q, want %q", got, microvm.TenantEnvProd)
+		}
+
+		t.Setenv("HATCHERY_ENV", "prod")
+		if _, err := executeSandbox(ctx, client, microvm.Request{
+			Command:   "echo explicit-staging",
+			TenantEnv: microvm.TenantEnvStaging,
+		}); err != nil {
+			t.Fatalf("explicit staging executeSandbox: %v", err)
+		}
+		if got := popLast(t).TenantEnv; got != microvm.TenantEnvStaging {
+			t.Fatalf("explicit staging TenantEnv = %q, want %q", got, microvm.TenantEnvStaging)
+		}
+
+		if _, err := executeSandbox(ctx, client, microvm.Request{
+			Command:   "echo bad-tenant",
+			TenantEnv: "canary",
+		}); err == nil || !strings.Contains(err.Error(), "tenant_env") {
+			t.Fatalf("expected validation error for invalid explicit TenantEnv, got %v", err)
+		}
+	})
+}
