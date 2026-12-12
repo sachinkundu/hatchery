@@ -23,7 +23,7 @@ const (
 	EnvStaging = "staging"
 )
 
-// Workflow role constants used across dev-flow, bug-flow, exploratory-flow, and compound-flow.
+// Workflow role constants used across dev-flow, bug-flow, exploratory-flow, compound-flow, and feedback-flow.
 const (
 	RolePlanner           = "planner"
 	RolePlanReviewer      = "plan_reviewer"
@@ -45,6 +45,7 @@ const (
 	RoleExploratoryTester = "exploratory_tester"
 	RoleBugVerifier       = "bug_verifier"
 	RoleCompounder        = "compounder"
+	RoleFeedbackTriager   = "feedback_triager"
 )
 
 // Config is the schema of the hot-reloaded /var/lib/hatchery-config/models.json control file.
@@ -110,6 +111,7 @@ func AllRoles() []string {
 		RoleExploratoryTester,
 		RoleBugVerifier,
 		RoleCompounder,
+		RoleFeedbackTriager,
 	}
 }
 
@@ -228,6 +230,7 @@ func defaultProfiles() map[string]map[string]string {
 			RoleExploratoryTester: "ultra/gemini-4-neon-high",
 			RoleBugVerifier:       "ultra/gemini-4-neon-high",
 			RoleCompounder:        "ultra/gemini-4-neon-high",
+			RoleFeedbackTriager:   "melious/glm-5.3-flash",
 		},
 		ProfileAllUltra: {
 			RolePlanner:           "ultra/gemini-4-carbon-high",
@@ -244,6 +247,7 @@ func defaultProfiles() map[string]map[string]string {
 			RoleExploratoryTester: "ultra/gemini-4-neon-high",
 			RoleBugVerifier:       "ultra/gemini-4-neon-high",
 			RoleCompounder:        "ultra/gemini-4-neon-high",
+			RoleFeedbackTriager:   "ultra/gemini-4-neon-high",
 		},
 	}
 }

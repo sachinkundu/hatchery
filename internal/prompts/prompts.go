@@ -35,6 +35,7 @@ const (
 	BugVerifier       Name = "bug_verifier"
 	ExploratoryTester Name = "exploratory_tester"
 	Compounder        Name = "compounder"
+	FeedbackTriager   Name = "feedback_triager"
 )
 
 // AllNames returns all required agent prompt template names in canonical order.
@@ -59,6 +60,7 @@ func AllNames() []Name {
 		BugVerifier,
 		ExploratoryTester,
 		Compounder,
+		FeedbackTriager,
 	}
 }
 
@@ -82,6 +84,7 @@ var knownNames = map[Name]any{
 	BugVerifier:       BugVerifierData{},
 	ExploratoryTester: ExploratoryTesterData{},
 	Compounder:        CompounderData{},
+	FeedbackTriager:   FeedbackTriagerData{},
 }
 
 // IsKnown reports whether name is a recognized prompt identifier.
@@ -432,6 +435,31 @@ type CompounderData struct {
 	EvalFeedback        string
 	IOSUIDesignEnabled  bool
 	DesignSystemPath    string
+}
+
+// FeedbackTriagerData holds variables for feedback_triager.tmpl (feedback-flow multimodal user feedback triage).
+type FeedbackTriagerData struct {
+	Project            string
+	Repo               string
+	BaseBranch         string
+	HeadSHA            string
+	HeadCommitCount    int
+	Source             string
+	SubmissionID       string
+	Kind               string
+	SubmittedAt        string
+	AppVersion         string
+	BuildNumber        string
+	DeviceModel        string
+	OSVersion          string
+	Locale             string
+	TesterComment      string
+	HasCrashLog        bool
+	CrashLogPath       string
+	ScreenshotPaths    []string
+	DesignSystemPath   string
+	ScreensPath        string
+	ExistingIssuesJSON string
 }
 
 // Loader fetches raw prompt template text by name.

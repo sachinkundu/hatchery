@@ -138,4 +138,59 @@ const (
   },
   "required": ["summary", "target_layer", "changed_files", "rationale"]
 }`
+
+	// FeedbackTriageVerdictSchema defines the structured JSON output schema for feedback_triager.tmpl.
+	FeedbackTriageVerdictSchema = `{
+  "type": "object",
+  "properties": {
+    "disposition": {
+      "type": "string",
+      "enum": ["new_bug", "new_feature", "new_improvement", "duplicate", "already_fixed", "non_actionable"]
+    },
+    "matched_issue_id": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "severity": {
+      "type": "string",
+      "enum": ["critical", "high", "medium", "low"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "visual_findings": {
+      "type": "string"
+    },
+    "crash_analysis": {
+      "type": "string"
+    },
+    "repro_steps": {
+      "type": "string"
+    },
+    "expected": {
+      "type": "string"
+    },
+    "actual": {
+      "type": "string"
+    },
+    "user_problem": {
+      "type": "string"
+    },
+    "evidence": {
+      "type": "string"
+    },
+    "suspected_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "fixed_in_ref": {
+      "type": "string"
+    }
+  },
+  "required": ["disposition", "severity", "summary"]
+}`
 )
