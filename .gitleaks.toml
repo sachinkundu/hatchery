@@ -21,3 +21,8 @@ regexes = ['^compound_eval_gate=1$']
 description = "Prose phrase 'missing/garbled' near 'off-token' in docs/ui-ux-mobbin-flow.md (not a secret)"
 paths = ['^docs/ui-ux-mobbin-flow\.md$']
 regexes = ['^missing/garbled$']
+
+[[allowlists]]
+description = "Default systemd credential filename constant asc-private-key-p8 in internal/linear/projects.go (not a secret)"
+paths = ['^internal/linear/projects\.go$']
+regexes = ['^asc-private-key-p8$']
