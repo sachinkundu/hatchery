@@ -19,6 +19,7 @@ import (
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
+	"hatchery/internal/feedback"
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 )
@@ -46,6 +47,17 @@ func (a hatchetAdapter) TriggerDevFlow(ctx context.Context, payload linear.Trigg
 
 func (a hatchetAdapter) TriggerBugFlow(ctx context.Context, payload linear.TriggerPayload) (string, error) {
 	ref, err := a.client.RunNoWait(ctx, bugFlowWorkflowName, payload)
+	if err != nil {
+		return "", err
+	}
+	if ref == nil {
+		return "", nil
+	}
+	return ref.RunId, nil
+}
+
+func (a hatchetAdapter) TriggerFeedbackFlow(ctx context.Context, payload feedback.TriggerPayload) (string, error) {
+	ref, err := a.client.RunNoWait(ctx, feedback.WorkflowName, payload)
 	if err != nil {
 		return "", err
 	}
@@ -257,9 +269,10 @@ func run(ctx context.Context) error {
 	}
 
 	b := &bridge{
-		webhookSecret:       []byte(cfg.webhookSecret),
-		forgeWebhookSecret:  []byte(cfg.forgeWebhookSecret),
-		githubWebhookSecret: []byte(cfg.githubWebhookSecret),
+		webhookSecret:        []byte(cfg.webhookSecret),
+		forgeWebhookSecret:   []byte(cfg.forgeWebhookSecret),
+		githubWebhookSecret:  []byte(cfg.githubWebhookSecret),
+		feedbackSecretLoader: loadFeedbackWebhookSecret,
 		router: linear.RouterConfig{
 			AppActorID:    actor.ID,
 			TriggerStates: cfg.triggerStates,
