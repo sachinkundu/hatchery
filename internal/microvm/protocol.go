@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -53,7 +54,24 @@ const (
 	CredentialGitHub  = "github"
 	CredentialMelious = "melious"
 	CredentialMobbin  = "mobbin"
+
+	TenantEnvProd    = "prod"
+	TenantEnvStaging = "staging"
 )
+
+// ValidTenantEnv reports whether env is an accepted tenant environment value
+// ("" defaults to prod; otherwise only "prod" and "staging" are valid).
+func ValidTenantEnv(env string) bool {
+	return env == "" || env == TenantEnvProd || env == TenantEnvStaging
+}
+
+// EffectiveTenantEnv normalizes an optional tenant environment to "staging" or "prod".
+func EffectiveTenantEnv(env string) string {
+	if env == TenantEnvStaging {
+		return TenantEnvStaging
+	}
+	return TenantEnvProd
+}
 
 func ValidJobID(id string) bool { return jobIDPattern.MatchString(id) }
 
@@ -155,6 +173,7 @@ type Request struct {
 	Image       string   `json:"image,omitempty"`
 	Model       string   `json:"model,omitempty"`
 	Credentials []string `json:"credentials,omitempty"`
+	TenantEnv   string   `json:"tenant_env,omitempty"`
 	Fixture     bool     `json:"timeout_fixture,omitempty"`
 }
 
@@ -199,6 +218,9 @@ type LogReadResult struct {
 }
 
 func (r Request) Validate() error {
+	if !ValidTenantEnv(r.TenantEnv) {
+		return fmt.Errorf("tenant_env must be %q or %q", TenantEnvProd, TenantEnvStaging)
+	}
 	if (r.Source == "") == (r.Command == "") {
 		return errors.New("provide exactly one of source or command")
 	}
@@ -270,10 +292,66 @@ func main() {
 }
 `
 
+// GuestNetConfig overrides default guest eth0 addressing when leasing TAP slot 0..N.
+type GuestNetConfig struct {
+	CIDR    string `json:"cidr"`    // e.g. "10.200.0.6/30"
+	Gateway string `json:"gateway"` // e.g. "10.200.0.5"
+}
+
+// Validate checks that CIDR is a usable IPv4 host CIDR (/8 to /30) and Gateway
+// is a distinct usable IPv4 address within the same subnet.
+func (c GuestNetConfig) Validate() error {
+	prefix, err := netip.ParsePrefix(c.CIDR)
+	if err != nil || !prefix.Addr().Is4() || prefix.Bits() < 8 || prefix.Bits() > 30 {
+		return errors.New("guest_net.cidr must be a valid IPv4 CIDR (/8 to /30)")
+	}
+	gw, err := netip.ParseAddr(c.Gateway)
+	if err != nil || !gw.Is4() {
+		return errors.New("guest_net.gateway must be a valid IPv4 address")
+	}
+	if !prefix.Contains(gw) {
+		return errors.New("guest_net.gateway must belong to guest_net.cidr subnet")
+	}
+	guestIP := prefix.Addr()
+	if guestIP == gw {
+		return errors.New("guest_net.gateway must differ from guest IP address")
+	}
+	netAddr := prefix.Masked().Addr()
+	bcastAddr := ipv4Broadcast(netAddr, prefix.Bits())
+	if guestIP == netAddr || guestIP == bcastAddr {
+		return errors.New("guest_net.cidr host IP must not be network or broadcast address")
+	}
+	if gw == netAddr || gw == bcastAddr {
+		return errors.New("guest_net.gateway must not be network or broadcast address")
+	}
+	return nil
+}
+
+func ipv4Broadcast(networkAddr netip.Addr, bits int) netip.Addr {
+	raw := networkAddr.As4()
+	hostMask := uint32(1)<<uint(32-bits) - 1
+	val := binary.BigEndian.Uint32(raw[:]) | hostMask
+	var out [4]byte
+	binary.BigEndian.PutUint32(out[:], val)
+	return netip.AddrFrom4(out)
+}
+
 type GuestInput struct {
 	Request
 	BundleBytes int64             `json:"bundle_bytes,omitempty"`
 	Secrets     map[string]string `json:"secrets,omitempty"`
+	GuestNet    *GuestNetConfig   `json:"guest_net,omitempty"`
+}
+
+// Validate checks both the embedded Request and optional GuestNet override.
+func (g GuestInput) Validate() error {
+	if err := g.Request.Validate(); err != nil {
+		return err
+	}
+	if g.GuestNet != nil {
+		return g.GuestNet.Validate()
+	}
+	return nil
 }
 
 type GuestResult struct {

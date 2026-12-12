@@ -23,7 +23,95 @@ import (
 //go:embed vm.json
 var vmConfig []byte
 
-func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request microvm.Request, bundle string, secrets map[string]string) (err error) {
+const (
+	runnerSlotCapacity    = 3
+	maxStagingActiveSlots = 1
+)
+
+type tapSlotSpec struct {
+	Index    int
+	HostDev  string
+	GuestMAC string
+	GuestNet microvm.GuestNetConfig
+}
+
+var runnerSlots = [runnerSlotCapacity]tapSlotSpec{
+	{
+		Index:    0,
+		HostDev:  "hatchery-tap0",
+		GuestMAC: "02:fc:00:00:00:01",
+		GuestNet: microvm.GuestNetConfig{CIDR: "10.200.0.2/30", Gateway: "10.200.0.1"},
+	},
+	{
+		Index:    1,
+		HostDev:  "hatchery-tap1",
+		GuestMAC: "02:fc:00:00:00:02",
+		GuestNet: microvm.GuestNetConfig{CIDR: "10.200.0.6/30", Gateway: "10.200.0.5"},
+	},
+	{
+		Index:    2,
+		HostDev:  "hatchery-tap2",
+		GuestMAC: "02:fc:00:00:00:03",
+		GuestNet: microvm.GuestNetConfig{CIDR: "10.200.0.10/30", Gateway: "10.200.0.9"},
+	},
+}
+
+type firecrackerVMConfig struct {
+	BootSource        firecrackerBootSource   `json:"boot-source"`
+	Drives            []firecrackerDrive      `json:"drives"`
+	NetworkInterfaces []firecrackerNetIface   `json:"network-interfaces"`
+	MachineConfig     firecrackerMachineSetup `json:"machine-config"`
+}
+
+type firecrackerBootSource struct {
+	KernelImagePath string `json:"kernel_image_path"`
+	BootArgs        string `json:"boot_args"`
+}
+
+type firecrackerDrive struct {
+	DriveID      string `json:"drive_id"`
+	PathOnHost   string `json:"path_on_host"`
+	IsRootDevice bool   `json:"is_root_device"`
+	IsReadOnly   bool   `json:"is_read_only"`
+	CacheType    string `json:"cache_type,omitempty"`
+}
+
+type firecrackerNetIface struct {
+	IfaceID     string `json:"iface_id"`
+	GuestMAC    string `json:"guest_mac"`
+	HostDevName string `json:"host_dev_name"`
+}
+
+type firecrackerMachineSetup struct {
+	VCPUCount  int  `json:"vcpu_count"`
+	MemSizeMiB int  `json:"mem_size_mib"`
+	SMT        bool `json:"smt"`
+}
+
+func renderSlotVMConfig(slot tapSlotSpec) ([]byte, error) {
+	if slot.HostDev == "" || slot.GuestMAC == "" {
+		return nil, errors.New("slot TAP device and guest MAC are required")
+	}
+	if err := slot.GuestNet.Validate(); err != nil {
+		return nil, fmt.Errorf("validate slot %d guest_net: %w", slot.Index, err)
+	}
+	var cfg firecrackerVMConfig
+	if err := json.Unmarshal(vmConfig, &cfg); err != nil {
+		return nil, fmt.Errorf("decode embedded vm.json: %w", err)
+	}
+	if len(cfg.NetworkInterfaces) != 1 {
+		return nil, fmt.Errorf("embedded vm.json has %d network interfaces, expected 1", len(cfg.NetworkInterfaces))
+	}
+	cfg.NetworkInterfaces[0].HostDevName = slot.HostDev
+	cfg.NetworkInterfaces[0].GuestMAC = slot.GuestMAC
+	rendered, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("encode slot vm.json: %w", err)
+	}
+	return append(rendered, '\n'), nil
+}
+
+func (s *jobServer) runVM(ctx context.Context, slot tapSlotSpec, result *microvm.Result, request microvm.Request, bundle string, secrets map[string]string) (err error) {
 	runDir, err := os.MkdirTemp(jailDir, "run-")
 	if err != nil {
 		return err
@@ -34,11 +122,11 @@ func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request m
 			err = errors.Join(err, fmt.Errorf("remove microVM %s: %w", id, cleanupErr))
 			return
 		}
-		log.Printf("removed microVM %s for job %s", id, result.ID)
+		log.Printf("removed microVM %s for job %s (slot=%d)", id, result.ID, slot.Index)
 	}()
 
 	root := filepath.Join(runDir, "root")
-	disk, err := s.prepareJail(ctx, result.ArtifactDir, root, request, bundle, secrets)
+	disk, err := s.prepareJail(ctx, slot, result.ArtifactDir, root, request, bundle, secrets)
 	if err != nil {
 		return fmt.Errorf("prepare microVM: %w", err)
 	}
@@ -77,7 +165,7 @@ func (s *jobServer) runVM(ctx context.Context, result *microvm.Result, request m
 		result.OutputTruncated = logs.progress.Truncated
 		err = errors.Join(err, logErr)
 	}()
-	log.Printf("started microVM %s for job %s (pid=%d)", id, result.ID, cmd.Process.Pid)
+	log.Printf("started microVM %s for job %s (slot=%d tap=%s pid=%d)", id, result.ID, slot.Index, slot.HostDev, cmd.Process.Pid)
 
 	return waitForVM(ctx, disk, result, logs, exited, &waitErr, &diagnostics)
 }
@@ -133,45 +221,30 @@ func linkJailAssets(root, image string) error {
 	return os.Link(rootfsSrc, filepath.Join(root, "rootfs.ext4"))
 }
 
-func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, request microvm.Request, bundle string, secrets map[string]string) (*os.File, error) {
+func (s *jobServer) prepareJail(ctx context.Context, slot tapSlotSpec, artifacts, root string, request microvm.Request, bundle string, secrets map[string]string) (*os.File, error) {
+	renderedVM, err := renderSlotVMConfig(slot)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.Mkdir(root, 0700); err != nil {
 		return nil, err
 	}
 	if err := linkJailAssets(root, request.Image); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(root, "vm.json"), vmConfig, 0644); err != nil { //nolint:gosec // readable by jailed vmmUID inside chroot
+	if err := os.WriteFile(filepath.Join(root, "vm.json"), renderedVM, 0644); err != nil { //nolint:gosec // readable by jailed vmmUID inside chroot
 		return nil, err
 	}
 	sourcePath := filepath.Join(root, "source.img")
-	if err := writeInputDisk(sourcePath, request, bundle, secrets); err != nil {
+	guestNet := slot.GuestNet
+	if err := writeInputDisk(sourcePath, request, bundle, secrets, &guestNet); err != nil {
 		return nil, err
 	}
 	if err := os.Chown(sourcePath, s.vmmUID, s.vmmGID); err != nil {
 		return nil, err
 	}
 
-	template := filepath.Join(stateDir, "workspace.ext4")
-	if request.ResumeFrom != "" {
-		template = filepath.Join(jobsDir, request.ResumeFrom, "workspace.ext4")
-	}
-	workspace := filepath.Join(artifacts, "workspace.ext4")
-	tmp := workspace + ".partial"
-	defer func() { _ = os.Remove(tmp) }()
-	copy := exec.CommandContext(ctx, "/usr/bin/cp", "--reflink=auto", "--sparse=always", "--", template, tmp) //nolint:gosec // fixed /usr/bin/cp with runner-controlled paths and -- separator
-	if out, err := copy.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("copy workspace disk: %w: %s", err, out)
-	}
-	if err := os.Chmod(tmp, 0600); err != nil {
-		return nil, err
-	}
-	if err := os.Chown(tmp, s.vmmUID, s.vmmGID); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp, workspace); err != nil {
-		return nil, err
-	}
-	if err := os.Link(workspace, filepath.Join(root, "workspace.ext4")); err != nil {
+	if err := s.copyWorkspaceIntoJail(ctx, artifacts, root, request.ResumeFrom); err != nil {
 		return nil, err
 	}
 
@@ -186,8 +259,37 @@ func (s *jobServer) prepareJail(ctx context.Context, artifacts, root string, req
 	return resultDisk, nil
 }
 
-func writeInputDisk(path string, request microvm.Request, bundle string, secrets map[string]string) error {
-	input := microvm.GuestInput{Request: request, Secrets: secrets}
+func (s *jobServer) copyWorkspaceIntoJail(ctx context.Context, artifacts, root, resumeFrom string) error {
+	template := filepath.Join(stateDir, "workspace.ext4")
+	if resumeFrom != "" {
+		template = filepath.Join(jobsDir, resumeFrom, "workspace.ext4")
+	}
+	workspace := filepath.Join(artifacts, "workspace.ext4")
+	tmp := workspace + ".partial"
+	defer func() { _ = os.Remove(tmp) }()
+	copyCmd := exec.CommandContext(ctx, "/usr/bin/cp", "--reflink=auto", "--sparse=always", "--", template, tmp) //nolint:gosec // fixed /usr/bin/cp with runner-controlled paths and -- separator
+	if out, err := copyCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("copy workspace disk: %w: %s", err, out)
+	}
+	if err := os.Chmod(tmp, 0600); err != nil {
+		return err
+	}
+	if err := os.Chown(tmp, s.vmmUID, s.vmmGID); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, workspace); err != nil {
+		return err
+	}
+	return os.Link(workspace, filepath.Join(root, "workspace.ext4"))
+}
+
+func writeInputDisk(path string, request microvm.Request, bundle string, secrets map[string]string, guestNet *microvm.GuestNetConfig) error {
+	if guestNet != nil {
+		if err := guestNet.Validate(); err != nil {
+			return fmt.Errorf("validate guest_net: %w", err)
+		}
+	}
+	input := microvm.GuestInput{Request: request, Secrets: secrets, GuestNet: guestNet}
 	var source *os.File
 	if bundle != "" {
 		var err error

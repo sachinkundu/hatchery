@@ -85,10 +85,6 @@ func run(logs *guestLogs) (*os.File, microvm.GuestResult) {
 		result.Error = err.Error()
 		return workspace, result
 	}
-	if err := configureNetwork(); err != nil {
-		result.Error = err.Error()
-		return workspace, result
-	}
 
 	stopHeartbeat := startHeartbeat(logs, workspace)
 	defer stopHeartbeat()
@@ -102,6 +98,11 @@ func run(logs *guestLogs) (*os.File, microvm.GuestResult) {
 
 	redact := redactValuesForGuest(input.Secrets)
 	logs.setRedaction(redact)
+
+	if err := configureNetwork(input.GuestNet); err != nil {
+		result.Error = microvm.RedactString(err.Error(), redact)
+		return workspace, result
+	}
 
 	if input.Source != "" {
 		return workspace, runGoSource(logs, input.Source)

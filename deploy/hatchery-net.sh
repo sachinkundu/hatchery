@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TAP_DEV="${HATCHERY_TAP_DEV:-hatchery-tap0}"
 VMM_USER="${HATCHERY_VMM_USER:-hatchery-vmm}"
-HOST_CIDR="${HATCHERY_HOST_CIDR:-10.200.0.1/30}"
-HOST_IP="${HOST_CIDR%%/*}"
-GUEST_IP="${HATCHERY_GUEST_IP:-10.200.0.2}"
-SUBNET_CIDR="${HATCHERY_SUBNET_CIDR:-10.200.0.0/30}"
 FORGEJO_PORT="${HATCHERY_FORGEJO_PORT:-8098}"
+PRIMARY_HOST_IP="10.200.0.1"
+DNS_LISTENER_IP="${HATCHERY_DNS_IP:-10.200.0.1}"
+
+# Pre-provisioned 3-slot isolated /30 Firecracker TAP pool:
+#   Slot 0: hatchery-tap0, host 10.200.0.1/30, guest 10.200.0.2/30, MAC 02:fc:00:00:00:01
+#   Slot 1: hatchery-tap1, host 10.200.0.5/30, guest 10.200.0.6/30, MAC 02:fc:00:00:00:02
+#   Slot 2: hatchery-tap2, host 10.200.0.9/30, guest 10.200.0.10/30, MAC 02:fc:00:00:00:03
+TAP_DEVS=("hatchery-tap0" "hatchery-tap1" "hatchery-tap2")
+HOST_CIDRS=("10.200.0.1/30" "10.200.0.5/30" "10.200.0.9/30")
+HOST_IPS=("10.200.0.1" "10.200.0.5" "10.200.0.9")
+GUEST_IPS=("10.200.0.2" "10.200.0.6" "10.200.0.10")
+SUBNET_CIDRS=("10.200.0.0/30" "10.200.0.4/30" "10.200.0.8/30")
+
+LEGACY_TAP_DEV="${HATCHERY_TAP_DEV:-}"
+LEGACY_SUBNET_CIDR="${HATCHERY_SUBNET_CIDR:-}"
 
 INPUT_CHAIN="HATCHERY-INPUT"
 FORWARD_CHAIN="HATCHERY-FORWARD"
@@ -20,6 +30,18 @@ detect_uplink() {
         return
     fi
     ip -4 route show default | awk '/default/ {for (i = 1; i <= NF; i++) if ($i == "dev") {print $(i + 1); exit}}'
+}
+
+in_array() {
+    local needle="$1"
+    shift
+    local item
+    for item in "$@"; do
+        if [[ "$item" == "$needle" ]]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 ensure_chain() {
@@ -58,6 +80,24 @@ delete_chain() {
     fi
 }
 
+cleanup_legacy_custom() {
+    if [[ -n "$LEGACY_TAP_DEV" ]] && ! in_array "$LEGACY_TAP_DEV" "${TAP_DEVS[@]}"; then
+        delete_jump iptables filter INPUT -i "$LEGACY_TAP_DEV" -j "$INPUT_CHAIN"
+        delete_jump iptables filter FORWARD -i "$LEGACY_TAP_DEV" -j "$FORWARD_CHAIN"
+        delete_jump iptables filter FORWARD -o "$LEGACY_TAP_DEV" -j "$FORWARD_CHAIN"
+        delete_jump iptables nat PREROUTING -i "$LEGACY_TAP_DEV" -j "$PREROUTING_CHAIN"
+        delete_jump ip6tables filter INPUT -i "$LEGACY_TAP_DEV" -j "$INPUT_CHAIN"
+        delete_jump ip6tables filter FORWARD -i "$LEGACY_TAP_DEV" -j "$FORWARD_CHAIN"
+        delete_jump ip6tables filter FORWARD -o "$LEGACY_TAP_DEV" -j "$FORWARD_CHAIN"
+        if ip link show "$LEGACY_TAP_DEV" >/dev/null 2>&1; then
+            ip link delete dev "$LEGACY_TAP_DEV"
+        fi
+    fi
+    if [[ -n "$LEGACY_SUBNET_CIDR" ]] && ! in_array "$LEGACY_SUBNET_CIDR" "${SUBNET_CIDRS[@]}"; then
+        delete_jump iptables nat POSTROUTING -s "$LEGACY_SUBNET_CIDR" -j "$POSTROUTING_CHAIN"
+    fi
+}
+
 up() {
     local uplink
     uplink=$(detect_uplink)
@@ -66,80 +106,136 @@ up() {
         exit 1
     fi
 
-    if ! ip link show "$TAP_DEV" >/dev/null 2>&1; then
-        ip tuntap add dev "$TAP_DEV" mode tap user "$VMM_USER"
-    fi
-    ip addr replace "$HOST_CIDR" dev "$TAP_DEV"
-    ip link set dev "$TAP_DEV" up
+    cleanup_legacy_custom
 
     sysctl -q -w net.ipv4.ip_forward=1
-    sysctl -q -w "net.ipv4.conf.${TAP_DEV}.route_localnet=1"
+    local i tap host_cidr host_ip guest_ip subnet src_tap dst_tap blocked
+    for i in "${!TAP_DEVS[@]}"; do
+        tap="${TAP_DEVS[$i]}"
+        host_cidr="${HOST_CIDRS[$i]}"
+        if ! ip link show "$tap" >/dev/null 2>&1; then
+            ip tuntap add dev "$tap" mode tap user "$VMM_USER"
+        fi
+        ip addr replace "$host_cidr" dev "$tap"
+        ip link set dev "$tap" up
+        sysctl -q -w "net.ipv4.conf.${tap}.route_localnet=1"
+    done
 
-    # Scoped DNAT: allow ONLY the configured local Forgejo HTTP port via the TAP gateway.
+    # Scoped DNAT: forward per-slot DNS :53 to DNS_LISTENER_IP:53 and allow ONLY
+    # the configured local Forgejo HTTP port (both via the slot gateway and 10.200.0.1).
     ensure_chain iptables nat "$PREROUTING_CHAIN"
-    if [[ -n "$FORGEJO_PORT" && "$FORGEJO_PORT" != "0" ]]; then
-        iptables -w -t nat -A "$PREROUTING_CHAIN" -i "$TAP_DEV" -s "${GUEST_IP}/32" -d "$HOST_IP" -p tcp --dport "$FORGEJO_PORT" -j DNAT --to-destination "127.0.0.1:${FORGEJO_PORT}"
-    fi
-    ensure_jump iptables nat PREROUTING I -i "$TAP_DEV" -j "$PREROUTING_CHAIN"
+    for i in "${!TAP_DEVS[@]}"; do
+        tap="${TAP_DEVS[$i]}"
+        host_ip="${HOST_IPS[$i]}"
+        guest_ip="${GUEST_IPS[$i]}"
 
-    # Host isolation: allow only DNS and the scoped local Forgejo port on INPUT.
+        if [[ "$host_ip" != "$DNS_LISTENER_IP" ]]; then
+            iptables -w -t nat -A "$PREROUTING_CHAIN" -i "$tap" -s "${guest_ip}/32" -d "$host_ip" -p udp --dport 53 -j DNAT --to-destination "${DNS_LISTENER_IP}:53"
+            iptables -w -t nat -A "$PREROUTING_CHAIN" -i "$tap" -s "${guest_ip}/32" -d "$host_ip" -p tcp --dport 53 -j DNAT --to-destination "${DNS_LISTENER_IP}:53"
+        fi
+
+        if [[ -n "$FORGEJO_PORT" && "$FORGEJO_PORT" != "0" ]]; then
+            iptables -w -t nat -A "$PREROUTING_CHAIN" -i "$tap" -s "${guest_ip}/32" -d "$host_ip" -p tcp --dport "$FORGEJO_PORT" -j DNAT --to-destination "127.0.0.1:${FORGEJO_PORT}"
+            if [[ "$host_ip" != "$PRIMARY_HOST_IP" ]]; then
+                iptables -w -t nat -A "$PREROUTING_CHAIN" -i "$tap" -s "${guest_ip}/32" -d "$PRIMARY_HOST_IP" -p tcp --dport "$FORGEJO_PORT" -j DNAT --to-destination "127.0.0.1:${FORGEJO_PORT}"
+            fi
+        fi
+
+        ensure_jump iptables nat PREROUTING I -i "$tap" -j "$PREROUTING_CHAIN"
+    done
+
+    # Host isolation: allow only DNS :53 and the scoped local Forgejo port on INPUT.
     ensure_chain iptables filter "$INPUT_CHAIN"
     iptables -w -A "$INPUT_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-    iptables -w -A "$INPUT_CHAIN" -p udp -d "$HOST_IP" --dport 53 -j ACCEPT
-    iptables -w -A "$INPUT_CHAIN" -p tcp -d "$HOST_IP" --dport 53 -j ACCEPT
-    if [[ -n "$FORGEJO_PORT" && "$FORGEJO_PORT" != "0" ]]; then
-        iptables -w -A "$INPUT_CHAIN" -p tcp -s "${GUEST_IP}/32" -d 127.0.0.1 --dport "$FORGEJO_PORT" -j ACCEPT
-    fi
-    iptables -w -A "$INPUT_CHAIN" -j DROP
-    ensure_jump iptables filter INPUT I -i "$TAP_DEV" -j "$INPUT_CHAIN"
-
-    # Controlled outbound internet: block private, LAN, Docker, Tailscale, and link-local ranges.
-    ensure_chain iptables filter "$FORWARD_CHAIN"
-    iptables -w -A "$FORWARD_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-    for blocked in 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
-        iptables -w -A "$FORWARD_CHAIN" -i "$TAP_DEV" -d "$blocked" -j DROP
+    for i in "${!TAP_DEVS[@]}"; do
+        tap="${TAP_DEVS[$i]}"
+        guest_ip="${GUEST_IPS[$i]}"
+        iptables -w -A "$INPUT_CHAIN" -i "$tap" -s "${guest_ip}/32" -p udp -d "$DNS_LISTENER_IP" --dport 53 -j ACCEPT
+        iptables -w -A "$INPUT_CHAIN" -i "$tap" -s "${guest_ip}/32" -p tcp -d "$DNS_LISTENER_IP" --dport 53 -j ACCEPT
+        if [[ -n "$FORGEJO_PORT" && "$FORGEJO_PORT" != "0" ]]; then
+            iptables -w -A "$INPUT_CHAIN" -i "$tap" -p tcp -s "${guest_ip}/32" -d 127.0.0.1 --dport "$FORGEJO_PORT" -j ACCEPT
+        fi
     done
-    iptables -w -A "$FORWARD_CHAIN" -i "$TAP_DEV" -o "$uplink" -s "${GUEST_IP}/32" -j ACCEPT
+    iptables -w -A "$INPUT_CHAIN" -j DROP
+    for tap in "${TAP_DEVS[@]}"; do
+        ensure_jump iptables filter INPUT I -i "$tap" -j "$INPUT_CHAIN"
+    done
+
+    # VM-to-VM isolation + controlled outbound internet:
+    # 1. Strictly DROP all traffic between any two hatchery-tap* interfaces.
+    # 2. Block private, LAN, Docker, Tailscale, link-local, multicast, and reserved ranges.
+    # 3. Allow outbound internet ONLY from each slot's exact guest /32 IP via uplink.
+    ensure_chain iptables filter "$FORWARD_CHAIN"
+    for src_tap in "${TAP_DEVS[@]}"; do
+        for dst_tap in "${TAP_DEVS[@]}"; do
+            iptables -w -A "$FORWARD_CHAIN" -i "$src_tap" -o "$dst_tap" -j DROP
+        done
+    done
+    iptables -w -A "$FORWARD_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    for tap in "${TAP_DEVS[@]}"; do
+        for blocked in 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
+            iptables -w -A "$FORWARD_CHAIN" -i "$tap" -d "$blocked" -j DROP
+        done
+    done
+    for i in "${!TAP_DEVS[@]}"; do
+        iptables -w -A "$FORWARD_CHAIN" -i "${TAP_DEVS[$i]}" -o "$uplink" -s "${GUEST_IPS[$i]}/32" -j ACCEPT
+    done
     iptables -w -A "$FORWARD_CHAIN" -j DROP
-    ensure_jump iptables filter FORWARD I -o "$TAP_DEV" -j "$FORWARD_CHAIN"
-    ensure_jump iptables filter FORWARD I -i "$TAP_DEV" -j "$FORWARD_CHAIN"
+    for tap in "${TAP_DEVS[@]}"; do
+        ensure_jump iptables filter FORWARD I -o "$tap" -j "$FORWARD_CHAIN"
+        ensure_jump iptables filter FORWARD I -i "$tap" -j "$FORWARD_CHAIN"
+    done
 
-    # NAT / masquerade outbound guest traffic on the uplink.
+    # NAT / masquerade outbound guest traffic on the uplink for all 3 /30 subnets.
     ensure_chain iptables nat "$POSTROUTING_CHAIN"
-    iptables -w -t nat -A "$POSTROUTING_CHAIN" -s "$SUBNET_CIDR" -o "$uplink" -j MASQUERADE
-    ensure_jump iptables nat POSTROUTING A -s "$SUBNET_CIDR" -j "$POSTROUTING_CHAIN"
+    for subnet in "${SUBNET_CIDRS[@]}"; do
+        iptables -w -t nat -A "$POSTROUTING_CHAIN" -s "$subnet" -o "$uplink" -j MASQUERADE
+        ensure_jump iptables nat POSTROUTING A -s "$subnet" -j "$POSTROUTING_CHAIN"
+    done
 
-    # Block IPv6 from the TAP interface so IPv4 isolation cannot be bypassed.
+    # Block IPv6 across all TAP interfaces so IPv4 isolation cannot be bypassed.
     ensure_chain ip6tables filter "$INPUT_CHAIN"
     ip6tables -w -A "$INPUT_CHAIN" -j DROP
-    ensure_jump ip6tables filter INPUT I -i "$TAP_DEV" -j "$INPUT_CHAIN"
-
     ensure_chain ip6tables filter "$FORWARD_CHAIN"
     ip6tables -w -A "$FORWARD_CHAIN" -j DROP
-    ensure_jump ip6tables filter FORWARD I -o "$TAP_DEV" -j "$FORWARD_CHAIN"
-    ensure_jump ip6tables filter FORWARD I -i "$TAP_DEV" -j "$FORWARD_CHAIN"
+    for tap in "${TAP_DEVS[@]}"; do
+        ensure_jump ip6tables filter INPUT I -i "$tap" -j "$INPUT_CHAIN"
+        ensure_jump ip6tables filter FORWARD I -o "$tap" -j "$FORWARD_CHAIN"
+        ensure_jump ip6tables filter FORWARD I -i "$tap" -j "$FORWARD_CHAIN"
+    done
 }
 
 down() {
-    delete_jump iptables filter INPUT -i "$TAP_DEV" -j "$INPUT_CHAIN"
-    delete_jump iptables filter FORWARD -i "$TAP_DEV" -j "$FORWARD_CHAIN"
-    delete_jump iptables filter FORWARD -o "$TAP_DEV" -j "$FORWARD_CHAIN"
-    delete_jump iptables nat PREROUTING -i "$TAP_DEV" -j "$PREROUTING_CHAIN"
-    delete_jump iptables nat POSTROUTING -s "$SUBNET_CIDR" -j "$POSTROUTING_CHAIN"
+    cleanup_legacy_custom
+
+    local tap subnet
+    for tap in "${TAP_DEVS[@]}"; do
+        delete_jump iptables filter INPUT -i "$tap" -j "$INPUT_CHAIN"
+        delete_jump iptables filter FORWARD -i "$tap" -j "$FORWARD_CHAIN"
+        delete_jump iptables filter FORWARD -o "$tap" -j "$FORWARD_CHAIN"
+        delete_jump iptables nat PREROUTING -i "$tap" -j "$PREROUTING_CHAIN"
+
+        delete_jump ip6tables filter INPUT -i "$tap" -j "$INPUT_CHAIN"
+        delete_jump ip6tables filter FORWARD -i "$tap" -j "$FORWARD_CHAIN"
+        delete_jump ip6tables filter FORWARD -o "$tap" -j "$FORWARD_CHAIN"
+    done
+    for subnet in "${SUBNET_CIDRS[@]}"; do
+        delete_jump iptables nat POSTROUTING -s "$subnet" -j "$POSTROUTING_CHAIN"
+    done
+
     delete_chain iptables filter "$INPUT_CHAIN"
     delete_chain iptables filter "$FORWARD_CHAIN"
     delete_chain iptables nat "$PREROUTING_CHAIN"
     delete_chain iptables nat "$POSTROUTING_CHAIN"
 
-    delete_jump ip6tables filter INPUT -i "$TAP_DEV" -j "$INPUT_CHAIN"
-    delete_jump ip6tables filter FORWARD -i "$TAP_DEV" -j "$FORWARD_CHAIN"
-    delete_jump ip6tables filter FORWARD -o "$TAP_DEV" -j "$FORWARD_CHAIN"
     delete_chain ip6tables filter "$INPUT_CHAIN"
     delete_chain ip6tables filter "$FORWARD_CHAIN"
 
-    if ip link show "$TAP_DEV" >/dev/null 2>&1; then
-        ip link delete dev "$TAP_DEV"
-    fi
+    for tap in "${TAP_DEVS[@]}"; do
+        if ip link show "$tap" >/dev/null 2>&1; then
+            ip link delete dev "$tap"
+        fi
+    done
 }
 
 case "${1:-}" in

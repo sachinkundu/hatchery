@@ -947,3 +947,65 @@ func TestProjectRunDetail_RunStateSlotAndExploratoryFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectFloor_MultiSlotLinuxPoolProdVsStaging(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	projects := []ProjectMeta{
+		{Name: "hatchery-test", Repo: "sachinkundu/hatchery-test", Env: "prod", CodeRunner: "firecracker"},
+	}
+
+	makeExecRun := func(id, issue string, offset time.Duration) RawRun {
+		ts := now.Add(-offset)
+		return RawRun{
+			RunID:     id,
+			Workflow:  workflowDevFlow,
+			Status:    statusRunning,
+			CreatedAt: ts,
+			StartedAt: &ts,
+			Input:     map[string]any{"issue_id": issue, "repo": "sachinkundu/hatchery-test", "title": "Slice " + issue},
+			Tasks:     []RawTaskRun{{TaskID: id + "-t", TaskName: "apply-change", Status: statusRunning, CreatedAt: ts, StartedAt: &ts}},
+		}
+	}
+
+	runs := []RawRun{
+		makeExecRun("run-1", "SAC-501", 6*time.Minute),
+		makeExecRun("run-2", "SAC-502", 5*time.Minute),
+		makeExecRun("run-3", "SAC-503", 4*time.Minute),
+		{
+			RunID:     "run-4",
+			Workflow:  workflowDevFlow,
+			Status:    statusQueued,
+			CreatedAt: now.Add(-1 * time.Minute),
+			Input:     map[string]any{"issue_id": "SAC-504", "repo": "sachinkundu/hatchery-test", "title": "Slice SAC-504"},
+		},
+	}
+
+	prodFloor := ProjectFloor(runs, "prod", true, projects, FloorFilter{}, now)
+	if prodFloor.Slots.LinuxVM.Capacity != 3 || prodFloor.Slots.LinuxVM.ActiveCount != 3 || prodFloor.Slots.LinuxVM.QueueDepth != 1 {
+		t.Fatalf("prod LinuxVM = %+v", prodFloor.Slots.LinuxVM)
+	}
+	if len(prodFloor.ActiveQueued) != 4 {
+		t.Fatalf("prod ActiveQueued len = %d, want 4", len(prodFloor.ActiveQueued))
+	}
+	for i := range 3 {
+		if prodFloor.ActiveQueued[i].RowState != rowStateActive {
+			t.Errorf("prod ActiveQueued[%d] = %+v, want active", i, prodFloor.ActiveQueued[i])
+		}
+	}
+	if prodFloor.ActiveQueued[3].RowState != rowStateQueued ||
+		prodFloor.ActiveQueued[3].QueueBadge != "QUEUED #1 · BEHIND SAC-501 +2" ||
+		prodFloor.ActiveQueued[3].CurrentStatus != "Queued #1 · Behind SAC-501 +2" {
+		t.Errorf("prod ActiveQueued[3] = %+v", prodFloor.ActiveQueued[3])
+	}
+
+	// Staging projects the same runs under staging <= 1 capacity.
+	stgFloor := ProjectFloor(runs, "staging", true, projects, FloorFilter{}, now)
+	if stgFloor.Slots.LinuxVM.Capacity != 1 || stgFloor.Slots.LinuxVM.ActiveCount != 1 || stgFloor.Slots.LinuxVM.QueueDepth != 3 {
+		t.Fatalf("staging LinuxVM = %+v", stgFloor.Slots.LinuxVM)
+	}
+	if stgFloor.ActiveQueued[0].RowState != rowStateActive || stgFloor.ActiveQueued[1].RowState != rowStateQueued {
+		t.Errorf("staging ActiveQueued = %+v", stgFloor.ActiveQueued)
+	}
+}
