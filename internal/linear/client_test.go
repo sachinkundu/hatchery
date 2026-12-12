@@ -951,3 +951,51 @@ func TestClient_FindIssueWithMarker(t *testing.T) {
 		}
 	})
 }
+
+func TestCreateIssueRelation(t *testing.T) {
+	var gotInput map[string]any
+	success := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !strings.Contains(req.Query, "mutation CreateIssueRelation") {
+			t.Fatalf("unexpected query: %s", req.Query)
+		}
+		gotInput, _ = req.Variables["input"].(map[string]any)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"issueRelationCreate": map[string]any{"success": success},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		Endpoint:    srv.URL,
+		TokenSource: StaticTokenSource{AccessToken: "tok"},
+		HTTPClient:  srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	if err := client.CreateIssueRelation(context.Background(), "", "iss-2", "related"); err == nil {
+		t.Fatal("expected error on empty issueID")
+	}
+	if err := client.CreateIssueRelation(context.Background(), "iss-1", "  ", "related"); err == nil {
+		t.Fatal("expected error on empty relatedIssueID")
+	}
+
+	// Empty relationType defaults to RelationRelated ("related").
+	if err := client.CreateIssueRelation(context.Background(), " iss-new ", " iss-existing ", ""); err != nil {
+		t.Fatalf("CreateIssueRelation: %v", err)
+	}
+	if gotInput["issueId"] != "iss-new" || gotInput["relatedIssueId"] != "iss-existing" || gotInput["type"] != RelationRelated {
+		t.Fatalf("unexpected relation input: %+v", gotInput)
+	}
+
+	success = false
+	if err := client.CreateIssueRelation(context.Background(), "iss-new", "iss-existing", RelationRelated); err == nil {
+		t.Fatal("expected error when issueRelationCreate returns success=false")
+	}
+}

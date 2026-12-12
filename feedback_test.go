@@ -64,18 +64,26 @@ type recordedLinearUpload struct {
 	size        int
 }
 
+type recordedLinearRelation struct {
+	issueID        string
+	relatedIssueID string
+	relationType   string
+}
+
 type fakeFeedbackLinearClient struct {
 	fakeLinearClient
 
-	mu              sync.Mutex
-	uploads         []recordedLinearUpload
-	uploadErr       error
-	createdComments []linear.CommentInput
-	commentErr      error
-	markerIssue     *linear.Issue
-	markerErr       error
-	markerQueries   []string
-	issuesByID      map[string]linear.Issue
+	mu               sync.Mutex
+	uploads          []recordedLinearUpload
+	uploadErr        error
+	createdComments  []linear.CommentInput
+	commentErr       error
+	createdRelations []recordedLinearRelation
+	relationErr      error
+	markerIssue      *linear.Issue
+	markerErr        error
+	markerQueries    []string
+	issuesByID       map[string]linear.Issue
 }
 
 func (f *fakeFeedbackLinearClient) GetIssue(ctx context.Context, idOrIdentifier string) (linear.Issue, error) {
@@ -134,6 +142,20 @@ func (f *fakeFeedbackLinearClient) CreateComment(_ context.Context, input linear
 		ID:   fmt.Sprintf("comment-%d", len(f.createdComments)),
 		Body: input.Body,
 	}, nil
+}
+
+func (f *fakeFeedbackLinearClient) CreateIssueRelation(_ context.Context, issueID, relatedIssueID, relationType string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.relationErr != nil {
+		return f.relationErr
+	}
+	f.createdRelations = append(f.createdRelations, recordedLinearRelation{
+		issueID:        issueID,
+		relatedIssueID: relatedIssueID,
+		relationType:   relationType,
+	})
+	return nil
 }
 
 type recordedScorePoster struct {
@@ -607,7 +629,7 @@ func TestFeedbackFlowNewFeatureAndImprovement(t *testing.T) {
 	}
 }
 
-func TestFeedbackFlowDuplicateAppendsPlusOneComment(t *testing.T) {
+func TestFeedbackFlowDuplicateCreatesLinkedBacklogIssue(t *testing.T) {
 	existing := linear.Issue{
 		ID:          "uuid-sac-310",
 		Identifier:  "SAC-310",
@@ -615,6 +637,7 @@ func TestFeedbackFlowDuplicateAppendsPlusOneComment(t *testing.T) {
 		Description: "Chart x-axis labels clip on narrow screens",
 		URL:         "https://linear.app/sachin/issue/SAC-310",
 		State:       linear.WorkflowState{Name: "In Progress"},
+		Labels:      []linear.IssueLabel{{Name: "Bug"}},
 	}
 	lin := &fakeFeedbackLinearClient{
 		fakeLinearClient: fakeLinearClient{
@@ -632,7 +655,9 @@ func TestFeedbackFlowDuplicateAppendsPlusOneComment(t *testing.T) {
 			}
 			v := feedbackTriageVerdict{
 				Disposition:    feedbackDispositionDuplicate,
+				Category:       "bug",
 				MatchedIssueID: "sac-310", // lowercase to verify case-insensitive canonical normalization
+				Title:          "HR zone chart bottom axis labels clip on iOS 18.2",
 				Severity:       "medium",
 				Summary:        "Same HR zone chart x-axis clipping reproduced on iOS 18.2.",
 				VisualFindings: "Bottom axis labels cut off by tab bar.",
@@ -671,27 +696,77 @@ func TestFeedbackFlowDuplicateAppendsPlusOneComment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runTestFeedbackDAG: %v", err)
 	}
-	if len(lin.createdIssues) != 0 {
-		t.Fatalf("expected 0 new issues for duplicate, got %d", len(lin.createdIssues))
+	if len(lin.createdIssues) != 1 {
+		t.Fatalf("expected 1 new linked issue for duplicate, got %d", len(lin.createdIssues))
 	}
-	if len(lin.createdComments) != 1 {
-		t.Fatalf("createdComments = %d, want 1", len(lin.createdComments))
+	if len(lin.createdComments) != 0 {
+		t.Fatalf("expected 0 comments on existing issue, got %d", len(lin.createdComments))
 	}
-	cm := lin.createdComments[0]
-	if cm.IssueID != "uuid-sac-310" || cm.CreateAsUser != feedbackTriagePersona {
-		t.Fatalf("unexpected comment target/persona: %+v", cm)
+	created := lin.createdIssues[0]
+	if created.StateName != "Backlog" {
+		t.Fatalf("created.StateName = %q, want Backlog", created.StateName)
+	}
+	if !slices.Contains(created.LabelNames, "User Feedback") || !slices.Contains(created.LabelNames, "Bug") {
+		t.Fatalf("unexpected labels on linked feedback issue: %v", created.LabelNames)
 	}
 	for _, want := range []string{
-		"## +1 User Feedback Report",
+		"Linked to [SAC-310](https://linear.app/sachin/issue/SAC-310)",
+		"`duplicate` (related to [SAC-310](https://linear.app/sachin/issue/SAC-310))",
 		"![Screenshot 1](https://uploads.linear.app/asset-1/chart.png)",
 		"<!-- hatchery:feedback:webhook:dup-sub-42 -->",
 	} {
-		if !strings.Contains(cm.Body, want) {
-			t.Fatalf("duplicate comment missing %q:\n%s", want, cm.Body)
+		if !strings.Contains(created.Description, want) {
+			t.Fatalf("linked feedback issue body missing %q:\n%s", want, created.Description)
 		}
 	}
-	if state.IssueID != "SAC-310" || state.MatchedIssueID != "SAC-310" || state.IssueURL != existing.URL {
-		t.Fatalf("unexpected duplicate state: %+v", state)
+	if len(lin.createdRelations) != 1 {
+		t.Fatalf("createdRelations = %d, want 1", len(lin.createdRelations))
+	}
+	rel := lin.createdRelations[0]
+	if rel.relatedIssueID != "uuid-sac-310" || rel.relationType != linear.RelationRelated || rel.issueID == "" {
+		t.Fatalf("unexpected relation: %+v", rel)
+	}
+	if state.MatchedIssueID != "SAC-310" || state.IssueID == "" || state.IssueID == "SAC-310" {
+		t.Fatalf("expected newly created IssueID distinct from SAC-310, got state: %+v", state)
+	}
+}
+
+func TestResolveDuplicateFeedbackDispositionAndRelationError(t *testing.T) {
+	if got := resolveDuplicateFeedbackDisposition("report", feedbackTriageVerdict{Category: "feature"}, linear.Issue{}); got != feedbackDispositionNewFeature {
+		t.Fatalf("category=feature -> %q", got)
+	}
+	if got := resolveDuplicateFeedbackDisposition("report", feedbackTriageVerdict{Category: "improvement"}, linear.Issue{}); got != feedbackDispositionNewImprovement {
+		t.Fatalf("category=improvement -> %q", got)
+	}
+	if got := resolveDuplicateFeedbackDisposition("report", feedbackTriageVerdict{}, linear.Issue{Labels: []linear.IssueLabel{{Name: "Feature"}}}); got != feedbackDispositionNewFeature {
+		t.Fatalf("matched label Feature -> %q", got)
+	}
+	if got := resolveDuplicateFeedbackDisposition("report", feedbackTriageVerdict{}, linear.Issue{Labels: []linear.IssueLabel{{Name: "Improvement"}}}); got != feedbackDispositionNewImprovement {
+		t.Fatalf("matched label Improvement -> %q", got)
+	}
+	if got := formatMatchedIssueMarkdownRef(linear.Issue{Identifier: "SAC-9", Title: "No URL"}); got != "**SAC-9 (No URL)**" {
+		t.Fatalf("formatMatchedIssueMarkdownRef(no url) = %q", got)
+	}
+
+	lin := &fakeFeedbackLinearClient{relationErr: errors.New("relation failed")}
+	st := feedbackFlowState{
+		Project:      "polestr",
+		Source:       "webhook",
+		SubmissionID: "rel-err-1",
+		Disposition:  feedbackDispositionDuplicate,
+		Verdict:      feedbackTriageVerdict{Severity: "low", Summary: "Needs link"},
+	}
+	err := createLinkedFeedbackIntakeIssue(
+		context.Background(),
+		lin,
+		testFeedbackIOSProjectConfig(""),
+		"Backlog",
+		linear.Issue{ID: "uuid-target", Identifier: "SAC-310"},
+		"<!-- marker -->",
+		&st,
+	)
+	if err == nil || !strings.Contains(err.Error(), "relation failed") {
+		t.Fatalf("expected relation error, got: %v", err)
 	}
 }
 

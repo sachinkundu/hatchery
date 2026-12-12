@@ -996,6 +996,42 @@ func compareUpdatedAtDesc(a, b Issue) int {
 	return strings.Compare(strings.TrimSpace(b.UpdatedAt), strings.TrimSpace(a.UpdatedAt))
 }
 
+// CreateIssueRelation creates a relation (e.g. RelationRelated = "related") between two Linear issues.
+func (c *Client) CreateIssueRelation(ctx context.Context, issueID, relatedIssueID, relationType string) error {
+	issueID = strings.TrimSpace(issueID)
+	relatedIssueID = strings.TrimSpace(relatedIssueID)
+	if issueID == "" || relatedIssueID == "" {
+		return errors.New("linear: issue_id and related_issue_id are required")
+	}
+	relType := strings.TrimSpace(relationType)
+	if relType == "" {
+		relType = RelationRelated
+	}
+
+	const mutation = `mutation CreateIssueRelation($input: IssueRelationCreateInput!) {
+		issueRelationCreate(input: $input) {
+			success
+		}
+	}`
+	input := map[string]any{
+		"issueId":        issueID,
+		"relatedIssueId": relatedIssueID,
+		"type":           relType,
+	}
+	var resp struct {
+		IssueRelationCreate struct {
+			Success bool `json:"success"`
+		} `json:"issueRelationCreate"`
+	}
+	if err := c.doGraphQL(ctx, mutation, map[string]any{"input": input}, &resp); err != nil {
+		return err
+	}
+	if !resp.IssueRelationCreate.Success {
+		return fmt.Errorf("linear: issueRelationCreate returned success=false (%s -> %s)", issueID, relatedIssueID)
+	}
+	return nil
+}
+
 func (c *Client) doGraphQL(ctx context.Context, query string, variables map[string]any, out any) error {
 	payload, err := json.Marshal(graphQLRequest{
 		Query:     query,

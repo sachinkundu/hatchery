@@ -362,6 +362,22 @@ func TestProjectFloor_FeedbackFlowTerminalDispositionsAndFallbacks(t *testing.T)
 			wantLinearLink: true,
 		},
 		{
+			name:  "duplicate filed as standalone Backlog issue linked to existing issue",
+			input: map[string]any{"project": "polestr", "source": "testflight", "submission_id": "dup-linked-01"},
+			output: map[string]any{
+				"disposition":      "duplicate",
+				"matched_issue_id": "SAC-352",
+				"issue_id":         "SAC-469",
+				"issue_url":        "https://linear.app/sachinkundu/issue/SAC-469",
+				"title":            "Allow converting Undecided Gap into decided move without deleting",
+			},
+			wantStatus:     "Filed to Backlog · Linked SAC-352",
+			wantIssueID:    "SAC-469",
+			wantRepo:       "polestr",
+			wantTitleHas:   "Allow converting Undecided Gap",
+			wantLinearLink: true,
+		},
+		{
 			name:  "duplicate appended to existing issue",
 			input: map[string]any{"project": "polestr", "source": "testflight", "submission_id": "dup-998877"},
 			output: map[string]any{
