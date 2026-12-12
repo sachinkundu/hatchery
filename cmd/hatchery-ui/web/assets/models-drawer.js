@@ -17,6 +17,7 @@
     { role: 'ci_fixer', label: 'CI Fixer', requires_vision: false },
     { role: 'exploratory_tester', label: 'Exploratory QA', requires_vision: false },
     { role: 'compounder', label: 'Compounder', requires_vision: false },
+    { role: 'feedback_triager', label: 'Feedback Triager', requires_vision: true },
   ];
 
   const SLIDERS_12_SVG =

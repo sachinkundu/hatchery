@@ -695,3 +695,316 @@ func TestProjectConfig_UIDesignFailClosedRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectConfig_FeedbackValidationAndDefaults(t *testing.T) {
+	var zeroFB FeedbackConfig
+	if zeroFB.EffectiveIntakeState() != DefaultFeedbackIntakeState {
+		t.Fatalf("zero EffectiveIntakeState() = %q, want %q", zeroFB.EffectiveIntakeState(), DefaultFeedbackIntakeState)
+	}
+	if !slices.Equal(zeroFB.EffectiveIntakeLabels(), []string{DefaultFeedbackIntakeLabel}) {
+		t.Fatalf("zero EffectiveIntakeLabels() = %#v, want [%q]", zeroFB.EffectiveIntakeLabels(), DefaultFeedbackIntakeLabel)
+	}
+	if _, ok := zeroFB.SourceConfig("testflight"); ok {
+		t.Fatal("zero SourceConfig(testflight) = true, want false")
+	}
+
+	var zeroSrc FeedbackSourceConfig
+	if zeroSrc.EffectiveIssuerIDCredential() != "asc-issuer-id" {
+		t.Fatalf("zero EffectiveIssuerIDCredential() = %q, want asc-issuer-id", zeroSrc.EffectiveIssuerIDCredential())
+	}
+	if zeroSrc.EffectiveKeyIDCredential() != "asc-key-id" {
+		t.Fatalf("zero EffectiveKeyIDCredential() = %q, want asc-key-id", zeroSrc.EffectiveKeyIDCredential())
+	}
+	if zeroSrc.EffectivePrivateKeyCredential() != "asc-private-key-p8" {
+		t.Fatalf("zero EffectivePrivateKeyCredential() = %q, want asc-private-key-p8", zeroSrc.EffectivePrivateKeyCredential())
+	}
+
+	// Unnormalized struct literal lookup should still work case-insensitively and fail closed when disabled.
+	literalFB := FeedbackConfig{
+		Enabled: true,
+		Sources: map[string]FeedbackSourceConfig{
+			"TestFlight": {Enabled: true, AppID: "6845384814"},
+			"Webhook":    {Enabled: false},
+		},
+	}
+	if src, ok := literalFB.SourceConfig("  testflight "); !ok || src.AppID != "6845384814" {
+		t.Fatalf("literal SourceConfig(testflight) = (%+v, %v), want enabled TestFlight", src, ok)
+	}
+	if _, ok := literalFB.SourceConfig("webhook"); ok {
+		t.Fatal("disabled source SourceConfig(webhook) = true, want false")
+	}
+	if _, ok := literalFB.SourceConfig(" "); ok {
+		t.Fatal("empty source SourceConfig('') = true, want false")
+	}
+	if _, ok := literalFB.SourceConfig("unknown"); ok {
+		t.Fatal("unknown source SourceConfig(unknown) = true, want false")
+	}
+	literalFB.Enabled = false
+	if _, ok := literalFB.SourceConfig("testflight"); ok {
+		t.Fatal("disabled feedback SourceConfig(testflight) = true, want false")
+	}
+
+	raw := `{
+		"projects": {
+			"omitted": {
+				"repo": "sachin/omitted",
+				"git_remote": "https://forgejo.local/sachin/omitted.git"
+			},
+			"full-feedback": {
+				"repo": "sachin/polestr",
+				"git_remote": "https://forgejo.local/sachin/polestr.git",
+				"trigger_states": ["Ready", "Todo"],
+				"feedback": {
+					"enabled": true,
+					"intake_state": "  Triage  ",
+					"intake_labels": ["  User Feedback  ", "", "   ", "  Beta  "],
+					"assignee": "  Sachin Kundu  ",
+					"notify_webhook_url": "  https://hooks.example.com/feedback/polestr  ",
+					"sources": {
+						"  TestFlight  ": {
+							"enabled": true,
+							"app_id": " 6845384814 ",
+							"bundle_id": " com.voxdez.polestr ",
+							"webhook_secret_credential": " asc-polestr-webhook-secret ",
+							"issuer_id_credential": " custom-issuer-id ",
+							"key_id_credential": " custom-key-id ",
+							"private_key_credential": " custom-key.p8 ",
+							"poll_fallback": true
+						},
+						"WEBHOOK": {
+							"enabled": true,
+							"webhook_secret_credential": "generic-feedback-secret_1"
+						}
+					}
+				}
+			},
+			"defaults-and-disabled-source": {
+				"repo": "sachin/defaults",
+				"git_remote": "https://forgejo.local/sachin/defaults.git",
+				"feedback": {
+					"enabled": true,
+					"intake_labels": ["   "],
+					"sources": {
+						"testflight": {
+							"enabled": false
+						}
+					}
+				}
+			}
+		}
+	}`
+	projects, err := ParseProjectRegistry([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseProjectRegistry: %v", err)
+	}
+
+	omitted := projects["omitted"].Feedback
+	if omitted.Enabled || omitted.EffectiveIntakeState() != DefaultFeedbackIntakeState {
+		t.Fatalf("unexpected omitted feedback: %+v", omitted)
+	}
+
+	full := projects["full-feedback"].Feedback
+	if !full.Enabled || full.IntakeState != "Triage" || full.EffectiveIntakeState() != "Triage" {
+		t.Fatalf("unexpected full intake_state: %+v", full)
+	}
+	if !slices.Equal(full.EffectiveIntakeLabels(), []string{"User Feedback", "Beta"}) {
+		t.Fatalf("EffectiveIntakeLabels() = %#v, want [User Feedback, Beta]", full.EffectiveIntakeLabels())
+	}
+	if full.Assignee != "Sachin Kundu" || full.NotifyWebhookURL != "https://hooks.example.com/feedback/polestr" {
+		t.Fatalf("unexpected assignee/notify_webhook_url: %+v", full)
+	}
+	tf, ok := full.SourceConfig("TESTFLIGHT")
+	if !ok || !tf.PollFallback || tf.AppID != "6845384814" || tf.BundleID != "com.voxdez.polestr" {
+		t.Fatalf("unexpected testflight source config: (%+v, %v)", tf, ok)
+	}
+	if tf.EffectiveIssuerIDCredential() != "custom-issuer-id" ||
+		tf.EffectiveKeyIDCredential() != "custom-key-id" ||
+		tf.EffectivePrivateKeyCredential() != "custom-key.p8" {
+		t.Fatalf("unexpected custom ASC credentials: %+v", tf)
+	}
+	wh, ok := full.SourceConfig("webhook")
+	if !ok || wh.WebhookSecretCredential != "generic-feedback-secret_1" {
+		t.Fatalf("unexpected webhook source config: (%+v, %v)", wh, ok)
+	}
+
+	defs := projects["defaults-and-disabled-source"].Feedback
+	if defs.EffectiveIntakeState() != DefaultFeedbackIntakeState {
+		t.Fatalf("defs EffectiveIntakeState() = %q, want %q", defs.EffectiveIntakeState(), DefaultFeedbackIntakeState)
+	}
+	if !slices.Equal(defs.EffectiveIntakeLabels(), []string{DefaultFeedbackIntakeLabel}) {
+		t.Fatalf("defs EffectiveIntakeLabels() = %#v, want [%q]", defs.EffectiveIntakeLabels(), DefaultFeedbackIntakeLabel)
+	}
+	if _, ok := defs.SourceConfig("testflight"); ok {
+		t.Fatal("disabled testflight source must return ok=false")
+	}
+
+	// Verify deploy/projects.example.json documents feedback on polestr.
+	exampleProjects, err := LoadProjectRegistry(filepath.Join("..", "..", "deploy", "projects.example.json"))
+	if err != nil {
+		t.Fatalf("LoadProjectRegistry(deploy/projects.example.json): %v", err)
+	}
+	if exampleProjects["hatchery-test"].Feedback.Enabled || exampleProjects["hatchery-ios-test"].Feedback.Enabled {
+		t.Fatal("expected feedback disabled on hatchery-test and hatchery-ios-test in projects.example.json")
+	}
+	polestrFB := exampleProjects["polestr"].Feedback
+	if !polestrFB.Enabled || polestrFB.EffectiveIntakeState() != "Backlog" || polestrFB.Assignee != "Sachin Kundu" {
+		t.Fatalf("unexpected polestr feedback in projects.example.json: %+v", polestrFB)
+	}
+	if !slices.Equal(polestrFB.EffectiveIntakeLabels(), []string{"User Feedback"}) {
+		t.Fatalf("unexpected polestr intake_labels: %#v", polestrFB.EffectiveIntakeLabels())
+	}
+	polestrTF, ok := polestrFB.SourceConfig("testflight")
+	if !ok || polestrTF.AppID != "6845384814" || polestrTF.BundleID != "com.voxdez.polestr" || polestrTF.WebhookSecretCredential != "asc-polestr-webhook-secret" {
+		t.Fatalf("unexpected polestr testflight source in projects.example.json: (%+v, %v)", polestrTF, ok)
+	}
+	if polestrTF.EffectiveIssuerIDCredential() != "asc-issuer-id" ||
+		polestrTF.EffectiveKeyIDCredential() != "asc-key-id" ||
+		polestrTF.EffectivePrivateKeyCredential() != "asc-private-key-p8" {
+		t.Fatalf("unexpected default ASC credentials on polestr: %+v", polestrTF)
+	}
+}
+
+func TestProjectConfig_FeedbackFailClosedRejections(t *testing.T) {
+	tooLongCred := strings.Repeat("a", 129)
+	tooLongAppID := strings.Repeat("1", 33)
+
+	cases := []struct {
+		name        string
+		projectJSON string
+		wantErr     string
+	}{
+		{
+			name:        "intake_state overlaps default Todo",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"enabled":true,"intake_state":"Todo"}}`,
+			wantErr:     "must not overlap trigger_states",
+		},
+		{
+			name:        "intake_state overlaps default Ready case-insensitively",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"enabled":true,"intake_state":"ready"}}`,
+			wantErr:     "must not overlap trigger_states",
+		},
+		{
+			name:        "intake_state overlaps custom trigger_states",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","trigger_states":["Queued"],"feedback":{"enabled":true,"intake_state":"queued"}}`,
+			wantErr:     "must not overlap trigger_states",
+		},
+		{
+			name:        "default Backlog intake_state overlaps Backlog trigger_states",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","trigger_states":["Backlog"],"feedback":{"enabled":true}}`,
+			wantErr:     "must not overlap trigger_states",
+		},
+		{
+			name:        "intake_state Todo rejected even with custom non-Todo trigger_states",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","trigger_states":["Queued"],"feedback":{"enabled":true,"intake_state":"Todo"}}`,
+			wantErr:     "must not overlap trigger_states",
+		},
+		{
+			name:        "intake_state Ready rejected even with custom non-Ready trigger_states",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","trigger_states":["Queued"],"feedback":{"enabled":true,"intake_state":"READY"}}`,
+			wantErr:     "must not overlap trigger_states",
+		},
+		{
+			name:        "notify_webhook_url non-http scheme",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"notify_webhook_url":"ftp://hooks.example.com/hook"}}`,
+			wantErr:     "invalid feedback.notify_webhook_url",
+		},
+		{
+			name:        "notify_webhook_url empty host",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"notify_webhook_url":"https://"}}`,
+			wantErr:     "invalid feedback.notify_webhook_url",
+		},
+		{
+			name:        "notify_webhook_url port-only host",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"notify_webhook_url":"https://:8080/hook"}}`,
+			wantErr:     "invalid feedback.notify_webhook_url",
+		},
+		{
+			name:        "notify_webhook_url internal whitespace",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"notify_webhook_url":"https://hooks.example.com/bad path"}}`,
+			wantErr:     "invalid feedback.notify_webhook_url",
+		},
+		{
+			name:        "empty source key",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"sources":{"   ":{"enabled":false}}}}`,
+			wantErr:     "empty source name",
+		},
+		{
+			name:        "duplicate case-insensitive source keys",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"sources":{"TestFlight":{"enabled":false},"testflight":{"enabled":false}}}}`,
+			wantErr:     "duplicate source",
+		},
+		{
+			name:        "unsupported source name",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"sources":{"playstore":{"enabled":false}}}}`,
+			wantErr:     "unsupported feedback source",
+		},
+		{
+			name:        "enabled testflight missing webhook_secret_credential",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"enabled":true,"sources":{"testflight":{"enabled":true,"app_id":"6845384814"}}}}`,
+			wantErr:     "requires webhook_secret_credential",
+		},
+		{
+			name:        "enabled webhook missing webhook_secret_credential",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"enabled":true,"sources":{"webhook":{"enabled":true}}}}`,
+			wantErr:     "requires webhook_secret_credential",
+		},
+		{
+			name:        "enabled testflight missing app_id",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"enabled":true,"sources":{"testflight":{"enabled":true,"webhook_secret_credential":"sec"}}}}`,
+			wantErr:     "invalid numeric app_id",
+		},
+		{
+			name:        "enabled testflight non-numeric app_id",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"enabled":true,"sources":{"testflight":{"enabled":true,"app_id":"com.voxdez.polestr","webhook_secret_credential":"sec"}}}}`,
+			wantErr:     "invalid numeric app_id",
+		},
+		{
+			name:        "enabled testflight too-short app_id",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"enabled":true,"sources":{"testflight":{"enabled":true,"app_id":"123","webhook_secret_credential":"sec"}}}}`,
+			wantErr:     "invalid numeric app_id",
+		},
+		{
+			name:        "enabled testflight too-long app_id",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"enabled":true,"sources":{"testflight":{"enabled":true,"app_id":"` + tooLongAppID + `","webhook_secret_credential":"sec"}}}}`,
+			wantErr:     "invalid numeric app_id",
+		},
+		{
+			name:        "credential with traversal dots",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"sources":{"webhook":{"enabled":false,"webhook_secret_credential":"../etc/passwd"}}}}`,
+			wantErr:     "invalid credential filename",
+		},
+		{
+			name:        "credential with embedded double dots",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"sources":{"testflight":{"enabled":false,"issuer_id_credential":"asc..issuer"}}}}`,
+			wantErr:     "invalid credential filename",
+		},
+		{
+			name:        "credential with path separator",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"sources":{"testflight":{"enabled":false,"key_id_credential":"dir/asc-key"}}}}`,
+			wantErr:     "invalid credential filename",
+		},
+		{
+			name:        "credential with leading dot",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"sources":{"testflight":{"enabled":false,"private_key_credential":".hidden-key"}}}}`,
+			wantErr:     "invalid credential filename",
+		},
+		{
+			name:        "credential exceeding 128 chars",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","feedback":{"sources":{"webhook":{"enabled":false,"webhook_secret_credential":"` + tooLongCred + `"}}}}`,
+			wantErr:     "invalid credential filename",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"projects":{"p":` + tc.projectJSON + `}}`
+			_, err := ParseProjectRegistry([]byte(raw))
+			if err == nil {
+				t.Fatalf("expected error containing %q for %s", tc.wantErr, tc.projectJSON)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}

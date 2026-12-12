@@ -96,8 +96,33 @@ func TestModelsExampleJSONParsesCleanly(t *testing.T) {
 			t.Errorf("profile %q role %q = %q, want melious/glm-5.3", models.ProfileMeliousReviews, role, got)
 		}
 	}
-	if got := profile[models.RoleDemoVerifier]; got != "melious/glm-5.3-flash" {
-		t.Errorf("profile %q role %q = %q, want melious/glm-5.3-flash", models.ProfileMeliousReviews, models.RoleDemoVerifier, got)
+	for _, visionRole := range []string{models.RoleDemoVerifier, models.RoleFeedbackTriager} {
+		if !models.RequiresVision(visionRole) {
+			t.Errorf("RequiresVision(%q) = false, want true", visionRole)
+		}
+		if got := profile[visionRole]; got != "melious/glm-5.3-flash" {
+			t.Errorf("profile %q role %q = %q, want melious/glm-5.3-flash", models.ProfileMeliousReviews, visionRole, got)
+		}
+	}
+	if got := cfg.Profiles[models.ProfileAllUltra][models.RoleFeedbackTriager]; got != "ultra/gemini-4-neon-high" {
+		t.Errorf("profile %q role %q = %q, want ultra/gemini-4-neon-high", models.ProfileAllUltra, models.RoleFeedbackTriager, got)
+	}
+	if _, err := models.ResolveRole(cfg, models.ResolveInput{
+		Env:              models.EnvProd,
+		Role:             models.RoleFeedbackTriager,
+		PayloadOverrides: map[string]string{models.RoleFeedbackTriager: "melious/glm-5.3"},
+	}); err == nil || !strings.Contains(err.Error(), `requires "image" modality`) {
+		t.Errorf("ResolveRole(feedback_triager, melious/glm-5.3) = %v, want image modality error", err)
+	}
+	for _, visionModel := range []string{"melious/glm-5.3-flash", "ultra/gemini-4-neon-high"} {
+		res, err := models.ResolveRole(cfg, models.ResolveInput{
+			Env:              models.EnvProd,
+			Role:             models.RoleFeedbackTriager,
+			PayloadOverrides: map[string]string{models.RoleFeedbackTriager: visionModel},
+		})
+		if err != nil || res.ID != visionModel {
+			t.Errorf("ResolveRole(feedback_triager, %q) = (%+v, %v), want (%s, nil)", visionModel, res, err, visionModel)
+		}
 	}
 }
 

@@ -1,0 +1,19 @@
+{
+  "project": "hatchery-test",
+  "source": "webhook",
+  "submission_id": "manual-smoke-001",
+  "kind": "report",
+  "dry_run": true,
+  "inline": {
+    "kind": "report",
+    "submitted_at": "2026-12-12T08:00:00Z",
+    "comment": "Passing an empty configuration path to the CLI exits without printing which flag or file was missing.",
+    "app_version": "0.1.0",
+    "build_number": "42",
+    "device_model": "Linux x86_64",
+    "os_version": "Ubuntu 24.04",
+    "locale": "en-US",
+    "tester_name": "Smoke Tester",
+    "tester_email": "qa@voxdez.com"
+  }
+}

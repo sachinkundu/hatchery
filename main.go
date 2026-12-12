@@ -234,6 +234,8 @@ func newDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 		return devFlowRuntime{}, err
 	}
 	rt.projects = projects
+	rt.feedbackHTTPClient = &http.Client{Timeout: 60 * time.Second}
+	rt.feedbackSources = buildRuntimeFeedbackSources(projects, rt.feedbackHTTPClient)
 	if workerEnv != linear.EnvStaging {
 		rt.stagingCD = newStagingCDClient()
 	}

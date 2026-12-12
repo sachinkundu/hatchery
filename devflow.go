@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"hatchery/internal/cockpit"
+	"hatchery/internal/feedback"
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
@@ -51,23 +53,25 @@ type bugFlowTriggerFunc func(ctx context.Context, payload linear.TriggerPayload)
 type forgeFactory func(gitProvider, gitRemote string) (forge.Provider, error)
 
 type devFlowRuntime struct {
-	sandbox        sandboxRunner
-	macosSandbox   sandboxRunner
-	linear         linearClient
-	forge          forgeFactory
-	prompts        prompts.Store
-	tracer         trace.Tracer
-	cockpit        cockpitEventPublisher
-	langfuse       scorePoster
-	langfuseMiner  langfuseFrictionMiner
-	evalGate       harborEvalGateRunner
-	trajectoryDir  string
-	projects       map[string]linear.ProjectConfig
-	modelsFile     string
-	workerEnv      string
-	triggerBugFlow bugFlowTriggerFunc
-	stagingCD      stagingCDDeployer
-	nowFn          func() time.Time
+	sandbox            sandboxRunner
+	macosSandbox       sandboxRunner
+	linear             linearClient
+	forge              forgeFactory
+	prompts            prompts.Store
+	tracer             trace.Tracer
+	cockpit            cockpitEventPublisher
+	langfuse           scorePoster
+	langfuseMiner      langfuseFrictionMiner
+	evalGate           harborEvalGateRunner
+	trajectoryDir      string
+	projects           map[string]linear.ProjectConfig
+	modelsFile         string
+	workerEnv          string
+	triggerBugFlow     bugFlowTriggerFunc
+	stagingCD          stagingCDDeployer
+	feedbackSources    map[string]feedback.Source
+	feedbackHTTPClient *http.Client
+	nowFn              func() time.Time
 }
 
 func (rt devFlowRuntime) effectiveModelsFile() string {
@@ -884,6 +888,7 @@ func registerDevFlowWorkflows(client *hatchet.Client, rt devFlowRuntime) []hatch
 		registerBugFlow(client, rt),
 		registerExploratoryFlow(client, rt),
 		registerCompoundFlow(client, rt),
+		registerFeedbackFlow(client, rt),
 	}
 }
 

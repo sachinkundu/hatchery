@@ -49,6 +49,9 @@ func TestModelsAPI_InitialVersionZeroModalityGuardrailAndOptimisticLocking(t *te
 	if initial.Profiles[profileAllMelious][models.RoleDemoVerifier] != "melious/glm-5.3-flash" {
 		t.Errorf("all-melious demo_verifier = %q, want melious/glm-5.3-flash", initial.Profiles[profileAllMelious][models.RoleDemoVerifier])
 	}
+	if initial.Profiles[profileAllMelious][models.RoleFeedbackTriager] != "melious/glm-5.3-flash" {
+		t.Errorf("all-melious feedback_triager = %q, want melious/glm-5.3-flash", initial.Profiles[profileAllMelious][models.RoleFeedbackTriager])
+	}
 	if !initial.Catalog["melious/glm-5.3-flash"].SupportsVision || initial.Catalog["melious/glm-5.3"].SupportsVision {
 		t.Errorf("catalog vision flags mismatch: flash=%v glm=%v",
 			initial.Catalog["melious/glm-5.3-flash"].SupportsVision,
@@ -72,8 +75,28 @@ func TestModelsAPI_InitialVersionZeroModalityGuardrailAndOptimisticLocking(t *te
 		t.Fatalf("models.json should not be created after failed validation")
 	}
 
+	// 2b. Reject text-only model on feedback_triager (both global role_overrides and project_overrides) with 400 Bad Request before writing to disk.
+	for _, badFeedbackBody := range []string{
+		`{"expected_version":0,"active_profile":"melious-reviews","role_overrides":{"feedback_triager":"melious/glm-5.3"},"project_overrides":{}}`,
+		`{"expected_version":0,"active_profile":"melious-reviews","role_overrides":{},"project_overrides":{"sachinkundu/polestr":{"feedback_triager":"melious/glm-5.3"}}}`,
+	} {
+		putReq = httptest.NewRequest(http.MethodPut, "/api/v1/admin/models?env=prod", strings.NewReader(badFeedbackBody))
+		putReq.Header.Set(headerTailscaleUserLogin, "admin@example.com")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, putReq)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("PUT text-only feedback_triager = %d (%s), want 400", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "feedback_triager") || !strings.Contains(rec.Body.String(), "image") {
+			t.Errorf("expected feedback_triager image modality error, got %s", rec.Body.String())
+		}
+	}
+	if _, statErr := os.Stat(modelsPath); !os.IsNotExist(statErr) {
+		t.Fatalf("models.json should not be created after failed feedback_triager validation")
+	}
+
 	// 3. Initial creation with expected_version=0 and all-melious succeeds -> version=1.
-	createBody := `{"expected_version":0,"active_profile":"all-melious","role_overrides":{},"project_overrides":{"sachinkundu/polestr":{"demo_verifier":"melious/glm-5.3-flash"}}}`
+	createBody := `{"expected_version":0,"active_profile":"all-melious","role_overrides":{},"project_overrides":{"sachinkundu/polestr":{"demo_verifier":"melious/glm-5.3-flash","feedback_triager":"melious/glm-5.3-flash"}}}`
 	putReq = httptest.NewRequest(http.MethodPut, "/api/v1/admin/models?env=prod", strings.NewReader(createBody))
 	putReq.Header.Set(headerTailscaleUserLogin, "admin@example.com")
 	rec = httptest.NewRecorder()
@@ -89,14 +112,20 @@ func TestModelsAPI_InitialVersionZeroModalityGuardrailAndOptimisticLocking(t *te
 		t.Fatalf("created = version:%d exists:%v profile:%q", created.Version, created.FileExists, created.ActiveProfile)
 	}
 
-	var demoVerifierRole modelRoleView
+	var demoVerifierRole, feedbackTriagerRole modelRoleView
 	for _, r := range created.Roles {
-		if r.Role == models.RoleDemoVerifier {
+		switch r.Role {
+		case models.RoleDemoVerifier:
 			demoVerifierRole = r
+		case models.RoleFeedbackTriager:
+			feedbackTriagerRole = r
 		}
 	}
 	if demoVerifierRole.EffectiveModel != "melious/glm-5.3-flash" || !demoVerifierRole.RequiresVision || demoVerifierRole.Runner != models.RunnerOpenCode {
 		t.Errorf("demo_verifier role view = %+v", demoVerifierRole)
+	}
+	if feedbackTriagerRole.Label != "Feedback Triager" || feedbackTriagerRole.EffectiveModel != "melious/glm-5.3-flash" || !feedbackTriagerRole.RequiresVision || feedbackTriagerRole.Runner != models.RunnerOpenCode {
+		t.Errorf("feedback_triager role view = %+v", feedbackTriagerRole)
 	}
 
 	// 4. Stale expected_version=0 returns 409 Conflict.

@@ -506,6 +506,7 @@
       'bug-flow': 'BUG-FLOW',
       'exploratory-flow': 'EXPLORATORY-FLOW',
       'compound-flow': 'COMPOUND-FLOW',
+      'feedback-flow': 'TRIAGE',
     };
     return labels[normalized] || normalized.toUpperCase();
   }
@@ -639,11 +640,24 @@
     return { statusHtml, heartbeatHtml };
   }
 
+  function statusStartsWithPhase(statusLabel, phaseLabel) {
+    if (!phaseLabel) {
+      return false;
+    }
+    const s = String(statusLabel || '').toLowerCase();
+    const p = String(phaseLabel || '').toLowerCase();
+    if (!s.startsWith(p)) {
+      return false;
+    }
+    const nextChar = s.charAt(p.length);
+    return nextChar === '' || nextChar === ' ' || nextChar === '·' || nextChar === ':';
+  }
+
   function renderActiveCells(item, elapsedText) {
     const statusLabel = String(item.status || item.current_status || item.status_label || 'Running');
     const phaseLabel = resolveTargetPhaseLabel(item);
     const hb = resolveHeartbeatView(item);
-    const showPhase = Boolean(phaseLabel && !statusLabel.toLowerCase().startsWith(phaseLabel.toLowerCase()));
+    const showPhase = Boolean(phaseLabel && !statusStartsWithPhase(statusLabel, phaseLabel));
     const statusHtml = showPhase
       ? `<div class="status-inline"><span class="status-phase mono-font">${escapeHTML(phaseLabel.toUpperCase())}</span><span class="status-sep" aria-hidden="true">·</span><span class="status-text">${escapeHTML(statusLabel)}</span></div>`
       : `<span class="status-text">${escapeHTML(statusLabel)}</span>`;

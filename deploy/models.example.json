@@ -83,7 +83,8 @@
       "bug_fixer": "ultra/gemini-4-neon-high",
       "exploratory_tester": "ultra/gemini-4-neon-high",
       "bug_verifier": "ultra/gemini-4-neon-high",
-      "compounder": "ultra/gemini-4-neon-high"
+      "compounder": "ultra/gemini-4-neon-high",
+      "feedback_triager": "melious/glm-5.3-flash"
     },
     "all-ultra": {
       "planner": "ultra/gemini-4-carbon-high",
@@ -99,7 +100,8 @@
       "bug_fixer": "ultra/gemini-4-neon-high",
       "exploratory_tester": "ultra/gemini-4-neon-high",
       "bug_verifier": "ultra/gemini-4-neon-high",
-      "compounder": "ultra/gemini-4-neon-high"
+      "compounder": "ultra/gemini-4-neon-high",
+      "feedback_triager": "ultra/gemini-4-neon-high"
     }
   },
   "envs": {

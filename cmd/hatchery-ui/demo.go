@@ -27,6 +27,7 @@ const (
 	demoRunSAC346          = "demo-prod-sac-346"
 	demoRunSAC348          = "demo-prod-sac-348"
 	demoRunSAC341          = "demo-prod-sac-341"
+	demoRunFeedbackSAC472  = "demo-prod-feedback-sac-472"
 	demoRunStagingSAC450   = "demo-staging-sac-450"
 	demoRunStagingSAC448   = "demo-staging-sac-448"
 )
@@ -200,6 +201,7 @@ func buildDemoProdRuns(now time.Time) []cockpit.RawRun {
 		buildDemoSAC346(now),
 		buildDemoSAC348(now),
 		buildDemoSAC341(now),
+		buildDemoFeedbackSAC472(now),
 	}
 }
 
@@ -545,6 +547,76 @@ func buildDemoSAC341(now time.Time) cockpit.RawRun {
 				CreatedAt:  fixDone,
 				StartedAt:  &fixDone,
 				FinishedAt: &finished,
+			},
+		},
+	}
+}
+
+func buildDemoFeedbackSAC472(now time.Time) cockpit.RawRun {
+	finished := now.Add(-32 * time.Minute)
+	started := finished.Add(-44 * time.Second)
+	ingestDone := started.Add(4 * time.Second)
+	triageDone := ingestDone.Add(38 * time.Second)
+	return cockpit.RawRun{
+		RunID:      demoRunFeedbackSAC472,
+		Env:        cockpit.EnvProd,
+		Workflow:   "feedback-flow",
+		Status:     "COMPLETED",
+		CreatedAt:  started,
+		StartedAt:  &started,
+		FinishedAt: &finished,
+		Input: map[string]any{
+			"project":       "polestr",
+			"source":        "testflight",
+			"submission_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+			"kind":          "screenshot",
+		},
+		Output: map[string]any{
+			"project":        "polestr",
+			"repo":           "polestr",
+			"disposition":    "new_bug",
+			"title":          "TestFlight: Route elevation chart clips Y-axis labels in Dark Mode",
+			"issue_id":       "SAC-472",
+			"issue_url":      "https://linear.app/sachinkundu/issue/SAC-472",
+			"summary":        "Screenshot confirms Y-axis altitude labels clip at 3-digit values on iPhone 16 Pro.",
+			"models_by_role": map[string]any{"feedback_triager": "melious/glm-5.3-flash"},
+			"trace":          []any{"ingest:persisted", "triage:new_bug", "linear:Backlog"},
+		},
+		Tasks: []cockpit.RawTaskRun{
+			{
+				TaskID:     "sac472-ingest",
+				TaskName:   "ingest-and-persist",
+				Status:     "COMPLETED",
+				CreatedAt:  started,
+				StartedAt:  &started,
+				FinishedAt: &ingestDone,
+			},
+			{
+				TaskID:     "sac472-triage",
+				TaskName:   "triage-submission",
+				Status:     "COMPLETED",
+				CreatedAt:  ingestDone,
+				StartedAt:  &ingestDone,
+				FinishedAt: &triageDone,
+				Output: map[string]any{
+					"disposition": "new_bug",
+					"severity":    "medium",
+					"cost_usd":    0.01,
+					"tokens":      24000,
+				},
+			},
+			{
+				TaskID:     "sac472-record",
+				TaskName:   "record-triage",
+				Status:     "COMPLETED",
+				CreatedAt:  triageDone,
+				StartedAt:  &triageDone,
+				FinishedAt: &finished,
+				Output: map[string]any{
+					"disposition": "new_bug",
+					"issue_id":    "SAC-472",
+					"issue_url":   "https://linear.app/sachinkundu/issue/SAC-472",
+				},
 			},
 		},
 	}

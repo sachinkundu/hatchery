@@ -56,6 +56,7 @@ func TestDefaultAndFallbackConfigs(t *testing.T) {
 		RoleExploratoryTester: "ultra/gemini-4-neon-high",
 		RoleBugVerifier:       "ultra/gemini-4-neon-high",
 		RoleCompounder:        "ultra/gemini-4-neon-high",
+		RoleFeedbackTriager:   "ultra/gemini-4-neon-high",
 	}
 	for _, role := range AllRoles() {
 		got, err := ResolveRole(fb, ResolveInput{Env: EnvProd, Role: role})
@@ -114,11 +115,13 @@ func TestNormalizeModelID(t *testing.T) {
 }
 
 func TestRequiresVision(t *testing.T) {
-	if !RequiresVision(RoleDemoVerifier) {
-		t.Fatalf("RequiresVision(%q) = false, want true", RoleDemoVerifier)
+	for _, visionRole := range []string{RoleDemoVerifier, RoleFeedbackTriager, "  feedback_triager  "} {
+		if !RequiresVision(visionRole) {
+			t.Fatalf("RequiresVision(%q) = false, want true", visionRole)
+		}
 	}
 	for _, role := range AllRoles() {
-		if role == RoleDemoVerifier {
+		if role == RoleDemoVerifier || role == RoleFeedbackTriager {
 			continue
 		}
 		if RequiresVision(role) {
@@ -275,6 +278,33 @@ func TestValidateRejectsInvalidConfigs(t *testing.T) {
 				env := c.Envs[EnvStaging]
 				env.ProjectOverrides["hatchery-test"] = map[string]string{
 					RoleDemoVerifier: "melious/glm-5.3",
+				}
+				c.Envs[EnvStaging] = env
+			},
+			wantErr: `requires "image" modality`,
+		},
+		{
+			name: "feedback_triager vision guardrail in profile",
+			mutate: func(c *Config) {
+				c.Profiles[ProfileMeliousReviews][RoleFeedbackTriager] = "melious/glm-5.3"
+			},
+			wantErr: `requires "image" modality`,
+		},
+		{
+			name: "feedback_triager vision guardrail in role_overrides",
+			mutate: func(c *Config) {
+				env := c.Envs[EnvProd]
+				env.RoleOverrides[RoleFeedbackTriager] = "melious/glm-5.3"
+				c.Envs[EnvProd] = env
+			},
+			wantErr: `requires "image" modality`,
+		},
+		{
+			name: "feedback_triager vision guardrail in project_overrides",
+			mutate: func(c *Config) {
+				env := c.Envs[EnvStaging]
+				env.ProjectOverrides["polestr"] = map[string]string{
+					RoleFeedbackTriager: "melious/glm-5.3",
 				}
 				c.Envs[EnvStaging] = env
 			},
@@ -503,28 +533,32 @@ func TestResolveRoleLegacyUnqualifiedAndVisionGuardrail(t *testing.T) {
 		t.Fatalf("unexpected custom ultra resolution: %+v", got)
 	}
 
-	// Vision guardrail blocks text-only melious/glm-5.3 on demo_verifier.
-	_, err = ResolveRole(cfg, ResolveInput{
-		Env:              EnvProd,
-		Role:             RoleDemoVerifier,
-		PayloadOverrides: map[string]string{RoleDemoVerifier: "melious/glm-5.3"},
-	})
-	if err == nil || !strings.Contains(err.Error(), `requires "image" modality`) {
-		t.Fatalf("expected vision guardrail error for melious/glm-5.3 on demo_verifier, got: %v", err)
+	// Vision guardrail blocks text-only melious/glm-5.3 on demo_verifier and feedback_triager.
+	for _, visionRole := range []string{RoleDemoVerifier, RoleFeedbackTriager} {
+		_, err = ResolveRole(cfg, ResolveInput{
+			Env:              EnvProd,
+			Role:             visionRole,
+			PayloadOverrides: map[string]string{visionRole: "melious/glm-5.3"},
+		})
+		if err == nil || !strings.Contains(err.Error(), `requires "image" modality`) {
+			t.Fatalf("expected vision guardrail error for melious/glm-5.3 on %s, got: %v", visionRole, err)
+		}
 	}
 
-	// Vision guardrail accepts vision-capable Melious and Ultra models on demo_verifier.
-	for _, modelID := range []string{"melious/glm-5.3-flash", "melious/kimi-k2.7-code", "ultra/gemini-4-carbon-high"} {
-		res, err := ResolveRole(cfg, ResolveInput{
-			Env:              EnvProd,
-			Role:             RoleDemoVerifier,
-			PayloadOverrides: map[string]string{RoleDemoVerifier: modelID},
-		})
-		if err != nil {
-			t.Fatalf("expected %q to be accepted on demo_verifier, got error: %v", modelID, err)
-		}
-		if res.ID != modelID {
-			t.Errorf("resolved ID = %q, want %q", res.ID, modelID)
+	// Vision guardrail accepts vision-capable Melious and Ultra models on demo_verifier and feedback_triager.
+	for _, visionRole := range []string{RoleDemoVerifier, RoleFeedbackTriager} {
+		for _, modelID := range []string{"melious/glm-5.3-flash", "melious/kimi-k2.7-code", "ultra/gemini-4-neon-high", "ultra/gemini-4-carbon-high"} {
+			res, err := ResolveRole(cfg, ResolveInput{
+				Env:              EnvProd,
+				Role:             visionRole,
+				PayloadOverrides: map[string]string{visionRole: modelID},
+			})
+			if err != nil {
+				t.Fatalf("expected %q to be accepted on %s, got error: %v", modelID, visionRole, err)
+			}
+			if res.ID != modelID {
+				t.Errorf("resolved ID for %s = %q, want %q", visionRole, res.ID, modelID)
+			}
 		}
 	}
 

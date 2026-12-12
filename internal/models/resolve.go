@@ -49,9 +49,14 @@ func ValidRole(role string) bool {
 	return ok
 }
 
-// RequiresVision reports whether role requires image input modality (e.g. screenshot verification).
+// RequiresVision reports whether role requires image input modality (e.g. screenshot verification or feedback triage).
 func RequiresVision(role string) bool {
-	return strings.TrimSpace(role) == RoleDemoVerifier
+	switch strings.TrimSpace(role) {
+	case RoleDemoVerifier, RoleFeedbackTriager:
+		return true
+	default:
+		return false
+	}
 }
 
 // NormalizeModelID parses raw into (provider, slug, canonical "<provider>/<slug>").

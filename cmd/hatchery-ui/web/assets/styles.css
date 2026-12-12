@@ -61,6 +61,9 @@
   --gold-bg: #FFFBEA;
   --gold-border: #F4D35E;
   --gold-ink: #6B5300;
+  --triage-bg: #EAF7EE;
+  --triage-border: rgba(26, 60, 43, 0.38);
+  --triage-ink: #1A3C2B;
   --stream-bg: #1D1D1B;
   --stream-border: #3A3A38;
   --stream-ink: #F7F7F5;
@@ -105,6 +108,9 @@ html.dark {
   --gold-bg: rgba(244, 211, 94, 0.08);
   --gold-border: rgba(244, 211, 94, 0.32);
   --gold-ink: #E2C35A;
+  --triage-bg: rgba(126, 224, 163, 0.10);
+  --triage-border: rgba(138, 216, 166, 0.36);
+  --triage-ink: #8AD8A6;
   --stream-bg: #0E0F0D;
   --stream-border: rgba(234, 234, 228, 0.12);
   --stream-ink: #EAEAE4;
@@ -1222,6 +1228,12 @@ html.dark .theme-pill-dark {
   color: var(--muted);
 }
 
+.flow-badge[data-workflow="feedback-flow"] {
+  border-color: var(--triage-border);
+  background-color: var(--triage-bg);
+  color: var(--triage-ink);
+}
+
 .row-title {
   font-size: 13px;
   color: var(--ink);
@@ -1452,6 +1464,10 @@ html.dark .theme-pill-dark {
   align-items: center;
   gap: 6px;
   margin-top: 10px;
+}
+
+.sheet-id-strip:empty {
+  display: none;
 }
 
 .sheet-issue-id {

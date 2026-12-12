@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,7 +31,116 @@ const (
 	DefaultMockupViewport = "393x852"
 )
 
-var mockupViewportRe = regexp.MustCompile(`^(\d{3,4})x(\d{3,4})$`)
+// User feedback intake defaults and source configuration constants.
+const (
+	DefaultFeedbackIntakeState = "Backlog"
+	DefaultFeedbackIntakeLabel = "User Feedback"
+
+	defaultASCIssuerIDCredential   = "asc-issuer-id"      //nolint:gosec // systemd LoadCredential filename, not a secret
+	defaultASCKeyIDCredential      = "asc-key-id"         //nolint:gosec // systemd LoadCredential filename, not a secret
+	defaultASCPrivateKeyCredential = "asc-private-key-p8" //nolint:gosec // systemd LoadCredential filename, not a secret
+
+	feedbackSourceTestFlight = "testflight"
+	feedbackSourceWebhook    = "webhook"
+)
+
+var (
+	mockupViewportRe     = regexp.MustCompile(`^(\d{3,4})x(\d{3,4})$`)
+	feedbackCredentialRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	feedbackAppIDRe      = regexp.MustCompile(`^[0-9]{4,32}$`)
+)
+
+// FeedbackSourceConfig configures an external user feedback channel (e.g. "testflight" or "webhook").
+type FeedbackSourceConfig struct {
+	Enabled                 bool   `json:"enabled,omitempty"`
+	AppID                   string `json:"app_id,omitempty"`
+	BundleID                string `json:"bundle_id,omitempty"`
+	WebhookSecretCredential string `json:"webhook_secret_credential,omitempty"`
+	IssuerIDCredential      string `json:"issuer_id_credential,omitempty"`
+	KeyIDCredential         string `json:"key_id_credential,omitempty"`
+	PrivateKeyCredential    string `json:"private_key_credential,omitempty"`
+	PollFallback            bool   `json:"poll_fallback,omitempty"`
+}
+
+// EffectiveIssuerIDCredential returns the configured App Store Connect Issuer ID credential filename
+// or the default "asc-issuer-id".
+func (s FeedbackSourceConfig) EffectiveIssuerIDCredential() string {
+	if cred := strings.TrimSpace(s.IssuerIDCredential); cred != "" {
+		return cred
+	}
+	return defaultASCIssuerIDCredential
+}
+
+// EffectiveKeyIDCredential returns the configured App Store Connect Key ID credential filename
+// or the default "asc-key-id".
+func (s FeedbackSourceConfig) EffectiveKeyIDCredential() string {
+	if cred := strings.TrimSpace(s.KeyIDCredential); cred != "" {
+		return cred
+	}
+	return defaultASCKeyIDCredential
+}
+
+// EffectivePrivateKeyCredential returns the configured App Store Connect .p8 private key credential filename
+// or the default "asc-private-key-p8".
+func (s FeedbackSourceConfig) EffectivePrivateKeyCredential() string {
+	if cred := strings.TrimSpace(s.PrivateKeyCredential); cred != "" {
+		return cred
+	}
+	return defaultASCPrivateKeyCredential
+}
+
+// FeedbackConfig configures project-agnostic external user feedback capture and triage.
+type FeedbackConfig struct {
+	Enabled          bool                            `json:"enabled,omitempty"`
+	IntakeState      string                          `json:"intake_state,omitempty"`
+	IntakeLabels     []string                        `json:"intake_labels,omitempty"`
+	Assignee         string                          `json:"assignee,omitempty"`
+	NotifyWebhookURL string                          `json:"notify_webhook_url,omitempty"`
+	Sources          map[string]FeedbackSourceConfig `json:"sources,omitempty"`
+}
+
+// EffectiveIntakeState returns the configured Linear intake state or DefaultFeedbackIntakeState ("Backlog").
+func (f FeedbackConfig) EffectiveIntakeState() string {
+	if st := strings.TrimSpace(f.IntakeState); st != "" {
+		return st
+	}
+	return DefaultFeedbackIntakeState
+}
+
+// EffectiveIntakeLabels returns the configured Linear intake labels or []string{"User Feedback"}.
+func (f FeedbackConfig) EffectiveIntakeLabels() []string {
+	if labels := normalizeStringSlice(f.IntakeLabels); len(labels) > 0 {
+		return labels
+	}
+	return []string{DefaultFeedbackIntakeLabel}
+}
+
+// SourceConfig looks up a feedback source case-insensitively and returns (cfg, true)
+// only when both FeedbackConfig.Enabled and the matching source's Enabled flag are true.
+func (f FeedbackConfig) SourceConfig(source string) (FeedbackSourceConfig, bool) {
+	if !f.Enabled || len(f.Sources) == 0 {
+		return FeedbackSourceConfig{}, false
+	}
+	key := strings.ToLower(strings.TrimSpace(source))
+	if key == "" {
+		return FeedbackSourceConfig{}, false
+	}
+	if srcCfg, ok := f.Sources[key]; ok {
+		if !srcCfg.Enabled {
+			return FeedbackSourceConfig{}, false
+		}
+		return srcCfg, true
+	}
+	for k, srcCfg := range f.Sources {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
+			if !srcCfg.Enabled {
+				return FeedbackSourceConfig{}, false
+			}
+			return srcCfg, true
+		}
+	}
+	return FeedbackSourceConfig{}, false
+}
 
 // UIDesignConfig configures per-project UI/UX design mockup generation and reference grounding.
 type UIDesignConfig struct {
@@ -139,6 +251,7 @@ type ProjectConfig struct {
 	Dockerfile    string            `json:"dockerfile,omitempty"`     // optional relative Dockerfile path for Firecracker rootfs
 	Exploratory   ExploratoryConfig `json:"exploratory,omitzero"`
 	UIDesign      UIDesignConfig    `json:"ui_design,omitzero"`
+	Feedback      FeedbackConfig    `json:"feedback,omitzero"`
 }
 
 // EffectiveEnv returns the normalized target environment for a project ("staging" or default "prod").
@@ -227,6 +340,11 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 		return ProjectConfig{}, err
 	}
 	cfg.UIDesign = uiDesign
+	feedbackCfg, err := resolveFeedbackConfig(name, cfg.Feedback, cfg.TriggerStates)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg.Feedback = feedbackCfg
 	return cfg, nil
 }
 
@@ -323,7 +441,7 @@ func resolveUIDesignConfig(name string, ui UIDesignConfig) (UIDesignConfig, erro
 	}
 	ui.ScreensPath = screensPath
 
-	ui.MobbinCollections = normalizeMobbinCollections(ui.MobbinCollections)
+	ui.MobbinCollections = normalizeStringSlice(ui.MobbinCollections)
 
 	viewport, err := validateMockupViewport(name, ui.MockupViewport)
 	if err != nil {
@@ -372,12 +490,12 @@ func validateRelativeRepoPath(name, field, raw string) (string, error) {
 	return clean, nil
 }
 
-func normalizeMobbinCollections(collections []string) []string {
-	if len(collections) == 0 {
+func normalizeStringSlice(items []string) []string {
+	if len(items) == 0 {
 		return nil
 	}
-	trimmed := make([]string, 0, len(collections))
-	for _, entry := range collections {
+	trimmed := make([]string, 0, len(items))
+	for _, entry := range items {
 		if clean := strings.TrimSpace(entry); clean != "" {
 			trimmed = append(trimmed, clean)
 		}
@@ -386,6 +504,126 @@ func normalizeMobbinCollections(collections []string) []string {
 		return nil
 	}
 	return trimmed
+}
+
+func resolveFeedbackConfig(name string, fb FeedbackConfig, triggerStates []string) (FeedbackConfig, error) {
+	fb.IntakeState = strings.TrimSpace(fb.IntakeState)
+	fb.IntakeLabels = normalizeStringSlice(fb.IntakeLabels)
+	fb.Assignee = strings.TrimSpace(fb.Assignee)
+	fb.NotifyWebhookURL = strings.TrimSpace(fb.NotifyWebhookURL)
+
+	if err := validateFeedbackIntakeState(name, fb.EffectiveIntakeState(), triggerStates); err != nil {
+		return FeedbackConfig{}, err
+	}
+	if err := validateNotifyWebhookURL(name, fb.NotifyWebhookURL); err != nil {
+		return FeedbackConfig{}, err
+	}
+	if len(fb.Sources) == 0 {
+		fb.Sources = nil
+		return fb, nil
+	}
+	sources, err := resolveFeedbackSources(name, fb.Sources)
+	if err != nil {
+		return FeedbackConfig{}, err
+	}
+	fb.Sources = sources
+	return fb, nil
+}
+
+func validateFeedbackIntakeState(name, intakeState string, triggerStates []string) error {
+	effective := normalizeStringSlice(triggerStates)
+	if len(effective) == 0 {
+		effective = []string{"Ready", "Todo"}
+	}
+	for _, st := range effective {
+		if strings.EqualFold(intakeState, st) {
+			return fmt.Errorf("linear: project %q feedback.intake_state %q must not overlap trigger_states", name, intakeState)
+		}
+	}
+	if strings.EqualFold(intakeState, "Ready") || strings.EqualFold(intakeState, "Todo") {
+		return fmt.Errorf("linear: project %q feedback.intake_state %q must not overlap trigger_states (Ready/Todo)", name, intakeState)
+	}
+	return nil
+}
+
+func validateNotifyWebhookURL(name, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return fmt.Errorf("linear: project %q has invalid feedback.notify_webhook_url %q", name, raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("linear: project %q has invalid feedback.notify_webhook_url %q", name, raw)
+	}
+	return nil
+}
+
+func resolveFeedbackSources(name string, sources map[string]FeedbackSourceConfig) (map[string]FeedbackSourceConfig, error) {
+	normalized := make(map[string]FeedbackSourceConfig, len(sources))
+	for _, rawKey := range slices.Sorted(maps.Keys(sources)) {
+		sourceKey := strings.ToLower(strings.TrimSpace(rawKey))
+		if sourceKey == "" {
+			return nil, fmt.Errorf("linear: project %q feedback.sources contains empty source name", name)
+		}
+		if _, dup := normalized[sourceKey]; dup {
+			return nil, fmt.Errorf("linear: project %q feedback.sources contains duplicate source %q", name, sourceKey)
+		}
+		if sourceKey != feedbackSourceTestFlight && sourceKey != feedbackSourceWebhook {
+			return nil, fmt.Errorf("linear: project %q has unsupported feedback source %q", name, sourceKey)
+		}
+		resolvedSrc, err := resolveFeedbackSourceConfig(name, sourceKey, sources[rawKey])
+		if err != nil {
+			return nil, err
+		}
+		normalized[sourceKey] = resolvedSrc
+	}
+	return normalized, nil
+}
+
+func resolveFeedbackSourceConfig(name, sourceKey string, src FeedbackSourceConfig) (FeedbackSourceConfig, error) {
+	src.AppID = strings.TrimSpace(src.AppID)
+	src.BundleID = strings.TrimSpace(src.BundleID)
+	src.WebhookSecretCredential = strings.TrimSpace(src.WebhookSecretCredential)
+	src.IssuerIDCredential = strings.TrimSpace(src.IssuerIDCredential)
+	src.KeyIDCredential = strings.TrimSpace(src.KeyIDCredential)
+	src.PrivateKeyCredential = strings.TrimSpace(src.PrivateKeyCredential)
+
+	creds := []struct {
+		field string
+		val   string
+	}{
+		{"webhook_secret_credential", src.WebhookSecretCredential},
+		{"issuer_id_credential", src.IssuerIDCredential},
+		{"key_id_credential", src.KeyIDCredential},
+		{"private_key_credential", src.PrivateKeyCredential},
+	}
+	for _, c := range creds {
+		if err := validateCredentialFilename(name, sourceKey, c.field, c.val); err != nil {
+			return FeedbackSourceConfig{}, err
+		}
+	}
+
+	if src.Enabled {
+		if src.WebhookSecretCredential == "" {
+			return FeedbackSourceConfig{}, fmt.Errorf("linear: project %q enabled feedback source %q requires webhook_secret_credential", name, sourceKey)
+		}
+		if sourceKey == feedbackSourceTestFlight && !feedbackAppIDRe.MatchString(src.AppID) {
+			return FeedbackSourceConfig{}, fmt.Errorf("linear: project %q enabled feedback source %q has invalid numeric app_id %q", name, sourceKey, src.AppID)
+		}
+	}
+	return src, nil
+}
+
+func validateCredentialFilename(name, sourceKey, field, val string) error {
+	if val == "" {
+		return nil
+	}
+	if strings.Contains(val, "..") || strings.ContainsAny(val, `/\`) || !feedbackCredentialRe.MatchString(val) {
+		return fmt.Errorf("linear: project %q feedback.sources.%s.%s has invalid credential filename %q", name, sourceKey, field, val)
+	}
+	return nil
 }
 
 func validateMockupViewport(name, raw string) (string, error) {
