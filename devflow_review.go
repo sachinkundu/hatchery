@@ -44,25 +44,64 @@ func handleCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 	return state, nil
 }
 
+type codeReviewCycleTracker struct {
+	lastCodeVerdict     reviewVerdict
+	lastCodeReviewedSHA string
+	lastDemoSHA         string
+}
+
+func (t *codeReviewCycleTracker) evaluateCodeReview(
+	ctx hatchet.DurableContext,
+	codeRT devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	cycle int,
+) (reviewVerdict, error) {
+	currentSHA := strings.TrimSpace(state.HeadSHA)
+	if cycle > 1 && t.lastCodeVerdict.Verdict == "approve" && currentSHA != "" && currentSHA == t.lastCodeReviewedSHA {
+		ctx.Log(fmt.Sprintf("[code-review] cycle %d: skipping code review (already approved at %s; demo-only revision)", cycle, currentSHA))
+		state.Trace = append(state.Trace, fmt.Sprintf("code-review:%d:skip-approved", cycle))
+		return t.lastCodeVerdict, nil
+	}
+	verdict, err := runSandboxedCodeReview(ctx, codeRT, in, state, cycle, "In Progress")
+	if err != nil {
+		return reviewVerdict{}, err
+	}
+	t.lastCodeVerdict = verdict
+	t.lastCodeReviewedSHA = currentSHA
+	return verdict, nil
+}
+
+func (t *codeReviewCycleTracker) needsCleanSlateDemo(cycle int, headSHA string) bool {
+	currentSHA := strings.TrimSpace(headSHA)
+	return cycle == 1 || currentSHA == "" || currentSHA != t.lastDemoSHA
+}
+
 func runCodeReviewAndReviseLoop(
 	ctx hatchet.DurableContext,
 	codeRT devFlowRuntime,
 	in devFlowInput,
 	state *devFlowState,
 ) error {
+	var tracker codeReviewCycleTracker
 	for {
 		cycle := state.ImplCycles
-		codeVerdict, err := runSandboxedCodeReview(ctx, codeRT, in, state, cycle, "In Progress")
+		codeVerdict, err := tracker.evaluateCodeReview(ctx, codeRT, in, state, cycle)
 		if err != nil {
 			return err
 		}
 		state.ReviewVerdict = codeVerdict.Verdict
 		state.ReviewFeedback = codeVerdict.Feedback
 
-		demoVerdict, err := runSandboxedDemoVerify(ctx, codeRT, in, state, cycle, "In Progress")
+		// Run clean-slate demo replay on cycle 1 or whenever tracked repository code changed;
+		// preserve existing .hatchery/demo/assets on demo-only fix cycles so fixing demo.md
+		// or a single failed capture does not wipe and re-record every passing screenshot.
+		cleanSlate := tracker.needsCleanSlateDemo(cycle, state.HeadSHA)
+		demoVerdict, err := runSandboxedDemoVerifyWithMode(ctx, codeRT, in, state, cycle, "In Progress", cleanSlate)
 		if err != nil {
 			return err
 		}
+		tracker.lastDemoSHA = strings.TrimSpace(state.HeadSHA)
 		state.DemoVerdict = demoVerdict.Verdict
 		state.DemoFeedback = demoVerdict.Feedback
 

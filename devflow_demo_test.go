@@ -638,8 +638,8 @@ func TestDemoVerifyMeliousFlashOpenCodeDispatch(t *testing.T) {
 }
 
 func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
-	if maxDemoAssets != 20 {
-		t.Fatalf("maxDemoAssets = %d, want 20", maxDemoAssets)
+	if maxDemoAssets != 32 {
+		t.Fatalf("maxDemoAssets = %d, want 32", maxDemoAssets)
 	}
 
 	// Verify prefix stripping for demo, proposal, design, and relative asset paths.
@@ -936,4 +936,136 @@ func TestDevFlowPromptDataPropagatesIOSUIDesignAndApprovedMockups(t *testing.T) 
 			}
 		}
 	})
+}
+
+func TestCodeReviewLoop_DemoOnlyRetrySkipsCodeReviewAndPreservesAssets(t *testing.T) {
+	t.Parallel()
+
+	var (
+		codeReviewCalls int
+		demoRunCmds     []string
+		demoVerifyCalls int
+	)
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "code-review":
+				codeReviewCalls++
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Code is clean"}`})}, nil
+			case "demo-run":
+				demoRunCmds = append(demoRunCmds, call.req.Command)
+				if call.cycle == 1 {
+					return microvm.Result{ID: id, State: "failed", Stderr: "demo script did not generate non-empty .hatchery/demo/demo.md"}, errors.New("exit 1")
+				}
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "demo-verify":
+				demoVerifyCalls++
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Demo verified"}`})}, nil
+			case "implement":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Fixed demo.md"})}, nil
+			case "push-pr":
+				// Unchanged tracked HeadSHA -> demo-only revision!
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=abc1234\n"}, nil
+			default:
+				t.Fatalf("unexpected sandbox stage %s-%d", call.stage, call.cycle)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox: sb,
+		prompts: mustTestPrompts(t),
+	}
+	in := devFlowInput{
+		IssueID:       "SAC-351",
+		MaxImplCycles: 3,
+	}.withDefaults()
+	state := &devFlowState{
+		IssueID:        "SAC-351",
+		Title:          "Slice 2.3",
+		Repo:           "sachin/polestr",
+		BaseBranch:     "main",
+		Branch:         "hatchery/sac-351",
+		HeadSHA:        "abc1234",
+		WorkspaceJobID: "job-apply-1",
+		ImplCycles:     1,
+	}
+
+	if err := runCodeReviewAndReviseLoop(&fakeDurableContext{}, rt, in, state); err != nil {
+		t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+	}
+	if codeReviewCalls != 1 {
+		t.Fatalf("codeReviewCalls = %d, want 1 (cycle 2 must skip approved unchanged code)", codeReviewCalls)
+	}
+	if demoVerifyCalls != 1 {
+		t.Fatalf("demoVerifyCalls = %d, want 1", demoVerifyCalls)
+	}
+	if len(demoRunCmds) != 2 {
+		t.Fatalf("len(demoRunCmds) = %d, want 2", len(demoRunCmds))
+	}
+	if !strings.Contains(demoRunCmds[0], "rm -rf") {
+		t.Errorf("cycle 1 demo-run should be clean-slate rm -rf, got:\n%s", demoRunCmds[0])
+	}
+	if strings.Contains(demoRunCmds[1], "rm -rf") {
+		t.Errorf("cycle 2 demo-only retry MUST NOT wipe existing assets with rm -rf, got:\n%s", demoRunCmds[1])
+	}
+	if !strings.Contains(demoRunCmds[1], "HATCHERY_DEMO_INCREMENTAL=1") {
+		t.Errorf("cycle 2 demo-only retry should use incremental mode fallback, got:\n%s", demoRunCmds[1])
+	}
+	if !slices.Contains(state.Trace, "code-review:2:skip-approved") {
+		t.Errorf("expected code-review:2:skip-approved trace marker, got %v", state.Trace)
+	}
+}
+
+func TestBuildIncrementalDemoReplayCommand_PreservesExistingAssets(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "README.md"}, {"commit", "-m", "init"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	assetsDir := filepath.Join(dir, ".hatchery", "demo", "assets")
+	if err := os.MkdirAll(assetsDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Script that fails if re-executed, proving incremental mode skips re-running when demo.md + assets already exist.
+	if err := os.WriteFile(filepath.Join(dir, ".hatchery", "demo", "run.sh"), []byte("echo SHOULD_NOT_RUN >&2; exit 99\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".hatchery", "demo", "demo.md"), []byte("# Demo\n![Shot](assets/01.png)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetsDir, "01.png"), []byte("png-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("sh", "-c", buildIncrementalDemoReplayCommand())
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("incremental demo replay failed unexpectedly: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(assetsDir, "01.png")); err != nil {
+		t.Fatalf("expected existing asset 01.png to be preserved: %v", err)
+	}
 }

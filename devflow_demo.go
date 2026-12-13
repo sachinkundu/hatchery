@@ -33,7 +33,7 @@ const (
 	maxDemoBundleBytes     = 32 << 20
 	maxDemoAssetBytes      = 8 << 20
 	maxDemoMarkdownBytes   = 512 << 10
-	maxDemoAssets          = 20
+	maxDemoAssets          = 32
 )
 
 var (
@@ -130,14 +130,32 @@ func runSandboxedDemoVerify(
 	cycle int,
 	restoreState string,
 ) (reviewVerdict, error) {
+	return runSandboxedDemoVerifyWithMode(ctx, codeRT, in, state, cycle, restoreState, true)
+}
+
+func runSandboxedDemoVerifyWithMode(
+	ctx hatchet.DurableContext,
+	codeRT devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	cycle int,
+	restoreState string,
+	cleanSlate bool,
+) (reviewVerdict, error) {
+	demoCmd := buildDemoReplayCommand()
+	stepTitle := "Replay visual demo"
+	if !cleanSlate {
+		demoCmd = buildIncrementalDemoReplayCommand()
+		stepTitle = "Verify updated visual demo"
+	}
 	codeRT.emitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
 		Phase:  "build",
 		StepID: "demo-run",
-		Title:  "Replay visual demo",
+		Title:  stepTitle,
 		State:  "running",
 	})
 	runRes, runErr := codeRT.sandbox.RunStep(ctx, "demo-run", cycle, microvm.Request{
-		Command:    buildDemoReplayCommand(),
+		Command:    demoCmd,
 		ResumeFrom: state.codeWorkspaceID(),
 		Image:      state.effectiveRootfsImage(),
 	})
@@ -612,19 +630,40 @@ func buildValidateDemoPlanCommand(changeID, changeDir string) string {
 }
 
 func buildDemoReplayCommand() string {
+	return buildDemoReplayCommandWithMode(true)
+}
+
+func buildIncrementalDemoReplayCommand() string {
+	return buildDemoReplayCommandWithMode(false)
+}
+
+func buildDemoReplayCommandWithMode(cleanSlate bool) string {
+	findAssetExpr := fmt.Sprintf(`find %s -maxdepth 1 -type f ! -name '.*' \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.webp' -o -iname '*.svg' -o -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mov' \) -print -quit 2>/dev/null || true`, shellQuote(demoAssetsDirPath))
 	lines := []string{
 		"set -eu",
 		excludeHatcheryDirLine(),
 		fmt.Sprintf(`if [ ! -s %s ]; then echo "missing or empty %s" >&2; exit 1; fi`, shellQuote(demoScriptPath), demoScriptPath),
 		`pre_status=$(git status --porcelain)`,
-		fmt.Sprintf(`rm -rf %s %s && mkdir -p %s`, shellQuote(demoAssetsDirPath), shellQuote(demoMarkdownPath), shellQuote(demoAssetsDirPath)),
-		fmt.Sprintf(`sh %s`, shellQuote(demoScriptPath)),
+	}
+	if cleanSlate {
+		lines = append(lines,
+			fmt.Sprintf(`rm -rf %s %s && mkdir -p %s`, shellQuote(demoAssetsDirPath), shellQuote(demoMarkdownPath), shellQuote(demoAssetsDirPath)),
+			fmt.Sprintf(`sh %s`, shellQuote(demoScriptPath)),
+		)
+	} else {
+		lines = append(lines,
+			fmt.Sprintf(`mkdir -p %s`, shellQuote(demoAssetsDirPath)),
+			fmt.Sprintf(`existing_asset=$(%s)`, findAssetExpr),
+			fmt.Sprintf(`if [ ! -s %s ] || [ -z "$existing_asset" ]; then HATCHERY_DEMO_INCREMENTAL=1 sh %s; fi`, shellQuote(demoMarkdownPath), shellQuote(demoScriptPath)),
+		)
+	}
+	lines = append(lines,
 		fmt.Sprintf(`if [ ! -s %s ]; then echo "demo script did not generate non-empty %s" >&2; exit 1; fi`, shellQuote(demoMarkdownPath), demoMarkdownPath),
-		fmt.Sprintf(`asset_file=$(find %s -maxdepth 1 -type f ! -name '.*' \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.webp' -o -iname '*.svg' -o -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mov' \) -print -quit 2>/dev/null || true)`, shellQuote(demoAssetsDirPath)),
+		fmt.Sprintf(`asset_file=$(%s)`, findAssetExpr),
 		fmt.Sprintf(`if [ -z "$asset_file" ]; then echo "demo script produced no visual assets in %s" >&2; exit 1; fi`, demoAssetsDirPath),
 		`post_status=$(git status --porcelain)`,
 		`if [ "$pre_status" != "$post_status" ]; then echo "demo script left dirty repository files outside .hatchery/:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
-	}
+	)
 	return strings.Join(lines, "\n")
 }
 
