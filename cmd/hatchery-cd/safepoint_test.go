@@ -83,13 +83,18 @@ func TestProdSafePointChecker_DrainedBlockedAndPRGateQuiescent(t *testing.T) {
 	runID := uuid.MustParse("0b720e10-4d97-430a-b7e7-9b3aa5fbbb4e")
 
 	var prodActive int
+	var activeJobs any
 	sock := startFakeRunnerUnixSock(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":            "ok",
-			"busy":              true, // Staging VM busy, but prod_active_count controls Prod safe-point!
-			"prod_active_count": prodActive,
-			"active_job_id":     "job-1",
+			"status":               "ok",
+			"busy":                 true, // Staging VM busy, but prod_active_count controls Prod safe-point!
+			"capacity":             3,
+			"active_count":         max(prodActive, 1),
+			"prod_active_count":    prodActive,
+			"staging_active_count": 1,
+			"active_job_id":        "staging-job-0",
+			"active_jobs":          activeJobs,
 		})
 	})
 
@@ -103,19 +108,34 @@ func TestProdSafePointChecker_DrainedBlockedAndPRGateQuiescent(t *testing.T) {
 		nowFn:      func() time.Time { return now },
 	}
 
-	// 1. 0 active Prod VMs (even while Staging VM busy) + 0 Prod runs => safe ("drained").
+	// 1. 0 active Prod VMs (even while Staging VM object is in active_jobs) + 0 Prod runs => safe ("drained").
+	activeJobs = []map[string]any{
+		{"slot": 0, "job_id": "staging-job-0", "tenant_env": "staging", "image": "base.ext4"},
+	}
 	res, err := checker.Evaluate(t.Context())
 	if err != nil || !res.Safe || res.Kind != "drained" {
 		t.Fatalf("drained Evaluate = (%+v, %v)", res, err)
 	}
 
-	// 2. Active Prod Firecracker VM => NOT safe.
+	// 2. Active Prod Firecracker VM object in active_jobs => NOT safe, reports the Prod job_id over slot-0 staging job.
 	prodActive = 1
+	activeJobs = []map[string]any{
+		{"slot": 0, "job_id": "staging-job-0", "tenant_env": "staging", "image": "base.ext4"},
+		{"slot": 1, "job_id": "prod-job-1", "tenant_env": "prod", "image": "ios-planning.ext4"},
+	}
 	res, err = checker.Evaluate(t.Context())
-	if err != nil || res.Safe || !strings.Contains(res.Reason, "Firecracker VM active") {
-		t.Fatalf("VM busy Evaluate = (%+v, %v)", res, err)
+	if err != nil || res.Safe || !strings.Contains(res.Reason, "prod-job-1") {
+		t.Fatalf("VM busy Evaluate = (%+v, %v), want blocked with prod-job-1", res, err)
+	}
+
+	// 2b. Legacy string active_jobs array remains supported.
+	activeJobs = []string{"legacy-prod-job"}
+	res, err = checker.Evaluate(t.Context())
+	if err != nil || res.Safe || !strings.Contains(res.Reason, "legacy-prod-job") {
+		t.Fatalf("legacy string active_jobs Evaluate = (%+v, %v)", res, err)
 	}
 	prodActive = 0
+	activeJobs = nil
 
 	// 3. Active ios-sandbox-job / apply-change => NOT safe.
 	actionApply := "dev-flow:apply-change"

@@ -395,11 +395,11 @@ func (c *prodSafePointChecker) checkRunnerProdVMs(ctx context.Context) (bool, st
 		return false, "", fmt.Errorf("firecracker runner GET /status returned HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
-		Status          string   `json:"status"`
-		Busy            bool     `json:"busy"`
-		ProdActiveCount *int     `json:"prod_active_count"`
-		ActiveJobID     string   `json:"active_job_id"`
-		ActiveJobs      []string `json:"active_jobs"`
+		Status          string            `json:"status"`
+		Busy            bool              `json:"busy"`
+		ProdActiveCount *int              `json:"prod_active_count"`
+		ActiveJobID     string            `json:"active_job_id"`
+		ActiveJobs      []runnerActiveJob `json:"active_jobs"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&payload); err != nil {
 		return false, "", fmt.Errorf("decode runner status: %w", err)
@@ -411,20 +411,56 @@ func (c *prodSafePointChecker) checkRunnerProdVMs(ctx context.Context) (bool, st
 		if *payload.ProdActiveCount <= 0 {
 			return false, "", nil
 		}
-	} else if !payload.Busy && strings.TrimSpace(payload.ActiveJobID) == "" {
+	} else if !payload.Busy && strings.TrimSpace(payload.ActiveJobID) == "" && firstProdActiveJobID(payload.ActiveJobs) == "" {
 		return false, "", nil
 	}
-	jobDesc := cmp.Or(strings.TrimSpace(payload.ActiveJobID), firstNonEmpty(payload.ActiveJobs), "active-vm")
+	jobDesc := cmp.Or(firstProdActiveJobID(payload.ActiveJobs), strings.TrimSpace(payload.ActiveJobID), "active-vm")
 	return true, jobDesc, nil
 }
 
-func firstNonEmpty(items []string) string {
-	for _, s := range items {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			return trimmed
+type runnerActiveJob struct {
+	Slot      int    `json:"slot,omitempty"`
+	JobID     string `json:"job_id,omitempty"`
+	TenantEnv string `json:"tenant_env,omitempty"`
+	Image     string `json:"image,omitempty"`
+}
+
+func (j *runnerActiveJob) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var id string
+		if err := json.Unmarshal(trimmed, &id); err != nil {
+			return err
+		}
+		j.JobID = strings.TrimSpace(id)
+		return nil
+	}
+	type alias runnerActiveJob
+	var decoded alias
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return err
+	}
+	*j = runnerActiveJob(decoded)
+	j.JobID = strings.TrimSpace(j.JobID)
+	j.TenantEnv = strings.ToLower(strings.TrimSpace(j.TenantEnv))
+	return nil
+}
+
+func firstProdActiveJobID(items []runnerActiveJob) string {
+	var fallback string
+	for _, item := range items {
+		id := strings.TrimSpace(item.JobID)
+		if id == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = id
+		}
+		if item.TenantEnv == "" || item.TenantEnv == "prod" {
+			return id
 		}
 	}
-	return ""
+	return fallback
 }
 
 func isPRGateTaskName(raw string) bool {
