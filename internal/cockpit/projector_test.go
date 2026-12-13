@@ -831,6 +831,108 @@ func TestProjectFloor_ProposalGateBugShortCircuitAndCompoundRecent(t *testing.T)
 	}
 }
 
+func TestProjectFloor_SuppressesSupersededFailedRuns(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 10, 30, 0, 0, time.UTC)
+	t40m := now.Add(-40 * time.Minute)
+	t30m := now.Add(-30 * time.Minute)
+	t20m := now.Add(-20 * time.Minute)
+	t10m := now.Add(-10 * time.Minute)
+	t5m := now.Add(-5 * time.Minute)
+
+	runs := []RawRun{
+		// SAC-485: older failed bug-flow superseded by a newer completed bug-flow -> must NOT appear in Failed.
+		{
+			RunID:        "sac-485-old-fail",
+			Workflow:     workflowBugFlow,
+			Status:       statusFailed,
+			ErrorMessage: "fix-bug cancelled",
+			CreatedAt:    t40m,
+			FinishedAt:   &t30m,
+			Input:        map[string]any{"issue_id": "SAC-485", "repo": "sachin/polestr", "title": "Header sync bug"},
+		},
+		{
+			RunID:      "sac-485-new-ok",
+			Workflow:   workflowBugFlow,
+			Status:     statusCompleted,
+			CreatedAt:  t20m,
+			FinishedAt: &t10m,
+			Input:      map[string]any{"issue_id": "SAC-485", "repo": "sachin/polestr", "title": "Header sync bug"},
+			Output:     map[string]any{"final_state": "Testing", "pr_number": 26},
+		},
+		// SAC-351: older failed dev-flow superseded by a newer running retry -> must NOT appear in Failed.
+		{
+			RunID:        "sac-351-old-fail",
+			Workflow:     workflowDevFlow,
+			Status:       statusFailed,
+			ErrorMessage: "non-determinism",
+			CreatedAt:    t30m,
+			FinishedAt:   &t20m,
+			Input:        map[string]any{"issue_id": "SAC-351", "repo": "sachin/polestr", "title": "Slice 2.3"},
+		},
+		{
+			RunID:     "sac-351-active",
+			Workflow:  workflowDevFlow,
+			Status:    statusRunning,
+			CreatedAt: t10m,
+			Input:     map[string]any{"issue_id": "SAC-351", "repo": "sachin/polestr", "title": "Slice 2.3"},
+			Tasks:     []RawTaskRun{{TaskID: "t1", TaskName: "specs-and-tasks", Status: statusRunning, CreatedAt: t10m}},
+		},
+		// SAC-352: two consecutive failures -> only the newer failure stays in Failed.
+		{
+			RunID:        "sac-352-fail-1",
+			Workflow:     workflowDevFlow,
+			Status:       statusFailed,
+			ErrorMessage: "first failure",
+			CreatedAt:    t40m,
+			FinishedAt:   &t30m,
+			Input:        map[string]any{"issue_id": "SAC-352", "repo": "sachin/polestr", "title": "Slice 2.4"},
+		},
+		{
+			RunID:        "sac-352-fail-2",
+			Workflow:     workflowDevFlow,
+			Status:       statusFailed,
+			ErrorMessage: "second failure",
+			CreatedAt:    t20m,
+			FinishedAt:   &t10m,
+			Input:        map[string]any{"issue_id": "SAC-352", "repo": "sachin/polestr", "title": "Slice 2.4"},
+		},
+		// SAC-353: failure followed only by a cancelled run -> failure MUST remain visible!
+		{
+			RunID:        "sac-353-fail",
+			Workflow:     workflowDevFlow,
+			Status:       statusFailed,
+			ErrorMessage: "still broken",
+			CreatedAt:    t30m,
+			FinishedAt:   &t20m,
+			Input:        map[string]any{"issue_id": "SAC-353", "repo": "sachin/polestr", "title": "Slice 2.5"},
+		},
+		{
+			RunID:      "sac-353-cancelled",
+			Workflow:   workflowDevFlow,
+			Status:     statusCancelled,
+			CreatedAt:  t10m,
+			FinishedAt: &t5m,
+			Input:      map[string]any{"issue_id": "SAC-353", "repo": "sachin/polestr", "title": "Slice 2.5"},
+		},
+	}
+
+	floor := ProjectFloor(runs, "prod", false, nil, FloorFilter{}, now)
+	if len(floor.Failed) != 2 {
+		t.Fatalf("len(Failed) = %d (%+v), want 2 (sac-352-fail-2 and sac-353-fail)", len(floor.Failed), floor.Failed)
+	}
+	if floor.Failed[0].RunID != "sac-352-fail-2" || floor.Failed[1].RunID != "sac-353-fail" {
+		t.Fatalf("Failed = [%s, %s], want [sac-352-fail-2, sac-353-fail]", floor.Failed[0].RunID, floor.Failed[1].RunID)
+	}
+	if len(floor.ActiveQueued) != 1 || floor.ActiveQueued[0].RunID != "sac-351-active" {
+		t.Fatalf("ActiveQueued = %+v, want sac-351-active", floor.ActiveQueued)
+	}
+	if len(floor.RecentlyMoved) != 2 || floor.RecentlyMoved[0].RunID != "sac-353-cancelled" || floor.RecentlyMoved[1].RunID != "sac-485-new-ok" {
+		t.Fatalf("RecentlyMoved = %+v, want [sac-353-cancelled, sac-485-new-ok]", floor.RecentlyMoved)
+	}
+}
+
 func TestProjectRunDetail_RunStateSlotAndExploratoryFallback(t *testing.T) {
 	t.Parallel()
 

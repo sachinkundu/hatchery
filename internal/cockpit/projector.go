@@ -238,10 +238,11 @@ func ProjectFloor(
 
 		if isTerminalStatus(run.Status) {
 			row, finishedAt := buildRecentFloorRow(rc, phases, now)
+			item := recentRowItem{row: row, createdAt: run.CreatedAt, finishedAt: finishedAt}
 			if row.RowState == rowStateFailed {
-				failedItems = append(failedItems, recentRowItem{row: row, finishedAt: finishedAt})
+				failedItems = append(failedItems, item)
 			} else {
-				recentItems = append(recentItems, recentRowItem{row: row, finishedAt: finishedAt})
+				recentItems = append(recentItems, item)
 			}
 			continue
 		}
@@ -262,14 +263,16 @@ func ProjectFloor(
 	slots, assignments := ResolveSlotsForEnv(env, slotCandidates, now)
 	applyActiveCounts(projectItems, activeCountByRepo)
 
-	needsYou := sortAndFilterNeedsYou(needsYouCards, filter, projIndex)
-	failedRows := sortAndFilterRecentRows(failedItems, filter, projIndex)
 	activeRows := make([]activeRowItem, 0, len(activeCandidates))
 	for _, item := range activeCandidates {
 		assign := assignments[item.rc.run.RunID]
 		row := buildActiveFloorRow(item.rc, item.phases, assign, now)
 		activeRows = append(activeRows, activeRowItem{row: row, createdAt: item.rc.run.CreatedAt})
 	}
+	failedItems = filterSupersededFailedItems(failedItems, needsYouCards, activeRows, recentItems)
+
+	needsYou := sortAndFilterNeedsYou(needsYouCards, filter, projIndex)
+	failedRows := sortAndFilterRecentRows(failedItems, filter, projIndex)
 	activeQueued := sortAndFilterActiveRows(activeRows, filter, projIndex)
 	recentlyMoved := sortAndFilterRecentRows(recentItems, filter, projIndex)
 
@@ -2236,7 +2239,96 @@ type activeRowItem struct {
 
 type recentRowItem struct {
 	row        FloorRow
+	createdAt  time.Time
 	finishedAt time.Time
+}
+
+type floorWorkItemKey struct {
+	repo     string
+	issueID  string
+	workflow string
+}
+
+type floorRunStamp struct {
+	createdAt  time.Time
+	finishedAt time.Time
+	runID      string
+}
+
+func (s floorRunStamp) isNewerThan(other floorRunStamp) bool {
+	if c := s.createdAt.Compare(other.createdAt); c != 0 {
+		return c > 0
+	}
+	if c := s.finishedAt.Compare(other.finishedAt); c != 0 {
+		return c > 0
+	}
+	return s.runID > other.runID
+}
+
+func floorWorkItemKeyFor(repo, issueID, workflow string) (floorWorkItemKey, bool) {
+	issue := strings.ToUpper(strings.TrimSpace(issueID))
+	if issue == "" {
+		return floorWorkItemKey{}, false
+	}
+	return floorWorkItemKey{
+		repo:     strings.ToLower(strings.TrimSpace(repo)),
+		issueID:  issue,
+		workflow: strings.ToLower(strings.TrimSpace(workflow)),
+	}, true
+}
+
+// filterSupersededFailedItems drops older failed runs from the top-level Failed section
+// when a newer non-cancelled run (completed, active, waiting, or newer failure) exists for
+// the same (repo, issue_id, workflow).
+func filterSupersededFailedItems(
+	failed []recentRowItem,
+	needsYou []needsYouItem,
+	active []activeRowItem,
+	recent []recentRowItem,
+) []recentRowItem {
+	if len(failed) == 0 {
+		return failed
+	}
+	latest := make(map[floorWorkItemKey]floorRunStamp)
+	record := func(repo, issueID, workflow string, stamp floorRunStamp) {
+		key, ok := floorWorkItemKeyFor(repo, issueID, workflow)
+		if !ok {
+			return
+		}
+		if cur, exists := latest[key]; !exists || stamp.isNewerThan(cur) {
+			latest[key] = stamp
+		}
+	}
+	for _, it := range needsYou {
+		record(it.card.Repo, it.card.IssueID, it.card.Workflow, floorRunStamp{createdAt: it.createdAt, runID: it.card.RunID})
+	}
+	for _, it := range active {
+		record(it.row.Repo, it.row.IssueID, it.row.Workflow, floorRunStamp{createdAt: it.createdAt, runID: it.row.RunID})
+	}
+	for _, it := range recent {
+		if it.row.RowState == rowStateCancelled {
+			continue
+		}
+		record(it.row.Repo, it.row.IssueID, it.row.Workflow, floorRunStamp{createdAt: it.createdAt, finishedAt: it.finishedAt, runID: it.row.RunID})
+	}
+	for _, it := range failed {
+		record(it.row.Repo, it.row.IssueID, it.row.Workflow, floorRunStamp{createdAt: it.createdAt, finishedAt: it.finishedAt, runID: it.row.RunID})
+	}
+
+	out := make([]recentRowItem, 0, len(failed))
+	for _, it := range failed {
+		key, ok := floorWorkItemKeyFor(it.row.Repo, it.row.IssueID, it.row.Workflow)
+		if !ok {
+			out = append(out, it)
+			continue
+		}
+		stamp := floorRunStamp{createdAt: it.createdAt, finishedAt: it.finishedAt, runID: it.row.RunID}
+		if newest, exists := latest[key]; exists && newest.isNewerThan(stamp) {
+			continue
+		}
+		out = append(out, it)
+	}
+	return out
 }
 
 func sortAndFilterNeedsYou(items []needsYouItem, filter FloorFilter, idx projectIndex) []FloorCard {

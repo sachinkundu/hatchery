@@ -603,6 +603,37 @@ func TestForgejoFindOpenPRAndCreateDraftPRConflictFallback(t *testing.T) {
 	}
 }
 
+func TestForgejoFindPRsForBranch(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/sachin/polestr/pulls" || r.URL.Query().Get("state") != "all" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"number":27,"title":"[Design] SAC-351","html_url":"https://forgejo.local/27","state":"closed","merged":true,"head":{"ref":"hatchery/sac-351-design","sha":"69d72d14"},"base":{"ref":"main"}},
+			{"number":28,"title":"[Design] SAC-351","html_url":"https://forgejo.local/28","state":"closed","merged":false,"head":{"ref":"hatchery/sac-351-design","sha":"69d72d14"},"base":{"ref":"main"}},
+			{"number":25,"title":"[Proposal] SAC-351","html_url":"https://forgejo.local/25","state":"closed","merged":true,"head":{"ref":"hatchery/sac-351-proposal","sha":"3e5f5257"},"base":{"ref":"main"}}
+		]`))
+	}))
+	defer srv.Close()
+
+	client, err := NewForgejoClient(ForgejoConfig{BaseURL: srv.URL, Token: "test-tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewForgejoClient: %v", err)
+	}
+
+	prs, err := client.FindPRsForBranch(context.Background(), "sachin/polestr", "hatchery/sac-351-design", "main")
+	if err != nil {
+		t.Fatalf("FindPRsForBranch: %v", err)
+	}
+	if len(prs) != 2 || prs[0].Number != 28 || prs[1].Number != 27 || !prs[1].Merged {
+		t.Fatalf("FindPRsForBranch = %+v, want [#28 (unmerged), #27 (merged)]", prs)
+	}
+}
+
 func TestForgejoClient_ListBranchCommits(t *testing.T) {
 	t.Parallel()
 

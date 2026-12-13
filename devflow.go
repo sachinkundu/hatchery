@@ -1611,10 +1611,17 @@ func reuseReadyCodePR(ctx hatchet.Context, runner sandboxRunner, provider forge.
 		return false
 	}
 	existing, err := provider.GetPR(ctx, state.Repo, state.PRNumber)
-	if err != nil || existing.Number != state.PRNumber || existing.Draft {
+	if err != nil || existing.Number != state.PRNumber {
 		return false
 	}
-	if !strings.EqualFold(strings.TrimSpace(existing.State), "open") || strings.TrimSpace(existing.Title) == "" {
+	stateLower := strings.ToLower(strings.TrimSpace(existing.State))
+	if existing.Merged || stateLower == "closed" {
+		advanceProbedStepWorkspace(ctx, runner, state, "demo-bundle", 1)
+		applyPRRefUpdates(state, existing)
+		state.Trace = append(state.Trace, "pr:ready", "linear:PR Review")
+		return true
+	}
+	if existing.Draft || stateLower != "open" || strings.TrimSpace(existing.Title) == "" {
 		return false
 	}
 	if strings.Contains(existing.Body, wipDraftPRPlaceholder) {

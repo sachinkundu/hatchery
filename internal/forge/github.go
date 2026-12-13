@@ -2,6 +2,7 @@ package forge
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -70,6 +72,7 @@ type githubPRPayload struct {
 	Draft          bool   `json:"draft"`
 	State          string `json:"state"`
 	Merged         bool   `json:"merged"`
+	MergedAt       string `json:"merged_at"`
 	MergeCommitSHA string `json:"merge_commit_sha"`
 	Head           struct {
 		Ref string `json:"ref"`
@@ -92,7 +95,7 @@ func (p githubPRPayload) toPullRequest() PullRequest {
 		Base:           p.Base.Ref,
 		Draft:          p.Draft,
 		State:          p.State,
-		Merged:         p.Merged,
+		Merged:         p.Merged || strings.TrimSpace(p.MergedAt) != "",
 	}
 }
 
@@ -120,31 +123,52 @@ func (c *GitHubClient) CreateDraftPR(ctx context.Context, input CreatePRInput) (
 
 // FindOpenPR looks up an already-open pull request matching head -> base on GitHub.
 func (c *GitHubClient) FindOpenPR(ctx context.Context, repo, head, base string) (PullRequest, bool, error) {
-	owner, name, err := splitRepo(repo)
+	prs, err := c.findPRsByState(ctx, repo, head, base, "open")
 	if err != nil {
 		return PullRequest{}, false, err
+	}
+	if len(prs) == 0 {
+		return PullRequest{}, false, nil
+	}
+	return prs[0], true, nil
+}
+
+// FindPRsForBranch returns all GitHub pull requests matching head -> base across
+// all states (open, merged, closed), ordered newest first (highest PR number first).
+func (c *GitHubClient) FindPRsForBranch(ctx context.Context, repo, head, base string) ([]PullRequest, error) {
+	return c.findPRsByState(ctx, repo, head, base, "all")
+}
+
+func (c *GitHubClient) findPRsByState(ctx context.Context, repo, head, base, state string) ([]PullRequest, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
 	}
 	wantHead := strings.TrimSpace(head)
 	wantBase := strings.TrimSpace(base)
 	if wantHead == "" || wantBase == "" {
-		return PullRequest{}, false, errors.New("forge: head and base are required")
+		return nil, errors.New("forge: head and base are required")
 	}
 	q := url.Values{}
-	q.Set("state", "open")
+	q.Set("state", state)
 	q.Set("head", owner+":"+wantHead)
 	q.Set("base", wantBase)
 	q.Set("per_page", "20")
 	var items []githubPRPayload
 	if err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls?%s", owner, name, q.Encode()), nil, &items); err != nil {
-		return PullRequest{}, false, fmt.Errorf("forge: github list open PRs: %w", err)
+		return nil, fmt.Errorf("forge: github list %s PRs: %w", state, err)
 	}
+	var matches []PullRequest
 	for _, item := range items {
 		if strings.EqualFold(strings.TrimSpace(item.Head.Ref), wantHead) &&
 			strings.EqualFold(strings.TrimSpace(item.Base.Ref), wantBase) {
-			return item.toPullRequest(), true, nil
+			matches = append(matches, item.toPullRequest())
 		}
 	}
-	return PullRequest{}, false, nil
+	slices.SortFunc(matches, func(a, b PullRequest) int {
+		return cmp.Compare(b.Number, a.Number)
+	})
+	return matches, nil
 }
 
 func (c *GitHubClient) GetPR(ctx context.Context, repo string, number int) (PullRequest, error) {

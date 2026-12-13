@@ -242,7 +242,7 @@ func executeArtifactPRStage(
 		return state, fmt.Errorf("%s: push branch %s: %w", cfg.kind, cfg.branch, err)
 	}
 
-	pr, reusedPR, err := ensureOpenArtifactPR(ctx, provider, forge.CreatePRInput{
+	pr, reusedPR, err := ensureArtifactPR(ctx, rt.sandbox, provider, cfg, pushRes.headSHA, forge.CreatePRInput{
 		Repo:  state.Repo,
 		Head:  cfg.branch,
 		Base:  state.BaseBranch,
@@ -645,17 +645,85 @@ type completedStepProber interface {
 	ProbeCompletedStep(ctx hatchet.Context, stage string, cycle int) (microvm.Result, bool)
 }
 
-func ensureOpenArtifactPR(ctx hatchet.Context, provider forge.Provider, input forge.CreatePRInput) (forge.PullRequest, bool, error) {
-	if finder, ok := provider.(forge.OpenPRFinder); ok {
-		if existing, found, err := finder.FindOpenPR(ctx, input.Repo, input.Head, input.Base); err == nil && found {
-			return existing, true, nil
-		}
+func ensureArtifactPR(
+	ctx hatchet.Context,
+	runner sandboxRunner,
+	provider forge.Provider,
+	cfg artifactStageConfig,
+	headSHA string,
+	input forge.CreatePRInput,
+) (forge.PullRequest, bool, error) {
+	if existing, found := findReusableArtifactPR(ctx, runner, provider, cfg, headSHA, input); found {
+		return existing, true, nil
 	}
 	pr, err := provider.CreateDraftPR(ctx, input)
 	if err != nil {
 		return forge.PullRequest{}, false, err
 	}
 	return pr, false, nil
+}
+
+func findReusableArtifactPR(
+	ctx hatchet.Context,
+	runner sandboxRunner,
+	provider forge.Provider,
+	cfg artifactStageConfig,
+	headSHA string,
+	input forge.CreatePRInput,
+) (forge.PullRequest, bool) {
+	if finder, ok := provider.(forge.BranchPRFinder); ok {
+		if prs, err := finder.FindPRsForBranch(ctx, input.Repo, input.Head, input.Base); err == nil && len(prs) > 0 {
+			knownSHAs := collectKnownArtifactHeadSHAs(ctx, runner, cfg, headSHA)
+			return selectReusableBranchPR(prs, knownSHAs)
+		}
+	}
+	if finder, ok := provider.(forge.OpenPRFinder); ok {
+		if existing, found, err := finder.FindOpenPR(ctx, input.Repo, input.Head, input.Base); err == nil && found {
+			return existing, true
+		}
+	}
+	return forge.PullRequest{}, false
+}
+
+func selectReusableBranchPR(prs []forge.PullRequest, knownSHAs map[string]bool) (forge.PullRequest, bool) {
+	for _, pr := range prs {
+		if strings.EqualFold(strings.TrimSpace(pr.State), "open") {
+			return pr, true
+		}
+	}
+	for _, pr := range prs {
+		if pr.Merged && (len(knownSHAs) == 0 || knownSHAs[strings.TrimSpace(pr.HeadSHA)]) {
+			return pr, true
+		}
+	}
+	for _, pr := range prs {
+		if !pr.Merged && knownSHAs[strings.TrimSpace(pr.HeadSHA)] {
+			return pr, true
+		}
+	}
+	return forge.PullRequest{}, false
+}
+
+func collectKnownArtifactHeadSHAs(ctx hatchet.Context, runner sandboxRunner, cfg artifactStageConfig, initialHeadSHA string) map[string]bool {
+	known := make(map[string]bool)
+	if sha := strings.TrimSpace(initialHeadSHA); sha != "" {
+		known[sha] = true
+	}
+	prober, ok := runner.(completedStepProber)
+	if !ok {
+		return known
+	}
+	stage := fmt.Sprintf("push-%s-feedback", cfg.kind)
+	for round := 1; round <= 20; round++ {
+		res, found := prober.ProbeCompletedStep(ctx, stage, round)
+		if !found {
+			break
+		}
+		if sha := parseHeadSHA(res.Stdout); sha != "" {
+			known[sha] = true
+		}
+	}
+	return known
 }
 
 func advanceProbedStepWorkspace(ctx hatchet.Context, runner sandboxRunner, state *devFlowState, stage string, cycle int) {

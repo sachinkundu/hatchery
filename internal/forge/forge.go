@@ -185,6 +185,15 @@ type OpenPRFinder interface {
 	FindOpenPR(ctx context.Context, repo, head, base string) (PullRequest, bool, error)
 }
 
+// BranchPRFinder is an optional Provider extension for discovering pull requests
+// matching (repo, head, base) across all states (open, merged, closed), ordered
+// newest first (highest PR number first). Used by durable PR-gate stages on replay
+// so merging or closing a PR across a worker restart reattaches to the original PR
+// instead of opening a duplicate PR.
+type BranchPRFinder interface {
+	FindPRsForBranch(ctx context.Context, repo, head, base string) ([]PullRequest, error)
+}
+
 // BranchCommit describes a single commit on a repository branch in reverse chronological order.
 type BranchCommit struct {
 	SHA     string `json:"sha"`

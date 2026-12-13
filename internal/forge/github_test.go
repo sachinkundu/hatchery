@@ -394,6 +394,37 @@ func TestGitHubFindOpenPRAndCreateDraftPRConflictFallback(t *testing.T) {
 	}
 }
 
+func TestGitHubFindPRsForBranch(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/app/pulls" || r.URL.Query().Get("state") != "all" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// GitHub list pulls omits "merged" bool and returns "merged_at" instead.
+		_, _ = w.Write([]byte(`[
+			{"number":27,"title":"[Design] SAC-351","html_url":"https://github.com/acme/app/pull/27","state":"closed","merged_at":"2026-12-13T10:21:57Z","head":{"ref":"hatchery/sac-351-design","sha":"69d72d14"},"base":{"ref":"main"}},
+			{"number":28,"title":"[Design] SAC-351","html_url":"https://github.com/acme/app/pull/28","state":"closed","merged_at":null,"head":{"ref":"hatchery/sac-351-design","sha":"69d72d14"},"base":{"ref":"main"}}
+		]`))
+	}))
+	defer srv.Close()
+
+	client, err := NewGitHubClient(GitHubConfig{BaseURL: srv.URL, Token: "gh-tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewGitHubClient: %v", err)
+	}
+
+	prs, err := client.FindPRsForBranch(context.Background(), "acme/app", "hatchery/sac-351-design", "main")
+	if err != nil {
+		t.Fatalf("FindPRsForBranch: %v", err)
+	}
+	if len(prs) != 2 || prs[0].Number != 28 || prs[0].Merged || prs[1].Number != 27 || !prs[1].Merged {
+		t.Fatalf("FindPRsForBranch = %+v, want [#28 (unmerged), #27 (merged via merged_at)]", prs)
+	}
+}
+
 func TestGitHubClient_ListBranchCommits(t *testing.T) {
 	t.Parallel()
 

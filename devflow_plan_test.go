@@ -1389,6 +1389,298 @@ func TestArtifactAndFinalPRGates_IdempotentReplayAcrossHandledFeedback(t *testin
 	}
 }
 
+type branchPRFinderForge struct {
+	*fakeForgeProvider
+	branchPRs []forge.PullRequest
+	findErr   error
+}
+
+func (b *branchPRFinderForge) FindPRsForBranch(_ context.Context, _, _, _ string) ([]forge.PullRequest, error) {
+	return b.branchPRs, b.findErr
+}
+
+func TestArtifactAndFinalPRGates_IdempotentReplayWhenPRAlreadyMergedOrClosed(t *testing.T) {
+	makeDesignSandbox := func(t *testing.T, headSHA string, probed map[string]string) *probingSandboxRunner {
+		t.Helper()
+		return &probingSandboxRunner{
+			fakeSandboxRunner: &fakeSandboxRunner{
+				runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+					id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+					switch call.stage {
+					case "design-sync-base":
+						return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base1\n"}, nil
+					case "design":
+						return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Drafted"})}, nil
+					case "design-review":
+						return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`})}, nil
+					case "push-design":
+						return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=" + headSHA + "\nHAS_VISUAL_BUNDLE=true\n"}, nil
+					default:
+						t.Fatalf("unexpected sandbox call on replay: %s-%d", call.stage, call.cycle)
+						return microvm.Result{}, nil
+					}
+				},
+			},
+			probed: probed,
+		}
+	}
+
+	t.Run("design replay reattaches to merged PR even when a newer duplicate PR was closed", func(t *testing.T) {
+		mergedPR := forge.PullRequest{
+			Number:  27,
+			Title:   "[Design] SAC-351",
+			HTMLURL: "https://forgejo.local/27",
+			Head:    "hatchery/sac-351-design",
+			Base:    "main",
+			HeadSHA: "69d72d14",
+			State:   "closed",
+			Merged:  true,
+		}
+		closedDup := forge.PullRequest{
+			Number:  28,
+			Title:   "[Design] SAC-351",
+			HTMLURL: "https://forgejo.local/28",
+			Head:    "hatchery/sac-351-design",
+			Base:    "main",
+			HeadSHA: "69d72d14",
+			State:   "closed",
+			Merged:  false,
+		}
+		baseFg := &fakeForgeProvider{
+			activitySteps: []forge.PRActivity{{PR: mergedPR}},
+		}
+		fg := &branchPRFinderForge{
+			fakeForgeProvider: baseFg,
+			branchPRs:         []forge.PullRequest{closedDup, mergedPR},
+		}
+		lin := &fakeLinearClient{}
+		sb := makeDesignSandbox(t, "69d72d14", map[string]string{
+			"design-design-bundle:1": "job-design-bundle-1",
+		})
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-351",
+				Title:          "Slice 2.3",
+				Repo:           "sachin/polestr",
+				BaseBranch:     "main",
+				WorkspaceJobID: "job-prop-1",
+			},
+		}
+
+		out, err := handleDesignAndReview(ctx, devFlowInput{
+			IssueID:       "SAC-351",
+			BotUsername:   "hatchery-bot",
+			MaxPlanCycles: 2,
+			WaitForHuman:  true,
+		}, nil, devFlowRuntime{
+			sandbox: sb,
+			linear:  lin,
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		})
+		if err != nil {
+			t.Fatalf("handleDesignAndReview merged replay: %v", err)
+		}
+		if len(baseFg.createdPRs) != 0 {
+			t.Fatalf("expected 0 duplicate CreateDraftPR calls when PR #27 already merged, got %d", len(baseFg.createdPRs))
+		}
+		if baseFg.mergeCalls != 0 {
+			t.Fatalf("expected 0 MergePR calls for already-merged PR #27, got %d", baseFg.mergeCalls)
+		}
+		if out.DesignPRNumber != 27 {
+			t.Fatalf("DesignPRNumber = %d, want 27", out.DesignPRNumber)
+		}
+		if len(lin.moves) != 1 || lin.moves[0].state != "Planning" {
+			t.Fatalf("expected no duplicate Plan Review comment on merged replay, got moves=%+v", lin.moves)
+		}
+		if !slices.Contains(out.Trace, "design-pr:approved") || !slices.Contains(out.Trace, "design-pr:visuals-published") {
+			t.Fatalf("expected approved + visuals-published trace markers, got %v", out.Trace)
+		}
+	})
+
+	t.Run("design replay aborts cleanly when matching PR was closed without merging", func(t *testing.T) {
+		closedPR := forge.PullRequest{
+			Number:  27,
+			Title:   "[Design] SAC-351",
+			HTMLURL: "https://forgejo.local/27",
+			Head:    "hatchery/sac-351-design",
+			Base:    "main",
+			HeadSHA: "69d72d14",
+			State:   "closed",
+			Merged:  false,
+		}
+		baseFg := &fakeForgeProvider{
+			activitySteps: []forge.PRActivity{{PR: closedPR}},
+		}
+		fg := &branchPRFinderForge{
+			fakeForgeProvider: baseFg,
+			branchPRs:         []forge.PullRequest{closedPR},
+		}
+		lin := &fakeLinearClient{}
+		sb := makeDesignSandbox(t, "69d72d14", nil)
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-351",
+				Title:          "Slice 2.3",
+				Repo:           "sachin/polestr",
+				BaseBranch:     "main",
+				WorkspaceJobID: "job-prop-1",
+			},
+		}
+
+		_, err := handleDesignAndReview(ctx, devFlowInput{
+			IssueID:       "SAC-351",
+			BotUsername:   "hatchery-bot",
+			MaxPlanCycles: 2,
+			WaitForHuman:  true,
+		}, nil, devFlowRuntime{
+			sandbox: sb,
+			linear:  lin,
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		})
+		if err == nil || !strings.Contains(err.Error(), "closed without merging") {
+			t.Fatalf("expected closed-without-merging abort error, got %v", err)
+		}
+		if len(baseFg.createdPRs) != 0 {
+			t.Fatalf("expected 0 duplicate CreateDraftPR calls for closed PR, got %d", len(baseFg.createdPRs))
+		}
+	})
+
+	t.Run("fresh run after an older closed PR with different SHA creates a new PR", func(t *testing.T) {
+		oldClosed := forge.PullRequest{
+			Number:  19,
+			Title:   "[Design] SAC-351",
+			HTMLURL: "https://forgejo.local/19",
+			Head:    "hatchery/sac-351-design",
+			Base:    "main",
+			HeadSHA: "oldsha11",
+			State:   "closed",
+			Merged:  false,
+		}
+		newPR := forge.PullRequest{
+			Number:  29,
+			Title:   "[Design] SAC-351",
+			HTMLURL: "https://forgejo.local/29",
+			Head:    "hatchery/sac-351-design",
+			Base:    "main",
+			HeadSHA: "newsha22",
+			State:   "open",
+		}
+		baseFg := &fakeForgeProvider{
+			prResp: newPR,
+			activitySteps: []forge.PRActivity{{
+				PR:      newPR,
+				Reviews: []forge.PRReview{{ID: 1, Author: "sachin", State: forge.ReviewStateApproved}},
+			}},
+		}
+		fg := &branchPRFinderForge{
+			fakeForgeProvider: baseFg,
+			branchPRs:         []forge.PullRequest{oldClosed},
+		}
+		sb := &probingSandboxRunner{
+			fakeSandboxRunner: &fakeSandboxRunner{
+				runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+					id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+					switch call.stage {
+					case "design-sync-base":
+						return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base1\n"}, nil
+					case "design":
+						return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Drafted"})}, nil
+					case "design-review":
+						return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`})}, nil
+					case "push-design":
+						return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=newsha22\n"}, nil
+					default:
+						t.Fatalf("unexpected sandbox call: %s-%d", call.stage, call.cycle)
+						return microvm.Result{}, nil
+					}
+				},
+			},
+		}
+		ctx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-351",
+				Title:          "Slice 2.3",
+				Repo:           "sachin/polestr",
+				BaseBranch:     "main",
+				WorkspaceJobID: "job-prop-1",
+			},
+		}
+		out, err := handleDesignAndReview(ctx, devFlowInput{
+			IssueID:       "SAC-351",
+			BotUsername:   "hatchery-bot",
+			MaxPlanCycles: 2,
+			WaitForHuman:  true,
+		}, nil, devFlowRuntime{
+			sandbox: sb,
+			linear:  &fakeLinearClient{},
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		})
+		if err != nil {
+			t.Fatalf("fresh design run after old closed PR: %v", err)
+		}
+		if len(baseFg.createdPRs) != 1 || out.DesignPRNumber != 29 {
+			t.Fatalf("expected 1 new PR #29, got created=%d pr=%d", len(baseFg.createdPRs), out.DesignPRNumber)
+		}
+	})
+
+	t.Run("final PR replay advances cleanly when code PR was already merged during restart", func(t *testing.T) {
+		mergedCodePR := forge.PullRequest{
+			Number:         22,
+			Title:          "SAC-350: Slice 2.2",
+			Body:           "## Visual Demo Walkthrough",
+			HTMLURL:        "https://forgejo.local/22",
+			HeadSHA:        "code2",
+			MergeCommitSHA: "merge22",
+			Draft:          false,
+			State:          "closed",
+			Merged:         true,
+		}
+		codeFg := &fakeForgeProvider{
+			activitySteps: []forge.PRActivity{{PR: mergedCodePR}},
+		}
+		codeLin := &fakeLinearClient{}
+		codeSB := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				t.Fatalf("unexpected sandbox step %q during already-merged handlePRReview replay", call.stage)
+				return microvm.Result{}, nil
+			},
+		}
+		codeCtx := &fakeDurableContext{
+			parentState: devFlowState{
+				IssueID:        "SAC-350",
+				Title:          "Slice 2.2",
+				Repo:           "sachin/polestr",
+				BaseBranch:     "main",
+				Branch:         "hatchery/sac-350",
+				PRNumber:       22,
+				WorkspaceJobID: "job-ci-1",
+			},
+		}
+		codeOut, err := handlePRReview(codeCtx, devFlowInput{
+			IssueID:      "SAC-350",
+			BotUsername:  "hatchery-bot",
+			WaitForHuman: true,
+		}, nil, devFlowRuntime{
+			sandbox: codeSB,
+			linear:  codeLin,
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return codeFg, nil },
+		})
+		if err != nil {
+			t.Fatalf("handlePRReview already-merged replay: %v", err)
+		}
+		if codeFg.markReadyCalls != 0 || codeFg.mergeCalls != 0 || len(codeLin.moves) != 0 {
+			t.Fatalf("expected 0 MarkPRReady/MergePR/Linear moves on merged replay, got markReady=%d merges=%d moves=%+v", codeFg.markReadyCalls, codeFg.mergeCalls, codeLin.moves)
+		}
+		if !codeOut.PRApproved {
+			t.Fatalf("expected PRApproved=true, got %+v", codeOut)
+		}
+	})
+}
+
 func TestConciseReviewerSummaryAndFormatting(t *testing.T) {
 	longWall := strings.Repeat("Verified every token and every file path in the repo. ", 10)
 
