@@ -172,6 +172,24 @@
           <div id="list-needs-you" class="section-rows"></div>
         </section>
 
+        <!-- Failed Runs (Hidden when 0 failed; shown prominently and unfolded when present) -->
+        <section id="section-failed" class="floor-section floor-section--failed" aria-labelledby="heading-failed" hidden>
+          <div class="section-header section-header--failed mono-font">
+            <h2 id="heading-failed" class="section-heading section-heading--failed">
+              <span class="slot-dot dot-coral" aria-hidden="true"></span>
+              <span>Failed</span>
+              <span id="count-failed" class="section-count section-count--failed tabular">(0)</span>
+            </h2>
+          </div>
+          <div class="floor-table-header mono-font" role="row">
+            <div class="col-id" role="columnheader">ID &amp; Repo</div>
+            <div class="col-work" role="columnheader">Work Item</div>
+            <div class="col-status" role="columnheader">Failure</div>
+            <div class="col-heartbeat" role="columnheader">Failed</div>
+          </div>
+          <div id="list-failed" class="section-rows"></div>
+        </section>
+
         <!-- Active & Queued -->
         <section id="section-active-queued" class="floor-section floor-section--grow" aria-labelledby="heading-active-queued">
           <div class="section-header mono-font">
@@ -234,7 +252,7 @@
               <button type="button" class="outcome-filter-btn is-active" data-outcome="all" aria-pressed="true">ALL</button>
               <button type="button" class="outcome-filter-btn" data-outcome="done" aria-pressed="false">DONE</button>
               <button type="button" class="outcome-filter-btn" data-outcome="testing" aria-pressed="false">IN TESTING</button>
-              <button type="button" class="outcome-filter-btn" data-outcome="failed" aria-pressed="false">FAILED</button>
+              <button type="button" class="outcome-filter-btn" data-outcome="cancelled" aria-pressed="false">CANCELLED</button>
             </div>
           </div>
           <div class="floor-table-header mono-font" role="row">

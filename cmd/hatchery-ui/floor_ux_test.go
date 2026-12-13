@@ -42,18 +42,19 @@ func TestFloorUX_FoldRecentURLPersistenceHomeButtonCollapseAndEmptyNeedsYou(t *t
 		},
 	}
 
-	prodRuns := make([]cockpit.RawRun, 0, 26)
-	prodByID := make(map[string]cockpit.RawRun, 26)
+	prodRuns := make([]cockpit.RawRun, 0, 31)
+	prodByID := make(map[string]cockpit.RawRun, 31)
 	prodRuns = append(prodRuns, activeRun)
 	prodByID[activeRun.RunID] = activeRun
 
+	// 25 completed/cancelled runs (20 COMPLETED + 5 CANCELLED) and 3 FAILED runs.
 	for i := 1; i <= 25; i++ {
 		finished := now.Add(-time.Duration(i) * time.Minute)
 		created := finished.Add(-5 * time.Minute)
 		status := "COMPLETED"
 		workflow := "dev-flow"
 		if i%5 == 0 {
-			status = "FAILED"
+			status = "CANCELLED"
 		} else if i%4 == 0 {
 			workflow = "bug-flow"
 		}
@@ -71,6 +72,30 @@ func TestFloorUX_FoldRecentURLPersistenceHomeButtonCollapseAndEmptyNeedsYou(t *t
 			},
 			Tasks: []cockpit.RawTaskRun{
 				{TaskID: fmt.Sprintf("done-%02d", i), TaskName: "conclude", Status: status, CreatedAt: created, FinishedAt: &finished},
+			},
+		}
+		prodRuns = append(prodRuns, run)
+		prodByID[run.RunID] = run
+	}
+
+	for i := 1; i <= 3; i++ {
+		finished := now.Add(-time.Duration(i) * time.Minute)
+		created := finished.Add(-4 * time.Minute)
+		run := cockpit.RawRun{
+			RunID:        fmt.Sprintf("run-failed-%02d", i),
+			Workflow:     "dev-flow",
+			Status:       "FAILED",
+			CreatedAt:    created,
+			StartedAt:    &created,
+			FinishedAt:   &finished,
+			ErrorMessage: fmt.Sprintf("CI check failed #%d", i),
+			Input: map[string]any{
+				"issue_id": fmt.Sprintf("SAC-%03d", 700+i),
+				"repo":     "sachinkundu/polestr",
+				"title":    fmt.Sprintf("Failed production run %02d", i),
+			},
+			Tasks: []cockpit.RawTaskRun{
+				{TaskID: fmt.Sprintf("fail-%02d", i), TaskName: "ci-and-fix", Status: "FAILED", CreatedAt: created, FinishedAt: &finished},
 			},
 		}
 		prodRuns = append(prodRuns, run)
@@ -106,13 +131,14 @@ func TestFloorUX_FoldRecentURLPersistenceHomeButtonCollapseAndEmptyNeedsYou(t *t
 		},
 	}
 
-	stagingCompleted := cockpit.RawRun{
-		RunID:      "run-stg-done-1",
-		Workflow:   "dev-flow",
-		Status:     "FAILED",
-		CreatedAt:  now.Add(-20 * time.Minute),
-		StartedAt:  &started,
-		FinishedAt: &hb,
+	stagingFailed := cockpit.RawRun{
+		RunID:        "run-stg-failed-1",
+		Workflow:     "dev-flow",
+		Status:       "FAILED",
+		CreatedAt:    now.Add(-20 * time.Minute),
+		StartedAt:    &started,
+		FinishedAt:   &hb,
+		ErrorMessage: "Build failed on simulator",
 		Input: map[string]any{
 			"issue_id": "SAC-951",
 			"repo":     "sachinkundu/hatchery-test",
@@ -123,16 +149,34 @@ func TestFloorUX_FoldRecentURLPersistenceHomeButtonCollapseAndEmptyNeedsYou(t *t
 		},
 	}
 
+	stagingCancelled := cockpit.RawRun{
+		RunID:      "run-stg-cancelled-1",
+		Workflow:   "dev-flow",
+		Status:     "CANCELLED",
+		CreatedAt:  now.Add(-25 * time.Minute),
+		StartedAt:  &started,
+		FinishedAt: &hb,
+		Input: map[string]any{
+			"issue_id": "SAC-952",
+			"repo":     "sachinkundu/hatchery-test",
+			"title":    "Staging cancelled run",
+		},
+		Tasks: []cockpit.RawTaskRun{
+			{TaskID: "stg-c-1", TaskName: "apply-change", Status: "CANCELLED", CreatedAt: started, FinishedAt: &hb},
+		},
+	}
+
 	store := cockpit.NewStore(cockpit.StoreConfig{
 		ProdClient: &fakeTenantClient{
 			runs: prodRuns,
 			byID: prodByID,
 		},
 		StagingClient: &fakeTenantClient{
-			runs: []cockpit.RawRun{stagingNeedsRun, stagingCompleted},
+			runs: []cockpit.RawRun{stagingNeedsRun, stagingFailed, stagingCancelled},
 			byID: map[string]cockpit.RawRun{
 				stagingNeedsRun.RunID:  stagingNeedsRun,
-				stagingCompleted.RunID: stagingCompleted,
+				stagingFailed.RunID:    stagingFailed,
+				stagingCancelled.RunID: stagingCancelled,
 			},
 		},
 		ProdProjects: map[string]linear.ProjectConfig{
@@ -251,6 +295,7 @@ function bootSession(initialSearch = '', initialStorage = {}) {
     'floor-search-input', 'floor-search-clear', 'details-pane-toggle',
     'details-pane-toggle-label', 'floor-banner',
     'floor-banner-text', 'section-needs-you', 'list-needs-you', 'count-needs-you',
+    'section-failed', 'list-failed', 'count-failed',
     'section-active-queued', 'list-active-queued', 'count-active-queued',
     'section-recently-moved', 'recent-fold-toggle', 'recent-fold-body',
     'recent-header-all-btn', 'recent-all-footer', 'recent-showing-meta',
@@ -263,6 +308,7 @@ function bootSession(initialSearch = '', initialStorage = {}) {
     elements.set(id, makeEl(id));
   }
   elements.get('section-needs-you').hidden = true;
+  elements.get('section-failed').hidden = true;
   elements.get('recent-fold-body').hidden = true;
   elements.get('section-completed-all').hidden = true;
 
@@ -274,7 +320,7 @@ function bootSession(initialSearch = '', initialStorage = {}) {
     makeEl('outcome-all', { outcome: 'all' }),
     makeEl('outcome-done', { outcome: 'done' }),
     makeEl('outcome-testing', { outcome: 'testing' }),
-    makeEl('outcome-failed', { outcome: 'failed' }),
+    makeEl('outcome-cancelled', { outcome: 'cancelled' }),
   ];
 
   const windowListeners = new Map();
@@ -365,15 +411,24 @@ function bootSession(initialSearch = '', initialStorage = {}) {
 
 const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
 
-// 1. Default PROD floor: empty Needs You is hidden; Recently Completed auto-folded + capped at 20 + footer link.
+// 1. Default PROD floor: empty Needs You is hidden; Failed runs are shown prominently & unfolded;
+//    Recently Completed contains ONLY completed/cancelled runs, auto-folded + capped at 20 + footer link.
 {
   const s = bootSession('');
   await wait(80);
 
   assert.equal(s.elements.get('section-needs-you').hidden, true, 'Needs You must be hidden when 0 items waiting');
+  assert.equal(s.elements.get('section-failed').hidden, false, 'Failed section must be visible and unfolded when failed runs exist');
+  assert.equal(s.elements.get('count-failed').textContent, '(3)');
+  const failedFloorRows = s.elements.get('list-failed').innerHTML.match(/data-run-id="/g) || [];
+  assert.equal(failedFloorRows.length, 3, 'Failed section must render all 3 failed runs prominently');
+  assert.match(s.elements.get('list-failed').innerHTML, /SAC-701/);
+  assert.match(s.elements.get('list-failed').innerHTML, /CI check failed #1/);
+
   assert.equal(s.elements.get('recent-fold-body').hidden, true, 'Recently Completed must be folded by default');
   assert.equal(s.elements.get('recent-fold-toggle').getAttribute('aria-expanded'), 'false');
   assert.equal(s.elements.get('count-recently-moved').textContent, '(25)');
+  assert.doesNotMatch(s.elements.get('list-recently-moved').innerHTML, /run-failed-/, 'Failed runs must never appear inside Recently Completed');
 
   const recentRows = s.elements.get('list-recently-moved').innerHTML.match(/data-run-id="/g) || [];
   assert.equal(recentRows.length, 20, 'Recently Completed fold must render only top 20 items');
@@ -384,6 +439,12 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
   assert.equal(s.api.getState().selectedRunId, '', 'detail view must stay empty until a row is explicitly clicked');
   assert.match(s.elements.get('inspection-sheet-body').innerHTML, /No work item selected/);
 
+  // Selecting a failed run directly from the prominent Failed section works and updates URL.
+  s.api.selectRun('run-failed-01');
+  assert.equal(s.api.getState().selectedRunId, 'run-failed-01');
+  assert.equal(s.loc.search, '?run=run-failed-01');
+  assert.ok(s.api.findFloorItemByRunId('run-failed-01'), 'findFloorItemByRunId must resolve runs in the Failed section');
+
   // Unfold and re-fold Recently Completed.
   s.elements.get('recent-fold-toggle').dispatch('click');
   assert.equal(s.elements.get('recent-fold-body').hidden, false, 'clicking fold toggle must expand Recently Completed');
@@ -391,23 +452,25 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
   s.elements.get('recent-fold-toggle').dispatch('click');
   assert.equal(s.elements.get('recent-fold-body').hidden, true, 'clicking fold toggle again must collapse Recently Completed');
 
-  // Open dedicated All Completed view and test outcome filtering + URL persistence.
+  // Open dedicated All Completed view and test outcome filtering (completed + cancelled only, zero failed) + URL persistence.
   s.elements.get('recent-view-all-btn').dispatch('click');
   assert.equal(s.api.getState().view, 'completed');
   assert.equal(s.elements.get('cockpit-shell').classList.contains('is-completed-view'), true);
   assert.equal(s.elements.get('section-completed-all').hidden, false);
-  assert.equal(s.loc.search, '?view=completed');
+  assert.equal(s.loc.search, '?view=completed&run=run-failed-01');
 
   const allCompletedRows = s.elements.get('list-all-completed').innerHTML.match(/data-run-id="/g) || [];
-  assert.equal(allCompletedRows.length, 25, 'All Completed view must show all 25 historical runs');
+  assert.equal(allCompletedRows.length, 25, 'All Completed view must show all 25 completed/cancelled runs');
+  assert.doesNotMatch(s.elements.get('list-all-completed').innerHTML, /run-failed-/, 'All Completed view must exclude failed runs');
   assert.equal(s.elements.get('count-all-completed').textContent, '(25)');
 
-  // Filter to FAILED (every 5th run => 5 failed runs).
-  const failedBtn = s.outcomeBtns.find((b) => b.dataset.outcome === 'failed');
-  failedBtn.dispatch('click');
-  assert.equal(s.loc.search, '?view=completed&outcome=failed');
-  const failedRows = s.elements.get('list-all-completed').innerHTML.match(/data-run-id="/g) || [];
-  assert.equal(failedRows.length, 5, 'FAILED outcome filter must show 5 failed runs');
+  // Filter to CANCELLED (every 5th run => 5 cancelled runs).
+  const cancelledBtn = s.outcomeBtns.find((b) => b.dataset.outcome === 'cancelled');
+  cancelledBtn.dispatch('click');
+  assert.equal(s.loc.search, '?view=completed&outcome=cancelled&run=run-failed-01');
+  const cancelledRows = s.elements.get('list-all-completed').innerHTML.match(/data-run-id="/g) || [];
+  assert.equal(cancelledRows.length, 5, 'CANCELLED outcome filter must show 5 cancelled runs');
+  assert.match(s.elements.get('list-all-completed').innerHTML, /CANCELLED/);
 
   // Collapsible right details pane: collapse via toolbar toggle, persist in storage, and re-expand on explicit row selection.
   s.elements.get('details-pane-toggle').dispatch('click');
@@ -419,13 +482,18 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
   // Explicit row selection expands details pane and persists run= in URL.
   s.api.selectRun('run-recent-05');
   assert.equal(s.elements.get('cockpit-shell').classList.contains('is-details-collapsed'), false);
-  assert.equal(s.loc.search, '?view=completed&outcome=failed&run=run-recent-05');
+  assert.equal(s.loc.search, '?view=completed&outcome=cancelled&run=run-recent-05');
 
-  // Switch to STAGING and verify Needs You unhides (staging has 1 pending proposal gate) & URL updates.
+  // Switch to STAGING and verify Needs You + Failed unhide (staging has 1 pending proposal gate, 1 failed run, 1 cancelled run).
   await s.api.setEnv('staging');
-  assert.equal(s.loc.search, '?env=staging&view=completed&outcome=failed');
+  assert.equal(s.loc.search, '?env=staging&view=completed&outcome=cancelled');
   assert.equal(s.elements.get('section-needs-you').hidden, false, 'Needs You must appear when items wait on user');
   assert.equal(s.elements.get('count-needs-you').textContent, '(1)');
+  assert.equal(s.elements.get('section-failed').hidden, false, 'Failed section must show staging failed run');
+  assert.equal(s.elements.get('count-failed').textContent, '(1)');
+  assert.match(s.elements.get('list-failed').innerHTML, /SAC-951/);
+  assert.doesNotMatch(s.elements.get('list-all-completed').innerHTML, /SAC-951/);
+  assert.match(s.elements.get('list-all-completed').innerHTML, /SAC-952/);
 
   // Open Settings -> Models while on STAGING: URL captures env=staging&view=settings&tab=models.
   s.api.setView('settings', { tab: 'models' });
@@ -469,16 +537,25 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
   assert.equal(refreshed.loc.search, '?env=staging&view=settings&tab=models');
 }
 
-// 3. Simulated Refresh on ?env=staging&view=completed&outcome=failed restores Completed view + FAILED filter.
+// 3. Simulated Refresh on ?env=staging&view=completed&outcome=cancelled restores Completed view + CANCELLED filter.
 {
-  const refreshed = bootSession('?env=staging&view=completed&outcome=failed');
+  const refreshed = bootSession('?env=staging&view=completed&outcome=cancelled');
   await wait(100);
 
   assert.equal(refreshed.api.getState().env, 'staging');
   assert.equal(refreshed.api.getState().view, 'completed');
-  assert.equal(refreshed.api.getState().completedOutcome, 'failed');
+  assert.equal(refreshed.api.getState().completedOutcome, 'cancelled');
   assert.equal(refreshed.elements.get('cockpit-shell').classList.contains('is-completed-view'), true);
   assert.equal(refreshed.elements.get('section-completed-all').hidden, false);
-  assert.match(refreshed.elements.get('list-all-completed').innerHTML, /SAC-951/);
+  assert.match(refreshed.elements.get('list-all-completed').innerHTML, /SAC-952/);
+  assert.doesNotMatch(refreshed.elements.get('list-all-completed').innerHTML, /SAC-951/);
+}
+
+// 4. Filtering to a query with zero failed runs hides the Failed section cleanly.
+{
+  const filtered = bootSession('?q=SAC-900');
+  await wait(100);
+
+  assert.equal(filtered.elements.get('section-failed').hidden, true, 'Failed section must hide when 0 failed runs match');
 }
 `

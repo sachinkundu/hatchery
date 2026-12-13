@@ -181,6 +181,7 @@
       needs_you: { state: 'idle', dotClass: 'dot-idle', label: 'AWAITING REVIEW' },
       testing: { state: 'idle', dotClass: 'dot-idle', label: 'IN TESTING' },
       done: { state: 'idle', dotClass: 'dot-idle', label: 'COMPLETED' },
+      cancelled: { state: 'idle', dotClass: 'dot-idle', label: 'CANCELLED' },
       failed: { state: 'idle', dotClass: 'dot-coral', label: 'FAILED' },
     };
     return stateMap[effectiveState] || { state: 'idle', dotClass: 'dot-idle', label: 'IDLE' };

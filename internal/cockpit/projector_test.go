@@ -535,7 +535,7 @@ func TestProjectFloor_ThreeSectionsAndZeroTelemetryURLs(t *testing.T) {
 			t.Errorf("serialized FloorResponse contains forbidden telemetry substring %q", forbidden)
 		}
 	}
-	for _, wantKey := range []string{`"active_and_queued"`, `"needs_you"`, `"recently_moved"`, `"linux_vm"`, `"macos_ios"`, `"total_projects"`} {
+	for _, wantKey := range []string{`"active_and_queued"`, `"needs_you"`, `"failed"`, `"recently_moved"`, `"linux_vm"`, `"macos_ios"`, `"total_projects"`} {
 		if !strings.Contains(string(rawJSON), wantKey) {
 			t.Errorf("serialized FloorResponse missing JSON key %s", wantKey)
 		}
@@ -723,6 +723,7 @@ func TestProjectFloor_ProposalGateBugShortCircuitAndCompoundRecent(t *testing.T)
 
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	t10m := now.Add(-10 * time.Minute)
+	t5m := now.Add(-5 * time.Minute)
 	t2m := now.Add(-2 * time.Minute)
 
 	runs := []RawRun{
@@ -792,14 +793,32 @@ func TestProjectFloor_ProposalGateBugShortCircuitAndCompoundRecent(t *testing.T)
 				"repo":     "sachinkundu/hatchery",
 			},
 		},
+		{
+			RunID:      "run-cancelled-recent",
+			Workflow:   workflowDevFlow,
+			Status:     statusCancelled,
+			CreatedAt:  t10m,
+			FinishedAt: &t5m,
+			Input: map[string]any{
+				"issue_id": "SAC-813",
+				"title":    "Cancelled run test",
+				"repo":     "sachinkundu/hatchery",
+			},
+		},
 	}
 
 	floor := ProjectFloor(runs, "prod", false, nil, FloorFilter{}, now)
 	if len(floor.NeedsYou) != 1 || floor.NeedsYou[0].Badge != "Awaiting Proposal Approval" || floor.NeedsYou[0].CTALabel != "Review PR #55" {
 		t.Errorf("NeedsYou = %+v", floor.NeedsYou)
 	}
+	if len(floor.Failed) != 1 {
+		t.Fatalf("len(Failed) = %d, want 1", len(floor.Failed))
+	}
+	if floor.Failed[0].RunID != "run-failed-recent" || floor.Failed[0].RowState != rowStateFailed || floor.Failed[0].CurrentStatus != "CI timed out" {
+		t.Errorf("Failed[0] = %+v", floor.Failed[0])
+	}
 	if len(floor.RecentlyMoved) != 3 {
-		t.Fatalf("len(RecentlyMoved) = %d, want 3", len(floor.RecentlyMoved))
+		t.Fatalf("len(RecentlyMoved) = %d, want 3 (completed + cancelled only, never failed)", len(floor.RecentlyMoved))
 	}
 	if floor.RecentlyMoved[0].CurrentStatus != "Compound PR #77 opened" || floor.RecentlyMoved[0].RowState != rowStateDone {
 		t.Errorf("RecentlyMoved[0] = %+v", floor.RecentlyMoved[0])
@@ -807,7 +826,7 @@ func TestProjectFloor_ProposalGateBugShortCircuitAndCompoundRecent(t *testing.T)
 	if floor.RecentlyMoved[1].RowState != rowStateDone || floor.RecentlyMoved[1].IssueID != "SAC-811" {
 		t.Errorf("RecentlyMoved[1] = %+v", floor.RecentlyMoved[1])
 	}
-	if floor.RecentlyMoved[2].RowState != rowStateFailed || floor.RecentlyMoved[2].CurrentStatus != "CI timed out" {
+	if floor.RecentlyMoved[2].RowState != rowStateCancelled || floor.RecentlyMoved[2].IssueID != "SAC-813" || floor.RecentlyMoved[2].CurrentStatus != "Cancelled" {
 		t.Errorf("RecentlyMoved[2] = %+v", floor.RecentlyMoved[2])
 	}
 }
@@ -928,6 +947,20 @@ func TestProjectRunDetail_RunStateSlotAndExploratoryFallback(t *testing.T) {
 			wantState:   rowStateFailed,
 			wantSlot:    SlotLinuxVM,
 			wantIssueID: "SAC-6",
+		},
+		{
+			name: "cancelled run",
+			run: RawRun{
+				RunID:      "r-cancelled",
+				Workflow:   workflowDevFlow,
+				Status:     statusCancelled,
+				CreatedAt:  started,
+				FinishedAt: &finished,
+				Input:      map[string]any{"issue_id": "SAC-7", "repo": "hatchery"},
+			},
+			wantState:   rowStateCancelled,
+			wantSlot:    SlotLinuxVM,
+			wantIssueID: "SAC-7",
 		},
 	}
 

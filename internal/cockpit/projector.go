@@ -30,11 +30,12 @@ const (
 	statePending = "pending"
 	stateFailed  = "failed"
 
-	rowStateActive  = "active"
-	rowStateQueued  = "queued"
-	rowStateTesting = "testing"
-	rowStateDone    = "done"
-	rowStateFailed  = "failed"
+	rowStateActive    = "active"
+	rowStateQueued    = "queued"
+	rowStateTesting   = "testing"
+	rowStateDone      = "done"
+	rowStateCancelled = "cancelled"
+	rowStateFailed    = "failed"
 
 	hbLive     = "live"
 	hbThinking = "thinking"
@@ -215,6 +216,7 @@ func ProjectFloor(
 	}
 
 	var needsYouCards []needsYouItem
+	var failedItems []recentRowItem
 	var activeCandidates []pendingActive
 	var slotCandidates []SlotCandidate
 	var recentItems []recentRowItem
@@ -236,7 +238,11 @@ func ProjectFloor(
 
 		if isTerminalStatus(run.Status) {
 			row, finishedAt := buildRecentFloorRow(rc, phases, now)
-			recentItems = append(recentItems, recentRowItem{row: row, finishedAt: finishedAt})
+			if row.RowState == rowStateFailed {
+				failedItems = append(failedItems, recentRowItem{row: row, finishedAt: finishedAt})
+			} else {
+				recentItems = append(recentItems, recentRowItem{row: row, finishedAt: finishedAt})
+			}
 			continue
 		}
 
@@ -257,6 +263,7 @@ func ProjectFloor(
 	applyActiveCounts(projectItems, activeCountByRepo)
 
 	needsYou := sortAndFilterNeedsYou(needsYouCards, filter, projIndex)
+	failedRows := sortAndFilterRecentRows(failedItems, filter, projIndex)
 	activeRows := make([]activeRowItem, 0, len(activeCandidates))
 	for _, item := range activeCandidates {
 		assign := assignments[item.rc.run.RunID]
@@ -274,6 +281,7 @@ func ProjectFloor(
 		Projects:      projectItems,
 		TotalProjects: len(projectItems),
 		NeedsYou:      needsYou,
+		Failed:        failedRows,
 		ActiveQueued:  activeQueued,
 		RecentlyMoved: recentlyMoved,
 	}
@@ -1908,6 +1916,9 @@ func deriveRecentRowState(rc runContext) string {
 	if isFailedStatus(rc.run.Status) {
 		return rowStateFailed
 	}
+	if isCancelledStatus(rc.run.Status) {
+		return rowStateCancelled
+	}
 	if strings.EqualFold(rc.finalState, "Testing") {
 		return rowStateTesting
 	}
@@ -1932,6 +1943,11 @@ func deriveRecentStatus(rc runContext, rowState string, phases []PhaseDetail) st
 			}
 		}
 		return "Run failed"
+	case rowStateCancelled:
+		if msg := StripRoundClutter(rc.run.ErrorMessage); msg != "" {
+			return msg
+		}
+		return "Cancelled"
 	case rowStateTesting:
 		if rc.codePRNumber > 0 {
 			return fmt.Sprintf("PR #%d auto-merged", rc.codePRNumber)
@@ -2419,8 +2435,11 @@ func isCompletedStatus(status string) bool {
 }
 
 func isFailedStatus(status string) bool {
-	s := strings.ToUpper(strings.TrimSpace(status))
-	return s == statusFailed || s == statusCancelled
+	return strings.EqualFold(strings.TrimSpace(status), statusFailed)
+}
+
+func isCancelledStatus(status string) bool {
+	return strings.EqualFold(strings.TrimSpace(status), statusCancelled)
 }
 
 func isRunningStatus(status string) bool {
@@ -2433,7 +2452,7 @@ func taskStateToLedgerState(status string) string {
 		return stateDone
 	case statusRunning:
 		return stateActive
-	case statusFailed, statusCancelled:
+	case statusFailed:
 		return stateFailed
 	default:
 		return statePending
@@ -2446,7 +2465,7 @@ func normalizeStepState(raw string) string {
 		return stateDone
 	case stateActive, "running":
 		return stateActive
-	case stateFailed, "error", "cancelled":
+	case stateFailed, "error":
 		return stateFailed
 	default:
 		return statePending

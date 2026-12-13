@@ -12,6 +12,7 @@ type FloorResponse struct {
 	Projects      []ProjectItem    `json:"projects"`
 	TotalProjects int              `json:"total_projects"`
 	NeedsYou      []FloorCard      `json:"needs_you"`
+	Failed        []FloorRow       `json:"failed"`
 	ActiveQueued  []FloorRow       `json:"active_and_queued"`
 	RecentlyMoved []FloorRow       `json:"recently_moved"`
 }
@@ -84,7 +85,7 @@ type FloorCard struct {
 	CTAKind  string `json:"cta_kind"`
 }
 
-// FloorRow represents a workflow run in Active & Queued or Recently Moved.
+// FloorRow represents a workflow run in Failed, Active & Queued, or Recently Completed.
 type FloorRow struct {
 	RunID               string      `json:"run_id"`
 	IssueID             string      `json:"issue_id"`

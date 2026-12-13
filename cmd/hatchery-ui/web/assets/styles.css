@@ -960,6 +960,7 @@ html.dark .theme-pill-dark {
 
 .cockpit-shell.is-completed-view #promotion-banner,
 .cockpit-shell.is-completed-view #section-needs-you,
+.cockpit-shell.is-completed-view #section-failed,
 .cockpit-shell.is-completed-view #section-active-queued,
 .cockpit-shell.is-completed-view #section-recently-moved {
   display: none;
@@ -1132,6 +1133,22 @@ html.dark .theme-pill-dark {
   padding: 12px 24px;
   border-bottom: 1px solid var(--hairline);
   background-color: var(--paper);
+}
+
+.section-header--failed {
+  background-color: var(--coral-bg);
+  border-bottom-color: var(--coral-border);
+}
+
+.section-heading--failed {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--coral-ink);
+}
+
+.section-count--failed {
+  color: var(--coral-ink);
 }
 
 .section-header--collapsible {
@@ -1472,6 +1489,15 @@ html.dark .theme-pill-dark {
   border-bottom: 0;
 }
 
+.floor-row--failed {
+  background-color: var(--surface);
+  border-bottom-color: var(--coral-border);
+}
+
+.floor-row--failed:hover {
+  background-color: var(--subtle);
+}
+
 .floor-row--active {
   background-color: var(--surface);
   border-bottom-color: var(--hairline);
@@ -1519,6 +1545,10 @@ html.dark .theme-pill-dark {
 
 .floor-row--active .row-issue-id {
   color: var(--forest-text);
+}
+
+.floor-row--failed .row-issue-id {
+  color: var(--coral-ink);
 }
 
 .row-repo {
@@ -1581,7 +1611,8 @@ html.dark .theme-pill-dark {
   line-height: 1.4;
 }
 
-.floor-row--active .row-title {
+.floor-row--active .row-title,
+.floor-row--failed .row-title {
   font-weight: 600;
 }
 
@@ -1616,6 +1647,11 @@ html.dark .theme-pill-dark {
 
 .status-text--muted {
   color: var(--muted);
+}
+
+.status-text--failed {
+  color: var(--coral-ink);
+  font-weight: 500;
 }
 
 .queue-status-row {
@@ -1681,6 +1717,12 @@ html.dark .theme-pill-dark {
   background-color: var(--coral-bg);
   border-color: var(--coral-border);
   color: var(--coral-ink);
+}
+
+.recent-pill--cancelled {
+  background-color: var(--subtle);
+  border-color: var(--hairline);
+  color: var(--muted);
 }
 
 .recent-pill--done {

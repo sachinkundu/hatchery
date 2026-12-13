@@ -7,7 +7,7 @@
   const FLOOR_RECENT_LIMIT = 20;
   const SEARCH_DEBOUNCE_MS = 150;
   const VALID_VIEWS = new Set(['floor', 'completed', 'settings']);
-  const VALID_OUTCOMES = new Set(['all', 'done', 'testing', 'failed']);
+  const VALID_OUTCOMES = new Set(['all', 'done', 'testing', 'cancelled']);
   const ARROW_UP_RIGHT_SVG =
     '<svg class="icon-12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">' +
     '<path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M9 7h8v8"/></svg>';
@@ -949,11 +949,39 @@
     if (rowState === 'testing') {
       return { label: 'IN TESTING', pillClass: 'recent-pill--testing chip-gold' };
     }
+    if (rowState === 'cancelled') {
+      return { label: 'CANCELLED', pillClass: 'recent-pill--cancelled' };
+    }
     if (rowState === 'failed') {
       return { label: 'FAILED', pillClass: 'recent-pill--failed chip-coral' };
     }
     const fallback = item.status_pill || item.status || item.outcome || 'DONE';
     return { label: String(fallback), pillClass: 'recent-pill--done' };
+  }
+
+  function renderFailedRow(item) {
+    const runId = resolveRunId(item);
+    const isSelected = runId !== '' && runId === state.selectedRunId;
+    const summary = String(item.current_status || item.summary || item.detail || item.subtitle || 'Run failed').trim();
+    const timing = resolveRecentTiming(item);
+
+    return (
+      `<div class="floor-row floor-row--failed${isSelected ? ' is-selected' : ''}" tabindex="0" data-run-id="${escapeHTML(runId)}" data-row-state="failed" data-selected="${isSelected ? 'true' : 'false'}">` +
+        '<div class="row-status-bar bar-coral" aria-hidden="true"></div>' +
+        '<div class="col-id">' +
+          `<span class="row-issue-id">${escapeHTML(item.issue_id || runId)}</span>` +
+          `<span class="row-repo">${escapeHTML(item.repo || '')}</span>` +
+          renderWorkflowBadgeHTML(item.workflow) +
+        '</div>' +
+        '<div class="col-work">' +
+          `<div class="row-title">${escapeHTML(item.title || '')}</div>` +
+        '</div>' +
+        '<div class="col-status">' +
+          `<div class="recent-status-inline"><span class="recent-pill recent-pill--failed chip-coral">FAILED</span><span class="status-text status-text--failed">${escapeHTML(summary)}</span></div>` +
+        '</div>' +
+        `<div class="col-heartbeat heartbeat-muted tabular">${escapeHTML(timing)}</div>` +
+      '</div>'
+    );
   }
 
   function resolveRecentSummary(item) {
@@ -1036,6 +1064,21 @@
     syncRecentFoldState();
   }
 
+  function renderFailedSection(failedItems) {
+    const safeItems = Array.isArray(failedItems) ? failedItems : [];
+    const failedSection = byId('section-failed');
+    if (failedSection) {
+      failedSection.hidden = safeItems.length === 0;
+    }
+    renderSectionList(
+      'list-failed',
+      'count-failed',
+      safeItems,
+      renderFailedRow,
+      'No failed runs.'
+    );
+  }
+
   function renderRecentlyMovedSection(recentItems) {
     const safeItems = Array.isArray(recentItems) ? recentItems : [];
     const visibleItems = safeItems.slice(0, FLOOR_RECENT_LIMIT);
@@ -1079,10 +1122,10 @@
     if (outcome === 'testing') {
       return rowState === 'testing';
     }
-    if (outcome === 'failed') {
-      return rowState === 'failed';
+    if (outcome === 'cancelled') {
+      return rowState === 'cancelled';
     }
-    return rowState !== 'testing' && rowState !== 'failed';
+    return rowState !== 'testing' && rowState !== 'cancelled' && rowState !== 'failed';
   }
 
   function renderAllCompletedView(recentItems) {
@@ -1248,6 +1291,7 @@
       renderNeedsYouRow,
       state.loading ? 'Loading dispatch floor...' : 'No items waiting on you.'
     );
+    renderFailedSection(floor.failed);
     renderSectionList(
       'list-active-queued',
       'count-active-queued',
@@ -1266,6 +1310,7 @@
     }
     const buckets = [
       state.floor.needs_you,
+      state.floor.failed,
       state.floor.active_and_queued,
       state.floor.recently_moved,
     ];

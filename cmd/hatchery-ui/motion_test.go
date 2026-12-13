@@ -84,6 +84,7 @@ func TestMotionCSS_AllSixPrimitivesAndDiscipline(t *testing.T) {
 	// Non-executing rows and idle slots must explicitly remain still.
 	stillSelectors := []string{
 		".needs-row .row-status-bar",
+		".floor-row--failed .row-status-bar",
 		".floor-row--queued .row-status-bar",
 		".floor-row--recent .row-status-bar",
 		`.slot-pill[data-slot-state="idle"] .slot-dot`,
