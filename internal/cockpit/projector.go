@@ -230,6 +230,7 @@ func ProjectFloor(
 				run.SandboxHint = &h
 			}
 		}
+		reconcileActiveTasksIntoRun(&run)
 		rc := extractRunContext(run, projIndex)
 		phases := buildPhaseDetails(rc, now)
 
@@ -283,6 +284,7 @@ func ProjectRunDetail(run RawRun, env string, project ProjectMeta, now time.Time
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	reconcileActiveTasksIntoRun(&run)
 	var projList []ProjectMeta
 	if project.Name != "" || project.Repo != "" {
 		projList = []ProjectMeta{project}
@@ -2352,6 +2354,55 @@ func compareTaskChrono(a, b RawTaskRun) int {
 		return c
 	}
 	return cmp.Compare(a.TaskID, b.TaskID)
+}
+
+func reconcileActiveTasksIntoRun(raw *RawRun) {
+	if raw == nil {
+		return
+	}
+	hasRunning, hasQueued := hasActiveRawExecution(*raw)
+	if isTerminalStatus(raw.Status) && (hasRunning || hasQueued) {
+		if hasRunning {
+			raw.Status = statusRunning
+		} else {
+			raw.Status = statusQueued
+		}
+		raw.FinishedAt = nil
+		raw.ErrorMessage = ""
+	}
+	if !isTerminalStatus(raw.Status) {
+		scrubUnstartedCancelledTasks(raw.Tasks)
+	}
+}
+
+func hasActiveRawExecution(raw RawRun) (running, queued bool) {
+	for _, t := range raw.Tasks {
+		switch strings.ToUpper(strings.TrimSpace(t.Status)) {
+		case statusRunning:
+			running = true
+		case statusQueued:
+			queued = true
+		}
+	}
+	if raw.SandboxHint != nil {
+		switch strings.ToLower(strings.TrimSpace(raw.SandboxHint.State)) {
+		case "running":
+			running = true
+		case rowStateQueued:
+			queued = true
+		}
+	}
+	return running, queued
+}
+
+func scrubUnstartedCancelledTasks(tasks []RawTaskRun) {
+	for i := range tasks {
+		if strings.EqualFold(strings.TrimSpace(tasks[i].Status), statusCancelled) && tasks[i].StartedAt == nil {
+			tasks[i].Status = ""
+			tasks[i].FinishedAt = nil
+			tasks[i].ErrorMessage = ""
+		}
+	}
 }
 
 func isTerminalStatus(status string) bool {

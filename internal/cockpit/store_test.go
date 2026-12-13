@@ -536,6 +536,9 @@ func TestHatchetTenantClient_AttachesActiveSandboxSlotHints(t *testing.T) {
 	runsAPI := &fakeHatchetRunsAPI{
 		listFn: func(opts rest.V1WorkflowRunListParams) (*rest.V1TaskSummaryList, error) {
 			listCalls++
+			if opts.OnlyTasks {
+				return &rest.V1TaskSummaryList{}, nil
+			}
 			if opts.Statuses != nil && len(*opts.Statuses) == 2 {
 				return &rest.V1TaskSummaryList{
 					Rows: []rest.V1TaskSummary{
@@ -594,8 +597,8 @@ func TestHatchetTenantClient_AttachesActiveSandboxSlotHints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListRuns: %v", err)
 	}
-	if listCalls != 2 {
-		t.Fatalf("listCalls = %d, want 2 (visible runs + active sandbox hints)", listCalls)
+	if listCalls != 3 {
+		t.Fatalf("listCalls = %d, want 3 (visible runs + active visible tasks + active sandbox hints)", listCalls)
 	}
 	if len(runs) != 2 {
 		t.Fatalf("len(runs) = %d, want 2 visible runs", len(runs))
@@ -611,5 +614,216 @@ func TestHatchetTenantClient_AttachesActiveSandboxSlotHints(t *testing.T) {
 	devHint := byID[devRunID.String()].SandboxHint
 	if devHint == nil || devHint.Slot != SlotMacOSIOS || devHint.State != rowStateQueued {
 		t.Fatalf("dev SandboxHint = %+v, want macos_ios queued", devHint)
+	}
+}
+
+func TestHatchetTenantClient_ReconcilesBranchedRunningTaskOnFailedParentRun(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 9, 5, 0, 0, time.UTC)
+	devWfID := uuid.New()
+	iosWfID := uuid.New()
+	parentRunID := uuid.New()
+	olderParentRunID := uuid.New()
+	iosRunID := uuid.New()
+	codeReviewTaskID := uuid.New()
+	ciTaskID := uuid.New()
+	prReviewTaskID := uuid.New()
+	archiveTaskID := uuid.New()
+	olderTaskID := uuid.New()
+
+	devName := workflowDevFlow
+	iosName := "ios-sandbox-job"
+	codeReviewAction := "dev-flow:code-review"
+	ciAction := "dev-flow:ci-and-fix"
+	prReviewAction := "dev-flow:pr-review"
+	archiveAction := "dev-flow:archive-change"
+	applyAction := "dev-flow:apply-change"
+	oldErr := "code-review cycle 2: invalid character 'A'"
+
+	startedAt := now.Add(-12 * time.Minute)
+	oldFailedAt := now.Add(-45 * time.Minute)
+
+	wfAPI := &fakeHatchetWorkflowsAPI{
+		resp: &rest.WorkflowList{
+			Rows: &[]rest.Workflow{
+				{Name: workflowDevFlow, Metadata: rest.APIResourceMeta{Id: devWfID.String()}},
+				{Name: "ios-sandbox-job", Metadata: rest.APIResourceMeta{Id: iosWfID.String()}},
+			},
+		},
+	}
+
+	runsAPI := &fakeHatchetRunsAPI{
+		listFn: func(opts rest.V1WorkflowRunListParams) (*rest.V1TaskSummaryList, error) {
+			if opts.OnlyTasks {
+				return &rest.V1TaskSummaryList{
+					Rows: []rest.V1TaskSummary{
+						{
+							WorkflowRunExternalId: parentRunID,
+							TaskExternalId:        codeReviewTaskID,
+							WorkflowName:          &devName,
+							ActionId:              &codeReviewAction,
+							DisplayName:           "code-review-1",
+							Status:                enums.V1TaskStatusRUNNING,
+							CreatedAt:             startedAt,
+							StartedAt:             &startedAt,
+						},
+						{
+							WorkflowRunExternalId: olderParentRunID,
+							TaskExternalId:        olderTaskID,
+							WorkflowName:          &devName,
+							ActionId:              &applyAction,
+							DisplayName:           "apply-change-1",
+							Status:                enums.V1TaskStatusQUEUED,
+							CreatedAt:             now.Add(-2 * time.Minute),
+						},
+					},
+				}, nil
+			}
+			if opts.Statuses != nil && len(*opts.Statuses) == 2 {
+				return &rest.V1TaskSummaryList{
+					Rows: []rest.V1TaskSummary{
+						{
+							WorkflowRunExternalId: iosRunID,
+							WorkflowName:          &iosName,
+							DisplayName:           "ios-sandbox-job-demo-verify",
+							Status:                enums.V1TaskStatusRUNNING,
+							CreatedAt:             startedAt,
+							StartedAt:             &startedAt,
+							Input: map[string]any{
+								"input": map[string]any{"parent_run_id": parentRunID.String()},
+							},
+						},
+					},
+				}, nil
+			}
+			// Parent workflow run still reports FAILED from prior invocation, with un-started CANCELLED downstream tasks.
+			return &rest.V1TaskSummaryList{
+				Rows: []rest.V1TaskSummary{
+					{
+						WorkflowRunExternalId: parentRunID,
+						WorkflowName:          &devName,
+						DisplayName:           "dev-flow-sac-350",
+						Status:                enums.V1TaskStatusFAILED,
+						CreatedAt:             now.Add(-18 * time.Hour),
+						StartedAt:             &startedAt,
+						FinishedAt:            &oldFailedAt,
+						ErrorMessage:          &oldErr,
+						Input: openapi.NonNullableJSON{
+							"issue_id": "SAC-350",
+							"title":    "Visual POSA Move Picker sheet",
+							"repo":     "sachin/polestr",
+						},
+						Children: &[]rest.V1TaskSummary{
+							{
+								TaskExternalId: codeReviewTaskID,
+								ActionId:       &codeReviewAction,
+								DisplayName:    "code-review-1",
+								Status:         enums.V1TaskStatusFAILED,
+								CreatedAt:      oldFailedAt,
+								StartedAt:      &oldFailedAt,
+								FinishedAt:     &oldFailedAt,
+								ErrorMessage:   &oldErr,
+							},
+							{
+								TaskExternalId: ciTaskID,
+								ActionId:       &ciAction,
+								DisplayName:    "ci-and-fix-1",
+								Status:         enums.V1TaskStatusCANCELLED,
+								CreatedAt:      oldFailedAt,
+								FinishedAt:     &oldFailedAt,
+							},
+							{
+								TaskExternalId: prReviewTaskID,
+								ActionId:       &prReviewAction,
+								DisplayName:    "pr-review-1",
+								Status:         enums.V1TaskStatusCANCELLED,
+								CreatedAt:      oldFailedAt,
+								FinishedAt:     &oldFailedAt,
+							},
+							{
+								TaskExternalId: archiveTaskID,
+								ActionId:       &archiveAction,
+								DisplayName:    "archive-change-1",
+								Status:         enums.V1TaskStatusCANCELLED,
+								CreatedAt:      oldFailedAt,
+								FinishedAt:     &oldFailedAt,
+							},
+						},
+					},
+				},
+			}, nil
+		},
+		getResp: &rest.V1WorkflowRunDetails{
+			Run: rest.V1WorkflowRun{
+				Metadata:    rest.APIResourceMeta{Id: olderParentRunID.String(), CreatedAt: now.Add(-30 * time.Hour), UpdatedAt: now},
+				DisplayName: "dev-flow-sac-349",
+				Status:      enums.V1TaskStatusFAILED,
+				FinishedAt:  &oldFailedAt,
+				Input: openapi.NonNullableJSON{
+					"issue_id": "SAC-349",
+					"title":    "Overnight Epic slice",
+					"repo":     "sachin/polestr",
+				},
+			},
+			Tasks: []rest.V1TaskSummary{
+				{
+					TaskExternalId: olderTaskID,
+					WorkflowName:   &devName,
+					ActionId:       &applyAction,
+					DisplayName:    "apply-change-1",
+					Status:         enums.V1TaskStatusQUEUED,
+					CreatedAt:      now.Add(-2 * time.Minute),
+				},
+			},
+		},
+	}
+
+	client := &hatchetTenantClient{
+		runs:      runsAPI,
+		workflows: wfAPI,
+		nowFn:     func() time.Time { return now },
+	}
+	store := NewStore(StoreConfig{
+		ProdClient: client,
+		ProdProjects: map[string]linear.ProjectConfig{
+			"polestr": {Repo: "sachin/polestr", CodeRunner: "macos", Env: EnvProd},
+		},
+		Now: func() time.Time { return now },
+	})
+
+	floor, err := store.Floor(context.Background(), FloorFilter{Env: EnvProd})
+	if err != nil {
+		t.Fatalf("Floor(prod): %v", err)
+	}
+	if !floor.Slots.MacOSIOS.Busy || floor.Slots.MacOSIOS.ActiveIssueID != "SAC-350" || floor.Slots.MacOSIOS.QueueDepth != 1 {
+		t.Fatalf("MacOSIOS slot = %+v, want busy with SAC-350 and queue depth 1", floor.Slots.MacOSIOS)
+	}
+	if len(floor.ActiveQueued) != 2 {
+		t.Fatalf("ActiveQueued = %+v, want [SAC-350, SAC-349]", floor.ActiveQueued)
+	}
+	var sac350 *FloorRow
+	for i := range floor.ActiveQueued {
+		if floor.ActiveQueued[i].IssueID == "SAC-350" {
+			sac350 = &floor.ActiveQueued[i]
+		}
+	}
+	if sac350 == nil || sac350.RowState != rowStateActive {
+		t.Fatalf("SAC-350 FloorRow = %+v, want active", sac350)
+	}
+	var buildTrail, finalTrail *PhasePill
+	for i := range sac350.PhaseTrail {
+		switch sac350.PhaseTrail[i].Key {
+		case "build":
+			buildTrail = &sac350.PhaseTrail[i]
+		case "final_pr":
+			finalTrail = &sac350.PhaseTrail[i]
+		}
+	}
+	if buildTrail == nil || !buildTrail.Active || buildTrail.Done {
+		t.Fatalf("SAC-350 build PhaseTrail = %+v, want active=true done=false", buildTrail)
+	}
+	if finalTrail == nil || finalTrail.Active || finalTrail.Done {
+		t.Fatalf("SAC-350 final_pr PhaseTrail = %+v, want pending", finalTrail)
 	}
 }

@@ -162,13 +162,14 @@ func (c *hatchetTenantClient) ListRuns(ctx context.Context, since time.Time) ([]
 	if err != nil {
 		return nil, fmt.Errorf("cockpit: list workflow runs: %w", err)
 	}
-	if resp == nil || len(resp.Rows) == 0 {
-		return []RawRun{}, nil
+	var rows []rest.V1TaskSummary
+	if resp != nil {
+		rows = resp.Rows
 	}
 
-	allRaw := make([]RawRun, 0, len(resp.Rows))
-	out := make([]RawRun, 0, len(resp.Rows))
-	for _, row := range resp.Rows {
+	allRaw := make([]RawRun, 0, len(rows))
+	out := make([]RawRun, 0, len(rows))
+	for _, row := range rows {
 		raw := taskSummaryToRawRun(row)
 		allRaw = append(allRaw, raw)
 		if IsHiddenFloorWorkflow(raw.Workflow, raw.DisplayName) {
@@ -176,13 +177,136 @@ func (c *hatchetTenantClient) ListRuns(ctx context.Context, since time.Time) ([]
 		}
 		out = append(out, raw)
 	}
+	out = c.mergeActiveTasksIntoRuns(ctx, out, c.activeVisibleTasksByRun(ctx, since, visibleIDs))
+	if len(out) == 0 {
+		return []RawRun{}, nil
+	}
 	attachSandboxSlotHints(out, extractSandboxSlotHints(allRaw))
 	if len(sandboxIDs) > 0 && hasNonTerminalRuns(out) {
 		if hints := c.activeSandboxSlotHints(ctx, since, sandboxIDs); len(hints) > 0 {
 			attachSandboxSlotHints(out, hints)
 		}
 	}
+	for i := range out {
+		reconcileActiveTasksIntoRun(&out[i])
+	}
 	return out, nil
+}
+
+func (c *hatchetTenantClient) activeVisibleTasksByRun(
+	ctx context.Context,
+	since time.Time,
+	visibleIDs []uuid.UUID,
+) map[string][]RawTaskRun {
+	if c == nil || c.runs == nil {
+		return nil
+	}
+	limit := defaultSandboxListLimit
+	includePayloads := true
+	statuses := []rest.V1TaskStatus{enums.V1TaskStatusRUNNING, enums.V1TaskStatusQUEUED}
+	params := rest.V1WorkflowRunListParams{
+		Since:           since,
+		Limit:           &limit,
+		Statuses:        &statuses,
+		OnlyTasks:       true,
+		IncludePayloads: &includePayloads,
+	}
+	if len(visibleIDs) > 0 {
+		params.WorkflowIds = &visibleIDs
+	}
+	resp, err := c.runs.List(ctx, params)
+	if err != nil || resp == nil || len(resp.Rows) == 0 {
+		return nil
+	}
+	byRun := make(map[string][]RawTaskRun)
+	for _, row := range resp.Rows {
+		if row.Status != enums.V1TaskStatusRUNNING && row.Status != enums.V1TaskStatusQUEUED {
+			continue
+		}
+		if IsHiddenFloorWorkflow(derefString(row.WorkflowName), row.DisplayName) {
+			continue
+		}
+		parentID := row.WorkflowRunExternalId.String()
+		if parentID == "" || parentID == uuid.Nil.String() {
+			continue
+		}
+		if row.TaskExternalId == uuid.Nil || row.TaskExternalId == row.WorkflowRunExternalId {
+			continue
+		}
+		byRun[parentID] = append(byRun[parentID], taskSummaryToRawTask(row, nil))
+	}
+	return byRun
+}
+
+func (c *hatchetTenantClient) mergeActiveTasksIntoRuns(
+	ctx context.Context,
+	runs []RawRun,
+	activeByRun map[string][]RawTaskRun,
+) []RawRun {
+	if len(activeByRun) == 0 {
+		return runs
+	}
+	idxByRun := make(map[string]int, len(runs))
+	for i := range runs {
+		idxByRun[strings.TrimSpace(runs[i].RunID)] = i
+	}
+	for _, runID := range slices.Sorted(maps.Keys(activeByRun)) {
+		tasks := activeByRun[runID]
+		if idx, ok := idxByRun[runID]; ok {
+			upsertRawTasks(&runs[idx], tasks)
+			reconcileActiveTasksIntoRun(&runs[idx])
+			continue
+		}
+		if fetched, ok := c.fetchMissingActiveParentRun(ctx, runID, tasks); ok {
+			idxByRun[runID] = len(runs)
+			runs = append(runs, fetched)
+		}
+	}
+	return runs
+}
+
+func (c *hatchetTenantClient) fetchMissingActiveParentRun(
+	ctx context.Context,
+	runID string,
+	activeTasks []RawTaskRun,
+) (RawRun, bool) {
+	if c == nil || c.runs == nil {
+		return RawRun{}, false
+	}
+	details, err := c.runs.Get(ctx, runID)
+	if err != nil || details == nil {
+		return RawRun{}, false
+	}
+	raw := workflowDetailsToRawRun(details)
+	if IsHiddenFloorWorkflow(raw.Workflow, raw.DisplayName) {
+		return RawRun{}, false
+	}
+	upsertRawTasks(&raw, activeTasks)
+	reconcileActiveTasksIntoRun(&raw)
+	return raw, true
+}
+
+func upsertRawTasks(raw *RawRun, tasks []RawTaskRun) {
+	if raw == nil || len(tasks) == 0 {
+		return
+	}
+	for _, task := range tasks {
+		upsertSingleRawTask(raw, task)
+	}
+}
+
+func upsertSingleRawTask(raw *RawRun, task RawTaskRun) {
+	taskID := strings.TrimSpace(task.TaskID)
+	taskName := normalizeTaskName(task.TaskName, task.DisplayName)
+	for i := range raw.Tasks {
+		existingID := strings.TrimSpace(raw.Tasks[i].TaskID)
+		existingName := normalizeTaskName(raw.Tasks[i].TaskName, raw.Tasks[i].DisplayName)
+		if (taskID != "" && existingID == taskID) || (taskName != "" && existingName == taskName) {
+			raw.Tasks[i] = task
+			return
+		}
+	}
+	raw.Tasks = append(raw.Tasks, task)
 }
 
 func (c *hatchetTenantClient) activeSandboxSlotHints(ctx context.Context, since time.Time, sandboxIDs []uuid.UUID) map[string]SandboxSlotHint {
@@ -289,6 +413,7 @@ func taskSummaryToRawRun(row rest.V1TaskSummary) RawRun {
 			raw.Tasks = append(raw.Tasks, taskSummaryToRawTask(child, nil))
 		}
 	}
+	reconcileActiveTasksIntoRun(&raw)
 	return raw
 }
 
@@ -323,7 +448,7 @@ func workflowDetailsToRawRun(details *rest.V1WorkflowRunDetails) RawRun {
 		updatedAt = &ts
 	}
 
-	return RawRun{
+	raw := RawRun{
 		RunID:        strings.TrimSpace(details.Run.Metadata.Id),
 		Workflow:     workflowName,
 		Status:       string(details.Run.Status),
@@ -338,6 +463,8 @@ func workflowDetailsToRawRun(details *rest.V1WorkflowRunDetails) RawRun {
 		Metadata:     cloneAnyMap(derefMap(details.Run.AdditionalMetadata)),
 		Tasks:        tasks,
 	}
+	reconcileActiveTasksIntoRun(&raw)
+	return raw
 }
 
 func taskSummaryToRawTask(t rest.V1TaskSummary, shapeNames map[string]string) RawTaskRun {

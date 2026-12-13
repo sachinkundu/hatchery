@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
@@ -245,4 +246,34 @@ func TestMaterializeDesignAndLinearViaStream_DeferredAndImmediate(t *testing.T) 
 			t.Fatalf("linear req = %+v", sb.reqs[1])
 		}
 	})
+}
+
+func TestNonDurableContextAndFreshMacLogTopicGuard(t *testing.T) {
+	t.Parallel()
+
+	dctx := &fakeDurableContext{}
+	stripped := nonDurableContext(dctx)
+	if _, ok := stripped.(hatchet.Context); ok {
+		t.Fatalf("nonDurableContext(fakeDurableContext) still implements hatchet.Context: %T", stripped)
+	}
+	if _, ok := stripped.(hatchet.DurableContext); ok {
+		t.Fatalf("nonDurableContext(fakeDurableContext) still implements hatchet.DurableContext: %T", stripped)
+	}
+	var nilCtx context.Context
+	if nonDurableContext(nilCtx) == nil {
+		t.Fatal("nonDurableContext(nilCtx) = nil, want non-nil background context")
+	}
+
+	now := time.Date(2026, 12, 13, 9, 12, 0, 0, time.UTC)
+	fresh := now.Add(-15 * time.Second)
+	stale := now.Add(-10 * time.Minute)
+	if !shouldRecordFreshMacLogTopics(microvm.Result{}, now) {
+		t.Fatal("nil FinishedAt should record fresh stream topics")
+	}
+	if !shouldRecordFreshMacLogTopics(microvm.Result{FinishedAt: &fresh}, now) {
+		t.Fatal("15s-old FinishedAt should record fresh stream topics")
+	}
+	if shouldRecordFreshMacLogTopics(microvm.Result{FinishedAt: &stale}, now) {
+		t.Fatal("10m-old memoized FinishedAt must skip one-shot log stream topics")
+	}
 }

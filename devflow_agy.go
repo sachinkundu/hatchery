@@ -140,9 +140,40 @@ func (r httpSandboxRunner) EnsureImage(ctx context.Context, workspaceJobID, repo
 }
 
 const (
-	macJobRegistryMaxEntries = 2048
-	macStreamTransferTimeout = 2 * time.Minute
+	macJobRegistryMaxEntries  = 2048
+	macStreamTransferTimeout  = 2 * time.Minute
+	macLogStreamReadTimeout   = 10 * time.Second
+	macFreshStreamTopicWindow = 45 * time.Second
 )
+
+type plainContext struct {
+	context.Context
+}
+
+// nonDurableContext strips any hatchet.Context / hatchet.DurableContext wrapper so
+// ephemeral fallback RPCs (such as ios-read-log) never record phantom durable child
+// nodes when a memoized durable task replays after its one-shot log stream was consumed.
+func nonDurableContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	if hCtx, ok := ctx.(hatchet.Context); ok {
+		if base := hCtx.GetContext(); base != nil {
+			return plainContext{Context: base}
+		}
+	}
+	return plainContext{Context: ctx}
+}
+
+func shouldRecordFreshMacLogTopics(res microvm.Result, now time.Time) bool {
+	if res.FinishedAt == nil || res.FinishedAt.IsZero() {
+		return true
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return now.Sub(*res.FinishedAt) <= macFreshStreamTopicWindow
+}
 
 type hatchetStreamTransport struct {
 	client *hatchet.Client
@@ -437,16 +468,19 @@ func (r hatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycl
 			r.recordJobWorker(res.ID, res.WorkerID)
 		}
 		r.workers.RecordStreamSupport(res.ID, res.StreamTransferSupported)
-		r.workers.RecordLogTopic(res.ID, "stdout.log", res.StdoutStreamTopic)
-		r.workers.RecordLogTopic(res.ID, "stderr.log", res.StderrStreamTopic)
+		if shouldRecordFreshMacLogTopics(res, time.Now().UTC()) {
+			r.workers.RecordLogTopic(res.ID, "stdout.log", res.StdoutStreamTopic)
+			r.workers.RecordLogTopic(res.ID, "stderr.log", res.StderrStreamTopic)
+		}
 	}
 	return res, nil
 }
 
 func (r hatchetMacSandboxRunner) ReadLog(ctx context.Context, jobID, name string) (string, error) {
+	rpcCtx := nonDurableContext(ctx)
 	if topic := r.workers.LookupLogTopic(jobID, name); topic != "" {
 		if tr := r.effectiveStreams(); tr != nil {
-			readCtx, cancel := context.WithTimeout(ctx, macStreamTransferTimeout)
+			readCtx, cancel := context.WithTimeout(rpcCtx, macLogStreamReadTimeout)
 			raw, err := microvm.ReadStreamBytes(readCtx, tr, topic, microvm.MacMaxLogBytes)
 			cancel()
 			if err == nil {
@@ -457,12 +491,12 @@ func (r hatchetMacSandboxRunner) ReadLog(ctx context.Context, jobID, name string
 	if r.client == nil {
 		return "", errors.New("macOS Hatchet client is not configured for ios-read-log fallback")
 	}
-	return readChunkedMacLog(ctx, func(ctx context.Context, input microvm.LogReadInput) (microvm.LogReadResult, error) {
+	return readChunkedMacLog(rpcCtx, func(chunkCtx context.Context, input microvm.LogReadInput) (microvm.LogReadResult, error) {
 		var opts []hatchet.RunOptFunc
 		if labels := r.desiredReadLogLabels(input.JobID); len(labels) > 0 {
 			opts = append(opts, hatchet.WithDesiredWorkerLabels(labels))
 		}
-		wr, err := r.client.Run(ctx, "ios-read-log", input, opts...)
+		wr, err := r.client.Run(nonDurableContext(chunkCtx), "ios-read-log", input, opts...)
 		if err != nil {
 			return microvm.LogReadResult{}, err
 		}
