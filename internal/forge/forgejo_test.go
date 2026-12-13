@@ -513,8 +513,8 @@ func TestForgejoClient_UpdatePRBodyAndReplaceAttachments(t *testing.T) {
 	}
 
 	// Verify 7 assets (e.g. 6 iOS states + 1 animated .webp) all upload cleanly without truncation.
-	if maxForgejoPRAttachments != 20 {
-		t.Fatalf("maxForgejoPRAttachments = %d, want 20", maxForgejoPRAttachments)
+	if maxForgejoPRAttachments != 32 {
+		t.Fatalf("maxForgejoPRAttachments = %d, want 32", maxForgejoPRAttachments)
 	}
 	inputs := []AttachmentInput{
 		{Name: "assets/shot1.png", Data: []byte("png-1")},
