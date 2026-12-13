@@ -186,4 +186,13 @@ func TestPromotionBannerAndAdminEndpoints_RBACAndUnixCDBridge(t *testing.T) {
 	if got := shortVersionSHA("v1"); got != "v1" {
 		t.Fatalf("shortVersionSHA = %q", got)
 	}
+
+	// 5. Static HTML/JS assets set Cache-Control: no-cache so UI deployments are never stuck in browser cache.
+	reqAsset := httptest.NewRequest(http.MethodGet, "/app.js", http.NoBody)
+	reqAsset.Header.Set(headerTailscaleUserLogin, "admin@example.com")
+	recAsset := httptest.NewRecorder()
+	h.ServeHTTP(recAsset, reqAsset)
+	if recAsset.Code != http.StatusOK || recAsset.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("GET /app.js status=%d Cache-Control=%q, want 200 / no-cache", recAsset.Code, recAsset.Header().Get("Cache-Control"))
+	}
 }

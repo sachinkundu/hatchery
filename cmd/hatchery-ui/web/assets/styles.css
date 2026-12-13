@@ -900,7 +900,8 @@ html.dark .theme-pill-dark {
 
 /* Staging -> Production Promotion Strip */
 .promotion-banner {
-  padding: 9px 24px;
+  padding: 9px 24px 9px 21px;
+  border-left: 3px solid var(--gold-bar);
   border-bottom: 1px solid var(--hairline);
   background-color: var(--subtle);
   color: var(--ink);
@@ -912,23 +913,27 @@ html.dark .theme-pill-dark {
 }
 
 .promotion-banner[hidden],
-.promotion-actions[hidden] {
+.promotion-actions[hidden],
+.promotion-btn[hidden] {
   display: none;
 }
 
 .promotion-banner--draining {
+  border-left-color: var(--gold-bar);
   background-color: var(--gold-bg);
   border-bottom-color: var(--gold-border);
   color: var(--gold-ink);
 }
 
 .promotion-banner--promoting {
+  border-left-color: var(--mint);
   background-color: var(--triage-bg);
   border-bottom-color: var(--triage-border);
   color: var(--triage-ink);
 }
 
 .promotion-banner--failed {
+  border-left-color: var(--coral-bar);
   background-color: var(--coral-bg);
   border-bottom-color: var(--coral-border);
   color: var(--coral-ink);

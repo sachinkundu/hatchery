@@ -125,6 +125,11 @@ func (s *cockpitServer) staticHandler() http.Handler {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		if strings.HasSuffix(strings.ToLower(r.URL.Path), ".woff2") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 		rc := http.NewResponseController(w)
 		setWriteDeadlineSafe(rc, time.Now().Add(jsonWriteTimeout))
 		defer setWriteDeadlineSafe(rc, time.Time{})

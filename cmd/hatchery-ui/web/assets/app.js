@@ -798,7 +798,7 @@
     if (!banner || !dotEl || !badgeEl || !detailEl || !actionsEl || !armBtn || !cancelBtn) {
       return;
     }
-    if (state.env !== 'prod' || !promo || typeof promo !== 'object') {
+    if (!promo || typeof promo !== 'object') {
       banner.hidden = true;
       return;
     }
