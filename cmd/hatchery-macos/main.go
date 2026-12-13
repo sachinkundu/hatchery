@@ -40,8 +40,8 @@ const (
 	defaultTLSStrategy      = "tls"
 	defaultProfile          = "default"
 	iosScheduleTimeout      = 48 * time.Hour
-	iosExecutionTimeout     = 2 * time.Hour
-	defaultCommandLimit     = 1 * time.Hour
+	iosExecutionTimeout     = 2*time.Hour + 10*time.Minute
+	defaultCommandLimit     = 2 * time.Hour
 	macStreamPublishTimeout = 3 * time.Second
 	macStreamHeartbeatTick  = 2 * time.Second
 	macStreamQueueBuffer    = 128
@@ -450,18 +450,26 @@ func applyRunError(runCtx context.Context, runErr error, result *microvm.Result)
 	}
 	var exitErr *exec.ExitError
 	switch {
+	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		result.State = "failed"
+		result.TimedOut = true
+		if errors.As(runErr, &exitErr) {
+			code := exitErr.ExitCode()
+			result.ExitStatus = &code
+		}
+		result.Error = fmt.Sprintf("command exceeded %s time limit", defaultCommandLimit)
+	case errors.Is(runCtx.Err(), context.Canceled):
+		result.State = "cancelled"
+		if errors.As(runErr, &exitErr) {
+			code := exitErr.ExitCode()
+			result.ExitStatus = &code
+		}
+		result.Error = "job was cancelled"
 	case errors.As(runErr, &exitErr):
 		code := exitErr.ExitCode()
 		result.ExitStatus = &code
 		result.State = "failed"
 		result.Error = fmt.Sprintf("command exited with status %d", code)
-	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
-		result.State = "failed"
-		result.TimedOut = true
-		result.Error = fmt.Sprintf("command exceeded %s time limit", defaultCommandLimit)
-	case errors.Is(runCtx.Err(), context.Canceled):
-		result.State = "cancelled"
-		result.Error = "job was cancelled"
 	default:
 		result.State = "failed"
 		result.Error = runErr.Error()

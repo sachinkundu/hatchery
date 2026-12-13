@@ -72,6 +72,19 @@ func TestApplyRunError(t *testing.T) {
 	if cancelRes.State != "cancelled" {
 		t.Fatalf("cancelRes.State = %q, want cancelled", cancelRes.State)
 	}
+
+	// Verify a real *exec.ExitError (e.g. SIGKILL exit -1) still classifies as TimedOut when runCtx exceeded deadline.
+	realTimeoutCtx, cancelReal := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelReal()
+	realErr := exec.CommandContext(realTimeoutCtx, "/bin/sleep", "5").Run()
+	var realTimeoutRes microvm.Result
+	applyRunError(realTimeoutCtx, realErr, &realTimeoutRes)
+	if !realTimeoutRes.TimedOut || realTimeoutRes.State != "failed" || !strings.Contains(realTimeoutRes.Error, "time limit") {
+		t.Fatalf("realTimeoutRes = %+v, want TimedOut=true with time limit error", realTimeoutRes)
+	}
+	if iosExecutionTimeout <= defaultCommandLimit {
+		t.Fatalf("iosExecutionTimeout (%s) must exceed defaultCommandLimit (%s)", iosExecutionTimeout, defaultCommandLimit)
+	}
 }
 
 func TestPrepareWorkspaceAndResumeFrom(t *testing.T) {
