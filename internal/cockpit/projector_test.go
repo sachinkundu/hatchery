@@ -1395,3 +1395,111 @@ func TestIsHiddenFloorWorkflow(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectFloor_AuthoritativeChildSandboxSlotOwnership(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 8, 5, 0, 0, time.UTC)
+	devStarted := now.Add(-20 * time.Minute)
+	expStarted := now.Add(-10 * time.Minute)
+	exploreChildStarted := now.Add(-6 * time.Minute)
+	reviewChildQueued := now.Add(-5 * time.Minute)
+
+	projects := []ProjectMeta{
+		{Name: "polestr", Repo: "sachin/polestr", Env: "prod", CodeRunner: "macos"},
+	}
+	runs := []RawRun{
+		{
+			RunID:       "dev-sac-350",
+			Workflow:    workflowDevFlow,
+			DisplayName: "dev-flow-sac-350",
+			Status:      statusRunning,
+			CreatedAt:   devStarted,
+			StartedAt:   &devStarted,
+			Input: map[string]any{
+				"issue_id": "SAC-350",
+				"title":    "POSA Move Picker",
+				"repo":     "sachin/polestr",
+			},
+			Tasks: []RawTaskRun{
+				{TaskID: "t1", TaskName: "code-review", Status: statusRunning, CreatedAt: reviewChildQueued, StartedAt: &reviewChildQueued},
+			},
+		},
+		{
+			RunID:       "exp-qa-sweep",
+			Workflow:    workflowExploratoryFlow,
+			DisplayName: "exploratory-flow-1",
+			Status:      statusRunning,
+			CreatedAt:   expStarted,
+			StartedAt:   &expStarted,
+			Input: map[string]any{
+				"projects": []any{"polestr"},
+				"dry_run":  true,
+			},
+			Tasks: []RawTaskRun{
+				{TaskID: "t2", TaskName: "explore-and-file", Status: statusRunning, CreatedAt: expStarted, StartedAt: &expStarted},
+			},
+		},
+		{
+			RunID:       "ios-job-running",
+			Workflow:    "ios-sandbox-job",
+			DisplayName: "ios-sandbox-job-running",
+			Status:      statusRunning,
+			CreatedAt:   exploreChildStarted,
+			StartedAt:   &exploreChildStarted,
+			Input: map[string]any{
+				"input": map[string]any{
+					"parent_run_id": "exp-qa-sweep",
+					"stage":         "explore",
+				},
+			},
+		},
+		{
+			RunID:       "ios-job-queued",
+			Workflow:    "ios-sandbox-job",
+			DisplayName: "ios-sandbox-job-queued",
+			Status:      statusQueued,
+			CreatedAt:   reviewChildQueued,
+			Input: map[string]any{
+				"input": map[string]any{
+					"parent_run_id": "dev-sac-350",
+					"stage":         "code-review",
+				},
+			},
+		},
+	}
+
+	floor := ProjectFloor(runs, "prod", true, projects, FloorFilter{}, now)
+	if floor.Slots.MacOSIOS.ActiveRunID != "exp-qa-sweep" || floor.Slots.MacOSIOS.ActiveIssueID != "QA SWEEP" || floor.Slots.MacOSIOS.QueueDepth != 1 {
+		t.Fatalf("MacOSIOS = %+v, want exp-qa-sweep active and QueueDepth=1", floor.Slots.MacOSIOS)
+	}
+	if len(floor.ActiveQueued) != 2 {
+		t.Fatalf("ActiveQueued len = %d, want 2: %+v", len(floor.ActiveQueued), floor.ActiveQueued)
+	}
+	if floor.ActiveQueued[0].RunID != "exp-qa-sweep" || floor.ActiveQueued[0].RowState != rowStateActive {
+		t.Fatalf("row[0] = %+v, want exp-qa-sweep active", floor.ActiveQueued[0])
+	}
+	if floor.ActiveQueued[1].RunID != "dev-sac-350" || floor.ActiveQueued[1].RowState != rowStateQueued || floor.ActiveQueued[1].QueueBadge != "QUEUED #1 · BEHIND QA SWEEP" {
+		t.Fatalf("row[1] = %+v, want dev-sac-350 queued behind QA SWEEP", floor.ActiveQueued[1])
+	}
+	if floor.ActiveQueued[1].WaitSeconds != 300 {
+		t.Fatalf("dev-sac-350 WaitSeconds = %v, want 300 from queued child sandbox job", floor.ActiveQueued[1].WaitSeconds)
+	}
+
+	// RunDetail also reflects queued state when SandboxHint is queued.
+	queuedDetail := ProjectRunDetail(RawRun{
+		RunID:     "dev-sac-350",
+		Workflow:  workflowDevFlow,
+		Status:    statusRunning,
+		CreatedAt: devStarted,
+		StartedAt: &devStarted,
+		SandboxHint: &SandboxSlotHint{
+			Slot:       SlotMacOSIOS,
+			State:      rowStateQueued,
+			EnqueuedAt: reviewChildQueued,
+		},
+	}, "prod", projects[0], now)
+	if queuedDetail.RunState != rowStateQueued {
+		t.Fatalf("RunDetail.RunState = %q, want %q", queuedDetail.RunState, rowStateQueued)
+	}
+}

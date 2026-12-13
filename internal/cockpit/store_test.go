@@ -44,6 +44,7 @@ func (f *fakeTenantClient) GetRun(_ context.Context, runID string) (RawRun, erro
 
 type fakeHatchetRunsAPI struct {
 	listResp *rest.V1TaskSummaryList
+	listFn   func(opts rest.V1WorkflowRunListParams) (*rest.V1TaskSummaryList, error)
 	listErr  error
 	getResp  *rest.V1WorkflowRunDetails
 	getErr   error
@@ -53,6 +54,9 @@ type fakeHatchetRunsAPI struct {
 
 func (f *fakeHatchetRunsAPI) List(_ context.Context, opts rest.V1WorkflowRunListParams) (*rest.V1TaskSummaryList, error) {
 	f.lastOpts = opts
+	if f.listFn != nil {
+		return f.listFn(opts)
+	}
 	return f.listResp, f.listErr
 }
 
@@ -498,5 +502,114 @@ func TestStore_FloorWithEnricherSkipsHiddenWorkflows(t *testing.T) {
 	}
 	if len(resp.ActiveQueued) != 1 || resp.ActiveQueued[0].RunID != "dev-1" {
 		t.Fatalf("ActiveQueued = %+v, want [dev-1]", resp.ActiveQueued)
+	}
+}
+
+func TestHatchetTenantClient_AttachesActiveSandboxSlotHints(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 8, 5, 0, 0, time.UTC)
+	devWfID := uuid.New()
+	expWfID := uuid.New()
+	iosWfID := uuid.New()
+	devRunID := uuid.New()
+	expRunID := uuid.New()
+	iosRunningID := uuid.New()
+	iosQueuedID := uuid.New()
+	devName := workflowDevFlow
+	expName := workflowExploratoryFlow
+	iosName := "ios-sandbox-job"
+	expStarted := now.Add(-6 * time.Minute)
+	devQueued := now.Add(-5 * time.Minute)
+
+	wfAPI := &fakeHatchetWorkflowsAPI{
+		resp: &rest.WorkflowList{
+			Rows: &[]rest.Workflow{
+				{Name: workflowDevFlow, Metadata: rest.APIResourceMeta{Id: devWfID.String()}},
+				{Name: workflowExploratoryFlow, Metadata: rest.APIResourceMeta{Id: expWfID.String()}},
+				{Name: "ios-sandbox-job", Metadata: rest.APIResourceMeta{Id: iosWfID.String()}},
+			},
+		},
+	}
+
+	var listCalls int
+	runsAPI := &fakeHatchetRunsAPI{
+		listFn: func(opts rest.V1WorkflowRunListParams) (*rest.V1TaskSummaryList, error) {
+			listCalls++
+			if opts.Statuses != nil && len(*opts.Statuses) == 2 {
+				return &rest.V1TaskSummaryList{
+					Rows: []rest.V1TaskSummary{
+						{
+							WorkflowRunExternalId: iosRunningID,
+							WorkflowName:          &iosName,
+							DisplayName:           "ios-sandbox-job-running",
+							Status:                enums.V1TaskStatusRUNNING,
+							CreatedAt:             expStarted,
+							StartedAt:             &expStarted,
+							Input: map[string]any{
+								"input": map[string]any{"parent_run_id": expRunID.String()},
+							},
+						},
+						{
+							WorkflowRunExternalId: iosQueuedID,
+							WorkflowName:          &iosName,
+							DisplayName:           "ios-sandbox-job-queued",
+							Status:                enums.V1TaskStatusQUEUED,
+							CreatedAt:             devQueued,
+							Input: map[string]any{
+								"input": map[string]any{"parent_run_id": devRunID.String()},
+							},
+						},
+					},
+				}, nil
+			}
+			return &rest.V1TaskSummaryList{
+				Rows: []rest.V1TaskSummary{
+					{
+						WorkflowRunExternalId: devRunID,
+						WorkflowName:          &devName,
+						DisplayName:           "dev-flow-1",
+						Status:                enums.V1TaskStatusRUNNING,
+						CreatedAt:             now.Add(-20 * time.Minute),
+					},
+					{
+						WorkflowRunExternalId: expRunID,
+						WorkflowName:          &expName,
+						DisplayName:           "exploratory-flow-1",
+						Status:                enums.V1TaskStatusRUNNING,
+						CreatedAt:             now.Add(-10 * time.Minute),
+					},
+				},
+			}, nil
+		},
+	}
+
+	client := &hatchetTenantClient{
+		runs:      runsAPI,
+		workflows: wfAPI,
+		nowFn:     func() time.Time { return now },
+	}
+
+	runs, err := client.ListRuns(context.Background(), now.Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if listCalls != 2 {
+		t.Fatalf("listCalls = %d, want 2 (visible runs + active sandbox hints)", listCalls)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("len(runs) = %d, want 2 visible runs", len(runs))
+	}
+	byID := map[string]RawRun{}
+	for _, r := range runs {
+		byID[r.RunID] = r
+	}
+	expHint := byID[expRunID.String()].SandboxHint
+	if expHint == nil || expHint.Slot != SlotMacOSIOS || expHint.State != "running" {
+		t.Fatalf("exp SandboxHint = %+v, want macos_ios running", expHint)
+	}
+	devHint := byID[devRunID.String()].SandboxHint
+	if devHint == nil || devHint.Slot != SlotMacOSIOS || devHint.State != rowStateQueued {
+		t.Fatalf("dev SandboxHint = %+v, want macos_ios queued", devHint)
 	}
 }

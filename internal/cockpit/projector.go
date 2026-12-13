@@ -55,25 +55,35 @@ type ProjectMeta struct {
 	GitRemote   string `json:"git_remote,omitempty"`
 }
 
+// SandboxSlotHint captures authoritative child sandbox-job / ios-sandbox-job
+// execution state for a parent workflow run when observed from the engine.
+type SandboxSlotHint struct {
+	Slot       string     `json:"slot,omitempty"`
+	State      string     `json:"state,omitempty"`
+	EnqueuedAt time.Time  `json:"enqueued_at,omitzero"`
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+}
+
 // RawRun is a workflow-engine-agnostic representation of a single workflow execution.
 type RawRun struct {
-	RunID           string          `json:"run_id"`
-	Env             string          `json:"env,omitempty"`
-	Workflow        string          `json:"workflow"`
-	Status          string          `json:"status"`
-	DisplayName     string          `json:"display_name,omitempty"`
-	CreatedAt       time.Time       `json:"created_at"`
-	StartedAt       *time.Time      `json:"started_at,omitempty"`
-	FinishedAt      *time.Time      `json:"finished_at,omitempty"`
-	UpdatedAt       *time.Time      `json:"updated_at,omitempty"`
-	ErrorMessage    string          `json:"error_message,omitempty"`
-	Input           map[string]any  `json:"input,omitempty"`
-	Output          map[string]any  `json:"output,omitempty"`
-	Metadata        map[string]any  `json:"metadata,omitempty"`
-	Tasks           []RawTaskRun    `json:"tasks,omitempty"`
-	LiveActivity    []ActivityEntry `json:"live_activity,omitempty"`
-	LatestCursor    string          `json:"latest_cursor,omitempty"`
-	LastHeartbeatAt *time.Time      `json:"last_heartbeat_at,omitempty"`
+	RunID           string           `json:"run_id"`
+	Env             string           `json:"env,omitempty"`
+	Workflow        string           `json:"workflow"`
+	Status          string           `json:"status"`
+	DisplayName     string           `json:"display_name,omitempty"`
+	CreatedAt       time.Time        `json:"created_at"`
+	StartedAt       *time.Time       `json:"started_at,omitempty"`
+	FinishedAt      *time.Time       `json:"finished_at,omitempty"`
+	UpdatedAt       *time.Time       `json:"updated_at,omitempty"`
+	ErrorMessage    string           `json:"error_message,omitempty"`
+	Input           map[string]any   `json:"input,omitempty"`
+	Output          map[string]any   `json:"output,omitempty"`
+	Metadata        map[string]any   `json:"metadata,omitempty"`
+	Tasks           []RawTaskRun     `json:"tasks,omitempty"`
+	LiveActivity    []ActivityEntry  `json:"live_activity,omitempty"`
+	LatestCursor    string           `json:"latest_cursor,omitempty"`
+	LastHeartbeatAt *time.Time       `json:"last_heartbeat_at,omitempty"`
+	SandboxHint     *SandboxSlotHint `json:"sandbox_hint,omitempty"`
 }
 
 // RawTaskRun is a workflow-engine-agnostic representation of one DAG task inside a RawRun.
@@ -208,10 +218,17 @@ func ProjectFloor(
 	var activeCandidates []pendingActive
 	var slotCandidates []SlotCandidate
 	var recentItems []recentRowItem
+	sandboxHints := extractSandboxSlotHints(runs)
 
 	for _, run := range runs {
 		if IsHiddenFloorWorkflow(run.Workflow, run.DisplayName) {
 			continue
+		}
+		if run.SandboxHint == nil {
+			if hint, ok := sandboxHints[strings.TrimSpace(run.RunID)]; ok {
+				h := hint
+				run.SandboxHint = &h
+			}
 		}
 		rc := extractRunContext(run, projIndex)
 		phases := buildPhaseDetails(rc, now)
@@ -312,6 +329,9 @@ func deriveRunDetailState(rc runContext) string {
 	}
 	if isNeedsHumanGate(rc) || isAwaitingPRApproval(rc) {
 		return "needs_you"
+	}
+	if rc.run.SandboxHint != nil && strings.EqualFold(strings.TrimSpace(rc.run.SandboxHint.State), rowStateQueued) {
+		return rowStateQueued
 	}
 	if isActivelyExecuting(rc) {
 		return rowStateActive
@@ -714,6 +734,105 @@ func isHiddenDisplayName(displayName string) bool {
 		}
 	}
 	return false
+}
+
+func sandboxWorkflowSlot(workflow, displayName string) string {
+	for _, candidate := range []string{workflow, displayName} {
+		lower := strings.ToLower(strings.TrimSpace(candidate))
+		switch {
+		case lower == "ios-sandbox-job" || strings.HasPrefix(lower, "ios-sandbox-job-"):
+			return SlotMacOSIOS
+		case lower == "sandbox-job" || strings.HasPrefix(lower, "sandbox-job-"):
+			return SlotLinuxVM
+		}
+	}
+	return ""
+}
+
+func extractParentRunID(m map[string]any) string {
+	if id := getString(m, "parent_run_id"); id != "" {
+		return id
+	}
+	if nested, ok := m["input"].(map[string]any); ok {
+		return getString(nested, "parent_run_id")
+	}
+	return ""
+}
+
+func extractSandboxSlotHints(runs []RawRun) map[string]SandboxSlotHint {
+	var hints map[string]SandboxSlotHint
+	for _, run := range runs {
+		slot := sandboxWorkflowSlot(run.Workflow, run.DisplayName)
+		if slot == "" {
+			continue
+		}
+		state := normalizeSandboxHintState(run.Status)
+		if state == "" {
+			continue
+		}
+		parentID := extractParentRunID(run.Input)
+		if parentID == "" {
+			continue
+		}
+		candidate := SandboxSlotHint{
+			Slot:       slot,
+			State:      state,
+			EnqueuedAt: run.CreatedAt,
+			StartedAt:  run.StartedAt,
+		}
+		if hints == nil {
+			hints = make(map[string]SandboxSlotHint)
+		}
+		if existing, ok := hints[parentID]; ok && !shouldReplaceSandboxHint(existing, candidate) {
+			continue
+		}
+		hints[parentID] = candidate
+	}
+	return hints
+}
+
+func normalizeSandboxHintState(status string) string {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case statusRunning:
+		return "running"
+	case statusQueued:
+		return rowStateQueued
+	default:
+		return ""
+	}
+}
+
+func shouldReplaceSandboxHint(existing, candidate SandboxSlotHint) bool {
+	if existing.State == "running" && candidate.State != "running" {
+		return false
+	}
+	if candidate.State == "running" && existing.State != "running" {
+		return true
+	}
+	if candidate.State == "running" {
+		if candidate.StartedAt != nil && (existing.StartedAt == nil || candidate.StartedAt.Before(*existing.StartedAt)) {
+			return true
+		}
+		return false
+	}
+	return !candidate.EnqueuedAt.IsZero() && (existing.EnqueuedAt.IsZero() || candidate.EnqueuedAt.Before(existing.EnqueuedAt))
+}
+
+func attachSandboxSlotHints(runs []RawRun, hints map[string]SandboxSlotHint) {
+	if len(runs) == 0 || len(hints) == 0 {
+		return
+	}
+	for i := range runs {
+		hint, ok := hints[strings.TrimSpace(runs[i].RunID)]
+		if !ok {
+			continue
+		}
+		if runs[i].SandboxHint != nil && !shouldReplaceSandboxHint(*runs[i].SandboxHint, hint) {
+			continue
+		}
+		h := hint
+		runs[i].SandboxHint = &h
+	}
 }
 
 func normalizeWorkflowName(raw, displayName string) string {
@@ -1666,7 +1785,7 @@ func buildSlotCandidate(rc runContext, slot string) SlotCandidate {
 			enqueuedAt = t.CreatedAt
 		}
 	}
-	return SlotCandidate{
+	cand := SlotCandidate{
 		RunID:            rc.run.RunID,
 		IssueID:          rc.issueID,
 		Workflow:         rc.workflow,
@@ -1675,6 +1794,30 @@ func buildSlotCandidate(rc runContext, slot string) SlotCandidate {
 		Executing:        isActivelyExecuting(rc),
 		EnqueuedAt:       enqueuedAt,
 		StartedAt:        startedAt,
+	}
+	applySandboxSlotHint(rc.run.SandboxHint, slot, &cand)
+	return cand
+}
+
+func applySandboxSlotHint(hint *SandboxSlotHint, slot string, cand *SlotCandidate) {
+	if hint == nil || normalizeSlot(hint.Slot) != normalizeSlot(slot) {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(hint.State)) {
+	case rowStateActive, "running":
+		cand.Executing = true
+		cand.SlotConfirmed = true
+		if hint.StartedAt != nil && !hint.StartedAt.IsZero() {
+			cand.StartedAt = *hint.StartedAt
+		}
+		if !hint.EnqueuedAt.IsZero() {
+			cand.EnqueuedAt = hint.EnqueuedAt
+		}
+	case rowStateQueued:
+		cand.Executing = false
+		if !hint.EnqueuedAt.IsZero() {
+			cand.EnqueuedAt = hint.EnqueuedAt
+		}
 	}
 }
 

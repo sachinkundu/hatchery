@@ -347,3 +347,42 @@ func TestResolveSlotsForEnvAndZeroCapacityFallback(t *testing.T) {
 		t.Fatalf("expected both runs active under 3-slot fallback: %+v", fallbackAssigns)
 	}
 }
+
+func TestResolveSlots_ConfirmedHolderBeatsOlderUnconfirmedRun(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 8, 5, 0, 0, time.UTC)
+	candidates := []SlotCandidate{
+		{
+			RunID:         "dev-sac-350",
+			IssueID:       "SAC-350",
+			Workflow:      workflowDevFlow,
+			Slot:          SlotMacOSIOS,
+			Executing:     true,
+			SlotConfirmed: false,
+			EnqueuedAt:    now.Add(-20 * time.Minute),
+			StartedAt:     now.Add(-20 * time.Minute),
+		},
+		{
+			RunID:         "exp-qa-sweep",
+			IssueID:       "QA SWEEP",
+			Workflow:      workflowExploratoryFlow,
+			Slot:          SlotMacOSIOS,
+			Executing:     true,
+			SlotConfirmed: true,
+			EnqueuedAt:    now.Add(-6 * time.Minute),
+			StartedAt:     now.Add(-6 * time.Minute),
+		},
+	}
+
+	occ, assigns := ResolveSlotsForEnv(EnvProd, candidates, now)
+	if occ.MacOSIOS.ActiveRunID != "exp-qa-sweep" || occ.MacOSIOS.ActiveIssueID != "QA SWEEP" || occ.MacOSIOS.QueueDepth != 1 {
+		t.Fatalf("MacOSIOS = %+v, want QA SWEEP active with QueueDepth=1", occ.MacOSIOS)
+	}
+	if !assigns["exp-qa-sweep"].Active || assigns["dev-sac-350"].Active {
+		t.Fatalf("assignments = %+v, want QA SWEEP active and SAC-350 queued", assigns)
+	}
+	if assigns["dev-sac-350"].QueueBadge != "QUEUED #1 · BEHIND QA SWEEP" {
+		t.Fatalf("SAC-350 QueueBadge = %q, want %q", assigns["dev-sac-350"].QueueBadge, "QUEUED #1 · BEHIND QA SWEEP")
+	}
+}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hatchet-dev/hatchet/pkg/client/rest"
+	"github.com/hatchet-dev/hatchet/pkg/enums"
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/linear"
@@ -28,6 +29,7 @@ const (
 	DefaultLookback = 24 * time.Hour
 
 	defaultRunListLimit      int64 = 200
+	defaultSandboxListLimit  int64 = 50
 	defaultWorkflowListLimit int   = 200
 	workflowIDCacheTTL             = 60 * time.Second
 )
@@ -64,10 +66,11 @@ type hatchetTenantClient struct {
 	limit     int64
 	nowFn     func() time.Time
 
-	wfMu         sync.Mutex
-	cachedWfIDs  []uuid.UUID
-	cachedWfAt   time.Time
-	hasCachedWfs bool
+	wfMu            sync.Mutex
+	cachedWfIDs     []uuid.UUID
+	cachedSandboxID []uuid.UUID
+	cachedWfAt      time.Time
+	hasCachedWfs    bool
 }
 
 // NewHatchetTenantClient adapts a Hatchet SDK client into a strictly read-only TenantClient.
@@ -90,43 +93,50 @@ func (c *hatchetTenantClient) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (c *hatchetTenantClient) visibleWorkflowIDs(ctx context.Context) []uuid.UUID {
+func (c *hatchetTenantClient) workflowIDGroups(ctx context.Context) (visible []uuid.UUID, sandbox []uuid.UUID) {
 	if c == nil || c.workflows == nil {
-		return nil
+		return nil, nil
 	}
 	now := c.now()
 	c.wfMu.Lock()
 	if c.hasCachedWfs && now.Sub(c.cachedWfAt) < workflowIDCacheTTL {
-		ids := slices.Clone(c.cachedWfIDs)
+		vis := slices.Clone(c.cachedWfIDs)
+		sbx := slices.Clone(c.cachedSandboxID)
 		c.wfMu.Unlock()
-		return ids
+		return vis, sbx
 	}
 	c.wfMu.Unlock()
 
 	limit := defaultWorkflowListLimit
 	resp, err := c.workflows.List(ctx, &rest.WorkflowListParams{Limit: &limit})
 	if err != nil || resp == nil || resp.Rows == nil {
-		return nil
+		return nil, nil
 	}
 
-	ids := make([]uuid.UUID, 0, len(*resp.Rows))
+	vis := make([]uuid.UUID, 0, len(*resp.Rows))
+	sbx := make([]uuid.UUID, 0, 2)
 	for _, wf := range *resp.Rows {
-		if IsHiddenFloorWorkflow(wf.Name, "") {
-			continue
-		}
 		parsed, parseErr := uuid.Parse(strings.TrimSpace(wf.Metadata.Id))
 		if parseErr != nil {
 			continue
 		}
-		ids = append(ids, parsed)
+		if sandboxWorkflowSlot(wf.Name, "") != "" {
+			sbx = append(sbx, parsed)
+			continue
+		}
+		if IsHiddenFloorWorkflow(wf.Name, "") {
+			continue
+		}
+		vis = append(vis, parsed)
 	}
 
 	c.wfMu.Lock()
-	c.cachedWfIDs = slices.Clone(ids)
+	c.cachedWfIDs = slices.Clone(vis)
+	c.cachedSandboxID = slices.Clone(sbx)
 	c.cachedWfAt = now
 	c.hasCachedWfs = true
 	c.wfMu.Unlock()
-	return ids
+	return vis, sbx
 }
 
 func (c *hatchetTenantClient) ListRuns(ctx context.Context, since time.Time) ([]RawRun, error) {
@@ -144,8 +154,9 @@ func (c *hatchetTenantClient) ListRuns(ctx context.Context, since time.Time) ([]
 		OnlyTasks:       false,
 		IncludePayloads: &includePayloads,
 	}
-	if ids := c.visibleWorkflowIDs(ctx); len(ids) > 0 {
-		params.WorkflowIds = &ids
+	visibleIDs, sandboxIDs := c.workflowIDGroups(ctx)
+	if len(visibleIDs) > 0 {
+		params.WorkflowIds = &visibleIDs
 	}
 	resp, err := c.runs.List(ctx, params)
 	if err != nil {
@@ -155,15 +166,57 @@ func (c *hatchetTenantClient) ListRuns(ctx context.Context, since time.Time) ([]
 		return []RawRun{}, nil
 	}
 
+	allRaw := make([]RawRun, 0, len(resp.Rows))
 	out := make([]RawRun, 0, len(resp.Rows))
 	for _, row := range resp.Rows {
 		raw := taskSummaryToRawRun(row)
+		allRaw = append(allRaw, raw)
 		if IsHiddenFloorWorkflow(raw.Workflow, raw.DisplayName) {
 			continue
 		}
 		out = append(out, raw)
 	}
+	attachSandboxSlotHints(out, extractSandboxSlotHints(allRaw))
+	if len(sandboxIDs) > 0 && hasNonTerminalRuns(out) {
+		if hints := c.activeSandboxSlotHints(ctx, since, sandboxIDs); len(hints) > 0 {
+			attachSandboxSlotHints(out, hints)
+		}
+	}
 	return out, nil
+}
+
+func (c *hatchetTenantClient) activeSandboxSlotHints(ctx context.Context, since time.Time, sandboxIDs []uuid.UUID) map[string]SandboxSlotHint {
+	if c == nil || c.runs == nil || len(sandboxIDs) == 0 {
+		return nil
+	}
+	limit := defaultSandboxListLimit
+	includePayloads := true
+	statuses := []rest.V1TaskStatus{enums.V1TaskStatusRUNNING, enums.V1TaskStatusQUEUED}
+	resp, err := c.runs.List(ctx, rest.V1WorkflowRunListParams{
+		Since:           since,
+		Limit:           &limit,
+		Statuses:        &statuses,
+		WorkflowIds:     &sandboxIDs,
+		OnlyTasks:       false,
+		IncludePayloads: &includePayloads,
+	})
+	if err != nil || resp == nil || len(resp.Rows) == 0 {
+		return nil
+	}
+	sandboxRuns := make([]RawRun, 0, len(resp.Rows))
+	for _, row := range resp.Rows {
+		sandboxRuns = append(sandboxRuns, taskSummaryToRawRun(row))
+	}
+	return extractSandboxSlotHints(sandboxRuns)
+}
+
+func hasNonTerminalRuns(runs []RawRun) bool {
+	for _, run := range runs {
+		if !isTerminalStatus(run.Status) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *hatchetTenantClient) GetRun(ctx context.Context, runID string) (RawRun, error) {
@@ -181,7 +234,26 @@ func (c *hatchetTenantClient) GetRun(ctx context.Context, runID string) (RawRun,
 	if details == nil {
 		return RawRun{}, fmt.Errorf("cockpit: empty workflow run details for %s", parsedID)
 	}
-	return workflowDetailsToRawRun(details), nil
+	raw := workflowDetailsToRawRun(details)
+	c.attachSandboxHintToRun(ctx, &raw)
+	return raw, nil
+}
+
+func (c *hatchetTenantClient) attachSandboxHintToRun(ctx context.Context, raw *RawRun) {
+	if raw == nil || isTerminalStatus(raw.Status) {
+		return
+	}
+	_, sandboxIDs := c.workflowIDGroups(ctx)
+	if len(sandboxIDs) == 0 {
+		return
+	}
+	hints := c.activeSandboxSlotHints(ctx, c.now().Add(-DefaultLookback), sandboxIDs)
+	hint, ok := hints[strings.TrimSpace(raw.RunID)]
+	if !ok {
+		return
+	}
+	h := hint
+	raw.SandboxHint = &h
 }
 
 func taskSummaryToRawRun(row rest.V1TaskSummary) RawRun {
@@ -417,7 +489,9 @@ func (s *Store) FloorWithEnricher(ctx context.Context, filter FloorFilter, enric
 	if err != nil {
 		return FloorResponse{}, err
 	}
+	hints := extractSandboxSlotHints(runs)
 	runs = filterVisibleFloorRuns(runs)
+	attachSandboxSlotHints(runs, hints)
 	if enrich != nil && len(runs) > 0 {
 		enrich(ctx, env, runs)
 	}

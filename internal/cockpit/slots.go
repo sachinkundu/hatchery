@@ -26,6 +26,7 @@ type SlotCandidate struct {
 	Slot             string
 	VerifyingIssueID string
 	Executing        bool
+	SlotConfirmed    bool
 	EnqueuedAt       time.Time
 	StartedAt        time.Time
 }
@@ -215,6 +216,12 @@ func resolveQueueBlockers(state SlotState) (string, int) {
 }
 
 func compareExecutingCandidates(a, b SlotCandidate) int {
+	if a.SlotConfirmed != b.SlotConfirmed {
+		if a.SlotConfirmed {
+			return -1
+		}
+		return 1
+	}
 	ta := effectiveStartTime(a)
 	tb := effectiveStartTime(b)
 	if c := ta.Compare(tb); c != 0 {
