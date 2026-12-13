@@ -101,6 +101,9 @@ type FloorRow struct {
 	BlockingIssueID     string      `json:"blocking_issue_id,omitempty"`
 	HeartbeatState      string      `json:"heartbeat_state"`
 	HeartbeatAgeSeconds float64     `json:"heartbeat_age_seconds"`
+	CurrentAction       string      `json:"current_action,omitempty"`
+	CurrentActionKind   string      `json:"current_action_kind,omitempty"`
+	ActionAgeSeconds    float64     `json:"action_age_seconds,omitempty"`
 	ElapsedSeconds      float64     `json:"elapsed_seconds"`
 	WaitSeconds         float64     `json:"wait_seconds,omitempty"`
 	MovedAgoSeconds     float64     `json:"moved_ago_seconds,omitempty"`
@@ -127,6 +130,9 @@ type RunDetail struct {
 	ActivePhase         string          `json:"active_phase"`
 	HeartbeatState      string          `json:"heartbeat_state"`
 	HeartbeatAgeSeconds float64         `json:"heartbeat_age_seconds"`
+	CurrentAction       string          `json:"current_action,omitempty"`
+	CurrentActionKind   string          `json:"current_action_kind,omitempty"`
+	ActionAgeSeconds    float64         `json:"action_age_seconds,omitempty"`
 	ElapsedSeconds      float64         `json:"elapsed_seconds"`
 	TotalCostUSD        float64         `json:"total_cost_usd"`
 	TotalTokens         int             `json:"total_tokens"`

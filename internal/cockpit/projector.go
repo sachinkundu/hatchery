@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"hatchery/internal/trajectory"
 )
 
 const (
@@ -113,46 +115,53 @@ type phaseSpec struct {
 }
 
 type runContext struct {
-	run               RawRun
-	workflow          string
-	issueID           string
-	issueURL          string
-	repo              string
-	gitProvider       string
-	gitRemote         string
-	title             string
-	codeRunner        string
-	changeDir         string
-	proposalPRNumber  int
-	proposalPRURL     string
-	designPRNumber    int
-	designPRURL       string
-	codePRNumber      int
-	codePRURL         string
-	finalState        string
-	autoMerged        bool
-	shortCircuited    bool
-	prApproved        bool
-	verifyingIssueID  string
-	explicitStatus    string
-	needsHuman        bool
-	needsHumanReason  string
-	awaitingApproval  string
-	prOpenedAt        time.Time
-	trace             []string
-	modelsByRole      map[string]string
-	tasksByName       map[string]RawTaskRun
-	projectName       string
-	recordedIssueID   string
-	outputCodeRunner  string
-	feedbackSource    string
-	submissionID      string
-	feedbackKind      string
-	disposition       string
-	matchedIssueID    string
-	duplicateDelivery bool
-	feedbackSummary   string
-	intakeState       string
+	run                    RawRun
+	workflow               string
+	issueID                string
+	issueURL               string
+	repo                   string
+	gitProvider            string
+	gitRemote              string
+	title                  string
+	codeRunner             string
+	changeDir              string
+	proposalPRNumber       int
+	proposalPRURL          string
+	designPRNumber         int
+	designPRURL            string
+	codePRNumber           int
+	codePRURL              string
+	finalState             string
+	autoMerged             bool
+	shortCircuited         bool
+	prApproved             bool
+	verifyingIssueID       string
+	explicitStatus         string
+	needsHuman             bool
+	needsHumanReason       string
+	awaitingApproval       string
+	prOpenedAt             time.Time
+	trace                  []string
+	modelsByRole           map[string]string
+	tasksByName            map[string]RawTaskRun
+	projectName            string
+	recordedIssueID        string
+	outputCodeRunner       string
+	feedbackSource         string
+	submissionID           string
+	feedbackKind           string
+	disposition            string
+	matchedIssueID         string
+	duplicateDelivery      bool
+	feedbackSummary        string
+	intakeState            string
+	currentAction          string
+	currentActionKind      string
+	actionStartedAt        time.Time
+	foldedHeartbeatState   string
+	foldedHeartbeatHealthy bool
+	hasFoldedHeartbeat     bool
+	foldedHeartbeatAt      time.Time
 }
 
 var (
@@ -305,7 +314,7 @@ func ProjectRunDetail(run RawRun, env string, project ProjectMeta, now time.Time
 
 	activePhase := resolveActivePhaseKey(phases)
 	executing := isActivelyExecuting(rc) && !isNeedsHumanGate(rc) && !isAwaitingPRApproval(rc)
-	hbState, hbAge := classifyRunHeartbeat(executing, latestRunEventTime(run), now)
+	hb := resolveRunHeartbeat(executing, rc, now)
 	elapsed := computeRunElapsed(run, now)
 
 	activity := sanitizeActivityEntries(run.LiveActivity)
@@ -323,8 +332,11 @@ func ProjectRunDetail(run RawRun, env string, project ProjectMeta, now time.Time
 		RunState:            deriveRunDetailState(rc),
 		Slot:                SlotForCodeRunner(rc.codeRunner),
 		ActivePhase:         activePhase,
-		HeartbeatState:      hbState,
-		HeartbeatAgeSeconds: hbAge,
+		HeartbeatState:      hb.state,
+		HeartbeatAgeSeconds: hb.ageSeconds,
+		CurrentAction:       hb.action,
+		CurrentActionKind:   hb.actionKind,
+		ActionAgeSeconds:    hb.actionAgeSeconds,
 		ElapsedSeconds:      elapsed,
 		TotalCostUSD:        roundUSD(totalCost),
 		TotalTokens:         totalTokens,
@@ -498,7 +510,45 @@ func applyPayloadToContext(rc *runContext, m map[string]any) {
 	applyIdentityFields(rc, m)
 	applyPRFields(rc, m)
 	applyStatusFields(rc, m)
+	applyHeartbeatFields(rc, m)
 	applyWorkflowSpecificFields(rc, m)
+}
+
+func applyHeartbeatFields(rc *runContext, m map[string]any) {
+	if v := getString(m, "current_action"); v != "" {
+		rc.currentAction = v
+	}
+	if v := getString(m, "current_action_kind"); v != "" {
+		rc.currentActionKind = strings.ToLower(v)
+	}
+	if v := getString(m, "action_started_at"); v != "" {
+		if t, err := parseFlexibleRFC3339(v); err == nil {
+			rc.actionStartedAt = t
+		}
+	}
+	if v := getString(m, "heartbeat_state"); v != "" {
+		rc.foldedHeartbeatState = strings.ToLower(v)
+		rc.hasFoldedHeartbeat = true
+	}
+	if raw, ok := m["heartbeat_vm_healthy"]; ok {
+		if b, ok := raw.(bool); ok {
+			rc.foldedHeartbeatHealthy = b
+			rc.hasFoldedHeartbeat = true
+		}
+	}
+	if v := getString(m, "heartbeat_at"); v != "" {
+		if t, err := parseFlexibleRFC3339(v); err == nil {
+			rc.foldedHeartbeatAt = t
+			rc.hasFoldedHeartbeat = true
+		}
+	}
+}
+
+func parseFlexibleRFC3339(raw string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, nil
+	}
+	return time.Parse(time.RFC3339, raw)
 }
 
 func applyIdentityFields(rc *runContext, m map[string]any) {
@@ -1874,7 +1924,7 @@ func buildActiveFloorRow(rc runContext, phases []PhaseDetail, assign SlotAssignm
 		}
 	}
 
-	hbState, hbAge := classifyRunHeartbeat(true, latestRunEventTime(rc.run), now)
+	hb := resolveRunHeartbeat(true, rc, now)
 	return FloorRow{
 		RunID:               rc.run.RunID,
 		IssueID:             rc.issueID,
@@ -1885,8 +1935,11 @@ func buildActiveFloorRow(rc runContext, phases []PhaseDetail, assign SlotAssignm
 		PhaseTrail:          trail,
 		CurrentStatus:       deriveActiveCurrentStatus(rc),
 		Slot:                assign.Slot,
-		HeartbeatState:      hbState,
-		HeartbeatAgeSeconds: hbAge,
+		HeartbeatState:      hb.state,
+		HeartbeatAgeSeconds: hb.ageSeconds,
+		CurrentAction:       hb.action,
+		CurrentActionKind:   hb.actionKind,
+		ActionAgeSeconds:    hb.actionAgeSeconds,
 		ElapsedSeconds:      elapsed,
 	}
 }
@@ -2085,6 +2138,61 @@ func activePhaseLabel(phases []PhaseDetail) string {
 		}
 	}
 	return ""
+}
+
+type resolvedHeartbeat struct {
+	state            string
+	ageSeconds       float64
+	action           string
+	actionKind       string
+	actionAgeSeconds float64
+}
+
+func resolveRunHeartbeat(active bool, rc runContext, now time.Time) resolvedHeartbeat {
+	if !active {
+		return resolvedHeartbeat{state: hbIdle}
+	}
+	if !rc.hasFoldedHeartbeat {
+		state, age := classifyRunHeartbeat(true, latestRunEventTime(rc.run), now)
+		return resolvedHeartbeat{state: state, ageSeconds: age}
+	}
+
+	hbAt := rc.foldedHeartbeatAt
+	if hbAt.IsZero() {
+		hbAt = latestRunEventTime(rc.run)
+	}
+	var hbAge float64
+	if !hbAt.IsZero() {
+		hbAge = max(now.Sub(hbAt).Seconds(), 0)
+	}
+	var actionAge float64
+	if !rc.actionStartedAt.IsZero() {
+		actionAge = max(now.Sub(rc.actionStartedAt).Seconds(), 0)
+	} else if rc.currentAction != "" {
+		actionAge = hbAge
+	}
+
+	var state string
+	switch {
+	case !rc.foldedHeartbeatHealthy:
+		state = hbStalled
+	case rc.currentActionKind == trajectory.ActionKindCIWait:
+		state = hbThinking
+	case hbAge > HeartbeatStalledAfter.Seconds():
+		state = hbStalled
+	case rc.foldedHeartbeatState == hbLive || rc.foldedHeartbeatState == hbThinking || rc.foldedHeartbeatState == hbStalled:
+		state = rc.foldedHeartbeatState
+	default:
+		state, _ = classifyRunHeartbeat(true, hbAt, now)
+	}
+
+	return resolvedHeartbeat{
+		state:            state,
+		ageSeconds:       hbAge,
+		action:           rc.currentAction,
+		actionKind:       rc.currentActionKind,
+		actionAgeSeconds: actionAge,
+	}
 }
 
 func classifyRunHeartbeat(active bool, lastEventAt, now time.Time) (string, float64) {

@@ -197,12 +197,23 @@
     const age = Number(detail && detail.heartbeat_age_seconds);
     const hasAge = Number.isFinite(age) && age > 0;
     const ageSuffix = hasAge ? ` · ${formatDuration(age).toUpperCase()} AGO` : '';
+    const action = String((detail && detail.current_action) || '').trim();
+    const actionAge = Number(detail && detail.action_age_seconds);
+    const effectiveActionAge = Number.isFinite(actionAge) && actionAge >= 0 ? actionAge : age;
+    const actionSuffix = Number.isFinite(effectiveActionAge) && effectiveActionAge > 0
+      ? ` · ${formatDuration(effectiveActionAge).toUpperCase()}`
+      : '';
 
-    if (state === 'thinking') {
-      return { state: 'thinking', dotClass: 'dot-gold', label: `THINKING${ageSuffix}` };
-    }
     if (state === 'stalled') {
       return { state: 'stalled', dotClass: 'dot-coral', label: `STALLED${ageSuffix}` };
+    }
+    if (action) {
+      const dotClass = state === 'thinking' ? 'dot-gold' : 'dot-mint';
+      const normalizedState = state === 'thinking' ? 'thinking' : 'live';
+      return { state: normalizedState, dotClass, label: `${action.toUpperCase()}${actionSuffix}` };
+    }
+    if (state === 'thinking') {
+      return { state: 'thinking', dotClass: 'dot-gold', label: `THINKING${ageSuffix}` };
     }
     return { state: 'live', dotClass: 'dot-mint', label: `LIVE${ageSuffix}` };
   }

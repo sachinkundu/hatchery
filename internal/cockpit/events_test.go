@@ -373,3 +373,83 @@ func TestFoldStreamEnvelopesIntoRun_PostGateLedgerStepLifecycle(t *testing.T) {
 		t.Fatalf("expected awaiting_approval cleared on done, got %v", runProposal.Metadata["awaiting_approval"])
 	}
 }
+
+func TestClassifyActionHeartbeat(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		actionKind string
+		idleFor    time.Duration
+		vmHealthy  bool
+		queued     bool
+		want       HeartbeatState
+	}{
+		{name: "active tool command stays live past 60s", actionKind: trajectory.ActionKindToolCommand, idleFor: 8 * time.Minute, vmHealthy: true, want: HeartbeatLive},
+		{name: "direct stage command stays live past 60s", actionKind: trajectory.ActionKindStageCommand, idleFor: 5 * time.Minute, vmHealthy: true, want: HeartbeatLive},
+		{name: "ci wait stays thinking", actionKind: trajectory.ActionKindCIWait, idleFor: 10 * time.Minute, vmHealthy: true, want: HeartbeatThinking},
+		{name: "llm thinking under 15s is live", actionKind: trajectory.ActionKindLLMThinking, idleFor: 10 * time.Second, vmHealthy: true, want: HeartbeatLive},
+		{name: "llm thinking at 90s stays thinking", actionKind: trajectory.ActionKindLLMThinking, idleFor: 90 * time.Second, vmHealthy: true, want: HeartbeatThinking},
+		{name: "llm thinking at 15m stalls", actionKind: trajectory.ActionKindLLMThinking, idleFor: 15 * time.Minute, vmHealthy: true, want: HeartbeatStalled},
+		{name: "unhealthy vm stalls tool command immediately", actionKind: trajectory.ActionKindToolCommand, idleFor: 2 * time.Second, vmHealthy: false, want: HeartbeatStalled},
+		{name: "queued overrides action", actionKind: trajectory.ActionKindToolCommand, idleFor: 0, vmHealthy: true, queued: true, want: HeartbeatQueued},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := ClassifyActionHeartbeat(tc.actionKind, tc.idleFor, tc.vmHealthy, tc.queued); got != tc.want {
+				t.Fatalf("ClassifyActionHeartbeat(%q, %v, vmHealthy=%v, queued=%v) = %q, want %q",
+					tc.actionKind, tc.idleFor, tc.vmHealthy, tc.queued, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFoldStreamEnvelopesIntoRun_HeartbeatActionLifecycle(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC)
+	run := RawRun{RunID: "run-act-1", Workflow: "dev-flow", Status: "RUNNING", CreatedAt: t0.Add(-10 * time.Minute)}
+
+	FoldStreamEnvelopesIntoRun(&run, []StreamEnvelope{
+		{
+			Type:      EventHeartbeat,
+			Phase:     "build",
+			Timestamp: t0,
+			Heartbeat: &HeartbeatPayload{
+				State:         HeartbeatLive,
+				VMHealthy:     true,
+				Action:        "Running demo",
+				ActionKind:    trajectory.ActionKindToolCommand,
+				ActionSeconds: 120,
+			},
+		},
+	})
+	if got := run.Metadata["current_action"]; got != "Running demo" {
+		t.Fatalf("current_action = %v, want Running demo", got)
+	}
+	if got := run.Metadata["current_action_kind"]; got != trajectory.ActionKindToolCommand {
+		t.Fatalf("current_action_kind = %v, want %q", got, trajectory.ActionKindToolCommand)
+	}
+	if got := run.Metadata["heartbeat_state"]; got != string(HeartbeatLive) {
+		t.Fatalf("heartbeat_state = %v, want live", got)
+	}
+
+	// Waiting gate clears active action metadata.
+	FoldStreamEnvelopesIntoRun(&run, []StreamEnvelope{
+		{
+			Type:      EventPhaseTransition,
+			Phase:     "final_pr",
+			Timestamp: t0.Add(time.Minute),
+			PhaseTransition: &PhaseTransitionPayload{
+				Phase:    "final_pr",
+				State:    "waiting",
+				Status:   "Awaiting PR Approval",
+				PRNumber: 29,
+			},
+		},
+	})
+	if _, exists := run.Metadata["current_action"]; exists {
+		t.Fatalf("expected current_action cleared on waiting transition, got %v", run.Metadata["current_action"])
+	}
+}

@@ -832,6 +832,9 @@
     const hbState = String(hb.state || item.heartbeat_state || 'live').toLowerCase();
     const age = hb.age_seconds ?? item.heartbeat_age_seconds ?? item.last_event_age_seconds;
     const ageStr = age !== undefined && age !== null ? formatDuration(age) : '';
+    const action = String(hb.action || item.current_action || '').trim();
+    const actionAge = hb.action_seconds ?? item.action_age_seconds ?? age;
+    const actionAgeStr = actionAge !== undefined && actionAge !== null ? formatDuration(actionAge) : '';
 
     if (hbState === 'stalled') {
       return {
@@ -841,16 +844,20 @@
       };
     }
     if (hbState === 'thinking') {
+      const label = action ? action.toUpperCase() : 'THINKING';
+      const dur = action ? actionAgeStr : ageStr;
       return {
         state: 'thinking',
         dotClass: 'dot-gold',
-        text: hb.label || (ageStr ? `THINKING ${ageStr}` : 'THINKING'),
+        text: hb.label || (dur ? `${label} ${dur}` : label),
       };
     }
+    const label = action ? action.toUpperCase() : 'LIVE';
+    const dur = action ? actionAgeStr : ageStr;
     return {
       state: 'live',
       dotClass: 'dot-mint',
-      text: hb.label || (ageStr ? `LIVE ${ageStr}` : 'LIVE'),
+      text: hb.label || (dur ? `${label} ${dur}` : label),
     };
   }
 

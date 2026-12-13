@@ -266,6 +266,7 @@ func runIOSCommand(
 	}
 	jobID := ctx.WorkflowRunId()
 	jobDir := filepath.Join(base, jobID)
+	emitMacStageHeartbeat(ctx, pub, input, "Preparing workspace", trajectory.ActionKindStageCommand)
 	workDir, err := prepareStepWorkspace(ctx, base, jobID, input)
 	if err != nil {
 		return microvm.Result{}, err
@@ -550,25 +551,52 @@ func safeMacLog(ctx hatchet.Context, msg string) {
 }
 
 type macLiveStreamTap struct {
-	ctx           hatchet.Context
-	pubCtx        context.Context
-	publisher     macStreamPublisher
-	topic         string
-	runID         string
-	issueID       string
-	phase         string
-	stepID        string
-	model         string
-	modelsCfg     models.Config
-	mu            sync.Mutex
-	acc           *trajectory.StreamAccumulator
-	lastActivity  time.Time
-	lastHeartbeat cockpit.HeartbeatState
-	queue         chan cockpit.StreamEnvelope
-	stopHB        chan struct{}
-	hbDone        chan struct{}
-	pubDone       chan struct{}
-	closed        bool
+	ctx             hatchet.Context
+	pubCtx          context.Context
+	publisher       macStreamPublisher
+	topic           string
+	runID           string
+	issueID         string
+	phase           string
+	stepID          string
+	command         string
+	model           string
+	modelsCfg       models.Config
+	mu              sync.Mutex
+	acc             *trajectory.StreamAccumulator
+	lastActivity    time.Time
+	lastHeartbeat   cockpit.HeartbeatState
+	lastHeartbeatAt time.Time
+	lastActionLabel string
+	lastActionKind  string
+	actionStartedAt time.Time
+	queue           chan cockpit.StreamEnvelope
+	stopHB          chan struct{}
+	hbDone          chan struct{}
+	pubDone         chan struct{}
+	closed          bool
+}
+
+func emitMacStageHeartbeat(ctx hatchet.Context, pub macStreamPublisher, input microvm.StepInput, action, actionKind string) {
+	runID := resolveMacStreamRunID(ctx, input)
+	if pub == nil || runID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	_ = pub.Publish(context.Background(), cockpit.RunStreamTopic(runID), cockpit.StreamEnvelope{
+		Type:          cockpit.EventHeartbeat,
+		WorkflowRunID: runID,
+		IssueID:       strings.TrimSpace(input.IssueID),
+		Phase:         strings.TrimSpace(input.Phase),
+		Timestamp:     now,
+		Heartbeat: &cockpit.HeartbeatPayload{
+			State:      cockpit.HeartbeatLive,
+			VMHealthy:  true,
+			Message:    macStreamSlotName,
+			Action:     action,
+			ActionKind: actionKind,
+		},
+	})
 }
 
 func startMacLiveStreamTap(runCtx context.Context, hctx hatchet.Context, spec macExecSpec) *macLiveStreamTap {
@@ -586,6 +614,7 @@ func startMacLiveStreamTap(runCtx context.Context, hctx hatchet.Context, spec ma
 		issueID:      strings.TrimSpace(spec.IssueID),
 		phase:        strings.TrimSpace(spec.Phase),
 		stepID:       strings.TrimSpace(spec.Stage),
+		command:      spec.Command,
 		model:        strings.TrimSpace(spec.Model),
 		modelsCfg:    models.DefaultConfig(),
 		acc:          trajectory.NewStreamAccumulator(spec.WorkDir),
@@ -680,13 +709,48 @@ func (t *macLiveStreamTap) emitHeartbeat(vmHealthy bool) {
 	}
 }
 
+func (t *macLiveStreamTap) currentActionLocked() trajectory.ActiveAction {
+	if t.acc != nil {
+		if act := t.acc.CurrentAction(); act != nil && strings.TrimSpace(act.Label) != "" {
+			return *act
+		}
+	}
+	return trajectory.DescribeStageAction(t.stepID, t.command, t.model)
+}
+
+func (t *macLiveStreamTap) trackHeartbeatActionLocked(vmHealthy bool, now time.Time) (trajectory.ActiveAction, bool) {
+	if !vmHealthy {
+		return trajectory.ActiveAction{}, false
+	}
+	action := t.currentActionLocked()
+	if action.Label == t.lastActionLabel && action.Kind == t.lastActionKind && !t.actionStartedAt.IsZero() {
+		return action, false
+	}
+	t.lastActionLabel = action.Label
+	t.lastActionKind = action.Kind
+	t.actionStartedAt = now
+	return action, true
+}
+
 func (t *macLiveStreamTap) nextHeartbeatLocked(vmHealthy bool, now time.Time) (cockpit.StreamEnvelope, bool) {
 	idleFor := max(now.Sub(t.lastActivity), 0)
-	state := cockpit.ClassifyHeartbeat(idleFor, vmHealthy, false)
-	if state == t.lastHeartbeat {
+	action, actionChanged := t.trackHeartbeatActionLocked(vmHealthy, now)
+	state := cockpit.ClassifyActionHeartbeat(action.Kind, idleFor, vmHealthy, false)
+	keepaliveDue := vmHealthy && (t.lastHeartbeatAt.IsZero() || now.Sub(t.lastHeartbeatAt) >= cockpit.HeartbeatKeepaliveInterval)
+	if state == t.lastHeartbeat && !actionChanged && !keepaliveDue {
 		return cockpit.StreamEnvelope{}, false
 	}
 	t.lastHeartbeat = state
+	t.lastHeartbeatAt = now
+
+	var actionFor time.Duration
+	if !t.actionStartedAt.IsZero() && now.After(t.actionStartedAt) {
+		actionFor = now.Sub(t.actionStartedAt)
+	}
+	idleSeconds := 0
+	if state == cockpit.HeartbeatStalled {
+		idleSeconds = int(idleFor.Seconds())
+	}
 	return cockpit.StreamEnvelope{
 		Type:          cockpit.EventHeartbeat,
 		WorkflowRunID: t.runID,
@@ -694,10 +758,13 @@ func (t *macLiveStreamTap) nextHeartbeatLocked(vmHealthy bool, now time.Time) (c
 		Phase:         t.phase,
 		Timestamp:     now,
 		Heartbeat: &cockpit.HeartbeatPayload{
-			State:       state,
-			IdleSeconds: int(idleFor.Seconds()),
-			VMHealthy:   vmHealthy,
-			Message:     macStreamSlotName,
+			State:         state,
+			IdleSeconds:   idleSeconds,
+			VMHealthy:     vmHealthy,
+			Message:       macStreamSlotName,
+			Action:        action.Label,
+			ActionKind:    action.Kind,
+			ActionSeconds: int(actionFor.Seconds()),
 		},
 	}, true
 }

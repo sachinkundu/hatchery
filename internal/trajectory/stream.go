@@ -109,6 +109,11 @@ type StreamAccumulator struct {
 	ocTurnTexts       []openCodeTextSegment
 	ocVerdictEmitted  bool
 	ocStepSeq         int
+	currentAction     *ActiveAction
+	activeAgyTools    map[int]ActiveAction
+	activeAgyOrder    []int
+	activeOCTools     map[string]ActiveAction
+	activeOCOrder     []string
 }
 
 // NewStreamAccumulator constructs a StreamAccumulator that strips repoRoot and
@@ -184,6 +189,16 @@ func (a *StreamAccumulator) Model() string {
 	return a.model
 }
 
+// CurrentAction returns a copy of the currently executing action observed in the stream,
+// or nil when no structured action is active.
+func (a *StreamAccumulator) CurrentAction() *ActiveAction {
+	if a == nil || a.currentAction == nil {
+		return nil
+	}
+	cp := *a.currentAction
+	return &cp
+}
+
 func (a *StreamAccumulator) processLine(rawLine string, out *[]SemanticDelta) {
 	line := strings.TrimSpace(rawLine)
 	if !strings.HasPrefix(line, "{") {
@@ -235,6 +250,9 @@ func (a *StreamAccumulator) handleAgyEvent(evt rawStreamEvent, out *[]SemanticDe
 		if cwd := normalizePrefix(Sanitize(evt.Init.Cwd)); cwd != "" {
 			a.detectedCwd = cwd
 		}
+		if a.currentAction == nil {
+			a.currentAction = llmThinkingAction()
+		}
 		if a.recordModel(evt.Init.Model) {
 			a.appendDelta(out, SemanticDelta{
 				Kind:      SemanticStepState,
@@ -264,7 +282,14 @@ func (a *StreamAccumulator) handleAgyStepUpdate(su *rawStepUpdate, out *[]Semant
 		}
 	}
 	if isActiveStepState(st.step.State) {
+		a.recordActiveAgyStep(st.step, toolName)
 		return
+	}
+
+	if isToolStep(st.step) {
+		a.finishActiveAgyTool(st.step.Index)
+	} else if st.step.Type == "agent_response" && len(a.activeAgyTools) == 0 {
+		a.currentAction = llmThinkingAction()
 	}
 
 	if !st.emitted {
@@ -334,6 +359,7 @@ func (a *StreamAccumulator) handleAgyResult(res *ResultEnvelope, out *[]Semantic
 	if res == nil {
 		return
 	}
+	a.clearActiveActions()
 	a.flushReadBurst(out)
 
 	clean := sanitizeResult(*res)
@@ -378,12 +404,21 @@ func (a *StreamAccumulator) handleOpenCodeEvent(evt openCodeEvent, out *[]Semant
 		a.ocStepSeq++
 		a.ocTurnTexts = nil
 		a.ocVerdictEmitted = false
+		if len(a.activeOCTools) == 0 {
+			a.currentAction = llmThinkingAction()
+		}
 		if modelChanged {
 			a.emitStepState("running", "Model "+a.model, a.ocStepSeq, 0, out)
 		}
 	case "reasoning":
+		if len(a.activeOCTools) == 0 {
+			a.currentAction = llmThinkingAction()
+		}
 		a.handleOpenCodeReasoning(evt.Part, out)
 	case "text":
+		if len(a.activeOCTools) == 0 {
+			a.currentAction = llmThinkingAction()
+		}
 		a.handleOpenCodeText(evt.Part, out)
 	case "tool_use":
 		a.handleOpenCodeToolUse(evt.Part, out)
@@ -466,8 +501,12 @@ func (a *StreamAccumulator) handleOpenCodeToolUse(part *openCodePart, out *[]Sem
 		return
 	}
 	if call.state != nil && isActiveStepState(call.state.Status) {
+		if !isMetadataOnlyTool(call.toolName) {
+			a.trackActiveOCTool(callID, a.describeActiveTool(call.toolName, params))
+		}
 		return
 	}
+	a.finishActiveOCTool(callID)
 	call.emitted = true
 	exitCode := detectOpenCodeExitCode(call.state)
 	dur := 0.0
@@ -520,14 +559,18 @@ func (a *StreamAccumulator) handleOpenCodeStepFinish(part *openCodePart, out *[]
 	state := "running"
 	summary := "Step completed"
 	if strings.EqualFold(reason, "stop") {
+		a.clearActiveActions()
 		a.flushReadBurst(out)
 		state = "done"
 		summary = "Completed"
+	} else if len(a.activeOCTools) == 0 {
+		a.currentAction = llmThinkingAction()
 	}
 	a.emitStepState(state, summary, a.ocStepSeq, 0, out)
 }
 
 func (a *StreamAccumulator) handleOpenCodeError(evt openCodeEvent, out *[]SemanticDelta) {
+	a.clearActiveActions()
 	a.flushReadBurst(out)
 	rawErr := evt.Error
 	trimmedErr := strings.TrimSpace(string(rawErr))

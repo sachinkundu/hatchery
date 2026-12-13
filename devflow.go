@@ -23,6 +23,7 @@ import (
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
 	"hatchery/internal/prompts"
+	"hatchery/internal/trajectory"
 )
 
 const (
@@ -1391,7 +1392,7 @@ func runCIWindow(
 		if state.usesLocalCI() {
 			passed, summary, logs, err = observeLocalCIOnce(ctx, rt, state)
 		} else {
-			passed, summary, logs, err = observeCIOnce(ctx, provider, state.Repo, state.HeadSHA)
+			passed, summary, logs, err = observeCIOnce(ctx, rt, state, provider, state.Repo, state.HeadSHA)
 		}
 		if err != nil {
 			return false, lastSummary, lastLogs, err
@@ -1412,17 +1413,45 @@ func runCIWindow(
 	return false, lastSummary, lastLogs, nil
 }
 
-func observeCIOnce(ctx hatchet.DurableContext, provider forge.Provider, repo, sha string) (bool, string, string, error) {
-	status, err := provider.GetCIStatus(ctx, repo, sha)
-	for err == nil && status.State == forge.CIStatePending {
+func emitCIWaitHeartbeat(ctx hatchet.DurableContext, rt devFlowRuntime, state *devFlowState) {
+	if state == nil {
+		return
+	}
+	ciPhase := "build"
+	if strings.TrimSpace(state.ChangeID) == "" {
+		ciPhase = "ci_and_merge"
+	}
+	rt.emitActionHeartbeat(ctx, state.IssueID, ciPhase, "Waiting on CI", trajectory.ActionKindCIWait, cockpit.HeartbeatThinking)
+}
+
+func waitForPendingCI(ctx hatchet.DurableContext, rt devFlowRuntime, state *devFlowState, provider forge.Provider, repo, sha string, status forge.CIStatus) (forge.CIStatus, error, error) {
+	var statusErr error
+	emittedWait := false
+	for statusErr == nil && status.State == forge.CIStatePending {
+		if !emittedWait {
+			emitCIWaitHeartbeat(ctx, rt, state)
+			emittedWait = true
+		}
 		evt, waitErr := waitForgeCIEvent(ctx, repo, sha)
 		if waitErr != nil {
-			return false, "", "", fmt.Errorf("wait for CI webhook on %s: %w", sha, waitErr)
+			return status, fmt.Errorf("wait for CI webhook on %s: %w", sha, waitErr), nil
 		}
-		status, err = provider.GetCIStatus(ctx, repo, sha)
-		if err == nil && status.State == forge.CIStatePending && len(status.Jobs) == 0 && evt.State != "" {
+		status, statusErr = provider.GetCIStatus(ctx, repo, sha)
+		if statusErr == nil && status.State == forge.CIStatePending && len(status.Jobs) == 0 && evt.State != "" {
 			status.State = forge.CIState(evt.State)
 			status.Summary = "reported via webhook: " + evt.State
+		}
+	}
+	return status, nil, statusErr
+}
+
+func observeCIOnce(ctx hatchet.DurableContext, rt devFlowRuntime, state *devFlowState, provider forge.Provider, repo, sha string) (bool, string, string, error) {
+	status, err := provider.GetCIStatus(ctx, repo, sha)
+	if err == nil && status.State == forge.CIStatePending {
+		var waitErr error
+		status, waitErr, err = waitForPendingCI(ctx, rt, state, provider, repo, sha, status)
+		if waitErr != nil {
+			return false, "", "", waitErr
 		}
 	}
 	if err == nil && status.State == forge.CIStateSuccess {

@@ -986,18 +986,17 @@ func TestSandboxPollerLiveRangeTailAndHeartbeats(t *testing.T) {
 	if done, _, err := p.step(); done || err != nil {
 		t.Fatalf("step 3: done=%v err=%v", done, err)
 	}
-	// Step 4: +20s idle -> HeartbeatThinking.
+	// Step 4: +20s idle -> HeartbeatThinking (LLM thinking).
 	now = now.Add(20 * time.Second)
 	if done, _, err := p.step(); done || err != nil {
 		t.Fatalf("step 4: done=%v err=%v", done, err)
 	}
-	// Step 5: +65s total idle -> HeartbeatStalled (vmHealthy=true).
+	// Step 5: +65s total idle -> stays HeartbeatThinking via keepalive (healthy LLM turn does not false-stall at 60s).
 	now = now.Add(45 * time.Second)
 	if done, _, err := p.step(); done || err != nil {
 		t.Fatalf("step 5: done=%v err=%v", done, err)
 	}
-	// Step 6: 503 unreachable (after resetting lastHeartbeat to live to verify transition on unreachable).
-	p.lastHeartbeat = cockpit.HeartbeatLive
+	// Step 6: 503 unreachable -> immediately HeartbeatStalled (vmHealthy=false).
 	if done, _, err := p.step(); done || err != nil {
 		t.Fatalf("step 6: done=%v err=%v", done, err)
 	}
@@ -1038,7 +1037,7 @@ func TestSandboxPollerLiveRangeTailAndHeartbeats(t *testing.T) {
 		cockpit.HeartbeatQueued,
 		cockpit.HeartbeatLive,
 		cockpit.HeartbeatThinking,
-		cockpit.HeartbeatStalled,
+		cockpit.HeartbeatThinking,
 		cockpit.HeartbeatStalled,
 	}
 	if len(heartbeats) != len(wantHBs) {
@@ -1304,5 +1303,114 @@ func TestExecuteSandboxStep_ReattachesOnPromptDriftConflictAndProbesCompleted(t 
 	probed, ok := runner.ProbeCompletedStep(ctx, "push-design-feedback", 1)
 	if !ok || !strings.HasSuffix(probed.ID, "-push-design-feedback-1") {
 		t.Fatalf("ProbeCompletedStep = (%+v, %v), want completed push-design-feedback-1", probed, ok)
+	}
+}
+
+func TestSandboxPollerActiveToolAndLongDemoNeverFalseStalls(t *testing.T) {
+	t.Parallel()
+
+	const runID = "550e8400-e29b-41d4-a716-4466554400ee"
+	chunkStart := `{"event":"step_update","step_update":{"step_index":10,"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"sh .hatchery/demo/run.sh"}}}}` + "\n"
+	chunkDone := `{"event":"step_update","step_update":{"step_index":10,"step_type":"tool","state":"DONE","tool_name":"run_command","duration_seconds":300,"tool_info":{"name":"run_command","parameters":{"CommandLine":"sh .hatchery/demo/run.sh"}}}}` + "\n"
+
+	var stdoutData string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		cur := stdoutData
+		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/artifacts/stdout.log") {
+			http.ServeContent(w, r, "stdout.log", time.Unix(0, 0), strings.NewReader(cur))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(microvm.Result{
+			ID:          "job-demo-long",
+			State:       "running",
+			StdoutBytes: int64(len(cur)),
+			ArtifactDir: "/var/lib/hatchery-firecracker/jobs/job-demo-long",
+		})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC)
+	pub := &fakeCockpitPublisher{}
+	p := &sandboxPoller{
+		ctx:     newFakeHatchetContext(context.Background(), runID),
+		client:  newRedirectClient(t, srv),
+		id:      "job-demo-long",
+		url:     "http://runner/jobs/job-demo-long",
+		payload: []byte(`{"command":"agy ..."}`),
+		method:  http.MethodPut,
+		nowFn:   func() time.Time { return now },
+		stream: &sandboxStreamContext{
+			accumulator: trajectory.NewStreamAccumulator("/work/workspace"),
+			publisher:   pub,
+			runID:       runID,
+			issueID:     "SAC-351",
+			repo:        "sachin/polestr",
+			phase:       "build",
+			stepID:      "apply-change",
+			model:       "gemini-4-neon-high",
+			modelsCfg:   models.DefaultConfig(),
+			slot:        sandboxSlotLinuxVM,
+		},
+	}
+
+	// Step 1: PUT starts -> LLM thinking (live)
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 1: done=%v err=%v", done, err)
+	}
+	// Step 2: agy launches sh .hatchery/demo/run.sh -> Running demo (live)
+	mu.Lock()
+	stdoutData = chunkStart
+	mu.Unlock()
+	now = now.Add(2 * time.Second)
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 2: done=%v err=%v", done, err)
+	}
+	// Step 3: +5 minutes silent while demo runs -> keepalive fires, still LIVE Running demo (NOT stalled)
+	now = now.Add(5 * time.Minute)
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 3: done=%v err=%v", done, err)
+	}
+	// Step 4: demo finishes -> back to LLM thinking; +30s later -> HeartbeatThinking
+	mu.Lock()
+	stdoutData = chunkStart + chunkDone
+	mu.Unlock()
+	now = now.Add(2 * time.Second)
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 4: done=%v err=%v", done, err)
+	}
+	now = now.Add(30 * time.Second)
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 5: done=%v err=%v", done, err)
+	}
+	// Step 6: +16m pure LLM silence -> genuinely stalled
+	now = now.Add(16 * time.Minute)
+	if done, _, err := p.step(); done || err != nil {
+		t.Fatalf("step 6: done=%v err=%v", done, err)
+	}
+
+	var hbs []*cockpit.HeartbeatPayload
+	for _, ev := range pub.snapshot() {
+		if ev.env.Type == cockpit.EventHeartbeat && ev.env.Heartbeat != nil {
+			hbs = append(hbs, ev.env.Heartbeat)
+		}
+	}
+	if len(hbs) < 5 {
+		t.Fatalf("expected >=5 heartbeats, got %d: %+v", len(hbs), hbs)
+	}
+	// Check 5m silent demo keepalive (index 2)
+	if hbs[2].State != cockpit.HeartbeatLive || hbs[2].Action != "Running demo" || hbs[2].ActionSeconds < 300 || hbs[2].IdleSeconds != 0 {
+		t.Fatalf("5m demo keepalive = %+v, want live Running demo action_seconds>=300 idle=0", hbs[2])
+	}
+	// Check +30s LLM thinking (index 4)
+	if hbs[4].State != cockpit.HeartbeatThinking || hbs[4].Action != "LLM thinking" {
+		t.Fatalf("30s LLM thinking = %+v, want thinking LLM thinking", hbs[4])
+	}
+	// Check +16m LLM silence -> stalled (last)
+	if last := hbs[len(hbs)-1]; last.State != cockpit.HeartbeatStalled {
+		t.Fatalf("16m LLM silence = %+v, want stalled", last)
 	}
 }

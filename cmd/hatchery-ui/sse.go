@@ -354,10 +354,27 @@ func (s *cockpitServer) hydrateFloorStreamHeartbeats(ctx context.Context, env st
 			continue
 		}
 		streamAge := max(s.now().Sub(pubAt).Seconds(), 0)
-		if shouldHydrateFloorHeartbeat(*row, streamAge) {
-			row.HeartbeatAgeSeconds = streamAge
-			row.HeartbeatState = classifyFloorHeartbeatState(streamAge)
+		applyStreamAgeToFloorRow(row, streamAge)
+	}
+}
+
+func applyStreamAgeToFloorRow(row *cockpit.FloorRow, streamAge float64) {
+	if row.CurrentActionKind == trajectory.ActionKindCIWait {
+		if row.HeartbeatState == "" || row.HeartbeatState == string(cockpit.HeartbeatStalled) {
+			row.HeartbeatState = string(cockpit.HeartbeatThinking)
 		}
+		return
+	}
+	if row.CurrentAction != "" {
+		row.HeartbeatAgeSeconds = streamAge
+		if streamAge > cockpit.HeartbeatStalledAfter.Seconds() {
+			row.HeartbeatState = string(cockpit.HeartbeatStalled)
+		}
+		return
+	}
+	if shouldHydrateFloorHeartbeat(*row, streamAge) {
+		row.HeartbeatAgeSeconds = streamAge
+		row.HeartbeatState = classifyFloorHeartbeatState(streamAge)
 	}
 }
 
@@ -666,6 +683,9 @@ func foldStreamEvents(detail *cockpit.RunDetail, records []StreamRecord, now tim
 		if err := json.Unmarshal(rec.Payload, &env); err != nil {
 			continue
 		}
+		if envRunID := strings.TrimSpace(env.WorkflowRunID); envRunID != "" && detail.RunID != "" && envRunID != detail.RunID {
+			continue
+		}
 		applyEnvelopeToRunDetail(detail, env, now, unclosedWait)
 		recordStepTokens(stepTokens, env)
 	}
@@ -766,17 +786,33 @@ func applyHeartbeatEnvelope(detail *cockpit.RunDetail, env cockpit.StreamEnvelop
 	if env.Heartbeat == nil || strings.EqualFold(detail.RunState, "needs_you") {
 		return
 	}
-	if state := strings.TrimSpace(string(env.Heartbeat.State)); state != "" {
+	hb := env.Heartbeat
+	if state := strings.TrimSpace(string(hb.State)); state != "" {
 		detail.HeartbeatState = state
 	}
-	if env.Heartbeat.IdleSeconds > 0 {
-		detail.HeartbeatAgeSeconds = float64(env.Heartbeat.IdleSeconds)
-	} else if !env.Timestamp.IsZero() && !now.IsZero() {
-		age := now.Sub(env.Timestamp).Seconds()
-		if age < 0 {
-			age = 0
+	action := strings.TrimSpace(hb.Action)
+	actionKind := strings.ToLower(strings.TrimSpace(hb.ActionKind))
+	if action != "" {
+		detail.CurrentAction = action
+		detail.CurrentActionKind = actionKind
+		actionAge := float64(max(hb.ActionSeconds, 0))
+		if !env.Timestamp.IsZero() && !now.IsZero() && now.After(env.Timestamp) {
+			actionAge += now.Sub(env.Timestamp).Seconds()
 		}
+		detail.ActionAgeSeconds = math.Round(actionAge*10) / 10
+	} else if hb.State == cockpit.HeartbeatQueued || !hb.VMHealthy {
+		detail.CurrentAction = ""
+		detail.CurrentActionKind = ""
+		detail.ActionAgeSeconds = 0
+	}
+	if hb.IdleSeconds > 0 {
+		detail.HeartbeatAgeSeconds = float64(hb.IdleSeconds)
+	} else if !env.Timestamp.IsZero() && !now.IsZero() {
+		age := max(now.Sub(env.Timestamp).Seconds(), 0)
 		detail.HeartbeatAgeSeconds = math.Round(age*10) / 10
+	}
+	if actionKind != trajectory.ActionKindCIWait && detail.HeartbeatAgeSeconds > cockpit.HeartbeatStalledAfter.Seconds() {
+		detail.HeartbeatState = string(cockpit.HeartbeatStalled)
 	}
 }
 
@@ -1010,9 +1046,15 @@ func applyPhaseTransitionEnvelope(
 		if strings.EqualFold(detail.RunState, "needs_you") {
 			detail.RunState = "active"
 		}
+		detail.CurrentAction = ""
+		detail.CurrentActionKind = ""
+		detail.ActionAgeSeconds = 0
 		removeGateWaitStep(phase)
 	}
 	if state == "done" {
+		detail.CurrentAction = ""
+		detail.CurrentActionKind = ""
+		detail.ActionAgeSeconds = 0
 		completeGateWaitStep(phase, pt.Status)
 	}
 }
@@ -1027,6 +1069,9 @@ func applyWaitingPhaseTransition(
 	detail.RunState = "needs_you"
 	detail.HeartbeatState = "idle"
 	detail.HeartbeatAgeSeconds = 0
+	detail.CurrentAction = ""
+	detail.CurrentActionKind = ""
+	detail.ActionAgeSeconds = 0
 
 	phase.Steps = pruneSynthesizedWrapperSteps(phase.Steps)
 	gateID := "gate-wait-" + phase.Key

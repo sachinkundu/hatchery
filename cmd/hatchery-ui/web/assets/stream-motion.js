@@ -28,12 +28,22 @@
     if (!vmHealthy || !sseConnected) {
       return 'stalled';
     }
+    const actionKind = String(opts.actionKind || '').toLowerCase();
+    if (actionKind === 'ci_wait') {
+      return 'thinking';
+    }
     const age = Number(ageSeconds);
     if (!Number.isFinite(age) || age < 0) {
-      return 'live';
+      return opts.preferredState === 'thinking' ? 'thinking' : 'live';
     }
     if (age >= HEARTBEAT_STALLED_SECONDS) {
       return 'stalled';
+    }
+    if (opts.preferredState === 'thinking') {
+      return 'thinking';
+    }
+    if (opts.preferredState === 'live' && actionKind && actionKind !== 'llm_thinking') {
+      return 'live';
     }
     if (age >= HEARTBEAT_THINKING_SECONDS) {
       return 'thinking';
@@ -52,8 +62,32 @@
     return `${Math.floor(num)}S`;
   }
 
-  function formatHeartbeatLabel(state, ageSeconds) {
+  function formatActionAgeToken(ageSeconds) {
+    const num = Number(ageSeconds);
+    if (!Number.isFinite(num) || num < 0) {
+      return '';
+    }
+    const total = Math.floor(num);
+    if (total < 60) {
+      return `${total}S`;
+    }
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    if (mins < 60) {
+      return secs > 0 ? `${mins}M ${secs}S` : `${mins}M`;
+    }
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `${hrs}H ${remMins}M` : `${hrs}H`;
+  }
+
+  function formatHeartbeatLabel(state, ageSeconds, action, actionSeconds) {
     const normalized = String(state || 'idle').toLowerCase();
+    const cleanAction = String(action || '').trim();
+    if (cleanAction && (normalized === 'live' || normalized === 'thinking')) {
+      const actionToken = formatActionAgeToken(actionSeconds ?? ageSeconds);
+      return actionToken ? `${cleanAction.toUpperCase()} · ${actionToken}` : cleanAction.toUpperCase();
+    }
     const token = formatAgeToken(ageSeconds);
     if (normalized === 'live') {
       return token ? `LIVE · ${token} AGO` : 'LIVE';
@@ -70,8 +104,13 @@
     return 'IDLE';
   }
 
-  function formatFloorHeartbeatLabel(state, ageSeconds) {
+  function formatFloorHeartbeatLabel(state, ageSeconds, action, actionSeconds) {
     const normalized = String(state || 'live').toLowerCase();
+    const cleanAction = String(action || '').trim();
+    if (cleanAction && (normalized === 'live' || normalized === 'thinking')) {
+      const actionToken = formatActionAgeToken(actionSeconds ?? ageSeconds).toLowerCase();
+      return actionToken ? `${cleanAction.toUpperCase()} ${actionToken}` : cleanAction.toUpperCase();
+    }
     const token = formatAgeToken(ageSeconds).toLowerCase();
     if (normalized === 'stalled') {
       return token ? `STALLED ${token}` : 'STALLED';
@@ -618,6 +657,9 @@
       nextDetail.run_state = 'needs_you';
       nextDetail.heartbeat_state = 'idle';
       nextDetail.heartbeat_age_seconds = 0;
+      nextDetail.current_action = '';
+      nextDetail.current_action_kind = '';
+      nextDetail.action_age_seconds = 0;
       upsertWaitingGateStep(phase, pt);
       return { changed: true, completedStepIds: [] };
     }
@@ -631,9 +673,15 @@
       if (nextDetail.run_state === 'needs_you') {
         nextDetail.run_state = 'active';
       }
+      nextDetail.current_action = '';
+      nextDetail.current_action_kind = '';
+      nextDetail.action_age_seconds = 0;
       phase.steps = phase.steps.filter((s) => s.id !== `gate-wait-${phase.key}`);
     }
     if (state === 'done') {
+      nextDetail.current_action = '';
+      nextDetail.current_action_kind = '';
+      nextDetail.action_age_seconds = 0;
       const gateStep = findMatchingStep(phase.steps, `gate-wait-${phase.key}`, '');
       if (gateStep) {
         gateStep.state = 'done';
@@ -911,7 +959,7 @@
     return !(currentSheetState === 'queued' && pres.state === 'idle');
   }
 
-  function syncSheetHeartbeatDOM(state, ageSeconds) {
+  function syncSheetHeartbeatDOM(state, ageSeconds, action, actionSeconds) {
     if (typeof document === 'undefined' || !isSelectedRunActivelyExecuting()) {
       return;
     }
@@ -924,7 +972,7 @@
     if (!canSyncSheetHeartbeat(hbWrap, pres)) {
       return;
     }
-    const labelText = formatHeartbeatLabel(pres.state, ageSeconds);
+    const labelText = formatHeartbeatLabel(pres.state, ageSeconds, action, actionSeconds);
 
     bodyEl.dataset.heartbeatState = pres.state;
 
@@ -949,7 +997,7 @@
     }
   }
 
-  function syncFloorRowHeartbeatDOM(runId, state, ageSeconds) {
+  function syncFloorRowHeartbeatDOM(runId, state, ageSeconds, action, actionSeconds) {
     const row = findRowByRunId(runId);
     if (!row || row.dataset.rowState !== 'active') {
       return;
@@ -969,7 +1017,7 @@
     }
     const textEl = hbEl.querySelector('span:last-child');
     if (textEl && textEl !== dotEl) {
-      textEl.textContent = formatFloorHeartbeatLabel(pres.state, ageSeconds);
+      textEl.textContent = formatFloorHeartbeatLabel(pres.state, ageSeconds, action, actionSeconds);
     }
   }
 
@@ -1052,6 +1100,13 @@
       const age = Math.max(0, Number(item.heartbeat_age_seconds) || 0);
       let lastEventAtMs = nowMs - age * 1000;
       let vmHealthy = rawState !== 'stalled';
+      let preferredState = rawState;
+      let action = String(item.current_action || '').trim();
+      let actionKind = String(item.current_action_kind || '').trim().toLowerCase();
+      const rawActionAge = Number(item.action_age_seconds);
+      let actionStartedAtMs = action
+        ? nowMs - Math.max(0, Number.isFinite(rawActionAge) ? rawActionAge : age) * 1000
+        : 0;
       if (
         runId === currentRunId &&
         activeRunHeartbeat &&
@@ -1060,8 +1115,21 @@
       ) {
         lastEventAtMs = activeRunHeartbeat.lastEventAtMs;
         vmHealthy = activeRunHeartbeat.vmHealthy;
+        preferredState = activeRunHeartbeat.preferredState || preferredState;
+        if (activeRunHeartbeat.action) {
+          action = activeRunHeartbeat.action;
+          actionKind = activeRunHeartbeat.actionKind || '';
+          actionStartedAtMs = activeRunHeartbeat.actionStartedAtMs || actionStartedAtMs;
+        }
       }
-      floorRowHeartbeats.set(runId, { lastEventAtMs, vmHealthy });
+      floorRowHeartbeats.set(runId, {
+        lastEventAtMs,
+        vmHealthy,
+        preferredState,
+        action,
+        actionKind,
+        actionStartedAtMs,
+      });
     }
   }
 
@@ -1117,11 +1185,16 @@
   function syncAllFloorRowHeartbeats(nowMs) {
     for (const [runId, tracker] of floorRowHeartbeats.entries()) {
       const ageSeconds = Math.max(0, (nowMs - tracker.lastEventAtMs) / 1000);
+      const actionSeconds = tracker.actionStartedAtMs
+        ? Math.max(0, (nowMs - tracker.actionStartedAtMs) / 1000)
+        : ageSeconds;
       const state = classifyHeartbeat(ageSeconds, {
         vmHealthy: tracker.vmHealthy,
         sseConnected: floorSSEConnected,
+        actionKind: tracker.actionKind,
+        preferredState: tracker.preferredState,
       });
-      syncFloorRowHeartbeatDOM(runId, state, ageSeconds);
+      syncFloorRowHeartbeatDOM(runId, state, ageSeconds, tracker.action, actionSeconds);
     }
   }
 
@@ -1135,34 +1208,73 @@
       return;
     }
     const age = Math.max(0, Number(detail.heartbeat_age_seconds) || 0);
+    const action = String(detail.current_action || '').trim();
+    const actionKind = String(detail.current_action_kind || '').trim().toLowerCase();
+    const rawActionAge = Number(detail.action_age_seconds);
+    const actionStartedAtMs = action
+      ? nowMs - Math.max(0, Number.isFinite(rawActionAge) ? rawActionAge : age) * 1000
+      : 0;
     activeRunHeartbeat = {
       active: true,
       lastEventAtMs: nowMs - age * 1000,
       vmHealthy: rawState !== 'stalled',
+      preferredState: rawState,
+      action,
+      actionKind,
+      actionStartedAtMs,
     };
   }
 
-  function recordRunLivePulse(idleSeconds, vmHealthy) {
+  function recordRunLivePulse(idleSeconds, vmHealthy, meta) {
     const age = Math.max(0, Number(idleSeconds) || 0);
     const nowMs = Date.now();
+    const opts = meta && typeof meta === 'object' ? meta : {};
+    const prev = activeRunHeartbeat && activeRunHeartbeat.active ? activeRunHeartbeat : null;
+    const action = opts.action !== undefined ? String(opts.action || '').trim() : (prev ? prev.action || '' : '');
+    const actionKind = opts.actionKind !== undefined
+      ? String(opts.actionKind || '').trim().toLowerCase()
+      : (prev ? prev.actionKind || '' : '');
+    let actionStartedAtMs = prev ? prev.actionStartedAtMs || 0 : 0;
+    if (opts.action !== undefined) {
+      if (action) {
+        const actionSec = Number(opts.actionSeconds);
+        actionStartedAtMs = Number.isFinite(actionSec) && actionSec >= 0 ? nowMs - actionSec * 1000 : nowMs;
+      } else {
+        actionStartedAtMs = 0;
+      }
+    }
+    const preferredState = opts.preferredState !== undefined
+      ? String(opts.preferredState || '').trim().toLowerCase()
+      : (prev ? prev.preferredState || '' : '');
     activeRunHeartbeat = {
       active: true,
       lastEventAtMs: nowMs - age * 1000,
       vmHealthy: vmHealthy !== false,
+      preferredState,
+      action,
+      actionKind,
+      actionStartedAtMs,
     };
     if (currentRunId && floorRowHeartbeats.has(currentRunId)) {
       floorRowHeartbeats.set(currentRunId, {
         lastEventAtMs: activeRunHeartbeat.lastEventAtMs,
         vmHealthy: activeRunHeartbeat.vmHealthy,
+        preferredState: activeRunHeartbeat.preferredState,
+        action: activeRunHeartbeat.action,
+        actionKind: activeRunHeartbeat.actionKind,
+        actionStartedAtMs: activeRunHeartbeat.actionStartedAtMs,
       });
     }
+    const actionSeconds = actionStartedAtMs ? Math.max(0, (nowMs - actionStartedAtMs) / 1000) : age;
     const nextState = classifyHeartbeat(age, {
       vmHealthy: activeRunHeartbeat.vmHealthy,
       sseConnected: runSSEConnected,
+      actionKind: activeRunHeartbeat.actionKind,
+      preferredState: activeRunHeartbeat.preferredState,
     });
-    syncSheetHeartbeatDOM(nextState, age);
+    syncSheetHeartbeatDOM(nextState, age, activeRunHeartbeat.action, actionSeconds);
     if (currentRunId) {
-      syncFloorRowHeartbeatDOM(currentRunId, nextState, age);
+      syncFloorRowHeartbeatDOM(currentRunId, nextState, age, activeRunHeartbeat.action, actionSeconds);
     }
   }
 
@@ -1228,9 +1340,23 @@
     if (!hb || typeof hb !== 'object') {
       return;
     }
+    const state = String(hb.state || '').trim().toLowerCase();
     const idleSeconds = Math.max(0, Number(hb.idle_seconds) || 0);
-    const vmHealthy = hb.vm_healthy !== false && String(hb.state || '').toLowerCase() !== 'stalled';
-    recordRunLivePulse(idleSeconds, vmHealthy);
+    const vmHealthy = hb.vm_healthy !== false && state !== 'stalled';
+    const hasAction = typeof hb.action === 'string' && hb.action.trim() !== '';
+    const meta = {
+      preferredState: state,
+    };
+    if (hasAction) {
+      meta.action = hb.action.trim();
+      meta.actionKind = String(hb.action_kind || '').trim().toLowerCase();
+      meta.actionSeconds = Math.max(0, Number(hb.action_seconds) || 0);
+    } else if (state === 'queued' || !vmHealthy) {
+      meta.action = '';
+      meta.actionKind = '';
+      meta.actionSeconds = 0;
+    }
+    recordRunLivePulse(idleSeconds, vmHealthy, meta);
   }
 
   function dispatchCockpitEnvelope(envelope, runKey, cursor) {
@@ -1323,14 +1449,24 @@
       return;
     }
     const ageSeconds = Math.max(0, (nowMs - activeRunHeartbeat.lastEventAtMs) / 1000);
+    const actionSeconds = activeRunHeartbeat.actionStartedAtMs
+      ? Math.max(0, (nowMs - activeRunHeartbeat.actionStartedAtMs) / 1000)
+      : ageSeconds;
     const nextState = classifyHeartbeat(ageSeconds, {
       vmHealthy: activeRunHeartbeat.vmHealthy,
       sseConnected: runSSEConnected,
+      actionKind: activeRunHeartbeat.actionKind,
+      preferredState: activeRunHeartbeat.preferredState,
     });
-    syncSheetHeartbeatDOM(nextState, ageSeconds);
+    syncSheetHeartbeatDOM(nextState, ageSeconds, activeRunHeartbeat.action, actionSeconds);
     if (detail) {
       detail.heartbeat_state = nextState;
       detail.heartbeat_age_seconds = Math.round(ageSeconds * 10) / 10;
+      if (activeRunHeartbeat.action) {
+        detail.current_action = activeRunHeartbeat.action;
+        detail.current_action_kind = activeRunHeartbeat.actionKind || '';
+        detail.action_age_seconds = Math.round(actionSeconds * 10) / 10;
+      }
     }
   }
 

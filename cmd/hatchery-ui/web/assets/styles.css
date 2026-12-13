@@ -1456,7 +1456,7 @@ html.dark .theme-pill-dark {
 }
 
 .col-status {
-  width: 272px;
+  width: 244px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -1465,13 +1465,14 @@ html.dark .theme-pill-dark {
 }
 
 .col-heartbeat {
-  width: 104px;
+  width: 164px;
   flex: none;
   text-align: right;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 4px;
+  min-width: 0;
 }
 
 .floor-row {
@@ -1735,10 +1736,17 @@ html.dark .theme-pill-dark {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+  max-width: 100%;
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 700;
   color: var(--forest-text);
+}
+
+.heartbeat-live span:last-child {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .heartbeat-live[data-heartbeat="thinking"] {

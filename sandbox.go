@@ -45,6 +45,7 @@ type sandboxStreamContext struct {
 	phase       string
 	stepID      string
 	stepTitle   string
+	command     string
 	model       string
 	modelsCfg   models.Config
 	slot        string
@@ -259,6 +260,9 @@ func executeSandboxWithIDAndStreamMode(
 		if strings.TrimSpace(stream.runID) == "" {
 			stream.runID = safeWorkflowRunID(ctx, "")
 		}
+		if strings.TrimSpace(stream.command) == "" {
+			stream.command = request.Command
+		}
 	}
 
 	poller := &sandboxPoller{
@@ -308,6 +312,10 @@ type sandboxPoller struct {
 	stdoutCursor     int64
 	lastActivityAt   time.Time
 	lastHeartbeat    cockpit.HeartbeatState
+	lastHeartbeatAt  time.Time
+	lastActionLabel  string
+	lastActionKind   string
+	actionStartedAt  time.Time
 	stream           *sandboxStreamContext
 	nowFn            func() time.Time
 }
@@ -439,25 +447,24 @@ func (p *sandboxPoller) emitHeartbeat(vmHealthy, queued bool) {
 		return
 	}
 	now := p.now()
-	var idleFor time.Duration
-	if !p.lastActivityAt.IsZero() && now.After(p.lastActivityAt) {
-		idleFor = now.Sub(p.lastActivityAt)
-	}
-	state := cockpit.ClassifyHeartbeat(idleFor, vmHealthy, queued)
-	if state == p.lastHeartbeat {
+	idleFor := elapsedSince(p.lastActivityAt, now)
+	action, actionChanged := p.trackHeartbeatAction(vmHealthy, queued, now)
+	state := cockpit.ClassifyActionHeartbeat(action.Kind, idleFor, vmHealthy, queued)
+	if !p.shouldEmitHeartbeat(state, actionChanged, vmHealthy, queued, now) {
 		return
 	}
 	p.lastHeartbeat = state
-	slot := cmp.Or(strings.TrimSpace(p.stream.slot), sandboxSlotLinuxVM)
-	payload := &cockpit.HeartbeatPayload{
-		State:       state,
-		IdleSeconds: int(idleFor.Seconds()),
-		VMHealthy:   vmHealthy,
-		Message:     formatHeartbeatMessage(slot, state, vmHealthy),
-	}
-	if queued {
-		payload.QueuePosition = 1
-	}
+	p.lastHeartbeatAt = now
+
+	payload := buildHeartbeatPayload(
+		cmp.Or(strings.TrimSpace(p.stream.slot), sandboxSlotLinuxVM),
+		state,
+		idleFor,
+		elapsedSince(p.actionStartedAt, now),
+		vmHealthy,
+		queued,
+		action,
+	)
 	publishStreamEnvelopeFailOpen(p.ctx, p.stream.publisher, p.stream.runID, cockpit.StreamEnvelope{
 		Type:          cockpit.EventHeartbeat,
 		WorkflowRunID: p.stream.runID,
@@ -466,6 +473,78 @@ func (p *sandboxPoller) emitHeartbeat(vmHealthy, queued bool) {
 		Timestamp:     now,
 		Heartbeat:     payload,
 	})
+}
+
+func (p *sandboxPoller) trackHeartbeatAction(vmHealthy, queued bool, now time.Time) (trajectory.ActiveAction, bool) {
+	if queued || !vmHealthy {
+		return trajectory.ActiveAction{}, false
+	}
+	action := p.currentAction()
+	if action.Label == p.lastActionLabel && action.Kind == p.lastActionKind && !p.actionStartedAt.IsZero() {
+		return action, false
+	}
+	p.lastActionLabel = action.Label
+	p.lastActionKind = action.Kind
+	p.actionStartedAt = now
+	return action, true
+}
+
+func (p *sandboxPoller) shouldEmitHeartbeat(state cockpit.HeartbeatState, actionChanged, vmHealthy, queued bool, now time.Time) bool {
+	if state != p.lastHeartbeat || actionChanged {
+		return true
+	}
+	if queued || !vmHealthy {
+		return false
+	}
+	return p.lastHeartbeatAt.IsZero() || now.Sub(p.lastHeartbeatAt) >= cockpit.HeartbeatKeepaliveInterval
+}
+
+func elapsedSince(start, now time.Time) time.Duration {
+	if start.IsZero() || !now.After(start) {
+		return 0
+	}
+	return now.Sub(start)
+}
+
+func buildHeartbeatPayload(
+	slot string,
+	state cockpit.HeartbeatState,
+	idleFor, actionFor time.Duration,
+	vmHealthy, queued bool,
+	action trajectory.ActiveAction,
+) *cockpit.HeartbeatPayload {
+	idleSeconds := 0
+	if state == cockpit.HeartbeatStalled {
+		idleSeconds = int(idleFor.Seconds())
+	}
+	payload := &cockpit.HeartbeatPayload{
+		State:       state,
+		IdleSeconds: idleSeconds,
+		VMHealthy:   vmHealthy,
+		Message:     formatHeartbeatMessage(slot, state, vmHealthy),
+	}
+	if queued {
+		payload.QueuePosition = 1
+		return payload
+	}
+	if action.Label != "" {
+		payload.Action = action.Label
+		payload.ActionKind = action.Kind
+		payload.ActionSeconds = int(actionFor.Seconds())
+	}
+	return payload
+}
+
+func (p *sandboxPoller) currentAction() trajectory.ActiveAction {
+	if p.stream != nil && p.stream.accumulator != nil {
+		if act := p.stream.accumulator.CurrentAction(); act != nil && strings.TrimSpace(act.Label) != "" {
+			return *act
+		}
+	}
+	if p.stream == nil {
+		return trajectory.ActiveAction{}
+	}
+	return trajectory.DescribeStageAction(p.stream.stepID, p.stream.command, p.stream.model)
 }
 
 func formatHeartbeatMessage(slot string, state cockpit.HeartbeatState, vmHealthy bool) string {

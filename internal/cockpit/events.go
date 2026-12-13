@@ -12,8 +12,12 @@ import (
 const (
 	// HeartbeatThinkingAfter is the idle threshold after which a healthy run transitions from live to thinking.
 	HeartbeatThinkingAfter = 15 * time.Second
-	// HeartbeatStalledAfter is the idle threshold after which a run is classified as stalled.
+	// HeartbeatStalledAfter is the idle threshold after which a run without keepalive heartbeats is classified as stalled.
 	HeartbeatStalledAfter = 60 * time.Second
+	// HeartbeatKeepaliveInterval is the cadence at which healthy workers refresh liveness heartbeats during long-running actions.
+	HeartbeatKeepaliveInterval = 20 * time.Second
+	// HeartbeatLLMStalledAfter is the silence threshold for a pure LLM thinking turn with no active shell command.
+	HeartbeatLLMStalledAfter = 15 * time.Minute
 )
 
 // RunStreamTopic returns the Hatchet Durable Stream topic name for workflowRunID.
@@ -58,7 +62,7 @@ type ActivityItem struct {
 	Timestamp       time.Time               `json:"timestamp,omitzero"`
 }
 
-// HeartbeatPayload conveys live/thinking/stalled/queued liveness telemetry.
+// HeartbeatPayload conveys live/thinking/stalled/queued liveness telemetry and current action.
 type HeartbeatPayload struct {
 	State           HeartbeatState `json:"state"`
 	IdleSeconds     int            `json:"idle_seconds,omitempty"`
@@ -66,6 +70,9 @@ type HeartbeatPayload struct {
 	QueuePosition   int            `json:"queue_position,omitempty"`
 	BlockingIssueID string         `json:"blocking_issue_id,omitempty"`
 	Message         string         `json:"message,omitempty"`
+	Action          string         `json:"action,omitempty"`
+	ActionKind      string         `json:"action_kind,omitempty"`
+	ActionSeconds   int            `json:"action_seconds,omitempty"`
 }
 
 // PhaseTransitionPayload describes a workflow entering or finishing a Factory phase.
@@ -147,6 +154,39 @@ func ClassifyHeartbeat(idleFor time.Duration, vmHealthy, queued bool) HeartbeatS
 	return HeartbeatLive
 }
 
+// ClassifyActionHeartbeat maps an active known operation (such as a running shell command,
+// demo run, CI wait, or LLM thinking turn), silence duration, and VM liveness to a HeartbeatState.
+// Healthy commands and demo runs stay live while the worker confirms process liveness;
+// LLM thinking turns stay in thinking until HeartbeatLLMStalledAfter.
+func ClassifyActionHeartbeat(actionKind string, idleFor time.Duration, vmHealthy, queued bool) HeartbeatState {
+	if queued {
+		return HeartbeatQueued
+	}
+	if !vmHealthy {
+		return HeartbeatStalled
+	}
+	switch strings.ToLower(strings.TrimSpace(actionKind)) {
+	case trajectory.ActionKindToolCommand,
+		trajectory.ActionKindStageCommand,
+		trajectory.ActionKindToolEdit,
+		trajectory.ActionKindToolRead,
+		trajectory.ActionKindTool:
+		return HeartbeatLive
+	case trajectory.ActionKindCIWait:
+		return HeartbeatThinking
+	case trajectory.ActionKindLLMThinking:
+		if idleFor >= HeartbeatLLMStalledAfter {
+			return HeartbeatStalled
+		}
+		if idleFor >= HeartbeatThinkingAfter {
+			return HeartbeatThinking
+		}
+		return HeartbeatLive
+	default:
+		return ClassifyHeartbeat(idleFor, vmHealthy, queued)
+	}
+}
+
 type waitingGateSnapshot struct {
 	phase string
 	pt    PhaseTransitionPayload
@@ -204,7 +244,63 @@ func (s *streamFoldState) apply(env StreamEnvelope) {
 		if env.LedgerStep != nil {
 			s.applyPostGateLedgerStep(env)
 		}
+	case EventHeartbeat:
+		if env.Heartbeat != nil {
+			s.applyHeartbeat(env)
+		}
 	}
+}
+
+func (s *streamFoldState) applyHeartbeat(env StreamEnvelope) {
+	if s.waiting != nil && len(s.activePostSteps) == 0 {
+		return
+	}
+	hb := env.Heartbeat
+	if state := strings.ToLower(strings.TrimSpace(string(hb.State))); state != "" {
+		s.meta["heartbeat_state"] = state
+	}
+	s.meta["heartbeat_vm_healthy"] = hb.VMHealthy
+	if !env.Timestamp.IsZero() {
+		s.meta["heartbeat_at"] = env.Timestamp.UTC().Format(time.RFC3339Nano)
+	}
+	action := strings.TrimSpace(hb.Action)
+	if action == "" {
+		if hb.State == HeartbeatQueued || !hb.VMHealthy {
+			clearHeartbeatActionMeta(s.meta)
+		}
+		return
+	}
+	s.applyHeartbeatActionMeta(action, hb.ActionKind, hb.ActionSeconds, env.Timestamp)
+}
+
+func (s *streamFoldState) applyHeartbeatActionMeta(action, rawKind string, actionSeconds int, ts time.Time) {
+	s.meta["current_action"] = action
+	if actionKind := strings.ToLower(strings.TrimSpace(rawKind)); actionKind != "" {
+		s.meta["current_action_kind"] = actionKind
+	} else {
+		delete(s.meta, "current_action_kind")
+	}
+	if ts.IsZero() {
+		return
+	}
+	startedAt := ts.UTC()
+	if actionSeconds > 0 {
+		startedAt = startedAt.Add(-time.Duration(actionSeconds) * time.Second)
+	}
+	s.meta["action_started_at"] = startedAt.Format(time.RFC3339Nano)
+}
+
+func clearHeartbeatActionMeta(meta map[string]any) {
+	delete(meta, "current_action")
+	delete(meta, "current_action_kind")
+	delete(meta, "action_started_at")
+}
+
+func clearHeartbeatMeta(meta map[string]any) {
+	delete(meta, "heartbeat_state")
+	delete(meta, "heartbeat_vm_healthy")
+	delete(meta, "heartbeat_at")
+	clearHeartbeatActionMeta(meta)
 }
 
 func (s *streamFoldState) applyPhaseTransition(env StreamEnvelope) {
@@ -216,10 +312,12 @@ func (s *streamFoldState) applyPhaseTransition(env StreamEnvelope) {
 	switch strings.ToLower(strings.TrimSpace(pt.State)) {
 	case "waiting":
 		s.waiting = &waitingGateSnapshot{phase: phase, pt: *pt, ts: env.Timestamp}
+		clearHeartbeatMeta(s.meta)
 		applyWaitingGateMeta(s.meta, phase, pt, env.Timestamp)
 	case "running", "active", "in_progress":
 		s.waiting = nil
 		clearWaitingGateMeta(s.meta)
+		clearHeartbeatMeta(s.meta)
 		s.meta["awaiting_approval"] = "none"
 		if status := strings.TrimSpace(pt.Status); status != "" {
 			s.meta["current_status"] = status
@@ -227,6 +325,7 @@ func (s *streamFoldState) applyPhaseTransition(env StreamEnvelope) {
 	case "done", "completed", "succeeded":
 		s.waiting = nil
 		clearWaitingGateMeta(s.meta)
+		clearHeartbeatMeta(s.meta)
 		delete(s.meta, "current_status")
 	}
 }

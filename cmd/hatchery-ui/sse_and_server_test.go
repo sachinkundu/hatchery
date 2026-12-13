@@ -1666,3 +1666,139 @@ func TestRecentRunEvents_PreservesStructuralEnvelopesAcrossHighVolumeActivity(t 
 		t.Fatalf("unexpected cursor ordering: [%s, %s, %s, %s .. %s]", got[0].Cursor, got[1].Cursor, got[2].Cursor, got[3].Cursor, got[len(got)-1].Cursor)
 	}
 }
+
+func TestFloorAndDetail_ActionAwareHeartbeatHydration(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 14, 30, 0, 0, time.UTC)
+	started := now.Add(-15 * time.Minute)
+	demoRun := cockpit.RawRun{
+		RunID:     "run-demo-active",
+		Workflow:  "dev-flow",
+		Status:    "RUNNING",
+		CreatedAt: started,
+		StartedAt: &started,
+		Input: map[string]any{
+			"issue_id": "SAC-351",
+			"repo":     "sachin/polestr",
+			"title":    "Long running demo script",
+		},
+		Tasks: []cockpit.RawTaskRun{
+			{TaskID: "t-apply", TaskName: "apply-change", Status: "RUNNING", CreatedAt: started, StartedAt: &started},
+		},
+	}
+	ciWaitRun := cockpit.RawRun{
+		RunID:     "run-ci-wait",
+		Workflow:  "dev-flow",
+		Status:    "RUNNING",
+		CreatedAt: started,
+		StartedAt: &started,
+		Input: map[string]any{
+			"issue_id": "SAC-352",
+			"repo":     "sachinkundu/hatchery",
+			"title":    "Waiting on Forgejo CI",
+		},
+		Tasks: []cockpit.RawTaskRun{
+			{TaskID: "t-ci", TaskName: "ci-and-fix", Status: "RUNNING", CreatedAt: started, StartedAt: &started},
+		},
+	}
+
+	demoHB, _ := json.Marshal(cockpit.StreamEnvelope{
+		Type:          cockpit.EventHeartbeat,
+		WorkflowRunID: demoRun.RunID,
+		IssueID:       "SAC-351",
+		Phase:         "build",
+		Timestamp:     now.Add(-6 * time.Second),
+		Heartbeat: &cockpit.HeartbeatPayload{
+			State:         cockpit.HeartbeatLive,
+			VMHealthy:     true,
+			Action:        "Running demo",
+			ActionKind:    "tool_command",
+			ActionSeconds: 320,
+		},
+	})
+	ciHB, _ := json.Marshal(cockpit.StreamEnvelope{
+		Type:          cockpit.EventHeartbeat,
+		WorkflowRunID: ciWaitRun.RunID,
+		IssueID:       "SAC-352",
+		Phase:         "build",
+		Timestamp:     now.Add(-4 * time.Minute),
+		Heartbeat: &cockpit.HeartbeatPayload{
+			State:      cockpit.HeartbeatThinking,
+			VMHealthy:  true,
+			Action:     "Waiting on CI",
+			ActionKind: "ci_wait",
+		},
+	})
+
+	store := cockpit.NewStore(cockpit.StoreConfig{
+		ProdClient: &fakeTenantClient{
+			runs: []cockpit.RawRun{demoRun, ciWaitRun},
+			byID: map[string]cockpit.RawRun{
+				demoRun.RunID:   demoRun,
+				ciWaitRun.RunID: ciWaitRun,
+			},
+		},
+		ProdProjects: map[string]linear.ProjectConfig{
+			"polestr":  {Repo: "sachin/polestr", CodeRunner: "macos", Env: "prod"},
+			"hatchery": {Repo: "sachinkundu/hatchery", CodeRunner: "firecracker", Env: "prod"},
+		},
+		Now: func() time.Time { return now },
+	})
+	sub := &fakePublishTimeSubscriber{
+		fakeRunStreamSubscriber: &fakeRunStreamSubscriber{
+			recent: []StreamRecord{
+				{Cursor: "1", Payload: demoHB, CreatedAt: now.Add(-6 * time.Second)},
+				{Cursor: "2", Payload: ciHB, CreatedAt: now.Add(-4 * time.Minute)},
+			},
+		},
+		pubTimes: map[string]time.Time{
+			"prod:" + demoRun.RunID:   now.Add(-6 * time.Second),
+			"prod:" + ciWaitRun.RunID: now.Add(-4 * time.Minute),
+		},
+	}
+
+	srv := newCockpitServer(cockpitServerOptions{
+		Store:             store,
+		Streams:           sub,
+		Auth:              newAuthenticator(nil, nil, true, false),
+		Now:               func() time.Time { return now },
+		FloorPollInterval: 50 * time.Millisecond,
+		HeartbeatInterval: 10 * time.Second,
+	})
+	h := srv.handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/floor?env=prod", http.NoBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/floor = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var floor cockpit.FloorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &floor); err != nil {
+		t.Fatalf("decode floor: %v", err)
+	}
+	byID := map[string]cockpit.FloorRow{}
+	for _, r := range floor.ActiveQueued {
+		byID[r.RunID] = r
+	}
+	if r := byID[demoRun.RunID]; r.HeartbeatState != "live" || r.CurrentAction != "Running demo" || r.ActionAgeSeconds < 320 {
+		t.Errorf("demo floor row = %+v, want live Running demo >=320s", r)
+	}
+	if r := byID[ciWaitRun.RunID]; r.HeartbeatState != "thinking" || r.CurrentAction != "Waiting on CI" || r.CurrentActionKind != "ci_wait" {
+		t.Errorf("ci wait floor row = %+v, want thinking Waiting on CI (ci_wait)", r)
+	}
+
+	// Verify /api/v1/runs/{id} also exposes action fields accurately.
+	recDetail := httptest.NewRecorder()
+	h.ServeHTTP(recDetail, httptest.NewRequest(http.MethodGet, "/api/v1/runs/"+demoRun.RunID+"?env=prod", http.NoBody))
+	if recDetail.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/runs/%s = %d (%s)", demoRun.RunID, recDetail.Code, recDetail.Body.String())
+	}
+	var detail cockpit.RunDetail
+	if err := json.Unmarshal(recDetail.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode run detail: %v", err)
+	}
+	if detail.HeartbeatState != "live" || detail.CurrentAction != "Running demo" || detail.ActionAgeSeconds < 325 {
+		t.Errorf("run detail = state=%q action=%q action_age=%.1f", detail.HeartbeatState, detail.CurrentAction, detail.ActionAgeSeconds)
+	}
+}

@@ -1113,3 +1113,39 @@ func TestExecuteMacCommandPopulatesWorkerMetadata(t *testing.T) {
 		t.Fatalf("result worker metadata = (%q, %q), want (cloud-nomac-abc, cloud)", res.WorkerID, res.WorkerTier)
 	}
 }
+
+func TestMacLiveStreamTap_ActiveToolAndKeepaliveHeartbeats(t *testing.T) {
+	t.Parallel()
+
+	pub := &fakeMacPublisher{}
+	t0 := time.Date(2026, 12, 13, 14, 0, 0, 0, time.UTC)
+	tap := &macLiveStreamTap{
+		runID:        "parent-run-demo",
+		issueID:      "SAC-351",
+		phase:        "build",
+		stepID:       "apply-change",
+		model:        "gemini-4-neon-high",
+		acc:          trajectory.NewStreamAccumulator("/work/workspace"),
+		lastActivity: t0,
+		publisher:    pub,
+	}
+
+	// 1. Initial heartbeat reports LLM thinking (from model fallback).
+	env, ok := tap.nextHeartbeatLocked(true, t0)
+	if !ok || env.Heartbeat == nil || env.Heartbeat.State != cockpit.HeartbeatLive || env.Heartbeat.Action != "LLM thinking" {
+		t.Fatalf("initial heartbeat = (%+v, %v), want live LLM thinking", env, ok)
+	}
+
+	// 2. Agent launches `sh .hatchery/demo/run.sh` (ACTIVE) -> immediate heartbeat transition to Running demo.
+	tap.acc.Feed([]byte(`{"event":"step_update","step_update":{"step_index":416,"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"sh .hatchery/demo/run.sh"}}}}` + "\n"))
+	env, ok = tap.nextHeartbeatLocked(true, t0.Add(2*time.Second))
+	if !ok || env.Heartbeat == nil || env.Heartbeat.State != cockpit.HeartbeatLive || env.Heartbeat.Action != "Running demo" || env.Heartbeat.ActionKind != trajectory.ActionKindToolCommand {
+		t.Fatalf("demo active heartbeat = (%+v, %v), want live Running demo", env, ok)
+	}
+
+	// 3. 5 minutes later with zero stdout -> keepalive fires, stays LIVE (never false-stalls) with ActionSeconds=300.
+	env, ok = tap.nextHeartbeatLocked(true, t0.Add(2*time.Second+5*time.Minute))
+	if !ok || env.Heartbeat == nil || env.Heartbeat.State != cockpit.HeartbeatLive || env.Heartbeat.Action != "Running demo" || env.Heartbeat.ActionSeconds != 300 || env.Heartbeat.IdleSeconds != 0 {
+		t.Fatalf("5m demo keepalive = (%+v, %v), want live Running demo action_seconds=300 idle=0", env, ok)
+	}
+}

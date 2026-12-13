@@ -207,6 +207,17 @@ assert.equal(m.formatHeartbeatLabel('thinking', 34), 'THINKING · 34S');
 assert.equal(m.formatHeartbeatLabel('stalled', 68), 'STALLED · 68S');
 assert.equal(m.formatHeartbeatLabel('idle', 0), 'IDLE');
 
+// 2b. Action-aware heartbeat classifier & labels
+assert.equal(m.classifyHeartbeat(240, { actionKind: 'ci_wait' }), 'thinking');
+assert.equal(m.classifyHeartbeat(5, { preferredState: 'thinking', actionKind: 'llm_thinking' }), 'thinking');
+assert.equal(m.classifyHeartbeat(25, { preferredState: 'live', actionKind: 'tool_command' }), 'live');
+assert.equal(m.classifyHeartbeat(65, { preferredState: 'live', actionKind: 'tool_command' }), 'stalled');
+assert.equal(m.formatHeartbeatLabel('live', 4, 'Running demo', 134), 'RUNNING DEMO · 2M 14S');
+assert.equal(m.formatHeartbeatLabel('thinking', 5, 'LLM thinking', 45), 'LLM THINKING · 45S');
+assert.equal(m.formatHeartbeatLabel('stalled', 68, 'Running demo', 134), 'STALLED · 68S');
+assert.equal(m.formatFloorHeartbeatLabel('live', 4, 'Running demo', 134), 'RUNNING DEMO 2m 14s');
+assert.equal(m.formatFloorHeartbeatLabel('thinking', 240, 'Waiting on CI', 240), 'WAITING ON CI 4m');
+
 // 3. Exponential backoff (500ms -> 8000ms cap)
 assert.deepEqual(
   [0, 1, 2, 3, 4, 5, 6].map((n) => m.computeBackoffMs(n)),

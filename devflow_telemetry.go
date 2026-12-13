@@ -79,6 +79,27 @@ func (rt devFlowRuntime) emitPhaseTransition(ctx hatchet.Context, issueID, phase
 	rt.emitPhaseTransitionWithPR(ctx, issueID, phase, state, status, task, message, 0, "")
 }
 
+func (rt devFlowRuntime) emitActionHeartbeat(
+	ctx hatchet.Context,
+	issueID, phase, action, actionKind string,
+	state cockpit.HeartbeatState,
+) {
+	if rt.cockpit == nil {
+		return
+	}
+	rt.publishCockpitEvent(ctx, "", cockpit.StreamEnvelope{
+		Type:    cockpit.EventHeartbeat,
+		IssueID: strings.TrimSpace(issueID),
+		Phase:   phase,
+		Heartbeat: &cockpit.HeartbeatPayload{
+			State:      state,
+			VMHealthy:  true,
+			Action:     trajectory.Sanitize(strings.TrimSpace(action)),
+			ActionKind: strings.TrimSpace(actionKind),
+		},
+	})
+}
+
 func (rt devFlowRuntime) emitPhaseTransitionWithPR(
 	ctx hatchet.Context,
 	issueID, phase, state, status, task, message string,
