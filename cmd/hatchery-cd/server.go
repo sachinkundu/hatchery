@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -134,27 +135,41 @@ func (r execCmdRunner) Run(ctx context.Context, name string, args ...string) ([]
 }
 
 type cdServer struct {
-	repo           string
-	srcDir         string
-	stagingDir     string
-	stagingPrevDir string
-	prodDir        string
-	deployScript   string
-	rollbackScript string
-	ci             ciChecker
-	runner         cmdRunner
-	waitCIOpts     forge.WaitCIOptions
-	secrets        []string
+	repo                string
+	srcDir              string
+	stagingDir          string
+	stagingPrevDir      string
+	prodDir             string
+	deployScript        string
+	rollbackScript      string
+	promoteScript       string
+	ci                  ciChecker
+	runner              cmdRunner
+	safePoint           safePointEvaluator
+	linearDrain         linearDrainClient
+	promotePollInterval time.Duration
+	waitCIOpts          forge.WaitCIOptions
+	secrets             []string
 
+	initMu   sync.Mutex
+	promoter *promoteCoordinator
 	deployMu sync.Mutex
 }
 
 type statusResponse struct {
-	Status             string `json:"status"`
-	StagingVersion     string `json:"staging_version"`
-	StagingPrevVersion string `json:"staging_prev_version"`
-	RolledBackSHA      string `json:"rolled_back_sha"`
-	ProdVersion        string `json:"prod_version"`
+	Status              string       `json:"status"`
+	StagingVersion      string       `json:"staging_version"`
+	StagingPrevVersion  string       `json:"staging_prev_version"`
+	RolledBackSHA       string       `json:"rolled_back_sha"`
+	ProdVersion         string       `json:"prod_version"`
+	StagingAhead        bool         `json:"staging_ahead"`
+	PromoteState        PromoteState `json:"promote_state,omitempty"`
+	PromoteReason       string       `json:"promote_reason,omitempty"`
+	DrainArmedAt        *time.Time   `json:"drain_armed_at,omitempty"`
+	HeldTriggersCount   int          `json:"held_triggers_count"`
+	LastPromotedVersion string       `json:"last_promoted_version,omitempty"`
+	LastPromotedAt      *time.Time   `json:"last_promoted_at,omitempty"`
+	LastPromoteError    string       `json:"last_promote_error,omitempty"`
 }
 
 type deployStagingRequest struct {
@@ -192,20 +207,56 @@ type errorResponse struct {
 func (s *cdServer) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", s.handleStatus)
+	mux.HandleFunc("GET /safe-point", s.handleSafePoint)
 	mux.HandleFunc("POST /deploy-staging", s.handleDeployStaging)
 	mux.HandleFunc("POST /sync-main", s.handleSyncMain)
 	mux.HandleFunc("POST /rollback-staging", s.handleRollbackStaging)
+	mux.HandleFunc("POST /promote-prod", s.handlePromoteProd)
+	mux.HandleFunc("POST /cancel-promote", s.handleCancelPromote)
 	return mux
 }
 
-func (s *cdServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
+func (s *cdServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	stagingVer := readFirstLine(filepath.Join(s.stagingDir, "VERSION"))
+	stagingPrevVer := readFirstLine(filepath.Join(s.stagingPrevDir, "VERSION"))
+	rolledBack := readFirstLine(filepath.Join(s.stagingDir, ".rolled-back-sha"))
+	prodVer := readFirstLine(filepath.Join(s.prodDir, "VERSION"))
+
+	snap := s.ensurePromoter().snapshot()
+	heldCount := s.mergeLinearDrainSnapshot(r.Context(), &snap)
+
 	writeJSON(w, http.StatusOK, statusResponse{
-		Status:             "ok",
-		StagingVersion:     readFirstLine(filepath.Join(s.stagingDir, "VERSION")),
-		StagingPrevVersion: readFirstLine(filepath.Join(s.stagingPrevDir, "VERSION")),
-		RolledBackSHA:      readFirstLine(filepath.Join(s.stagingDir, ".rolled-back-sha")),
-		ProdVersion:        readFirstLine(filepath.Join(s.prodDir, "VERSION")),
+		Status:              "ok",
+		StagingVersion:      stagingVer,
+		StagingPrevVersion:  stagingPrevVer,
+		RolledBackSHA:       rolledBack,
+		ProdVersion:         prodVer,
+		StagingAhead:        s.computeStagingAhead(stagingVer, prodVer, rolledBack),
+		PromoteState:        snap.State,
+		PromoteReason:       snap.Reason,
+		DrainArmedAt:        snap.DrainArmedAt,
+		HeldTriggersCount:   heldCount,
+		LastPromotedVersion: snap.LastPromotedVersion,
+		LastPromotedAt:      snap.LastPromotedAt,
+		LastPromoteError:    snap.LastPromoteError,
 	})
+}
+
+func (s *cdServer) mergeLinearDrainSnapshot(parentCtx context.Context, snap *promoteSnapshot) int {
+	if s.linearDrain == nil || snap == nil {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 1500*time.Millisecond)
+	defer cancel()
+	linSt, ok := s.linearDrain.GetDrainStatus(ctx)
+	if !ok {
+		return 0
+	}
+	if snap.State == PromoteStateIdle && linSt.Draining {
+		snap.State = PromoteStateDraining
+		snap.Reason = cmp.Or(strings.TrimSpace(linSt.Reason), "CLI production drain active")
+	}
+	return linSt.HeldCount
 }
 
 func (s *cdServer) handleDeployStaging(w http.ResponseWriter, r *http.Request) {

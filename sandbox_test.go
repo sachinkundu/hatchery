@@ -1268,3 +1268,41 @@ func TestSandboxTenantEnvTagging(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteSandboxStep_ReattachesOnPromptDriftConflictAndProbesCompleted(t *testing.T) {
+	const runID = "550e8400-e29b-41d4-a716-4466554400dd"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jobID := strings.TrimPrefix(r.URL.Path, "/jobs/")
+		switch r.Method {
+		case http.MethodPut:
+			http.Error(w, "job ID was submitted with a different request", http.StatusConflict)
+		case http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			code := 0
+			_ = json.NewEncoder(w).Encode(microvm.Result{
+				ID:          jobID,
+				State:       "completed",
+				ArtifactDir: "/var/lib/hatchery-firecracker/jobs/" + jobID,
+				Stdout:      "replayed-ok\n",
+				ExitStatus:  &code,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := newRedirectClient(t, srv)
+	ctx := newFakeHatchetContext(context.Background(), runID)
+
+	res, err := executeSandboxStep(ctx, client, "design", 1, microvm.Request{Command: "echo updated-prompt"})
+	if err != nil || res.State != "completed" || !strings.Contains(res.Stdout, "replayed-ok") {
+		t.Fatalf("executeSandboxStep replay reuse = (%+v, %v)", res, err)
+	}
+
+	runner := httpSandboxRunner{client: client}
+	probed, ok := runner.ProbeCompletedStep(ctx, "push-design-feedback", 1)
+	if !ok || !strings.HasSuffix(probed.ID, "-push-design-feedback-1") {
+		t.Fatalf("ProbeCompletedStep = (%+v, %v), want completed push-design-feedback-1", probed, ok)
+	}
+}

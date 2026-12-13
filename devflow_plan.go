@@ -242,7 +242,7 @@ func executeArtifactPRStage(
 		return state, fmt.Errorf("%s: push branch %s: %w", cfg.kind, cfg.branch, err)
 	}
 
-	pr, err := provider.CreateDraftPR(ctx, forge.CreatePRInput{
+	pr, reusedPR, err := ensureOpenArtifactPR(ctx, provider, forge.CreatePRInput{
 		Repo:  state.Repo,
 		Head:  cfg.branch,
 		Base:  state.BaseBranch,
@@ -254,19 +254,14 @@ func executeArtifactPRStage(
 		return state, fmt.Errorf("%s: create %s PR: %w", cfg.kind, cfg.label, err)
 	}
 	cfg.setPR(&state, pr.Number, pr.HTMLURL)
+	if pr.HeadSHA != "" {
+		state.HeadSHA = pr.HeadSHA
+	}
 	state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:%s", cfg.kind, pr.HTMLURL))
 
-	if pushRes.hasVisualBundle {
-		if _, err := publishArtifactDesignBundle(ctx, rt, provider, &state, cfg, lastVerdict, 1); err != nil {
-			return state, fmt.Errorf("%s: publish visual bundle to PR #%d: %w", cfg.kind, pr.Number, err)
-		}
+	if err := finalizeArtifactPRPublication(ctx, rt, provider, &state, cfg, pr, lastVerdict, reusedPR, pushRes.hasVisualBundle); err != nil {
+		return state, err
 	}
-
-	comment := formatArtifactReviewComment(state, cfg, pr, lastVerdict)
-	if err := rt.moveLinear(ctx, state.IssueID, "Plan Review", "Hatchery Planner", comment); err != nil {
-		return state, fmt.Errorf("%s: move issue to Plan Review: %w", cfg.kind, err)
-	}
-	state.Trace = append(state.Trace, "linear:Plan Review")
 
 	if !in.WaitForHuman {
 		ctx.Log(fmt.Sprintf("[gate:%s] wait_for_human=false; auto-approving and merging", cfg.kind))
@@ -283,6 +278,37 @@ func executeArtifactPRStage(
 
 	rt.emitPRGateWaiting(ctx, state.IssueID, cfg.kind, cfg.label, cmp.Or(cfg.taskName, cfg.kind+"-and-review"), pr.Number, pr.HTMLURL)
 	return observeArtifactPRSurface(ctx, rt, in, provider, state, cfg, resolveBotUsername(in, state))
+}
+
+func finalizeArtifactPRPublication(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	provider forge.Provider,
+	state *devFlowState,
+	cfg artifactStageConfig,
+	pr forge.PullRequest,
+	lastVerdict reviewVerdict,
+	reusedPR, hasVisualBundle bool,
+) error {
+	if reusedPR {
+		if hasVisualBundle {
+			advanceProbedStepWorkspace(ctx, rt.sandbox, state, cfg.kind+"-design-bundle", 1)
+			state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:visuals-published", cfg.kind))
+		}
+		state.Trace = append(state.Trace, "linear:Plan Review")
+		return nil
+	}
+	if hasVisualBundle {
+		if _, err := publishArtifactDesignBundle(ctx, rt, provider, state, cfg, lastVerdict, 1); err != nil {
+			return fmt.Errorf("%s: publish visual bundle to PR #%d: %w", cfg.kind, pr.Number, err)
+		}
+	}
+	comment := formatArtifactReviewComment(*state, cfg, pr, lastVerdict)
+	if err := rt.moveLinear(ctx, state.IssueID, "Plan Review", "Hatchery Planner", comment); err != nil {
+		return fmt.Errorf("%s: move issue to Plan Review: %w", cfg.kind, err)
+	}
+	state.Trace = append(state.Trace, "linear:Plan Review")
+	return nil
 }
 
 func runProposalReviewLoop(ctx hatchet.DurableContext, rt devFlowRuntime, in devFlowInput, state *devFlowState, feedback string) (reviewVerdict, error) {
@@ -615,6 +641,68 @@ func snapshotApprovedDesignBundle(ctx hatchet.Context, rt devFlowRuntime, state 
 	return nil
 }
 
+type completedStepProber interface {
+	ProbeCompletedStep(ctx hatchet.Context, stage string, cycle int) (microvm.Result, bool)
+}
+
+func ensureOpenArtifactPR(ctx hatchet.Context, provider forge.Provider, input forge.CreatePRInput) (forge.PullRequest, bool, error) {
+	if finder, ok := provider.(forge.OpenPRFinder); ok {
+		if existing, found, err := finder.FindOpenPR(ctx, input.Repo, input.Head, input.Base); err == nil && found {
+			return existing, true, nil
+		}
+	}
+	pr, err := provider.CreateDraftPR(ctx, input)
+	if err != nil {
+		return forge.PullRequest{}, false, err
+	}
+	return pr, false, nil
+}
+
+func advanceProbedStepWorkspace(ctx hatchet.Context, runner sandboxRunner, state *devFlowState, stage string, cycle int) {
+	prober, ok := runner.(completedStepProber)
+	if !ok || state == nil {
+		return
+	}
+	if res, found := prober.ProbeCompletedStep(ctx, stage, cycle); found && strings.TrimSpace(res.ID) != "" {
+		state.WorkspaceJobID = res.ID
+	}
+}
+
+func restoreArtifactFeedbackReplayState(
+	ctx hatchet.Context,
+	runner sandboxRunner,
+	state *devFlowState,
+	cfg artifactStageConfig,
+	handledRounds int,
+) {
+	if state == nil || handledRounds <= 0 {
+		return
+	}
+	switch cfg.kind {
+	case "proposal":
+		if handledRounds > state.ProposalFeedbackCycles {
+			state.ProposalFeedbackCycles = handledRounds
+		}
+		if minCycles := handledRounds + 1; state.ProposalCycles < minCycles {
+			state.ProposalCycles = minCycles
+		}
+	case "design":
+		if handledRounds > state.DesignFeedbackCycles {
+			state.DesignFeedbackCycles = handledRounds
+		}
+		if minCycles := handledRounds + 1; state.DesignCycles < minCycles {
+			state.DesignCycles = minCycles
+		}
+	}
+	if handledRounds > state.PlanFeedbackCycles {
+		state.PlanFeedbackCycles = handledRounds
+	}
+	for r := 1; r <= handledRounds; r++ {
+		advanceProbedStepWorkspace(ctx, runner, state, fmt.Sprintf("push-%s-feedback", cfg.kind), r)
+		advanceProbedStepWorkspace(ctx, runner, state, cfg.kind+"-design-bundle", r+1)
+	}
+}
+
 func observeArtifactPRSurface(
 	ctx hatchet.DurableContext,
 	rt devFlowRuntime,
@@ -628,11 +716,16 @@ func observeArtifactPRSurface(
 	seenReviews := make(map[int64]bool)
 	seenComments := make(map[int64]bool)
 	prNumber := cfg.getPRNumber(state)
+	seededReplay := false
 
 	for {
 		activity, err := fetchPRActivity(ctx, provider, state.Repo, prNumber)
 		if err != nil {
 			return state, fmt.Errorf("%s-review: %w", cfg.kind, err)
+		}
+		if !seededReplay {
+			seededReplay = true
+			seedArtifactReplayState(ctx, rt.sandbox, activity, botUser, seenReviews, seenComments, &state, cfg)
 		}
 		decision := evaluatePRActivity(activity, botUser, seenReviews, seenComments)
 		switch decision.Action {
@@ -645,9 +738,7 @@ func observeArtifactPRSurface(
 			_ = rt.moveLinear(ctx, state.IssueID, "Canceled", "", "")
 			return state, fmt.Errorf("dev-flow aborted: %s PR #%d closed without merging", cfg.kind, prNumber)
 		case prActionApproved:
-			if cfg.kind == "proposal" {
-				state.ProposalHumanNotes = extractHumanApprovalNotes(activity, botUser)
-			}
+			recordProposalApprovalNotes(&state, cfg, activity, botUser)
 			if err := completeApprovedArtifactPR(ctx, rt, in, provider, &state, cfg, prNumber, activity.PR.Merged, decision.Summary); err != nil {
 				return state, err
 			}
@@ -657,6 +748,26 @@ func observeArtifactPRSurface(
 				return state, err
 			}
 		}
+	}
+}
+
+func seedArtifactReplayState(
+	ctx hatchet.Context,
+	runner sandboxRunner,
+	activity forge.PRActivity,
+	botUser string,
+	seenReviews, seenComments map[int64]bool,
+	state *devFlowState,
+	cfg artifactStageConfig,
+) {
+	if handled := seedHandledFeedbackFromBotReplies(activity, botUser, seenReviews, seenComments); handled > 0 {
+		restoreArtifactFeedbackReplayState(ctx, runner, state, cfg, handled)
+	}
+}
+
+func recordProposalApprovalNotes(state *devFlowState, cfg artifactStageConfig, activity forge.PRActivity, botUser string) {
+	if cfg.kind == "proposal" {
+		state.ProposalHumanNotes = extractHumanApprovalNotes(activity, botUser)
 	}
 }
 

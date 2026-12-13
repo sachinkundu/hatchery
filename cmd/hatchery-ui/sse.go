@@ -284,6 +284,7 @@ func (s *cockpitServer) loadFloor(ctx context.Context, filter cockpit.FloorFilte
 		return cockpit.FloorResponse{}, err
 	}
 	s.hydrateFloorStreamHeartbeats(ctx, filter.Env, &resp)
+	s.hydrateFloorPromotion(ctx, &resp)
 	return resp, nil
 }
 

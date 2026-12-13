@@ -9,9 +9,13 @@ CacheDirectory=hatchery-cd
 RuntimeDirectory=hatchery-cd
 RuntimeDirectoryMode=0700
 LoadCredential=forgejo-token:/etc/hatchery/forgejo-token
+LoadCredential=hatchet-token:/etc/hatchery/hatchet-token
 Environment=HOME=/root
 Environment=GOCACHE=/var/cache/hatchery-cd/go-build
 Environment=GOMODCACHE=/var/cache/hatchery-cd/gomod
+Environment=HATCHET_CLIENT_SERVER_URL=http://127.0.0.1:8091
+Environment=HATCHET_CLIENT_HOST_PORT=127.0.0.1:8092
+Environment=HATCHET_CLIENT_TLS_STRATEGY=none
 Environment=HATCHERY_FORGEJO_URL=http://127.0.0.1:8098
 Environment=HATCHERY_CD_REPO=sachin/hatchery
 Environment=HATCHERY_SRC_DIR=/opt/hatchery/src

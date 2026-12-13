@@ -270,6 +270,11 @@ func run(ctx context.Context) error {
 		log.Printf("configured staging Hatchet tenant dispatcher")
 	}
 
+	drainStateStore, err := newDrainStore(resolveDefaultDrainStatePath(), nil)
+	if err != nil {
+		return fmt.Errorf("initialize production drain store: %w", err)
+	}
+
 	b := &bridge{
 		webhookSecret:        []byte(cfg.webhookSecret),
 		forgeWebhookSecret:   []byte(cfg.forgeWebhookSecret),
@@ -286,8 +291,10 @@ func run(ctx context.Context) error {
 		issues:            linearClient,
 		dispatcher:        hatchetAdapter{client: prodClient},
 		stagingDispatcher: stagingDisp,
+		drain:             drainStateStore,
 		replayWindow:      linear.DefaultWebhookReplayWindow,
 	}
+	b.startPendingDrainFlush(ctx)
 	if hasStagingCDProject(cfg.projects) {
 		b.cdSyncer = newCDSyncer(os.Getenv("HATCHERY_CD_SOCK"))
 	}
@@ -319,6 +326,17 @@ func run(ctx context.Context) error {
 	case serveErr := <-errCh:
 		return serveErr
 	}
+}
+
+func (b *bridge) startPendingDrainFlush(ctx context.Context) {
+	if b == nil || b.drain == nil || !b.drain.hasPendingUnlockedFlush() {
+		return
+	}
+	go func() {
+		flushCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		_, _ = b.releaseAndFlushDrain(flushCtx)
+	}()
 }
 
 func loadSecret(envKey, credName string) (string, error) {

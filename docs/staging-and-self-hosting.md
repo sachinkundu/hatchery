@@ -155,22 +155,25 @@ Atomically restores `/opt/hatchery-staging-prev/` → `/opt/hatchery-staging/`, 
 
 Triggers an autonomous canary `dev-flow` run (`wait_for_human: false`, `skip_linear: true`) on the Staging Hatchet tenant (`hatchery-test` by default) and polls Hatchet v1 (`GET /api/v1/stable/workflow-runs/{id}`) until `COMPLETED` (exit `0`) or failure/timeout (exit `1`) to validate `hatchery-staging.service` end-to-end with zero Linear API calls before running drain-gated `deploy/promote-prod.sh`. Pass `--timeout 3600` (default `1800`) when running with high-thinking models.
 
-### `deploy/promote-prod.sh` (Fail-Closed & Atomic)
+### `deploy/promote-prod.sh` (Fail-Closed, Safe-Point & Drain-Mode Atomic Promotion)
 
-Promotes the **exact tested bytes** from `/opt/hatchery-staging/` to `/opt/hatchery/` without recompiling:
+Promotes the **exact tested bytes** from `/opt/hatchery-staging/` to `/opt/hatchery/` without recompiling, guaranteeing zero lost work even in the middle of multi-slice Epics:
 
-1. **Fail-closed drain check:**
-   - Queries the Production Hatchet REST API (`http://127.0.0.1:8091`, authenticating in memory with `/etc/hatchery/hatchet-token`) for any workflow runs in `RUNNING` or `QUEUED` status.
-   - Checks `/run/hatchery-runner.sock` to confirm no Firecracker microVM is currently executing.
-   - If any Production run is active (including a run parked at `Plan Review` or `PR Review`), prints the active run IDs/issues and **exits non-zero without touching Production**. Supports `--wait` to poll until drained, and `--force` strictly for emergency hotfixes that preserve DAG/state compatibility.
+1. **Safe-point & drain evaluation:**
+   - Default mode enforces a strict zero-run check: `0` Production Hatchet workflow runs in `RUNNING` or `QUEUED` status and `0` active Firecracker microVMs on `/run/hatchery-runner.sock` (`--wait` polls until `0` runs).
+   - `--at-safe-point` queries `hatchery-cd` (`GET /safe-point` on `/run/hatchery-cd.sock`, falling back to `0`-run idle check if the socket is unavailable) and permits promotion at **either** of two verified zero-lost-work safe points:
+     1. **Idle / Slice-Wave Boundary (`idle`):** `0` active Production workflow runs and `0` active Firecracker microVMs.
+     2. **Quiescent Human PR Review Wait Gate (`pr_gate_quiescent`):** `0` active Production Firecracker microVMs and `0` active macOS (`ios-sandbox-job` / `ios-read-log`) or `sandbox-job` tasks, with **every** active Production workflow run settled and parked awaiting human review on `[Proposal]`, `[Design]`, or `[Final PR]` (verified via folded `cockpit:run:<id>` Durable Stream phase state). Because all three `dev-flow` PR gates are replay-idempotent (`ensureOpenArtifactPR` via `FindOpenPR`, `handlePRReview` already-ready skip, `seedHandledFeedbackFromBotReplies`, and `409 → GET /jobs/{id}` prompt-drift job reattachment), Hatchet's durable task replay resumes waiting cleanly on the promoted binary with zero duplicate PRs, comments, or re-executed VM work.
+   - `--drain` arms `hatchery-linear` Promotion Drain Mode (`POST http://127.0.0.1:8100/internal/drain`, registered with an `EXIT` trap so cancellation or failure always releases the queue), keeping PR/CI/human-gate webhooks live for in-flight slices while holding new `epic-reconcile`, `dev-flow`, `bug-flow`, `epic-launch`, and `feedback-flow` launches in `/var/lib/hatchery-linear/drain-state.json` (`0600`). It then polls until either safe point (`pr_gate_quiescent` or `idle`) is reached, swaps and restarts Production, and calls `POST /internal/drain/release` to automatically replay every queued launch on the newly promoted worker.
+   - `--force` remains available strictly for emergency hotfixes that preserve DAG/state compatibility.
 2. **Rollback snapshot:**
    Copies the current `/opt/hatchery/{hatchery,hatchery-linear,prompts,VERSION}` into `/opt/hatchery-prev/`.
 3. **Atomic artifact swap:**
    - `rsync -a --delete /opt/hatchery-staging/prompts/ /opt/hatchery/prompts/`
    - `install -m 0755 /opt/hatchery-staging/hatchery /opt/hatchery/hatchery.next && mv -T /opt/hatchery/hatchery.next /opt/hatchery/hatchery`
    - Same atomic swap for `hatchery-linear` and `VERSION`.
-4. **Restart & health verification:**
-   Restarts `hatchery.service` and `hatchery-linear.service`, asserts `systemctl is-active` on both units, and confirms `GET http://127.0.0.1:8100/healthz` returns HTTP `200 OK`. Neither `promote-prod.sh` nor `rollback-prod.sh` ever modifies or overwrites `/var/lib/hatchery-config/models.json`.
+4. **Restart, health verification & drain replay:**
+   Restarts `hatchery.service` and `hatchery-linear.service`, asserts `systemctl is-active` on both units, confirms `GET http://127.0.0.1:8100/healthz` returns HTTP `200 OK`, and releases/replays any queued webhooks held in `/var/lib/hatchery-linear/drain-state.json`. Neither `promote-prod.sh` nor `rollback-prod.sh` ever modifies or overwrites `/var/lib/hatchery-config/models.json`.
 
 ### `deploy/rollback-prod.sh`
 
@@ -224,7 +227,7 @@ Instead, `hatchery` follows a clean local-development + Staging-CD + drain-gated
 1. **Develop locally:** Implement epics and slices locally (e.g., via `/launch-epic` parallel subagents or targeted feature branches), run `make check`, review, and merge to Forgejo `main`.
 2. **Continuous Deployment to Staging (`hatchery-cd`):** Once Forgejo CI is green on `main`, `hatchery-cd-sync.timer` (`POST /sync-main` on `/run/hatchery-cd.sock`) runs `deploy/deploy-staging.sh` to update `/opt/hatchery-staging/` and restart `hatchery-staging.service` without touching Production or `/var/lib/hatchery-config/models.json`.
 3. **Verify on Staging test projects:** Run `deploy/verify-staging-e2e.sh` against `hatchery-test` (Linux Firecracker) and validate `hatchery-ios-test` via `com.hatchery.ios-worker-staging` (`deploy/com.hatchery.ios-worker-staging.plist`) on the Staging Hatchet tenant.
-4. **Promote to Production:** Run drain-gated `deploy/promote-prod.sh` once Production has 0 active Hatchet runs and 0 active Firecracker VMs to atomically swap the exact tested Staging bytes into `/opt/hatchery/`.
+4. **Promote to Production at a Safe Point (CLI or Factory Cockpit):** Trigger `DRAIN & PROMOTE` directly from the Factory Cockpit Floor banner (`POST /api/v1/admin/promote` → `hatchery-cd` `POST /promote-prod`) or run `sudo /opt/hatchery/src/deploy/promote-prod.sh --drain` (`--at-safe-point` for immediate check). Promotion executes with zero lost work as soon as active slices either park at a `[Proposal]`/`[Design]`/`[Final PR]` human review wait gate (`0` active VMs / macOS tasks) or hit an inter-slice wave boundary (`hatchery-linear` holds and replays `epic-reconcile` / next-slice triggers automatically).
 
 ### Routing Topology
 

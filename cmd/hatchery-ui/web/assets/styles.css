@@ -898,6 +898,119 @@ html.dark .theme-pill-dark {
   flex-direction: column;
 }
 
+/* Staging -> Production Promotion Strip */
+.promotion-banner {
+  padding: 9px 24px;
+  border-bottom: 1px solid var(--hairline);
+  background-color: var(--subtle);
+  color: var(--ink);
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.promotion-banner[hidden],
+.promotion-actions[hidden] {
+  display: none;
+}
+
+.promotion-banner--draining {
+  background-color: var(--gold-bg);
+  border-bottom-color: var(--gold-border);
+  color: var(--gold-ink);
+}
+
+.promotion-banner--promoting {
+  background-color: var(--triage-bg);
+  border-bottom-color: var(--triage-border);
+  color: var(--triage-ink);
+}
+
+.promotion-banner--failed {
+  background-color: var(--coral-bg);
+  border-bottom-color: var(--coral-border);
+  color: var(--coral-ink);
+}
+
+.promotion-banner-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.promotion-badge {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+
+.promotion-detail {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.promotion-banner--draining .promotion-detail {
+  color: var(--gold-ink);
+}
+
+.promotion-banner--promoting .promotion-detail {
+  color: var(--triage-ink);
+}
+
+.promotion-banner--failed .promotion-detail {
+  color: var(--coral-ink);
+}
+
+.promotion-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.promotion-btn {
+  padding: 3px 10px;
+  border: 1px solid var(--hairline-strong);
+  background-color: transparent;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+}
+
+.promotion-btn--primary {
+  background-color: var(--forest-fill);
+  border-color: var(--forest-fill);
+  color: var(--forest-on-fill);
+}
+
+.promotion-btn--primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.promotion-btn--secondary {
+  border-color: currentColor;
+  color: inherit;
+}
+
+.promotion-btn--secondary:hover:not(:disabled) {
+  background-color: var(--surface);
+}
+
+.promotion-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 /* Floor Alert Banner */
 .floor-banner {
   padding: 10px 24px;

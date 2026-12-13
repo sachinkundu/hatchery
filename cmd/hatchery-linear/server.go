@@ -58,6 +58,7 @@ type bridge struct {
 	issues               issueFetcher
 	dispatcher           hatchetDispatcher
 	stagingDispatcher    hatchetDispatcher
+	drain                *drainStore
 	cdSyncer             func(ctx context.Context)
 	now                  func() time.Time
 	replayWindow         time.Duration
@@ -97,6 +98,9 @@ func (b *bridge) handler() http.Handler {
 	mux.HandleFunc("POST /webhooks/forgejo", b.handleForgejoWebhook)
 	mux.HandleFunc("POST /webhooks/github", b.handleGitHubWebhook)
 	mux.HandleFunc("POST /webhooks/feedback/{source}/{project}", b.handleFeedbackWebhook)
+	mux.HandleFunc("GET /internal/drain", b.handleGetDrain)
+	mux.HandleFunc("POST /internal/drain", b.handleArmDrain)
+	mux.HandleFunc("POST /internal/drain/release", b.handleReleaseDrain)
 	return mux
 }
 
@@ -696,6 +700,15 @@ func (b *bridge) dispatchDevFlow(ctx context.Context, w http.ResponseWriter, act
 		writeJSON(w, http.StatusBadRequest, webhookResponse{Status: "error", Reason: "dev-flow trigger payload missing"})
 		return
 	}
+	trigCopy := *action.Trigger
+	if b.tryHoldTriggerForDrain(w, action.Env, string(action.Kind), heldTrigger{
+		Key:     "dev-flow:" + strings.ToUpper(strings.TrimSpace(trigCopy.IssueID)),
+		Kind:    heldDevFlow,
+		Reason:  action.Reason,
+		Trigger: &trigCopy,
+	}) {
+		return
+	}
 	disp, envLabel, ok := b.resolveActionDispatcher(w, action.Env, action.Kind)
 	if !ok {
 		return
@@ -721,6 +734,15 @@ func (b *bridge) dispatchBugFlow(ctx context.Context, w http.ResponseWriter, act
 		writeJSON(w, http.StatusBadRequest, webhookResponse{Status: "error", Reason: "bug-flow trigger payload missing"})
 		return
 	}
+	trigCopy := *action.Trigger
+	if b.tryHoldTriggerForDrain(w, action.Env, string(action.Kind), heldTrigger{
+		Key:     "bug-flow:" + strings.ToUpper(strings.TrimSpace(trigCopy.IssueID)),
+		Kind:    heldBugFlow,
+		Reason:  action.Reason,
+		Trigger: &trigCopy,
+	}) {
+		return
+	}
 	disp, envLabel, ok := b.resolveActionDispatcher(w, action.Env, action.Kind)
 	if !ok {
 		return
@@ -744,6 +766,15 @@ func (b *bridge) dispatchBugFlow(ctx context.Context, w http.ResponseWriter, act
 func (b *bridge) dispatchEpicLaunch(ctx context.Context, w http.ResponseWriter, action linear.ClassifiedAction) {
 	if action.Trigger == nil {
 		writeJSON(w, http.StatusBadRequest, webhookResponse{Status: "error", Reason: "epic-launch trigger payload missing"})
+		return
+	}
+	trigCopy := *action.Trigger
+	if b.tryHoldTriggerForDrain(w, action.Env, string(action.Kind), heldTrigger{
+		Key:     "epic-launch:" + strings.ToUpper(strings.TrimSpace(trigCopy.IssueID)),
+		Kind:    heldEpicLaunch,
+		Reason:  action.Reason,
+		Trigger: &trigCopy,
+	}) {
 		return
 	}
 	disp, envLabel, ok := b.resolveActionDispatcher(w, action.Env, action.Kind)
@@ -780,6 +811,37 @@ func (b *bridge) dispatchEpicReconcile(
 	targets := make([]epicReconcileTarget, 0, 1+len(extraReconciles))
 	targets = append(targets, epicReconcileTarget{env: action.Env, payload: *action.EpicReconcile})
 	targets = append(targets, extraReconciles...)
+
+	var activeTargets []epicReconcileTarget
+	var heldAny bool
+	for _, target := range targets {
+		recCopy := target.payload
+		held, count, err := b.ensureDrainStore().holdIfDraining(target.env, heldTrigger{
+			Key:           "epic-reconcile:" + strings.ToUpper(strings.TrimSpace(recCopy.EpicID)),
+			Kind:          heldEpicReconcile,
+			Reason:        action.Reason,
+			EpicReconcile: &recCopy,
+		})
+		if err != nil {
+			log.Printf("drain hold persist error (epic-reconcile:%s): %v", sanitizeLogValue(recCopy.EpicID), err)
+		}
+		if held {
+			heldAny = true
+			log.Printf("held %s during production promotion drain (epic=%s queued=%d)",
+				epicReconcileWorkflowName, sanitizeLogValue(recCopy.EpicID), count)
+			continue
+		}
+		activeTargets = append(activeTargets, target)
+	}
+	if len(activeTargets) == 0 && heldAny {
+		writeJSON(w, http.StatusOK, webhookResponse{
+			Status: "queued_for_drain",
+			Action: string(action.Kind),
+			Reason: "held while draining for production promotion",
+		})
+		return
+	}
+	targets = activeTargets
 
 	dispatchers := make([]hatchetDispatcher, len(targets))
 	for i, target := range targets {

@@ -4,15 +4,32 @@ import "time"
 
 // FloorResponse is the JSON payload returned by GET /api/v1/floor.
 type FloorResponse struct {
-	Env           string        `json:"env"`
-	HasStaging    bool          `json:"has_staging"`
-	UpdatedAt     time.Time     `json:"updated_at"`
-	Slots         SlotOccupancy `json:"slots"`
-	Projects      []ProjectItem `json:"projects"`
-	TotalProjects int           `json:"total_projects"`
-	NeedsYou      []FloorCard   `json:"needs_you"`
-	ActiveQueued  []FloorRow    `json:"active_and_queued"`
-	RecentlyMoved []FloorRow    `json:"recently_moved"`
+	Env           string           `json:"env"`
+	HasStaging    bool             `json:"has_staging"`
+	UpdatedAt     time.Time        `json:"updated_at"`
+	Slots         SlotOccupancy    `json:"slots"`
+	Promotion     *PromotionStatus `json:"promotion,omitempty"`
+	Projects      []ProjectItem    `json:"projects"`
+	TotalProjects int              `json:"total_projects"`
+	NeedsYou      []FloorCard      `json:"needs_you"`
+	ActiveQueued  []FloorRow       `json:"active_and_queued"`
+	RecentlyMoved []FloorRow       `json:"recently_moved"`
+}
+
+// PromotionStatus reports live Staging -> Production promotion readiness, drain state,
+// and admin action eligibility on the Factory Floor.
+type PromotionStatus struct {
+	StagingVersion    string     `json:"staging_version,omitempty"`
+	ProdVersion       string     `json:"prod_version,omitempty"`
+	StagingShortSHA   string     `json:"staging_short_sha,omitempty"`
+	ProdShortSHA      string     `json:"prod_short_sha,omitempty"`
+	StagingAhead      bool       `json:"staging_ahead"`
+	State             string     `json:"state"`
+	Reason            string     `json:"reason,omitempty"`
+	DrainArmedAt      *time.Time `json:"drain_armed_at,omitempty"`
+	HeldTriggersCount int        `json:"held_triggers_count"`
+	LastError         string     `json:"last_error,omitempty"`
+	CanManage         bool       `json:"can_manage"`
 }
 
 // SlotOccupancy reports live execution pool occupancy across Linux and macOS workers.

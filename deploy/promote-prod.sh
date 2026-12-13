@@ -25,6 +25,13 @@ optional evals/, VERSION) into HATCHERY_PROD_DIR without recompiling, restart
 hatchery.service and hatchery-linear.service, and verify /healthz.
 
 Options:
+  --drain                   Arm Production Promotion Drain on hatchery-linear,
+                            wait for a zero-lost-work safe point (0 active runs
+                            or all active runs parked at human PR review gates
+                            with 0 active VMs/macOS jobs), promote atomically,
+                            and release/flush held Epic & leaf triggers
+  --at-safe-point           Allow promotion when hatchery-cd confirms a PR-gate
+                            safe point (0 VMs/macOS jobs, all runs at PR gates)
   --wait                    Poll until Production Hatchet and hatchery-runner
                             report 0 active runs/VMs
   --poll-interval <seconds> Seconds between --wait polls (default: 5; positive int)
@@ -136,6 +143,9 @@ validate_dir_var() {
 }
 
 WAIT_FOR_DRAIN=0
+DRAIN_MODE=0
+ALLOW_SAFE_POINT=0
+TIMEOUT_EXPLICIT=0
 POLL_INTERVAL="5"
 TIMEOUT="600"
 FORCE=0
@@ -143,6 +153,16 @@ DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --drain)
+      DRAIN_MODE=1
+      WAIT_FOR_DRAIN=1
+      ALLOW_SAFE_POINT=1
+      shift
+      ;;
+    --at-safe-point)
+      ALLOW_SAFE_POINT=1
+      shift
+      ;;
     --wait)
       WAIT_FOR_DRAIN=1
       shift
@@ -166,6 +186,7 @@ while [[ $# -gt 0 ]]; do
         die "option --timeout requires a non-negative integer argument"
       fi
       TIMEOUT="$2"
+      TIMEOUT_EXPLICIT=1
       shift 2
       ;;
     --timeout=*)
@@ -173,6 +194,7 @@ while [[ $# -gt 0 ]]; do
       if [[ -z "$TIMEOUT" ]]; then
         die "option --timeout requires a non-negative integer argument"
       fi
+      TIMEOUT_EXPLICIT=1
       shift
       ;;
     --force)
@@ -193,6 +215,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$DRAIN_MODE" -eq 1 && "$TIMEOUT_EXPLICIT" -eq 0 ]]; then
+  TIMEOUT="0"
+fi
+
 if [[ ! "$POLL_INTERVAL" =~ ^[1-9][0-9]*$ ]]; then
   die "--poll-interval must be a positive integer (got: ${POLL_INTERVAL})"
 fi
@@ -208,6 +234,8 @@ PREV_DIR="$(validate_dir_var "HATCHERY_PREV_DIR" "${HATCHERY_PREV_DIR:-/opt/hatc
 PROD_TOKEN_FILE="$(resolve_abs_path "${HATCHERY_PROD_TOKEN_FILE:-/etc/hatchery/hatchet-token}")"
 HATCHET_API_URL="${HATCHERY_HATCHET_API_URL:-http://127.0.0.1:8091}"
 RUNNER_SOCK="$(resolve_abs_path "${HATCHERY_RUNNER_SOCK:-/run/hatchery-runner.sock}")"
+CD_SOCK="$(resolve_abs_path "${HATCHERY_CD_SOCK:-/run/hatchery-cd.sock}")"
+LINEAR_DRAIN_URL="${HATCHERY_LINEAR_DRAIN_URL:-http://127.0.0.1:8100/internal/drain}"
 HEALTHZ_URL="${HATCHERY_HEALTHZ_URL:-http://127.0.0.1:8100/healthz}"
 HEALTHZ_TIMEOUT="${HATCHERY_HEALTHZ_TIMEOUT:-15}"
 SETTLE_SECONDS="${HATCHERY_SETTLE_SECONDS:-2}"
@@ -254,6 +282,7 @@ if paths_overlap "$PROD_CANON" "$PREV_CANON"; then
 fi
 
 PROD_TOUCHED=0
+LINEAR_DRAIN_ARMED=0
 LOCK_DIR_HELD=""
 SYNC_STAGE_DST=""
 SYNC_STAGE_NEXT=""
@@ -261,7 +290,148 @@ SYNC_STAGE_OLD=""
 PREV_STAGE_NEXT=""
 PREV_STAGE_OLD=""
 
+arm_linear_drain() {
+  HATCHERY_LINEAR_DRAIN_URL="$LINEAR_DRAIN_URL" \
+  "$PYTHON_BIN" - <<'PY'
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+url = os.environ["HATCHERY_LINEAR_DRAIN_URL"].rstrip("/")
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+body = json.dumps({"reason": "promote-prod --drain"}).encode("utf-8")
+req = urllib.request.Request(url, data=body, method="POST", headers={"Content-Type": "application/json", "Accept": "application/json"})
+try:
+    with opener.open(req, timeout=5) as resp:
+        code = resp.getcode()
+        if code == 200:
+            print("Armed Production Promotion Drain on hatchery-linear.")
+            sys.exit(0)
+except urllib.error.HTTPError as exc:
+    if exc.code == 404:
+        print("promote-prod: note: hatchery-linear has no /internal/drain endpoint yet; polling safe point directly.", file=sys.stderr)
+        sys.exit(0)
+    print(f"promote-prod: error: arm drain returned HTTP {exc.code}", file=sys.stderr)
+    sys.exit(1)
+except Exception as exc:
+    print(f"promote-prod: warning: unable to contact {url} ({exc}); polling safe point directly.", file=sys.stderr)
+    sys.exit(0)
+PY
+}
+
+release_linear_drain() {
+  HATCHERY_LINEAR_DRAIN_URL="$LINEAR_DRAIN_URL" \
+  "$PYTHON_BIN" - <<'PY'
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+url = os.environ["HATCHERY_LINEAR_DRAIN_URL"].rstrip("/") + "/release"
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+for attempt in range(5):
+    req = urllib.request.Request(url, data=b"", method="POST", headers={"Accept": "application/json"})
+    try:
+        with opener.open(req, timeout=5) as resp:
+            raw = resp.read()
+            if resp.getcode() == 200:
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                    flushed = int(data.get("flushed") or 0)
+                    if flushed > 0:
+                        print(f"Released Production Promotion Drain and flushed {flushed} held trigger(s).")
+                except Exception:
+                    pass
+                sys.exit(0)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(0.3)
+PY
+}
+
+check_cd_safe_point() {
+  # Exit codes:
+  #   0  -> hatchery-cd confirmed safe=true (0 active runs OR PR-gate quiescent with 0 active VMs/macOS jobs)
+  #   10 -> hatchery-cd confirmed safe=false (active execution)
+  #   20 -> hatchery-cd /safe-point unavailable; caller should fall back to check_drain_once
+  HATCHERY_CD_SOCK="$CD_SOCK" \
+  "$PYTHON_BIN" - <<'PY'
+import http.client
+import json
+import os
+import socket
+import sys
+
+sock_path = os.environ["HATCHERY_CD_SOCK"]
+if not os.path.exists(sock_path):
+    sys.exit(20)
+
+class UnixConn(http.client.HTTPConnection):
+    def __init__(self, path: str) -> None:
+        super().__init__("cd", timeout=5.0)
+        self._path = path
+    def connect(self) -> None:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._path)
+        self.sock = s
+
+conn = UnixConn(sock_path)
+try:
+    conn.request("GET", "/safe-point", headers={"Host": "cd", "Accept": "application/json"})
+    resp = conn.getresponse()
+    code = resp.status
+    raw = resp.read()
+except Exception:
+    sys.exit(20)
+finally:
+    conn.close()
+
+if code != 200:
+    sys.exit(20)
+
+try:
+    data = json.loads(raw.decode("utf-8"))
+except Exception:
+    sys.exit(20)
+
+if not isinstance(data, dict) or "safe" not in data:
+    sys.exit(20)
+
+if data.get("safe") is True:
+    reason = str(data.get("reason") or "safe point reached")
+    print(f"Production safe-point check passed: {reason}")
+    sys.exit(0)
+
+reason = str(data.get("reason") or "active execution in progress")
+print(f"promote-prod: Production is NOT at a safe point ({reason})", file=sys.stderr)
+sys.exit(10)
+PY
+}
+
+check_promotion_ready_once() {
+  if [[ "$ALLOW_SAFE_POINT" -eq 1 ]]; then
+    local sp_rc=0
+    check_cd_safe_point || sp_rc=$?
+    if [[ "$sp_rc" -eq 0 || "$sp_rc" -eq 10 ]]; then
+      return "$sp_rc"
+    fi
+  fi
+  check_drain_once
+}
+
 cleanup() {
+  if [[ "$LINEAR_DRAIN_ARMED" -eq 1 ]]; then
+    release_linear_drain || true
+    LINEAR_DRAIN_ARMED=0
+  fi
   if [[ -n "$SYNC_STAGE_OLD" && -n "$SYNC_STAGE_DST" && ! -e "$SYNC_STAGE_DST" && -e "$SYNC_STAGE_OLD" ]]; then
     mv "$SYNC_STAGE_OLD" "$SYNC_STAGE_DST" >/dev/null 2>&1 || true
   fi
@@ -749,20 +919,26 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   fi
 fi
 
-# Step 1: Fail-closed Production drain check.
+# Step 1: Fail-closed Production drain / safe-point check.
 if [[ "$FORCE" -eq 1 ]]; then
   printf 'promote-prod: WARNING: --force specified; skipping Production active-run drain refusal (emergency DAG-compatible hotfix use only)\n' >&2
 else
+  if [[ "$DRAIN_MODE" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
+    arm_linear_drain
+    LINEAR_DRAIN_ARMED=1
+  fi
   start_ts="$(date +%s)"
   while true; do
     rc=0
-    check_drain_once || rc=$?
+    check_promotion_ready_once || rc=$?
     if [[ "$rc" -eq 0 ]]; then
-      printf 'Production drain check passed (0 active Hatchet runs, 0 active Firecracker VMs).\n'
+      if [[ "$ALLOW_SAFE_POINT" -eq 0 ]]; then
+        printf 'Production drain check passed (0 active Hatchet runs, 0 active Firecracker VMs).\n'
+      fi
       break
     elif [[ "$rc" -eq 10 ]]; then
       if [[ "$WAIT_FOR_DRAIN" -eq 0 ]]; then
-        die "refusing to promote while Production has active runs or Firecracker VMs (re-run with --wait to wait for drain)"
+        die "refusing to promote while Production has active runs or Firecracker VMs (re-run with --drain or --wait)"
       fi
       now_ts="$(date +%s)"
       elapsed=$(( now_ts - start_ts ))
@@ -881,7 +1057,7 @@ install -m 0644 "${STAGING_DIR}/VERSION" "${PROD_DIR}/VERSION.next"
 
 if [[ "$FORCE" -eq 0 ]]; then
   recheck_rc=0
-  check_drain_once || recheck_rc=$?
+  check_promotion_ready_once || recheck_rc=$?
   if [[ "$recheck_rc" -eq 10 ]]; then
     die "a new Production run or Firecracker VM started before swap; aborting without mutating live Production"
   elif [[ "$recheck_rc" -ne 0 ]]; then
@@ -936,4 +1112,8 @@ if ! verify_healthz; then
 fi
 
 rm -f "$PREV_UNVERIFIED_MARKER"
+if [[ "$LINEAR_DRAIN_ARMED" -eq 1 ]]; then
+  release_linear_drain || true
+  LINEAR_DRAIN_ARMED=0
+fi
 printf 'Promoted Production to %s (%s)\n' "$STAGING_VERSION" "$PROD_DIR"

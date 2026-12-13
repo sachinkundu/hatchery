@@ -100,6 +100,10 @@ func (r httpSandboxRunner) withTenantEnv(tenantEnv string) httpSandboxRunner {
 	return r
 }
 
+func (r httpSandboxRunner) ProbeCompletedStep(ctx hatchet.Context, stage string, cycle int) (microvm.Result, bool) {
+	return probeCompletedSandboxStep(ctx, r.client, stage, cycle)
+}
+
 func (r httpSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycle int, req microvm.Request) (microvm.Result, error) {
 	if req.Image == "" && r.image != "" {
 		req.Image = r.image

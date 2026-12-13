@@ -24,6 +24,7 @@ const (
 type PullRequest struct {
 	Number         int    `json:"number"`
 	Title          string `json:"title"`
+	Body           string `json:"body,omitempty"`
 	HTMLURL        string `json:"html_url"`
 	Head           string `json:"head"`
 	HeadSHA        string `json:"head_sha,omitempty"`
@@ -175,4 +176,11 @@ type Provider interface {
 	GetCIStatus(ctx context.Context, repo, sha string) (CIStatus, error)
 	WaitForCI(ctx context.Context, repo, sha string, opts WaitCIOptions) (CIStatus, error)
 	GetFailingJobLogs(ctx context.Context, repo, sha string) (string, error)
+}
+
+// OpenPRFinder is an optional Provider extension for discovering an already-open
+// pull request for (repo, head, base) so durable task replays reattach cleanly
+// without creating duplicate PRs or failing with HTTP 409/422.
+type OpenPRFinder interface {
+	FindOpenPR(ctx context.Context, repo, head, base string) (PullRequest, bool, error)
 }

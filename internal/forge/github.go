@@ -64,6 +64,7 @@ type githubPRPayload struct {
 	NodeID         string `json:"node_id"`
 	Number         int    `json:"number"`
 	Title          string `json:"title"`
+	Body           string `json:"body"`
 	HTMLURL        string `json:"html_url"`
 	Draft          bool   `json:"draft"`
 	State          string `json:"state"`
@@ -82,6 +83,7 @@ func (p githubPRPayload) toPullRequest() PullRequest {
 	return PullRequest{
 		Number:         p.Number,
 		Title:          p.Title,
+		Body:           p.Body,
 		HTMLURL:        p.HTMLURL,
 		Head:           p.Head.Ref,
 		HeadSHA:        p.Head.SHA,
@@ -107,9 +109,41 @@ func (c *GitHubClient) CreateDraftPR(ctx context.Context, input CreatePRInput) (
 	}
 	var out githubPRPayload
 	if err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/pulls", owner, name), body, &out); err != nil {
+		if existing, found, findErr := c.FindOpenPR(ctx, input.Repo, input.Head, input.Base); findErr == nil && found {
+			return existing, nil
+		}
 		return PullRequest{}, fmt.Errorf("forge: github create PR: %w", err)
 	}
 	return out.toPullRequest(), nil
+}
+
+// FindOpenPR looks up an already-open pull request matching head -> base on GitHub.
+func (c *GitHubClient) FindOpenPR(ctx context.Context, repo, head, base string) (PullRequest, bool, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return PullRequest{}, false, err
+	}
+	wantHead := strings.TrimSpace(head)
+	wantBase := strings.TrimSpace(base)
+	if wantHead == "" || wantBase == "" {
+		return PullRequest{}, false, errors.New("forge: head and base are required")
+	}
+	q := url.Values{}
+	q.Set("state", "open")
+	q.Set("head", owner+":"+wantHead)
+	q.Set("base", wantBase)
+	q.Set("per_page", "20")
+	var items []githubPRPayload
+	if err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls?%s", owner, name, q.Encode()), nil, &items); err != nil {
+		return PullRequest{}, false, fmt.Errorf("forge: github list open PRs: %w", err)
+	}
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item.Head.Ref), wantHead) &&
+			strings.EqualFold(strings.TrimSpace(item.Base.Ref), wantBase) {
+			return item.toPullRequest(), true, nil
+		}
+	}
+	return PullRequest{}, false, nil
 }
 
 func (c *GitHubClient) GetPR(ctx context.Context, repo string, number int) (PullRequest, error) {

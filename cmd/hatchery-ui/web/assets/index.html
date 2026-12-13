@@ -128,6 +128,18 @@
 
       <!-- Left Column (62%): Unnumbered Tabular Dispatch Floor -->
       <div id="floor-pane" class="floor-pane" aria-label="Factory Dispatch Floor">
+        <div id="promotion-banner" class="promotion-banner mono-font" role="status" hidden>
+          <div class="promotion-banner-info">
+            <span id="promotion-dot" class="slot-dot dot-idle" aria-hidden="true"></span>
+            <span id="promotion-badge" class="promotion-badge">STAGING READY</span>
+            <span id="promotion-detail" class="promotion-detail"></span>
+          </div>
+          <div id="promotion-actions" class="promotion-actions" hidden>
+            <button type="button" id="promotion-arm-btn" class="promotion-btn promotion-btn--primary">DRAIN &amp; PROMOTE</button>
+            <button type="button" id="promotion-cancel-btn" class="promotion-btn promotion-btn--secondary" hidden>CANCEL DRAIN</button>
+          </div>
+        </div>
+
         <div id="floor-banner" class="floor-banner mono-font" role="alert" hidden>
           <span id="floor-banner-text">Unable to reach Factory Floor API.</span>
           <button type="button" id="floor-retry-btn" class="banner-retry-btn">RETRY</button>

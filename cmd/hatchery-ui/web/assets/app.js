@@ -19,6 +19,7 @@
     error: '',
     theme: 'light',
     mobileSheetOpen: false,
+    promoteBusy: false,
   };
 
   const listeners = new Set();
@@ -786,6 +787,108 @@
     listEl.innerHTML = htmlParts.join('');
   }
 
+  function renderPromotionBanner(promo) {
+    const banner = byId('promotion-banner');
+    const dotEl = byId('promotion-dot');
+    const badgeEl = byId('promotion-badge');
+    const detailEl = byId('promotion-detail');
+    const actionsEl = byId('promotion-actions');
+    const armBtn = byId('promotion-arm-btn');
+    const cancelBtn = byId('promotion-cancel-btn');
+    if (!banner || !dotEl || !badgeEl || !detailEl || !actionsEl || !armBtn || !cancelBtn) {
+      return;
+    }
+    if (state.env !== 'prod' || !promo || typeof promo !== 'object') {
+      banner.hidden = true;
+      return;
+    }
+    const pState = String(promo.state || 'idle').toLowerCase();
+    const stagingAhead = promo.staging_ahead === true;
+    const isActiveState = pState === 'draining' || pState === 'promoting' || pState === 'failed';
+    if (!stagingAhead && !isActiveState) {
+      banner.hidden = true;
+      return;
+    }
+
+    banner.hidden = false;
+    banner.classList.toggle('promotion-banner--draining', pState === 'draining');
+    banner.classList.toggle('promotion-banner--promoting', pState === 'promoting');
+    banner.classList.toggle('promotion-banner--failed', pState === 'failed');
+
+    const stgTag = promo.staging_short_sha || 'staging';
+    const prodTag = promo.prod_short_sha || 'prod';
+    const heldCount = Number(promo.held_triggers_count) || 0;
+    const heldSuffix = heldCount > 0 ? ` · ${heldCount} queued` : '';
+
+    if (pState === 'draining') {
+      dotEl.className = 'slot-dot dot-gold breathe-thinking';
+      badgeEl.textContent = 'DRAINING FOR UPGRADE';
+      detailEl.textContent = `— ${promo.reason || 'Waiting for safe point'}${heldSuffix}`;
+    } else if (pState === 'promoting') {
+      dotEl.className = 'slot-dot dot-mint breathe-live';
+      badgeEl.textContent = 'PROMOTING TO PROD';
+      detailEl.textContent = `— ${promo.reason || `Swapping ${stgTag} into Production`}`;
+    } else if (pState === 'failed') {
+      dotEl.className = 'slot-dot dot-coral';
+      badgeEl.textContent = 'PROMOTION FAILED';
+      detailEl.textContent = `— ${promo.last_error || promo.reason || 'Check server logs'}`;
+    } else {
+      dotEl.className = 'slot-dot dot-gold';
+      badgeEl.textContent = 'STAGING READY';
+      detailEl.textContent = `— Staging ${stgTag} ahead of Prod ${prodTag}`;
+    }
+
+    if (promo.can_manage !== true || pState === 'promoting') {
+      actionsEl.hidden = true;
+      return;
+    }
+    actionsEl.hidden = false;
+    const showArm = pState === 'idle' || pState === 'failed';
+    const showCancel = pState === 'draining' || pState === 'failed';
+    armBtn.hidden = !showArm;
+    armBtn.disabled = state.promoteBusy;
+    armBtn.textContent = pState === 'failed' ? 'RETRY DRAIN & PROMOTE' : 'DRAIN & PROMOTE';
+    cancelBtn.hidden = !showCancel;
+    cancelBtn.disabled = state.promoteBusy;
+    cancelBtn.textContent = pState === 'failed' ? 'DISMISS' : 'CANCEL DRAIN';
+  }
+
+  async function triggerPromotionAction(method) {
+    if (state.promoteBusy) {
+      return;
+    }
+    setState({ promoteBusy: true, error: '' });
+    renderPromotionBanner(state.floor ? state.floor.promotion : null);
+    try {
+      const resp = await fetch('/api/v1/admin/promote', {
+        method,
+        headers: { Accept: 'application/json' },
+      });
+      if (!resp.ok) {
+        let msg = `Promotion request returned HTTP ${resp.status}`;
+        try {
+          const errBody = await resp.json();
+          if (errBody && errBody.error) {
+            msg = String(errBody.error);
+          }
+        } catch {
+          // Ignore non-JSON error payload.
+        }
+        throw new Error(msg);
+      }
+      const updatedPromo = await resp.json();
+      if (state.floor && typeof state.floor === 'object') {
+        state.floor = { ...state.floor, promotion: updatedPromo };
+      }
+    } catch (err) {
+      setState({ error: err && err.message ? err.message : 'Promotion request failed.' });
+    } finally {
+      setState({ promoteBusy: false });
+      renderFloor();
+      refreshFloor();
+    }
+  }
+
   function renderFloorBanner() {
     const banner = byId('floor-banner');
     const textEl = byId('floor-banner-text');
@@ -815,6 +918,7 @@
     if (combobox.open) {
       renderComboboxList();
     }
+    renderPromotionBanner(floor.promotion);
     renderFloorBanner();
     renderSectionList(
       'list-needs-you',
@@ -1148,6 +1252,20 @@
     if (retryBtn) {
       retryBtn.addEventListener('click', () => {
         refreshFloor();
+      });
+    }
+
+    const armBtn = byId('promotion-arm-btn');
+    if (armBtn) {
+      armBtn.addEventListener('click', () => {
+        triggerPromotionAction('POST').catch(handleAsyncError);
+      });
+    }
+
+    const cancelBtn = byId('promotion-cancel-btn');
+    if (cancelBtn) {
+      cancelBtn.addEventListener('click', () => {
+        triggerPromotionAction('DELETE').catch(handleAsyncError);
       });
     }
   }

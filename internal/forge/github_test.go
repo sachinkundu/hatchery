@@ -359,3 +359,37 @@ func TestGitHubClient_UpdatePRBodyAndAttachmentsUnsupported(t *testing.T) {
 		t.Fatalf("ReplacePRAttachments err = %v, want ErrAttachmentsUnsupported", err)
 	}
 }
+
+func TestGitHubFindOpenPRAndCreateDraftPRConflictFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/app/pulls":
+			http.Error(w, `{"message":"A pull request already exists"}`, http.StatusUnprocessableEntity)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/pulls":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"number":42,"title":"[Design] SAC-349","html_url":"https://github.com/acme/app/pull/42","state":"open","head":{"ref":"hatchery/sac-349-design","sha":"ccc333"},"base":{"ref":"main"}}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewGitHubClient(GitHubConfig{BaseURL: srv.URL, Token: "gh-tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewGitHubClient: %v", err)
+	}
+
+	found, ok, err := client.FindOpenPR(context.Background(), "acme/app", "hatchery/sac-349-design", "main")
+	if err != nil || !ok || found.Number != 42 {
+		t.Fatalf("FindOpenPR = (%+v, %v, %v), want #42", found, ok, err)
+	}
+	reused, err := client.CreateDraftPR(context.Background(), CreatePRInput{
+		Repo:  "acme/app",
+		Head:  "hatchery/sac-349-design",
+		Base:  "main",
+		Title: "[Design] SAC-349",
+	})
+	if err != nil || reused.Number != 42 {
+		t.Fatalf("CreateDraftPR conflict fallback = (%+v, %v), want #42", reused, err)
+	}
+}

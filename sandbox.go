@@ -183,7 +183,22 @@ func executeSandboxStepWithStream(
 	if err != nil {
 		return microvm.Result{}, err
 	}
-	return executeSandboxWithIDAndStream(ctx, client, id, request, stream)
+	return executeSandboxWithIDAndStreamMode(ctx, client, id, request, stream, true)
+}
+
+func probeCompletedSandboxStep(ctx hatchet.Context, client *http.Client, stage string, cycle int) (microvm.Result, bool) {
+	if client == nil {
+		return microvm.Result{}, false
+	}
+	id, err := microvm.StepJobID(ctx.WorkflowRunId(), stage, cycle)
+	if err != nil {
+		return microvm.Result{}, false
+	}
+	existing, code, reqErr := sandboxRequest(ctx, client, http.MethodGet, "http://runner/jobs/"+id, nil)
+	if reqErr != nil || code != http.StatusOK || existing.State != "completed" {
+		return microvm.Result{}, false
+	}
+	return existing, true
 }
 
 func executeSandboxWithID(ctx hatchet.Context, client *http.Client, id string, request microvm.Request) (microvm.Result, error) {
@@ -211,6 +226,17 @@ func executeSandboxWithIDAndStream(
 	request microvm.Request,
 	stream *sandboxStreamContext,
 ) (microvm.Result, error) {
+	return executeSandboxWithIDAndStreamMode(ctx, client, id, request, stream, false)
+}
+
+func executeSandboxWithIDAndStreamMode(
+	ctx hatchet.Context,
+	client *http.Client,
+	id string,
+	request microvm.Request,
+	stream *sandboxStreamContext,
+	allowReplayReuse bool,
+) (microvm.Result, error) {
 	var result microvm.Result
 	request = applyDefaultSandboxTenantEnv(request)
 	if err := request.Validate(); err != nil {
@@ -236,13 +262,14 @@ func executeSandboxWithIDAndStream(
 	}
 
 	poller := &sandboxPoller{
-		ctx:     ctx,
-		client:  client,
-		id:      id,
-		url:     url,
-		payload: payload,
-		method:  http.MethodPut,
-		stream:  stream,
+		ctx:              ctx,
+		client:           client,
+		id:               id,
+		url:              url,
+		payload:          payload,
+		method:           http.MethodPut,
+		allowReplayReuse: allowReplayReuse,
+		stream:           stream,
 	}
 	for {
 		done, res, err := poller.step()
@@ -273,6 +300,7 @@ type sandboxPoller struct {
 	url              string
 	payload          []byte
 	method           string
+	allowReplayReuse bool
 	result           microvm.Result
 	unreachableSince time.Time
 	nextLog          time.Time
@@ -302,6 +330,10 @@ func (p *sandboxPoller) step() (bool, microvm.Result, error) {
 		return p.handleStatus(status)
 	case p.method == http.MethodPut && code == http.StatusConflict && strings.Contains(err.Error(), "runner is busy"):
 		return p.handleBusy()
+	case p.allowReplayReuse && p.method == http.MethodPut && code == http.StatusConflict && strings.Contains(err.Error(), "different request"):
+		p.ctx.Log(fmt.Sprintf("Sandbox step %s already recorded with prior prompt; reattaching via GET", p.id))
+		p.method = http.MethodGet
+		return p.step()
 	case isRetryableStatus(code):
 		return p.handleUnreachable(err)
 	default:

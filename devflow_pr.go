@@ -106,6 +106,47 @@ func fetchPRActivity(ctx context.Context, provider forge.Provider, repo string, 
 	}, nil
 }
 
+// seedHandledFeedbackFromBotReplies pre-populates seenReviews and seenComments across
+// worker restarts so human reviews and comments that precede an already-posted bot
+// feedback-reply comment are not re-executed when a durable PR gate replays after promotion.
+func seedHandledFeedbackFromBotReplies(
+	activity forge.PRActivity,
+	botUsername string,
+	seenReviews, seenComments map[int64]bool,
+) int {
+	var latestReplyAt time.Time
+	var handledRounds int
+	for _, c := range activity.Comments {
+		if !isSameUser(c.Author, botUsername) || !isBotFeedbackReplyComment(c.Body) {
+			continue
+		}
+		handledRounds++
+		if c.CreatedAt.After(latestReplyAt) {
+			latestReplyAt = c.CreatedAt
+		}
+	}
+	if handledRounds == 0 || latestReplyAt.IsZero() {
+		return 0
+	}
+	for _, r := range activity.Reviews {
+		if !r.SubmittedAt.IsZero() && !r.SubmittedAt.After(latestReplyAt) {
+			seenReviews[r.ID] = true
+		}
+	}
+	for _, c := range activity.Comments {
+		if !c.CreatedAt.IsZero() && !c.CreatedAt.After(latestReplyAt) {
+			seenComments[c.ID] = true
+		}
+	}
+	return handledRounds
+}
+
+func isBotFeedbackReplyComment(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	return strings.HasPrefix(trimmed, "Updated OpenSpec ") ||
+		strings.HasPrefix(trimmed, "Addressed PR feedback (round ")
+}
+
 func evaluatePRActivity(activity forge.PRActivity, botUsername string, seenReviews, seenComments map[int64]bool) prSurfaceDecision {
 	if activity.PR.Merged {
 		return prSurfaceDecision{

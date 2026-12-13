@@ -5,6 +5,7 @@ After=network-online.target docker.service
 
 [Service]
 DynamicUser=yes
+SupplementaryGroups=hatchery-vm
 StateDirectory=hatchery-config
 StateDirectoryMode=0755
 UMask=0022

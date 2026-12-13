@@ -5,6 +5,8 @@ After=network-online.target docker.service
 
 [Service]
 DynamicUser=yes
+StateDirectory=hatchery-linear
+StateDirectoryMode=0700
 SupplementaryGroups=hatchery-vm
 WorkingDirectory=/opt/hatchery
 LoadCredential=hatchet-token:/etc/hatchery/hatchet-token

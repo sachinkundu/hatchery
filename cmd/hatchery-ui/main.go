@@ -83,6 +83,7 @@ func buildCockpitServer(cfg serverConfig) (*cockpitServer, func(), error) {
 	srv := newCockpitServer(cockpitServerOptions{
 		Store:      store,
 		Streams:    streams,
+		CD:         newUnixCDPromotionClient(""),
 		Auth:       auth,
 		ModelsFile: cfg.modelsFile,
 	})

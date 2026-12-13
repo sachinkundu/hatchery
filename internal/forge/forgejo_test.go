@@ -551,3 +551,44 @@ func TestForgejoClient_UpdatePRBodyAndReplaceAttachments(t *testing.T) {
 		t.Fatal("expected error for invalid repo")
 	}
 }
+
+func TestForgejoFindOpenPRAndCreateDraftPRConflictFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/sachin/polestr/pulls":
+			http.Error(w, `{"message":"pull request already exists"}`, http.StatusConflict)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/sachin/polestr/pulls":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[
+				{"number":17,"title":"[Proposal] SAC-349","html_url":"https://forgejo.local/17","state":"open","head":{"ref":"hatchery/sac-349-proposal","sha":"aaa111"},"base":{"ref":"main"}},
+				{"number":18,"title":"[Design] SAC-349","html_url":"https://forgejo.local/18","state":"open","head":{"ref":"hatchery/sac-349-design","sha":"bbb222"},"base":{"ref":"main"}}
+			]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewForgejoClient(ForgejoConfig{BaseURL: srv.URL, Token: "test-tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewForgejoClient: %v", err)
+	}
+
+	foundPR, ok, err := client.FindOpenPR(context.Background(), "sachin/polestr", "hatchery/sac-349-design", "main")
+	if err != nil || !ok || foundPR.Number != 18 || foundPR.HeadSHA != "bbb222" {
+		t.Fatalf("FindOpenPR = (%+v, %v, %v), want #18", foundPR, ok, err)
+	}
+	if _, ok, err := client.FindOpenPR(context.Background(), "sachin/polestr", "hatchery/missing", "main"); err != nil || ok {
+		t.Fatalf("FindOpenPR(missing) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	reused, err := client.CreateDraftPR(context.Background(), CreatePRInput{
+		Repo:  "sachin/polestr",
+		Head:  "hatchery/sac-349-design",
+		Base:  "main",
+		Title: "[Design] SAC-349",
+	})
+	if err != nil || reused.Number != 18 {
+		t.Fatalf("CreateDraftPR conflict fallback = (%+v, %v), want #18", reused, err)
+	}
+}

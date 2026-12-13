@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
 	"hatchery/internal/executil"
 	"hatchery/internal/forge"
 )
@@ -22,18 +24,22 @@ import (
 const shutdownTimeout = 2 * time.Minute
 
 type cdConfig struct {
-	sockPath       string
-	forgejoURL     string
-	forgejoToken   string
-	forgejoUser    string
-	repo           string
-	srcDir         string
-	stagingDir     string
-	stagingPrevDir string
-	prodDir        string
-	deployScript   string
-	rollbackScript string
-	runtimeDir     string
+	sockPath          string
+	forgejoURL        string
+	forgejoToken      string
+	forgejoUser       string
+	prodHatchetToken  string
+	runnerSock        string
+	linearInternalURL string
+	repo              string
+	srcDir            string
+	stagingDir        string
+	stagingPrevDir    string
+	prodDir           string
+	deployScript      string
+	rollbackScript    string
+	promoteScript     string
+	runtimeDir        string
 }
 
 func main() {
@@ -51,19 +57,27 @@ func loadCDConfig() (cdConfig, error) {
 	if err != nil {
 		return cdConfig{}, fmt.Errorf("load forgejo token: %w", err)
 	}
+	prodHatchetToken, err := loadOptionalSecret("HATCHET_CLIENT_TOKEN", "hatchet-token")
+	if err != nil {
+		return cdConfig{}, fmt.Errorf("load production hatchet token: %w", err)
+	}
 	return cdConfig{
-		sockPath:       envOrDefault("HATCHERY_CD_SOCK", defaultSockPath),
-		forgejoURL:     envOrDefault("HATCHERY_FORGEJO_URL", defaultForgejoURL),
-		forgejoToken:   forgejoToken,
-		forgejoUser:    envOrDefault("FORGEJO_USER", "x-access-token"),
-		repo:           envOrDefault("HATCHERY_CD_REPO", defaultCDRepo),
-		srcDir:         srcDir,
-		stagingDir:     envOrDefault("HATCHERY_STAGING_DIR", defaultStagingDir),
-		stagingPrevDir: envOrDefault("HATCHERY_STAGING_PREV_DIR", defaultStagingPrevDir),
-		prodDir:        envOrDefault("HATCHERY_PROD_DIR", defaultProdDir),
-		deployScript:   envOrDefault("HATCHERY_DEPLOY_SCRIPT", filepath.Join(srcDir, "deploy", "deploy-staging.sh")),
-		rollbackScript: envOrDefault("HATCHERY_ROLLBACK_SCRIPT", filepath.Join(srcDir, "deploy", "rollback-staging.sh")),
-		runtimeDir:     strings.TrimSpace(os.Getenv("RUNTIME_DIRECTORY")),
+		sockPath:          envOrDefault("HATCHERY_CD_SOCK", defaultSockPath),
+		forgejoURL:        envOrDefault("HATCHERY_FORGEJO_URL", defaultForgejoURL),
+		forgejoToken:      forgejoToken,
+		forgejoUser:       envOrDefault("FORGEJO_USER", "x-access-token"),
+		prodHatchetToken:  prodHatchetToken,
+		runnerSock:        envOrDefault("HATCHERY_RUNNER_SOCK", defaultRunnerSock),
+		linearInternalURL: envOrDefault("HATCHERY_LINEAR_INTERNAL_URL", defaultLinearInternalURL),
+		repo:              envOrDefault("HATCHERY_CD_REPO", defaultCDRepo),
+		srcDir:            srcDir,
+		stagingDir:        envOrDefault("HATCHERY_STAGING_DIR", defaultStagingDir),
+		stagingPrevDir:    envOrDefault("HATCHERY_STAGING_PREV_DIR", defaultStagingPrevDir),
+		prodDir:           envOrDefault("HATCHERY_PROD_DIR", defaultProdDir),
+		deployScript:      envOrDefault("HATCHERY_DEPLOY_SCRIPT", filepath.Join(srcDir, "deploy", "deploy-staging.sh")),
+		rollbackScript:    envOrDefault("HATCHERY_ROLLBACK_SCRIPT", filepath.Join(srcDir, "deploy", "rollback-staging.sh")),
+		promoteScript:     envOrDefault("HATCHERY_PROMOTE_SCRIPT", filepath.Join(srcDir, "deploy", "promote-prod.sh")),
+		runtimeDir:        strings.TrimSpace(os.Getenv("RUNTIME_DIRECTORY")),
 	}, nil
 }
 
@@ -82,6 +96,19 @@ func newCDServer(cfg cdConfig) (*cdServer, func(), error) {
 		secrets = []string{cfg.forgejoToken}
 	}
 
+	var safeEval safePointEvaluator
+	if cfg.prodHatchetToken != "" {
+		prodClient, clientErr := hatchet.NewClient(hatchet.WithToken(cfg.prodHatchetToken))
+		if clientErr != nil {
+			return nil, nil, fmt.Errorf("init production hatchet client: %w", clientErr)
+		}
+		safeEval = &prodSafePointChecker{
+			runnerSock: cfg.runnerSock,
+			hatchet:    newHatchetProdInspector(prodClient),
+		}
+		secrets = append(secrets, cfg.prodHatchetToken)
+	}
+
 	subEnv, envCleanup, err := buildSubprocessEnv(cfg)
 	if err != nil {
 		return nil, nil, err
@@ -95,8 +122,11 @@ func newCDServer(cfg cdConfig) (*cdServer, func(), error) {
 		prodDir:        cfg.prodDir,
 		deployScript:   cfg.deployScript,
 		rollbackScript: cfg.rollbackScript,
+		promoteScript:  cfg.promoteScript,
 		ci:             ci,
 		runner:         execCmdRunner{env: subEnv},
+		safePoint:      safeEval,
+		linearDrain:    newHTTPLinearDrainClient(cfg.linearInternalURL),
 		secrets:        secrets,
 	}, envCleanup, nil
 }

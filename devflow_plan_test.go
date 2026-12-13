@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/forge"
 	"hatchery/internal/linear"
@@ -1186,5 +1189,202 @@ func TestDesignApprovalSnapshotsApprovedBundle_OutOfBandTrajectoryDir(t *testing
 	}
 	if !bytes.Equal(unpacked.Assets[0].Data, largeWebP) || !bytes.Equal(unpacked.Assets[1].Data, largePNG) {
 		t.Fatal("round-tripped out-of-band bundle asset bytes mismatch")
+	}
+}
+
+type openPRFinderForge struct {
+	*fakeForgeProvider
+	openPR  forge.PullRequest
+	found   bool
+	findErr error
+}
+
+func (o *openPRFinderForge) FindOpenPR(_ context.Context, _, _, _ string) (forge.PullRequest, bool, error) {
+	return o.openPR, o.found, o.findErr
+}
+
+type probingSandboxRunner struct {
+	*fakeSandboxRunner
+	probed map[string]string
+}
+
+func (p *probingSandboxRunner) ProbeCompletedStep(_ hatchet.Context, stage string, cycle int) (microvm.Result, bool) {
+	id, ok := p.probed[fmt.Sprintf("%s:%d", stage, cycle)]
+	if !ok {
+		return microvm.Result{}, false
+	}
+	return microvm.Result{ID: id, State: "completed"}, true
+}
+
+func TestArtifactAndFinalPRGates_IdempotentReplayAcrossHandledFeedback(t *testing.T) {
+	t0 := time.Date(2026, 12, 12, 16, 50, 0, 0, time.UTC)
+
+	sb := &probingSandboxRunner{
+		fakeSandboxRunner: &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "design-sync-base":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base1\n"}, nil
+				case "design":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Drafted"})}, nil
+				case "design-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`})}, nil
+				case "push-design":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=dsgn1\nHAS_VISUAL_BUNDLE=true\n"}, nil
+				default:
+					t.Fatalf("unexpected sandbox call on replay: %s-%d", call.stage, call.cycle)
+					return microvm.Result{}, nil
+				}
+			},
+		},
+		probed: map[string]string{
+			"design-design-bundle:1": "job-design-bundle-1",
+			"push-design-feedback:1": "job-push-design-feedback-1",
+			"design-design-bundle:2": "job-design-bundle-2",
+		},
+	}
+
+	baseFg := &fakeForgeProvider{
+		activitySteps: []forge.PRActivity{
+			// 1st poll after replay: round 1 REQUEST_CHANGES at t0+10m was ALREADY answered by bot at t0+20m -> should WAIT, not re-run round 1!
+			{
+				PR: forge.PullRequest{Number: 18, State: "open", HTMLURL: "https://forgejo.local/18", HeadSHA: "dsgn2"},
+				Reviews: []forge.PRReview{
+					{ID: 63, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "clarify shot 4", SubmittedAt: t0.Add(10 * time.Minute)},
+				},
+				Comments: []forge.PRComment{
+					{ID: 715, Author: "sachin", Body: "avoid internal details", CreatedAt: t0.Add(9 * time.Minute)},
+					{ID: 716, Author: "hatchery-bot", Body: "Updated OpenSpec design (round 1: `review`).\n\nReady for re-review.", CreatedAt: t0.Add(20 * time.Minute)},
+				},
+			},
+			// 2nd poll after wakeup: human approves at t0+25m -> merges cleanly!
+			{
+				PR: forge.PullRequest{Number: 18, State: "open", HTMLURL: "https://forgejo.local/18", HeadSHA: "dsgn2"},
+				Reviews: []forge.PRReview{
+					{ID: 63, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "clarify shot 4", SubmittedAt: t0.Add(10 * time.Minute)},
+					{ID: 64, Author: "sachin", State: forge.ReviewStateApproved, Body: "LGTM", SubmittedAt: t0.Add(25 * time.Minute)},
+				},
+				Comments: []forge.PRComment{
+					{ID: 715, Author: "sachin", Body: "avoid internal details", CreatedAt: t0.Add(9 * time.Minute)},
+					{ID: 716, Author: "hatchery-bot", Body: "Updated OpenSpec design (round 1: `review`).\n\nReady for re-review.", CreatedAt: t0.Add(20 * time.Minute)},
+				},
+			},
+		},
+	}
+	fg := &openPRFinderForge{
+		fakeForgeProvider: baseFg,
+		openPR:            forge.PullRequest{Number: 18, State: "open", HTMLURL: "https://forgejo.local/18", HeadSHA: "dsgn2"},
+		found:             true,
+	}
+	lin := &fakeLinearClient{}
+	rt := devFlowRuntime{
+		sandbox: sb,
+		linear:  lin,
+		prompts: mustTestPrompts(t),
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+	}
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-349",
+			Title:          "MoveCatalog",
+			Repo:           "sachin/polestr",
+			BaseBranch:     "main",
+			WorkspaceJobID: "job-prop-1",
+		},
+	}
+
+	out, err := handleDesignAndReview(ctx, devFlowInput{
+		IssueID:       "SAC-349",
+		BotUsername:   "hatchery-bot",
+		MaxPlanCycles: 2,
+		WaitForHuman:  true,
+	}, nil, rt)
+	if err != nil {
+		t.Fatalf("handleDesignAndReview replay: %v", err)
+	}
+	if len(baseFg.createdPRs) != 0 {
+		t.Fatalf("expected 0 duplicate CreateDraftPR calls when PR #18 already open, got %d", len(baseFg.createdPRs))
+	}
+	// Only initial "Planning" move ran; duplicate "Plan Review" comment was skipped, and round 1 was NOT re-triggered.
+	if len(lin.moves) != 1 || lin.moves[0].state != "Planning" {
+		t.Fatalf("expected no duplicate Plan Review comment on replay, got moves=%+v", lin.moves)
+	}
+	if out.DesignFeedbackCycles != 1 || out.WorkspaceJobID != "job-design-bundle-2" {
+		t.Fatalf("expected restored round=1 & WorkspaceJobID=job-design-bundle-2, got cycles=%d ws=%q", out.DesignFeedbackCycles, out.WorkspaceJobID)
+	}
+	if !slices.Contains(out.Trace, "design-pr:visuals-published") || !slices.Contains(out.Trace, "design-pr:merged") {
+		t.Fatalf("expected visuals-published & merged trace markers, got %v", out.Trace)
+	}
+
+	// Verify handlePRReview replay skips publishDemoToPR, MarkPRReady, duplicate Linear PR Review, and round 1 feedback.
+	codePR := forge.PullRequest{
+		Number:  22,
+		Title:   "SAC-350: Slice 2.2",
+		Body:    "## Visual Demo Walkthrough",
+		HTMLURL: "https://forgejo.local/22",
+		HeadSHA: "code2",
+		Draft:   false,
+		State:   "open",
+	}
+	codeFg := &fakeForgeProvider{
+		activitySteps: []forge.PRActivity{
+			{
+				PR: codePR,
+				Reviews: []forge.PRReview{
+					{ID: 81, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "fix spacing", SubmittedAt: t0.Add(5 * time.Minute)},
+				},
+				Comments: []forge.PRComment{
+					{ID: 901, Author: "hatchery-bot", Body: "Addressed PR feedback (round 1: `review`). Ready for re-review.", CreatedAt: t0.Add(12 * time.Minute)},
+				},
+			},
+			{
+				PR: codePR,
+				Reviews: []forge.PRReview{
+					{ID: 81, Author: "sachin", State: forge.ReviewStateRequestChanges, Body: "fix spacing", SubmittedAt: t0.Add(5 * time.Minute)},
+					{ID: 82, Author: "sachin", State: forge.ReviewStateApproved, Body: "Ship it", SubmittedAt: t0.Add(20 * time.Minute)},
+				},
+				Comments: []forge.PRComment{
+					{ID: 901, Author: "hatchery-bot", Body: "Addressed PR feedback (round 1: `review`). Ready for re-review.", CreatedAt: t0.Add(12 * time.Minute)},
+				},
+			},
+		},
+	}
+	codeLin := &fakeLinearClient{}
+	codeSB := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			t.Fatalf("unexpected sandbox step %q during replayed handlePRReview approval", call.stage)
+			return microvm.Result{}, nil
+		},
+	}
+	codeCtx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-350",
+			Title:          "Slice 2.2",
+			Repo:           "sachin/polestr",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-350",
+			PRNumber:       22,
+			WorkspaceJobID: "job-ci-1",
+		},
+	}
+	codeOut, err := handlePRReview(codeCtx, devFlowInput{
+		IssueID:      "SAC-350",
+		BotUsername:  "hatchery-bot",
+		WaitForHuman: true,
+	}, nil, devFlowRuntime{
+		sandbox: codeSB,
+		linear:  codeLin,
+		prompts: mustTestPrompts(t),
+		forge:   func(_, _ string) (forge.Provider, error) { return codeFg, nil },
+	})
+	if err != nil {
+		t.Fatalf("handlePRReview replay: %v", err)
+	}
+	if codeFg.markReadyCalls != 0 || len(codeFg.updatedPRBodies) != 0 || len(codeLin.moves) != 0 {
+		t.Fatalf("expected 0 MarkPRReady/UpdatePRBody/Linear moves on replay, got markReady=%d bodies=%d moves=%+v", codeFg.markReadyCalls, len(codeFg.updatedPRBodies), codeLin.moves)
+	}
+	if codeOut.PRFeedbackCycles != 1 || !codeOut.PRApproved {
+		t.Fatalf("expected PRFeedbackCycles=1 and PRApproved=true, got %+v", codeOut)
 	}
 }

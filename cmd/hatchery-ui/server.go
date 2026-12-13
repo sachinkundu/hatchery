@@ -22,6 +22,7 @@ const (
 type cockpitServerOptions struct {
 	Store             *cockpit.Store
 	Streams           RunStreamSubscriber
+	CD                cdPromotionClient
 	Auth              *authenticator
 	ModelsFile        string
 	Assets            fs.FS
@@ -33,6 +34,7 @@ type cockpitServerOptions struct {
 type cockpitServer struct {
 	store             *cockpit.Store
 	streams           RunStreamSubscriber
+	cd                cdPromotionClient
 	auth              *authenticator
 	modelsFile        string
 	assets            fs.FS
@@ -57,6 +59,7 @@ func newCockpitServer(opts cockpitServerOptions) *cockpitServer {
 	return &cockpitServer{
 		store:             opts.Store,
 		streams:           opts.Streams,
+		cd:                opts.CD,
 		auth:              auth,
 		modelsFile:        opts.ModelsFile,
 		assets:            assets,
@@ -106,6 +109,8 @@ func (s *cockpitServer) handler() http.Handler {
 	protected.HandleFunc("GET /api/v1/stream/runs/{id}", s.handleStreamRun)
 	protected.HandleFunc("GET /api/v1/models", s.handleGetModels)
 	protected.Handle("PUT /api/v1/admin/models", s.auth.requireAdmin(http.HandlerFunc(s.handlePutAdminModels)))
+	protected.Handle("POST /api/v1/admin/promote", s.auth.requireAdmin(http.HandlerFunc(s.handlePostAdminPromote)))
+	protected.Handle("DELETE /api/v1/admin/promote", s.auth.requireAdmin(http.HandlerFunc(s.handleDeleteAdminPromote)))
 	protected.Handle("/api/", http.HandlerFunc(handleAPINotFound))
 	protected.Handle("/", s.staticHandler())
 

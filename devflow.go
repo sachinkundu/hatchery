@@ -1193,6 +1193,8 @@ func ensureCodeWorkspace(ctx hatchet.Context, codeRT devFlowRuntime, in devFlowI
 	return nil
 }
 
+const wipDraftPRPlaceholder = "Implementation and visual demo verification are in progress"
+
 func buildDraftPRBody(state devFlowState) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Automated OpenSpec draft PR for **%s**", state.IssueID)
@@ -1202,7 +1204,7 @@ func buildDraftPRBody(state devFlowState) string {
 	if state.ChangeID != "" {
 		fmt.Fprintf(&b, " — OpenSpec change `%s`", state.ChangeID)
 	}
-	b.WriteString(". Implementation and visual demo verification are in progress — this description will be replaced with the verified visual demo when ready for review.\n")
+	b.WriteString(". " + wipDraftPRPlaceholder + " — this description will be replaced with the verified visual demo when ready for review.\n")
 	if state.ProposalPRURL != "" {
 		fmt.Fprintf(&b, "\n- **Proposal PR:** %s\n", state.ProposalPRURL)
 	}
@@ -1555,29 +1557,9 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return state, fmt.Errorf("pr-review: init forge provider: %w", err)
 	}
-	codeRT.emitPhaseTransition(ctx, state.IssueID, "final_pr", "running", "Preparing PR for review", "pr-review", "")
-
-	if _, err := publishDemoToPR(ctx, codeRT, provider, &state); err != nil {
-		return state, fmt.Errorf("pr-review: %w", err)
+	if err := prepareCodePRForReview(ctx, codeRT, provider, &state); err != nil {
+		return state, err
 	}
-
-	pr, err := provider.MarkPRReady(ctx, state.Repo, state.PRNumber)
-	if err != nil {
-		return state, fmt.Errorf("pr-review: mark PR #%d ready: %w", state.PRNumber, err)
-	}
-	if pr.HTMLURL != "" {
-		state.PRURL = pr.HTMLURL
-	}
-	if pr.HeadSHA != "" {
-		state.HeadSHA = pr.HeadSHA
-	}
-	state.Trace = append(state.Trace, "pr:ready")
-
-	reviewBody := fmt.Sprintf("PR #%d ready for review: %s", state.PRNumber, state.PRURL)
-	if err := codeRT.moveLinear(ctx, state.IssueID, "PR Review", "Hatchery", reviewBody); err != nil {
-		return state, fmt.Errorf("pr-review: move issue to PR Review: %w", err)
-	}
-	state.Trace = append(state.Trace, "linear:PR Review")
 
 	if !in.WaitForHuman {
 		ctx.Log("[gate:pr] wait_for_human=false; auto-approving and merging PR")
@@ -1600,6 +1582,59 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	return outState, err
 }
 
+func prepareCodePRForReview(ctx hatchet.DurableContext, codeRT devFlowRuntime, provider forge.Provider, state *devFlowState) error {
+	if reuseReadyCodePR(ctx, codeRT.sandbox, provider, state) {
+		return nil
+	}
+	codeRT.emitPhaseTransition(ctx, state.IssueID, "final_pr", "running", "Preparing PR for review", "pr-review", "")
+
+	if _, err := publishDemoToPR(ctx, codeRT, provider, state); err != nil {
+		return fmt.Errorf("pr-review: %w", err)
+	}
+	pr, err := provider.MarkPRReady(ctx, state.Repo, state.PRNumber)
+	if err != nil {
+		return fmt.Errorf("pr-review: mark PR #%d ready: %w", state.PRNumber, err)
+	}
+	applyPRRefUpdates(state, pr)
+	state.Trace = append(state.Trace, "pr:ready")
+
+	reviewBody := fmt.Sprintf("PR #%d ready for review: %s", state.PRNumber, state.PRURL)
+	if err := codeRT.moveLinear(ctx, state.IssueID, "PR Review", "Hatchery", reviewBody); err != nil {
+		return fmt.Errorf("pr-review: move issue to PR Review: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:PR Review")
+	return nil
+}
+
+func reuseReadyCodePR(ctx hatchet.Context, runner sandboxRunner, provider forge.Provider, state *devFlowState) bool {
+	if state.PRNumber <= 0 {
+		return false
+	}
+	existing, err := provider.GetPR(ctx, state.Repo, state.PRNumber)
+	if err != nil || existing.Number != state.PRNumber || existing.Draft {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(existing.State), "open") || strings.TrimSpace(existing.Title) == "" {
+		return false
+	}
+	if strings.Contains(existing.Body, wipDraftPRPlaceholder) {
+		return false
+	}
+	advanceProbedStepWorkspace(ctx, runner, state, "demo-bundle", 1)
+	applyPRRefUpdates(state, existing)
+	state.Trace = append(state.Trace, "pr:ready", "linear:PR Review")
+	return true
+}
+
+func applyPRRefUpdates(state *devFlowState, pr forge.PullRequest) {
+	if pr.HTMLURL != "" {
+		state.PRURL = pr.HTMLURL
+	}
+	if pr.HeadSHA != "" {
+		state.HeadSHA = pr.HeadSHA
+	}
+}
+
 func observePRSurface(
 	ctx hatchet.DurableContext,
 	rt devFlowRuntime,
@@ -1611,11 +1646,16 @@ func observePRSurface(
 	rt = rt.withLinearFor(in.SkipLinear || state.SkipLinear)
 	seenReviews := make(map[int64]bool)
 	seenComments := make(map[int64]bool)
+	seededReplay := false
 
 	for {
 		activity, err := fetchPRActivity(ctx, provider, state.Repo, state.PRNumber)
 		if err != nil {
 			return state, fmt.Errorf("pr-review: %w", err)
+		}
+		if !seededReplay {
+			seededReplay = true
+			seedCodePRReplayCycles(activity, botUser, seenReviews, seenComments, &state)
 		}
 		decision := evaluatePRActivity(activity, botUser, seenReviews, seenComments)
 		switch decision.Action {
@@ -1628,18 +1668,9 @@ func observePRSurface(
 			_ = rt.moveLinear(ctx, state.IssueID, "Canceled", "", "")
 			return state, errors.New("dev-flow aborted: PR closed without merging")
 		case prActionApproved:
-			state.PRApproved = true
-			state.Trace = append(state.Trace, "pr:approved")
-			if !activity.PR.Merged {
-				if err := mergeApprovedCodePRWithAutoRebase(ctx, rt, in, provider, &state); err != nil {
-					return state, fmt.Errorf("pr-review: merge approved PR #%d: %w", state.PRNumber, err)
-				}
-				state.Trace = append(state.Trace, "pr:merged")
-				refreshMergedPRHeadSHA(ctx, provider, forge.PullRequest{}, &state)
-			} else {
-				refreshMergedPRHeadSHA(ctx, provider, activity.PR, &state)
+			if err := completeApprovedCodePR(ctx, rt, in, provider, &state, activity.PR, decision.Summary); err != nil {
+				return state, err
 			}
-			ctx.Log(fmt.Sprintf("[pr-review] %s; proceeding to archive-change", decision.Summary))
 			return state, nil
 		case prActionFeedback:
 			if err := handlePRFeedbackRound(ctx, rt, in, provider, &state, decision); err != nil {
@@ -1647,6 +1678,36 @@ func observePRSurface(
 			}
 		}
 	}
+}
+
+func seedCodePRReplayCycles(activity forge.PRActivity, botUser string, seenReviews, seenComments map[int64]bool, state *devFlowState) {
+	if handled := seedHandledFeedbackFromBotReplies(activity, botUser, seenReviews, seenComments); handled > state.PRFeedbackCycles {
+		state.PRFeedbackCycles = handled
+	}
+}
+
+func completeApprovedCodePR(
+	ctx hatchet.DurableContext,
+	rt devFlowRuntime,
+	in devFlowInput,
+	provider forge.Provider,
+	state *devFlowState,
+	pr forge.PullRequest,
+	summary string,
+) error {
+	state.PRApproved = true
+	state.Trace = append(state.Trace, "pr:approved")
+	if !pr.Merged {
+		if err := mergeApprovedCodePRWithAutoRebase(ctx, rt, in, provider, state); err != nil {
+			return fmt.Errorf("pr-review: merge approved PR #%d: %w", state.PRNumber, err)
+		}
+		state.Trace = append(state.Trace, "pr:merged")
+		refreshMergedPRHeadSHA(ctx, provider, forge.PullRequest{}, state)
+	} else {
+		refreshMergedPRHeadSHA(ctx, provider, pr, state)
+	}
+	ctx.Log(fmt.Sprintf("[pr-review] %s; proceeding to archive-change", summary))
+	return nil
 }
 
 func refreshMergedPRHeadSHA(ctx context.Context, provider forge.Provider, pr forge.PullRequest, state *devFlowState) {

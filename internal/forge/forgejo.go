@@ -78,6 +78,7 @@ func NewForgejoClient(cfg ForgejoConfig) (*ForgejoClient, error) {
 type forgejoPR struct {
 	Number         int    `json:"number"`
 	Title          string `json:"title"`
+	Body           string `json:"body"`
 	HTMLURL        string `json:"html_url"`
 	Draft          bool   `json:"draft"`
 	State          string `json:"state"`
@@ -96,6 +97,7 @@ func (p forgejoPR) toPullRequest() PullRequest {
 	return PullRequest{
 		Number:         p.Number,
 		Title:          p.Title,
+		Body:           p.Body,
 		HTMLURL:        p.HTMLURL,
 		Head:           p.Head.Ref,
 		HeadSHA:        p.Head.SHA,
@@ -135,9 +137,37 @@ func (c *ForgejoClient) CreateDraftPR(ctx context.Context, input CreatePRInput) 
 
 	var pr forgejoPR
 	if err := c.doJSON(ctx, http.MethodPost, endpoint, body, &pr); err != nil {
+		if existing, found, findErr := c.FindOpenPR(ctx, input.Repo, head, base); findErr == nil && found {
+			return existing, nil
+		}
 		return PullRequest{}, fmt.Errorf("forge: create draft PR: %w", err)
 	}
 	return pr.toPullRequest(), nil
+}
+
+// FindOpenPR looks up an already-open pull request matching head -> base on Forgejo.
+func (c *ForgejoClient) FindOpenPR(ctx context.Context, repo, head, base string) (PullRequest, bool, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return PullRequest{}, false, err
+	}
+	wantHead := strings.TrimSpace(head)
+	wantBase := strings.TrimSpace(base)
+	if wantHead == "" || wantBase == "" {
+		return PullRequest{}, false, errors.New("forge: head and base are required")
+	}
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls?state=open&limit=50", c.baseURL, url.PathEscape(owner), url.PathEscape(name))
+	var items []forgejoPR
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &items); err != nil {
+		return PullRequest{}, false, fmt.Errorf("forge: list open PRs: %w", err)
+	}
+	for _, item := range items {
+		if strings.EqualFold(strings.TrimSpace(item.Head.Ref), wantHead) &&
+			strings.EqualFold(strings.TrimSpace(item.Base.Ref), wantBase) {
+			return item.toPullRequest(), true, nil
+		}
+	}
+	return PullRequest{}, false, nil
 }
 
 // GetPR fetches the current pull request metadata from Forgejo.

@@ -1210,3 +1210,70 @@ func TestPromoteProdPreservesRollbackSnapshotAfterFailedPromote(t *testing.T) {
 		t.Errorf("prevDir/hatchery was overwritten on identical re-promote (err=%v)", err)
 	}
 }
+
+func TestPromoteProd_DrainModeArmsWaitsForPRGateSafePointAndReleases(t *testing.T) {
+	// Simulate an active Hatchet run (SAC-350) that enters a PR-gate safe point on poll #2.
+	f := newPromoteFixture(
+		t,
+		func(_ *promoteFixture, w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"rows":[{"metadata":{"id":"run-sac-350"},"displayName":"SAC-350","status":"RUNNING"}]}`))
+		},
+		func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok","busy":false,"active_job_id":""}`))
+		},
+		nil,
+		0,
+	)
+
+	var safePolls atomic.Int32
+	cdSock := startUnixRunnerServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/safe-point" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		n := safePolls.Add(1)
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"status":"ok","safe":false,"reason":"Waiting for SAC-350 (apply-change)"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok","safe":true,"kind":"pr_gate_quiescent","reason":"SAC-350 parked at pr-review"}`))
+	}))
+
+	var armedCalls, releaseCalls atomic.Int32
+	drainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/drain":
+			armedCalls.Add(1)
+			_, _ = w.Write([]byte(`{"status":"ok","draining":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/drain/release":
+			releaseCalls.Add(1)
+			_, _ = w.Write([]byte(`{"status":"ok","flushed":2}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer drainSrv.Close()
+
+	env := f.env()
+	env["HATCHERY_CD_SOCK"] = cdSock
+	env["HATCHERY_LINEAR_DRAIN_URL"] = drainSrv.URL + "/internal/drain"
+
+	stdout, stderr, err := runScript(t, promoteScriptPath(t), env, "--drain", "--poll-interval", "1")
+	if err != nil {
+		t.Fatalf("promote-prod.sh --drain failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if armedCalls.Load() != 1 || releaseCalls.Load() != 1 {
+		t.Fatalf("drain arm/release calls = (%d, %d), want (1, 1)", armedCalls.Load(), releaseCalls.Load())
+	}
+	if !strings.Contains(stdout, "flushed 2 held trigger(s)") || !strings.Contains(stdout, "Promoted Production to") {
+		t.Fatalf("unexpected stdout:\n%s", stdout)
+	}
+	gotProdVer, err := os.ReadFile(filepath.Join(f.prodDir, "VERSION"))
+	if err != nil || string(gotProdVer) != f.stagingVer {
+		t.Fatalf("prod VERSION = %q (err=%v), want %q", string(gotProdVer), err, f.stagingVer)
+	}
+}

@@ -277,6 +277,14 @@ func (b *bridge) triggerFeedbackFlow(
 		return
 	}
 	trig := *classified.Trigger
+	if b.tryHoldTriggerForDrain(w, env, feedback.ActionTrigger, heldTrigger{
+		Key:      fmt.Sprintf("feedback-flow:%s:%s", strings.ToLower(strings.TrimSpace(canonicalProject)), strings.TrimSpace(trig.SubmissionID)),
+		Kind:     heldFeedbackFlow,
+		Reason:   classified.Reason,
+		Feedback: &trig,
+	}) {
+		return
+	}
 	runID, err := disp.TriggerFeedbackFlow(ctx, trig)
 	if err != nil {
 		log.Printf("hatchet trigger %s (env=%s project=%s source=%s submission=%s) failed: %v",
