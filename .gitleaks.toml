@@ -26,3 +26,8 @@ regexes = ['^missing/garbled$']
 description = "Default systemd credential filename constant asc-private-key-p8 in internal/linear/projects.go (not a secret)"
 paths = ['^internal/linear/projects\.go$']
 regexes = ['^asc-private-key-p8$']
+
+[[allowlists]]
+description = "Synthetic redaction unit-test fixture sk-mel-secret1234567890 in internal/trajectory/action_test.go"
+paths = ['^internal/trajectory/action_test\.go$']
+regexes = ['^sk-mel-secret1234567890$']
