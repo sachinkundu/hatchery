@@ -40,6 +40,7 @@ type exploratoryFlowInput struct {
 	Projects        []string `json:"projects,omitempty"` // optional filter; empty = all projects with exploratory.enabled == true
 	SkipVerify      bool     `json:"skip_verify,omitempty"`
 	SkipExplore     bool     `json:"skip_explore,omitempty"`
+	ForceExplore    bool     `json:"force_explore,omitempty"`     // bypass HEAD-unchanged / non-substantive-commit skip guard
 	MaxBugsOverride int      `json:"max_bugs_override,omitempty"` // optional cap override for manual runs
 	Model           string   `json:"model,omitempty"`             // optional model override (defaults to defaultDevFlowModel)
 	DryRun          bool     `json:"dry_run,omitempty"`           // run QA in sandbox without mutating Linear or triggering bug-flow
@@ -49,6 +50,7 @@ type exploratoryFiledIssue struct {
 	IssueID      string `json:"issue_id"`
 	Title        string `json:"title,omitempty"`
 	Severity     string `json:"severity,omitempty"`
+	Disposition  string `json:"disposition,omitempty"`
 	IssueURL     string `json:"issue_url,omitempty"`
 	BugFlowRunID string `json:"bug_flow_run_id,omitempty"`
 }
@@ -387,6 +389,13 @@ func exploreSingleProject(
 		return errors.New("explore-and-file: linear client is not configured")
 	}
 
+	delta, shouldSkip := evaluateExploratorySkipGuard(ctx, rt, in, sel, projState)
+	if shouldSkip {
+		ctx.Log(fmt.Sprintf("[exploratory] %s: skipping explore-and-file (%s, head=%s)", sel.Name, delta.SkipReason, shortCommitSHA(delta.HeadSHA)))
+		*trace = append(*trace, fmt.Sprintf("explore:%s:%s", sel.Name, delta.SkipReason))
+		return nil
+	}
+
 	since := rt.now().Add(-exploratoryDedupWindow)
 	existingIssues, err := rt.linear.ListProjectIssues(ctx, linear.ListProjectIssuesFilter{
 		ProjectName:           sel.Name,
@@ -404,7 +413,7 @@ func exploreSingleProject(
 	}
 
 	maxBugs := resolveMaxExploratoryBugs(in, sel.Config)
-	report, err := runSandboxedExploration(ctx, codeRT, in, sel, maxBugs, existingJSON, projState)
+	report, err := runSandboxedExploration(ctx, codeRT, in, sel, maxBugs, existingJSON, delta, projState)
 	if err != nil {
 		return err
 	}
@@ -415,10 +424,18 @@ func exploreSingleProject(
 	projState.DiscoveredBugs = validBugs
 	*trace = append(*trace, fmt.Sprintf("explore:%s:bugs=%d", sel.Name, len(validBugs)))
 
-	if in.DryRun || len(validBugs) == 0 {
+	if in.DryRun {
 		return nil
 	}
-	return fileAndDispatchExploratoryBugs(ctx, rt, sel, validBugs, projState, trace)
+	if len(validBugs) > 0 {
+		if err := fileAndDispatchExploratoryBugs(ctx, rt, sel, validBugs, projState, trace); err != nil {
+			return err
+		}
+	}
+	if saveErr := saveExploratoryProjectCursor(rt.trajectoryDir, sel.Name, projState.HeadSHA, rt.now()); saveErr != nil {
+		ctx.Log(fmt.Sprintf("[exploratory] %s: warning: persist last_explored_sha: %v", sel.Name, saveErr))
+	}
+	return nil
 }
 
 func runSandboxedExploration(
@@ -428,18 +445,26 @@ func runSandboxedExploration(
 	sel selectedExploratoryProject,
 	maxBugs int,
 	existingJSON string,
+	delta exploratoryCommitDelta,
 	projState *exploratoryProjectState,
 ) (exploratoryReport, error) {
 	promptText, err := codeRT.renderPrompt(prompts.ExploratoryTester, prompts.ExploratoryTesterData{
-		Repo:               sel.Config.Repo,
-		BaseBranch:         projState.BaseBranch,
-		HeadSHA:            projState.HeadSHA,
-		SetupCommand:       sel.Config.SetupCommand,
-		VerifyCommand:      sel.Config.VerifyCommand,
-		ExploreCommand:     sel.Config.Exploratory.ExploreCommand,
-		FocusHints:         sel.Config.Exploratory.FocusHints,
-		MaxBugs:            maxBugs,
-		ExistingIssuesJSON: existingJSON,
+		Repo:                 sel.Config.Repo,
+		BaseBranch:           projState.BaseBranch,
+		HeadSHA:              projState.HeadSHA,
+		SinceSHA:             delta.SinceSHA,
+		RecentChangesSummary: delta.ChangesSummary,
+		CapabilitiesPath:     exploratoryCapabilitiesFile,
+		CodeRunner:           strings.TrimSpace(sel.Config.CodeRunner),
+		IOSAppExploration:    isIOSAppExplorationProject(sel.Config),
+		ScreensPath:          strings.TrimSpace(sel.Config.UIDesign.ScreensPath),
+		DesignSystemPath:     strings.TrimSpace(sel.Config.UIDesign.DesignSystemPath),
+		SetupCommand:         sel.Config.SetupCommand,
+		VerifyCommand:        sel.Config.VerifyCommand,
+		ExploreCommand:       sel.Config.Exploratory.ExploreCommand,
+		FocusHints:           sel.Config.Exploratory.FocusHints,
+		MaxBugs:              maxBugs,
+		ExistingIssuesJSON:   existingJSON,
 	})
 	if err != nil {
 		return exploratoryReport{}, err
@@ -482,49 +507,80 @@ func fileAndDispatchExploratoryBugs(
 	projState *exploratoryProjectState,
 	trace *[]string,
 ) error {
-	if rt.triggerBugFlow == nil {
+	hasAutoFix := hasAutoFixExploratoryBugs(bugs)
+	if hasAutoFix && rt.triggerBugFlow == nil {
 		return errors.New("explore-and-file: bug-flow trigger is not configured")
 	}
 	target, err := rt.linear.ResolveProjectTarget(ctx, sel.Name)
 	if err != nil {
 		return fmt.Errorf("explore-and-file: resolve project %s: %w", sel.Name, err)
 	}
-	if _, err := rt.linear.EnsureTeamWorkflowState(ctx, target.TeamID, "Testing", "started"); err != nil {
-		return fmt.Errorf("explore-and-file: ensure Testing state on team %s: %w", target.TeamID, err)
+	if hasAutoFix {
+		if _, err := rt.linear.EnsureTeamWorkflowState(ctx, target.TeamID, "Testing", "started"); err != nil {
+			return fmt.Errorf("explore-and-file: ensure Testing state on team %s: %w", target.TeamID, err)
+		}
 	}
 
 	for _, bug := range bugs {
-		body := formatExploratoryBugIssueBody(bug, projState.BaseBranch, projState.HeadSHA)
-		created, err := rt.linear.CreateIssue(ctx, linear.CreateIssueInput{
-			TeamID:      target.TeamID,
-			ProjectID:   target.ProjectID,
-			Title:       bug.Title,
-			Description: body,
-			StateName:   "Todo",
-			LabelNames:  []string{"Bug"},
-			Priority:    mapBugSeverityToLinearPriority(bug.Severity),
-		})
-		if err != nil {
-			return fmt.Errorf("explore-and-file: create Linear issue %q: %w", bug.Title, err)
+		if err := fileSingleExploratoryBug(ctx, rt, sel, target, bug, projState, trace); err != nil {
+			return err
 		}
-		created.Title = cmp.Or(strings.TrimSpace(created.Title), bug.Title)
-		issueID := cmp.Or(strings.TrimSpace(created.Identifier), strings.TrimSpace(created.ID))
+	}
+	return nil
+}
 
-		runID, err := rt.triggerBugFlow(ctx, buildProjectBugTriggerPayload(sel.Config, created))
+func fileSingleExploratoryBug(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	sel selectedExploratoryProject,
+	target linear.ProjectTarget,
+	bug exploratoryCandidateBug,
+	projState *exploratoryProjectState,
+	trace *[]string,
+) error {
+	disposition := bug.effectiveDisposition()
+	stateName := "Todo"
+	if disposition == exploratoryDispositionTriage {
+		stateName = "Backlog"
+	}
+
+	body := formatExploratoryBugIssueBody(bug, projState.BaseBranch, projState.HeadSHA)
+	created, err := rt.linear.CreateIssue(ctx, linear.CreateIssueInput{
+		TeamID:      target.TeamID,
+		ProjectID:   target.ProjectID,
+		Title:       bug.Title,
+		Description: body,
+		StateName:   stateName,
+		LabelNames:  []string{"Bug"},
+		Priority:    mapBugSeverityToLinearPriority(bug.Severity),
+	})
+	if err != nil {
+		return fmt.Errorf("explore-and-file: create Linear issue %q: %w", bug.Title, err)
+	}
+	created.Title = cmp.Or(strings.TrimSpace(created.Title), bug.Title)
+	issueID := cmp.Or(strings.TrimSpace(created.Identifier), strings.TrimSpace(created.ID))
+
+	var runID string
+	if disposition == exploratoryDispositionAutoFix {
+		runID, err = rt.triggerBugFlow(ctx, buildProjectBugTriggerPayload(sel.Config, created))
 		if err != nil {
 			return fmt.Errorf("explore-and-file: trigger bug-flow for %s: %w", issueID, err)
 		}
-		projState.FiledIssues = append(projState.FiledIssues, exploratoryFiledIssue{
-			IssueID:      issueID,
-			Title:        created.Title,
-			Severity:     bug.Severity,
-			IssueURL:     created.URL,
-			BugFlowRunID: runID,
-		})
 		if runID != "" {
 			projState.TriggeredRuns = append(projState.TriggeredRuns, runID)
 		}
 		*trace = append(*trace, fmt.Sprintf("filed:%s:%s", sel.Name, issueID))
+	} else {
+		*trace = append(*trace, fmt.Sprintf("triaged:%s:%s", sel.Name, issueID))
 	}
+
+	projState.FiledIssues = append(projState.FiledIssues, exploratoryFiledIssue{
+		IssueID:      issueID,
+		Title:        created.Title,
+		Severity:     bug.Severity,
+		Disposition:  disposition,
+		IssueURL:     created.URL,
+		BugFlowRunID: runID,
+	})
 	return nil
 }

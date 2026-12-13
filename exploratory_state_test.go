@@ -1,0 +1,290 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"hatchery/internal/forge"
+	"hatchery/internal/linear"
+	"hatchery/internal/microvm"
+)
+
+type branchCommitForgeProvider struct {
+	fakeForgeProvider
+	commits    []forge.BranchCommit
+	commitsErr error
+	listCalls  int
+}
+
+func (f *branchCommitForgeProvider) ListBranchCommits(_ context.Context, _, _ string, _ int) ([]forge.BranchCommit, error) {
+	f.listCalls++
+	if f.commitsErr != nil {
+		return nil, f.commitsErr
+	}
+	return f.commits, nil
+}
+
+func TestClassifyExploratoryCommitDelta(t *testing.T) {
+	t.Parallel()
+
+	t.Run("first run with empty cursor runs with summary", func(t *testing.T) {
+		commits := []forge.BranchCommit{
+			{SHA: "aaa1111111", Message: "feat(SAC-350): POSA move picker"},
+		}
+		got := classifyExploratoryCommitDelta(commits, "")
+		if got.SkipReason != "" || got.HeadSHA != "aaa1111111" || !strings.Contains(got.ChangesSummary, "POSA move picker") {
+			t.Fatalf("got = %+v", got)
+		}
+	})
+
+	t.Run("unchanged HEAD skips", func(t *testing.T) {
+		commits := []forge.BranchCommit{
+			{SHA: "aaa1111111", Message: "feat(SAC-350): POSA move picker"},
+		}
+		got := classifyExploratoryCommitDelta(commits, "aaa1111111")
+		if got.SkipReason != "unchanged-head" {
+			t.Fatalf("SkipReason = %q, want unchanged-head", got.SkipReason)
+		}
+	})
+
+	t.Run("only bug-flow and openspec docs commits since last explored skips", func(t *testing.T) {
+		commits := []forge.BranchCommit{
+			{SHA: "ddd4444444", Message: "Merge pull request '[Design] SAC-351: Foo' (#22) from hatchery/sac-351-design into main"},
+			{SHA: "ccc3333333", Message: "docs(SAC-351): add OpenSpec design for Foo"},
+			{SHA: "bbb2222222", Message: "Merge pull request '[Bug] SAC-484: Fix decoder' (#21) from hatchery/fix-sac-484 into main"},
+			{SHA: "bbb1111111", Message: "fix(SAC-484): guard decoder against overflow"},
+			{SHA: "aaa9999999", Message: "chore(openspec): archive sac-350 (SAC-350)"},
+			{SHA: "aaa1111111", Message: "feat(SAC-350): POSA move picker"},
+		}
+		got := classifyExploratoryCommitDelta(commits, "aaa1111111")
+		if got.SkipReason != "no-substantive-changes" {
+			t.Fatalf("SkipReason = %q, want no-substantive-changes (got=%+v)", got.SkipReason, got)
+		}
+	})
+
+	t.Run("substantive feature commit triggers exploration with delta", func(t *testing.T) {
+		commits := []forge.BranchCommit{
+			{SHA: "eee5555555", Message: "chore(openspec): archive sac-351 (SAC-351)"},
+			{SHA: "ddd4444444", Message: "Merge pull request 'SAC-351: Routine Timeline' (#23) from hatchery/sac-351 into main"},
+			{SHA: "bbb2222222", Message: "fix(SAC-484): guard decoder"},
+			{SHA: "aaa1111111", Message: "feat(SAC-350): POSA move picker"},
+		}
+		got := classifyExploratoryCommitDelta(commits, "aaa1111111")
+		if got.SkipReason != "" || got.SinceSHA != "aaa1111111" || !strings.Contains(got.ChangesSummary, "SAC-351") {
+			t.Fatalf("got = %+v, want substantive delta", got)
+		}
+	})
+
+	t.Run("cursor outside commit window fails open", func(t *testing.T) {
+		commits := []forge.BranchCommit{
+			{SHA: "fff6666666", Message: "fix(SAC-499): small fix"},
+		}
+		got := classifyExploratoryCommitDelta(commits, "old-sha-not-in-window")
+		if got.SkipReason != "" {
+			t.Fatalf("SkipReason = %q, want empty (fail-open)", got.SkipReason)
+		}
+	})
+}
+
+func TestExploratoryFlow_SkipGuardAndForceExplore(t *testing.T) {
+	trajDir := t.TempDir()
+	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	if err := saveExploratoryProjectCursor(trajDir, "polestr", "sha-base-1", now); err != nil {
+		t.Fatalf("saveExploratoryProjectCursor: %v", err)
+	}
+
+	lin := &fakeLinearClient{
+		projectTargets: map[string]linear.ProjectTarget{
+			"polestr": {TeamID: "team-sac", ProjectID: "proj-polestr"},
+		},
+	}
+	var capturedExplorePrompt string
+	macSandbox := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "exploratory-checkout":
+				return microvm.Result{ID: "job-clone", State: "completed", Stdout: "HEAD_SHA=sha-bugfix-2\n"}, nil
+			case "explore":
+				capturedExplorePrompt = extractDecodedPromptFromAgyCmd(t, call.req.Command)
+				rep := exploratoryReport{Summary: "clean", AreasTested: []string{"tabs"}, Bugs: []exploratoryCandidateBug{}}
+				return microvm.Result{
+					ID:     "job-explore",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(mustJSON(t, rep))}),
+				}, nil
+			default:
+				t.Fatalf("unexpected sandbox stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+	fg := &branchCommitForgeProvider{
+		commits: []forge.BranchCommit{
+			{SHA: "sha-bugfix-2", Message: "Merge pull request '[Bug] SAC-484: Fix decoder' (#24) from hatchery/fix-sac-484 into main"},
+			{SHA: "sha-bugfix-1", Message: "fix(SAC-484): guard decoder"},
+			{SHA: "sha-base-1", Message: "feat(SAC-350): POSA move picker"},
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox:       macSandbox,
+		macosSandbox:  macSandbox,
+		linear:        lin,
+		prompts:       mustTestPrompts(t),
+		trajectoryDir: trajDir,
+		forge:         func(_, _ string) (forge.Provider, error) { return fg, nil },
+		nowFn:         func() time.Time { return now },
+		projects: map[string]linear.ProjectConfig{
+			"polestr": {
+				Repo:        "sachin/polestr",
+				BaseBranch:  "main",
+				GitProvider: "forgejo",
+				GitRemote:   "http://forgejo.test/sachin/polestr.git",
+				CodeRunner:  "macos",
+				UIDesign: linear.UIDesignConfig{
+					Enabled:     true,
+					Platform:    "ios",
+					ScreensPath: "docs/design/ui-design-and-interactions.md",
+				},
+				Exploratory: linear.ExploratoryConfig{Enabled: true},
+			},
+		},
+	}
+
+	// Normal run skips with zero macOS jobs because only bug-flow commits landed.
+	ctx := &fakeDurableContext{}
+	skipped, err := runTestExploratoryDAG(ctx, exploratoryFlowInput{}, rt)
+	if err != nil {
+		t.Fatalf("runTestExploratoryDAG (skip): %v", err)
+	}
+	if len(macSandbox.calls) != 0 {
+		t.Fatalf("expected 0 sandbox calls when skipped, got %d", len(macSandbox.calls))
+	}
+	if !strings.Contains(strings.Join(skipped.Trace, ","), "explore:polestr:no-substantive-changes") {
+		t.Fatalf("Trace = %v, want explore:polestr:no-substantive-changes", skipped.Trace)
+	}
+	if got := loadExploratoryProjectCursor(trajDir, "polestr").LastExploredSHA; got != "sha-base-1" {
+		t.Fatalf("cursor changed on skip: got %q, want sha-base-1", got)
+	}
+
+	// ForceExplore=true bypasses skip guard, injects iOS Simulator prompt instructions, and advances cursor.
+	forced, err := runTestExploratoryDAG(&fakeDurableContext{}, exploratoryFlowInput{ForceExplore: true}, rt)
+	if err != nil {
+		t.Fatalf("runTestExploratoryDAG (force): %v", err)
+	}
+	if len(macSandbox.calls) != 2 {
+		t.Fatalf("expected 2 sandbox calls on ForceExplore, got %d", len(macSandbox.calls))
+	}
+	if !strings.Contains(capturedExplorePrompt, "Live iOS Simulator Exploration") ||
+		!strings.Contains(capturedExplorePrompt, "openspec/capabilities.md") ||
+		!strings.Contains(capturedExplorePrompt, "docs/design/ui-design-and-interactions.md") {
+		t.Fatalf("explore prompt missing iOS/capabilities instructions:\n%s", capturedExplorePrompt)
+	}
+	if got := loadExploratoryProjectCursor(trajDir, "polestr").LastExploredSHA; got != "sha-bugfix-2" {
+		t.Fatalf("cursor after forced run = %q, want sha-bugfix-2", got)
+	}
+	if len(forced.Projects) != 1 || forced.Projects[0].ExploreSummary != "clean" {
+		t.Fatalf("forced state = %+v", forced)
+	}
+}
+
+func TestExploratoryFlow_AutoFixVsTriageDispositionRouting(t *testing.T) {
+	trajDir := t.TempDir()
+	lin := &fakeLinearClient{
+		projectTargets: map[string]linear.ProjectTarget{
+			"polestr": {TeamID: "team-sac", ProjectID: "proj-polestr"},
+		},
+	}
+	report := exploratoryReport{
+		Summary:     "Found 1 clear crash and 1 ambiguous UX seam",
+		AreasTested: []string{"Routine tab", "Move picker"},
+		Bugs: []exploratoryCandidateBug{
+			{
+				Title:       "Move picker crashes when tapping custom move save twice",
+				Severity:    "high",
+				Disposition: "auto_fix",
+				Area:        "Move Picker",
+				ReproSteps:  "Tap save twice quickly",
+				Expected:    "Saves once",
+				Actual:      "Crashes",
+				Evidence:    "SIGABRT x2",
+			},
+			{
+				Title:       "Header date picker stays expanded after switching tabs",
+				Severity:    "low",
+				Disposition: "triage",
+				Area:        "Quick Frame",
+				ReproSteps:  "Open date picker, switch to Catalog, switch back",
+				Expected:    "Unclear if should collapse or preserve open state",
+				Actual:      "Remains expanded",
+				Evidence:    "screenshot /tmp/explore-tabs.png x2",
+			},
+		},
+	}
+
+	macSandbox := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			switch call.stage {
+			case "exploratory-checkout":
+				return microvm.Result{ID: "job-clone", State: "completed", Stdout: "HEAD_SHA=sha-new-99\n"}, nil
+			case "explore":
+				return microvm.Result{
+					ID:     "job-explore",
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(mustJSON(t, report))}),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+	var triggered []linear.TriggerPayload
+	rt := devFlowRuntime{
+		sandbox:       macSandbox,
+		macosSandbox:  macSandbox,
+		linear:        lin,
+		prompts:       mustTestPrompts(t),
+		trajectoryDir: trajDir,
+		triggerBugFlow: func(_ context.Context, payload linear.TriggerPayload) (string, error) {
+			triggered = append(triggered, payload)
+			return "bug-run-1", nil
+		},
+		projects: map[string]linear.ProjectConfig{
+			"polestr": {
+				Repo:        "sachin/polestr",
+				BaseBranch:  "main",
+				GitRemote:   "http://forgejo.test/sachin/polestr.git",
+				CodeRunner:  "macos",
+				Exploratory: linear.ExploratoryConfig{Enabled: true},
+			},
+		},
+	}
+
+	out, err := runTestExploratoryDAG(&fakeDurableContext{}, exploratoryFlowInput{}, rt)
+	if err != nil {
+		t.Fatalf("runTestExploratoryDAG: %v", err)
+	}
+	if len(lin.createdIssues) != 2 {
+		t.Fatalf("createdIssues len = %d, want 2: %+v", len(lin.createdIssues), lin.createdIssues)
+	}
+	if lin.createdIssues[0].StateName != "Todo" {
+		t.Fatalf("auto_fix issue state = %q, want Todo", lin.createdIssues[0].StateName)
+	}
+	if lin.createdIssues[1].StateName != "Backlog" || !strings.Contains(lin.createdIssues[1].Description, "`triage`") {
+		t.Fatalf("triage issue = %+v, want Backlog with triage marker", lin.createdIssues[1])
+	}
+	if len(triggered) != 1 || !strings.Contains(triggered[0].Title, "Move picker crashes") {
+		t.Fatalf("triggered bug-flow = %+v, want only auto_fix bug", triggered)
+	}
+	traceJoined := strings.Join(out.Trace, ",")
+	if !strings.Contains(traceJoined, "filed:polestr:") || !strings.Contains(traceJoined, "triaged:polestr:") {
+		t.Fatalf("Trace = %v, want both filed and triaged entries", out.Trace)
+	}
+	if got := loadExploratoryProjectCursor(trajDir, "polestr").LastExploredSHA; got != "sha-new-99" {
+		t.Fatalf("cursor = %q, want sha-new-99", got)
+	}
+}

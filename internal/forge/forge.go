@@ -184,3 +184,16 @@ type Provider interface {
 type OpenPRFinder interface {
 	FindOpenPR(ctx context.Context, repo, head, base string) (PullRequest, bool, error)
 }
+
+// BranchCommit describes a single commit on a repository branch in reverse chronological order.
+type BranchCommit struct {
+	SHA     string `json:"sha"`
+	Message string `json:"message"`
+	Author  string `json:"author,omitempty"`
+}
+
+// BranchCommitLister is an optional Provider extension for inspecting recent commits on a branch
+// without cloning the repository or booting a sandbox VM.
+type BranchCommitLister interface {
+	ListBranchCommits(ctx context.Context, repo, branch string, limit int) ([]BranchCommit, error)
+}

@@ -50,15 +50,45 @@ type bugVerifyBatch struct {
 	Results []bugVerifyResult `json:"results"`
 }
 
+const (
+	exploratoryDispositionAutoFix = "auto_fix"
+	exploratoryDispositionTriage  = "triage"
+)
+
 type exploratoryCandidateBug struct {
 	Title          string   `json:"title"`
 	Severity       string   `json:"severity"`
+	Disposition    string   `json:"disposition,omitempty"`
 	Area           string   `json:"area"`
 	ReproSteps     string   `json:"repro_steps"`
 	Expected       string   `json:"expected"`
 	Actual         string   `json:"actual"`
 	Evidence       string   `json:"evidence"`
 	SuspectedFiles []string `json:"suspected_files,omitempty"`
+}
+
+func (b exploratoryCandidateBug) effectiveDisposition() string {
+	if strings.EqualFold(strings.TrimSpace(b.Disposition), exploratoryDispositionTriage) {
+		return exploratoryDispositionTriage
+	}
+	return exploratoryDispositionAutoFix
+}
+
+func hasAutoFixExploratoryBugs(bugs []exploratoryCandidateBug) bool {
+	for _, b := range bugs {
+		if b.effectiveDisposition() == exploratoryDispositionAutoFix {
+			return true
+		}
+	}
+	return false
+}
+
+func isIOSAppExplorationProject(cfg linear.ProjectConfig) bool {
+	if !strings.EqualFold(strings.TrimSpace(cfg.CodeRunner), "macos") {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(cfg.UIDesign.Platform), "ios") ||
+		strings.TrimSpace(cfg.UIDesign.ScreensPath) != ""
 }
 
 type exploratoryReport struct {
@@ -619,6 +649,7 @@ func filterAndRankExploratoryBugs(
 func normalizeCandidateBug(b exploratoryCandidateBug) exploratoryCandidateBug {
 	b.Title = strings.TrimSpace(b.Title)
 	b.Severity = strings.ToLower(strings.TrimSpace(b.Severity))
+	b.Disposition = b.effectiveDisposition()
 	b.Area = strings.TrimSpace(b.Area)
 	b.ReproSteps = strings.TrimSpace(b.ReproSteps)
 	b.Expected = strings.TrimSpace(b.Expected)
@@ -813,6 +844,9 @@ func formatExploratoryBugIssueBody(bug exploratoryCandidateBug, baseBranch, head
 	var b strings.Builder
 	sev := cmp.Or(bug.Severity, "medium")
 	fmt.Fprintf(&b, "- **Severity:** `%s`\n", sev)
+	if bug.effectiveDisposition() == exploratoryDispositionTriage {
+		b.WriteString("- **Disposition:** `triage` (filed to Backlog for human review; `bug-flow` not auto-dispatched)\n")
+	}
 	if bug.Area != "" {
 		fmt.Fprintf(&b, "- **Area:** %s\n", bug.Area)
 	}

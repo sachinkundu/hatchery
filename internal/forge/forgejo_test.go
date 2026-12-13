@@ -602,3 +602,38 @@ func TestForgejoFindOpenPRAndCreateDraftPRConflictFallback(t *testing.T) {
 		t.Fatalf("CreateDraftPR conflict fallback = (%+v, %v), want #18", reused, err)
 	}
 }
+
+func TestForgejoClient_ListBranchCommits(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/sachin/polestr/commits" {
+			http.NotFound(w, r)
+			return
+		}
+		if got := r.URL.Query().Get("sha"); got != "main" {
+			t.Errorf("sha query = %q, want main", got)
+		}
+		if got := r.URL.Query().Get("limit"); got != "5" {
+			t.Errorf("limit query = %q, want 5", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"sha":"aaa111","commit":{"message":"feat(SAC-350): move picker","author":{"name":"Hatchery Bot"}}},
+			{"sha":"bbb222","commit":{"message":"fix(SAC-484): guard decoder","author":{"name":"Hatchery Bot"}}}
+		]`))
+	}))
+	defer srv.Close()
+
+	client, err := NewForgejoClient(ForgejoConfig{BaseURL: srv.URL, Token: "test-tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewForgejoClient: %v", err)
+	}
+	commits, err := client.ListBranchCommits(context.Background(), "sachin/polestr", "main", 5)
+	if err != nil {
+		t.Fatalf("ListBranchCommits: %v", err)
+	}
+	if len(commits) != 2 || commits[0].SHA != "aaa111" || commits[0].Message != "feat(SAC-350): move picker" || commits[1].SHA != "bbb222" {
+		t.Fatalf("commits = %+v", commits)
+	}
+}

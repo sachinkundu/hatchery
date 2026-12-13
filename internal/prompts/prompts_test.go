@@ -716,6 +716,55 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 				t.Errorf("populated ExploratoryTester missing %q\ngot:\n%s", want, fullExp)
 			}
 		}
+
+		iosExp, err := r.Render(ExploratoryTester, ExploratoryTesterData{
+			Repo:                 "sachin/polestr",
+			BaseBranch:           "main",
+			HeadSHA:              "b856b111",
+			SinceSHA:             "8ddafe66",
+			RecentChangesSummary: "- `b856b111`: feat(SAC-350): POSA move picker sheet",
+			CapabilitiesPath:     "openspec/capabilities.md",
+			CodeRunner:           "macos",
+			IOSAppExploration:    true,
+			ScreensPath:          "docs/design/ui-design-and-interactions.md",
+			DesignSystemPath:     "docs/design/design-system.md",
+			SetupCommand:         "make generate",
+			VerifyCommand:        "make check",
+			MaxBugs:              3,
+		})
+		if err != nil {
+			t.Fatalf("Render(ExploratoryTester iOS) error: %v", err)
+		}
+		for _, want := range []string{
+			"Last explored commit: `8ddafe66`",
+			"openspec/capabilities.md",
+			"docs/design/ui-design-and-interactions.md",
+			"Live iOS Simulator Exploration",
+			"/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock",
+			"xcrun simctl io booted screenshot",
+			"read_file",
+			`"auto_fix"`,
+			`"triage"`,
+		} {
+			if !strings.Contains(iosExp, want) {
+				t.Errorf("iOS ExploratoryTester missing %q\ngot:\n%s", want, iosExp)
+			}
+		}
+
+		archOut, err := r.Render(Archiver, ArchiverData{
+			IssueID:    "SAC-350",
+			Title:      "POSA Move Picker",
+			Repo:       "sachin/polestr",
+			BaseBranch: "main",
+			ChangeID:   "sac-350",
+			ChangeDir:  "openspec/changes/sac-350",
+		})
+		if err != nil {
+			t.Fatalf("Render(Archiver) error: %v", err)
+		}
+		if !strings.Contains(archOut, "openspec/capabilities.md") {
+			t.Errorf("Archiver missing openspec/capabilities.md instruction:\n%s", archOut)
+		}
 	})
 
 	t.Run("truncate helper on oversized inputs in new templates", func(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -663,6 +664,51 @@ func (c *GitHubClient) GetFailingJobLogs(ctx context.Context, repo, sha string) 
 		sections = append(sections, fmt.Sprintf("=== %s (job %d) ===\n%s", job.Name, job.ID, strings.TrimSpace(body)))
 	}
 	return strings.Join(sections, "\n\n"), nil
+}
+
+type githubBranchCommit struct {
+	SHA    string `json:"sha"`
+	Commit struct {
+		Message string `json:"message"`
+		Author  struct {
+			Name string `json:"name"`
+		} `json:"author"`
+	} `json:"commit"`
+}
+
+// ListBranchCommits returns up to limit recent commits on branch in reverse chronological order.
+func (c *GitHubClient) ListBranchCommits(ctx context.Context, repo, branch string, limit int) ([]BranchCommit, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 30
+	}
+	q := url.Values{}
+	if trimmed := strings.TrimSpace(branch); trimmed != "" {
+		q.Set("sha", trimmed)
+	}
+	q.Set("per_page", strconv.Itoa(limit))
+	path := fmt.Sprintf("/repos/%s/%s/commits?%s", owner, name, q.Encode())
+
+	var raw []githubBranchCommit
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &raw); err != nil {
+		return nil, fmt.Errorf("forge: github list branch commits for %s (%s): %w", repo, branch, err)
+	}
+	out := make([]BranchCommit, 0, len(raw))
+	for _, item := range raw {
+		sha := strings.TrimSpace(item.SHA)
+		if sha == "" {
+			continue
+		}
+		out = append(out, BranchCommit{
+			SHA:     sha,
+			Message: strings.TrimSpace(item.Commit.Message),
+			Author:  strings.TrimSpace(item.Commit.Author.Name),
+		})
+	}
+	return out, nil
 }
 
 func (c *GitHubClient) doJSON(ctx context.Context, method, path string, reqBody any, dst any) error {

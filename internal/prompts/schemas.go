@@ -83,6 +83,10 @@ const (
             "type": "string",
             "enum": ["critical", "high", "medium", "low"]
           },
+          "disposition": {
+            "type": "string",
+            "enum": ["auto_fix", "triage"]
+          },
           "area": {
             "type": "string"
           },

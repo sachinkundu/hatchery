@@ -413,15 +413,22 @@ type BugVerifierData struct {
 
 // ExploratoryTesterData holds variables for exploratory_tester.tmpl (exploratory-flow Phase 2 adversarial QA).
 type ExploratoryTesterData struct {
-	Repo               string
-	BaseBranch         string
-	HeadSHA            string
-	SetupCommand       string
-	VerifyCommand      string
-	ExploreCommand     string
-	FocusHints         string
-	MaxBugs            int
-	ExistingIssuesJSON string
+	Repo                 string
+	BaseBranch           string
+	HeadSHA              string
+	SinceSHA             string
+	RecentChangesSummary string
+	CapabilitiesPath     string
+	CodeRunner           string
+	IOSAppExploration    bool
+	ScreensPath          string
+	DesignSystemPath     string
+	SetupCommand         string
+	VerifyCommand        string
+	ExploreCommand       string
+	FocusHints           string
+	MaxBugs              int
+	ExistingIssuesJSON   string
 }
 
 // CompounderData holds variables for compounder.tmpl (compound-flow trace-driven repository compounding).

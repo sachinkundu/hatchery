@@ -708,6 +708,52 @@ func (c *ForgejoClient) fetchJobLog(ctx context.Context, owner, name string, job
 	return string(body), nil
 }
 
+type forgejoBranchCommit struct {
+	SHA    string `json:"sha"`
+	Commit struct {
+		Message string `json:"message"`
+		Author  struct {
+			Name string `json:"name"`
+		} `json:"author"`
+	} `json:"commit"`
+}
+
+// ListBranchCommits returns up to limit recent commits on branch in reverse chronological order.
+func (c *ForgejoClient) ListBranchCommits(ctx context.Context, repo, branch string, limit int) ([]BranchCommit, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 30
+	}
+	q := url.Values{}
+	if trimmed := strings.TrimSpace(branch); trimmed != "" {
+		q.Set("sha", trimmed)
+	}
+	q.Set("limit", strconv.Itoa(limit))
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/commits?%s",
+		c.baseURL, url.PathEscape(owner), url.PathEscape(name), q.Encode())
+
+	var raw []forgejoBranchCommit
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &raw); err != nil {
+		return nil, fmt.Errorf("forge: list branch commits for %s (%s): %w", repo, branch, err)
+	}
+	out := make([]BranchCommit, 0, len(raw))
+	for _, item := range raw {
+		sha := strings.TrimSpace(item.SHA)
+		if sha == "" {
+			continue
+		}
+		out = append(out, BranchCommit{
+			SHA:     sha,
+			Message: strings.TrimSpace(item.Commit.Message),
+			Author:  strings.TrimSpace(item.Commit.Author.Name),
+		})
+	}
+	return out, nil
+}
+
 func (c *ForgejoClient) doJSON(ctx context.Context, method, endpoint string, reqBody, out any) error {
 	var bodyReader io.Reader = http.NoBody
 	if reqBody != nil {

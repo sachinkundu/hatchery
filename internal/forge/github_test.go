@@ -393,3 +393,37 @@ func TestGitHubFindOpenPRAndCreateDraftPRConflictFallback(t *testing.T) {
 		t.Fatalf("CreateDraftPR conflict fallback = (%+v, %v), want #42", reused, err)
 	}
 }
+
+func TestGitHubClient_ListBranchCommits(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/app/commits" {
+			http.NotFound(w, r)
+			return
+		}
+		if got := r.URL.Query().Get("sha"); got != "main" {
+			t.Errorf("sha query = %q, want main", got)
+		}
+		if got := r.URL.Query().Get("per_page"); got != "10" {
+			t.Errorf("per_page query = %q, want 10", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"sha":"ccc333","commit":{"message":"feat: new screen","author":{"name":"Alice"}}}
+		]`))
+	}))
+	defer srv.Close()
+
+	client, err := NewGitHubClient(GitHubConfig{BaseURL: srv.URL, Token: "gh-tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewGitHubClient: %v", err)
+	}
+	commits, err := client.ListBranchCommits(context.Background(), "acme/app", "main", 10)
+	if err != nil {
+		t.Fatalf("ListBranchCommits: %v", err)
+	}
+	if len(commits) != 1 || commits[0].SHA != "ccc333" || commits[0].Author != "Alice" {
+		t.Fatalf("commits = %+v", commits)
+	}
+}
