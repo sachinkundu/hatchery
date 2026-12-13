@@ -34,6 +34,7 @@
     env: 'prod',
     data: null,
     open: false,
+    pendingOpen: false,
     saving: false,
     loading: false,
     selectedProject: '',
@@ -776,19 +777,27 @@
     }
   }
 
-  function openDrawer() {
+  function openDrawer(options) {
+    const opts = options && typeof options === 'object' ? options : {};
     if (!hasModelsData()) {
+      state.pendingOpen = true;
       return;
     }
+    state.pendingOpen = false;
     state.open = true;
     state.feedback = null;
     hydrateDraft(state.data);
     syncShellSettingsClass();
     renderTrigger();
     renderDrawer(true);
+    if (!opts.skipViewSync && state.api && typeof state.api.setView === 'function') {
+      state.api.setView('settings', { tab: 'models', fromModelsModule: true });
+    }
   }
 
-  function closeDrawer(restoreFocus) {
+  function closeDrawer(restoreFocus, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    state.pendingOpen = false;
     if (!state.open) {
       return;
     }
@@ -797,11 +806,31 @@
     syncShellSettingsClass();
     renderDrawer(false);
     renderTrigger();
+    if (!opts.skipViewSync && state.api && typeof state.api.setView === 'function') {
+      state.api.setView('floor', { fromModelsModule: true });
+    }
     if (restoreFocus) {
       const trigger = byId('models-drawer-trigger');
       if (trigger && typeof trigger.focus === 'function') {
         trigger.focus();
       }
+    }
+  }
+
+  function syncFromRoute(view) {
+    if (view === 'settings') {
+      if (hasModelsData()) {
+        if (!state.open) {
+          openDrawer({ skipViewSync: true });
+        }
+      } else {
+        state.pendingOpen = true;
+      }
+      return;
+    }
+    state.pendingOpen = false;
+    if (state.open) {
+      closeDrawer(false, { skipViewSync: true });
     }
   }
 
@@ -844,10 +873,15 @@
     state.selectedProject = '';
     if (data && typeof data === 'object') {
       hydrateDraft(data);
+      if (state.pendingOpen) {
+        state.pendingOpen = false;
+        state.open = true;
+      }
       if (!preserveOpen) {
         state.feedback = null;
       }
     } else {
+      state.pendingOpen = false;
       state.open = false;
       state.feedback = null;
     }
@@ -1009,22 +1043,26 @@
       document.addEventListener('keydown', handleDocumentKeydown);
       state.boundKeydown = true;
     }
-    const currentEnv = state.api && typeof state.api.getState === 'function'
-      ? state.api.getState().env
-      : 'prod';
-    loadModels(currentEnv, { preserveOpen: false }).catch(handleUnexpectedError);
+    const cockpitState = state.api && typeof state.api.getState === 'function'
+      ? state.api.getState()
+      : null;
+    const currentEnv = (cockpitState && cockpitState.env) || 'prod';
+    const wantOpen = Boolean(cockpitState && cockpitState.view === 'settings');
+    state.pendingOpen = wantOpen;
+    loadModels(currentEnv, { preserveOpen: wantOpen }).catch(handleUnexpectedError);
   }
 
   function onEnvChange(nextEnv) {
     const normalized = normalizeEnv(nextEnv);
     state.selectedProject = '';
-    loadModels(normalized, { preserveOpen: state.open }).catch(handleUnexpectedError);
+    loadModels(normalized, { preserveOpen: state.open || state.pendingOpen }).catch(handleUnexpectedError);
   }
 
   const modelsModule = {
     name: 'admin-models-drawer',
     init,
     onEnvChange,
+    syncFromRoute,
     openDrawer,
     closeDrawer,
     loadModels,

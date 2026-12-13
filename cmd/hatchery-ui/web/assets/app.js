@@ -3,7 +3,11 @@
   'use strict';
 
   const THEME_STORAGE_KEY = 'hatchery-cockpit-theme';
+  const DETAILS_COLLAPSED_STORAGE_KEY = 'hatchery-cockpit-details-collapsed';
+  const FLOOR_RECENT_LIMIT = 20;
   const SEARCH_DEBOUNCE_MS = 150;
+  const VALID_VIEWS = new Set(['floor', 'completed', 'settings']);
+  const VALID_OUTCOMES = new Set(['all', 'done', 'testing', 'failed']);
   const ARROW_UP_RIGHT_SVG =
     '<svg class="icon-12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">' +
     '<path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M9 7h8v8"/></svg>';
@@ -11,9 +15,15 @@
   const state = {
     env: 'prod',
     hasStaging: true,
+    view: 'floor',
+    settingsTab: 'models',
+    completedOutcome: 'all',
+    recentExpanded: false,
+    detailsCollapsed: false,
     project: '',
     query: '',
     selectedRunId: '',
+    urlRunExplicit: false,
     floor: null,
     loading: false,
     error: '',
@@ -181,6 +191,216 @@
     }
   }
 
+  /* URL State Persistence & Navigation */
+  function normalizeView(rawView) {
+    const clean = String(rawView || '').trim().toLowerCase();
+    return VALID_VIEWS.has(clean) ? clean : 'floor';
+  }
+
+  function normalizeOutcome(rawOutcome) {
+    const clean = String(rawOutcome || '').trim().toLowerCase();
+    return VALID_OUTCOMES.has(clean) ? clean : 'all';
+  }
+
+  function buildBrowserURL() {
+    const params = new URLSearchParams();
+    if (state.env === 'staging') {
+      params.set('env', 'staging');
+    }
+    if (state.view === 'settings') {
+      params.set('view', 'settings');
+      params.set('tab', state.settingsTab || 'models');
+    } else {
+      if (state.view === 'completed') {
+        params.set('view', 'completed');
+        if (state.completedOutcome !== 'all') {
+          params.set('outcome', state.completedOutcome);
+        }
+      }
+      if (state.project) {
+        params.set('project', state.project);
+      }
+      if (state.query) {
+        params.set('q', state.query);
+      }
+      if (state.urlRunExplicit && state.selectedRunId) {
+        params.set('run', state.selectedRunId);
+      }
+    }
+
+    const pathname = (globalThis.location && globalThis.location.pathname) || '/';
+    const qs = params.toString();
+    return qs ? `${pathname}?${qs}` : pathname;
+  }
+
+  function syncDocumentMeta() {
+    const homeLink = byId('brand-home-btn');
+    if (homeLink && typeof homeLink.setAttribute === 'function') {
+      homeLink.setAttribute('href', state.env === 'staging' ? './?env=staging' : './');
+    }
+    if (typeof document !== 'undefined' && typeof document.title === 'string') {
+      if (state.view === 'settings') {
+        document.title = 'Hatchery | Settings';
+      } else if (state.view === 'completed') {
+        document.title = 'Hatchery | Completed Runs';
+      } else {
+        document.title = 'Hatchery | Factory Floor';
+      }
+    }
+  }
+
+  function syncURL(mode) {
+    syncDocumentMeta();
+    if (!globalThis.history || !globalThis.location) {
+      return;
+    }
+    const method = mode === 'push' ? 'pushState' : 'replaceState';
+    if (typeof globalThis.history[method] !== 'function') {
+      return;
+    }
+    const nextURL = buildBrowserURL();
+    const currentURL = `${globalThis.location.pathname || '/'}${globalThis.location.search || ''}`;
+    if (nextURL === currentURL) {
+      return;
+    }
+    try {
+      globalThis.history[method](null, '', nextURL);
+    } catch {
+      // Ignore history API restrictions in sandboxed environments.
+    }
+  }
+
+  function syncOutcomeButtons() {
+    const buttons = document.querySelectorAll('.outcome-filter-btn[data-outcome]');
+    for (const btn of buttons) {
+      const active = btn.dataset.outcome === state.completedOutcome;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+  }
+
+  function syncViewState() {
+    const shell = byId('cockpit-shell');
+    const isCompleted = state.view === 'completed';
+    if (shell) {
+      shell.classList.toggle('is-completed-view', isCompleted);
+    }
+    const completedSection = byId('section-completed-all');
+    if (completedSection) {
+      completedSection.hidden = !isCompleted;
+    }
+    syncOutcomeButtons();
+    syncDocumentMeta();
+  }
+
+  function setView(nextView, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const normalized = normalizeView(nextView);
+    const nextTab = normalized === 'settings'
+      ? String(opts.tab || state.settingsTab || 'models').trim().toLowerCase() || 'models'
+      : state.settingsTab;
+    const nextOutcome = opts.outcome !== undefined ? normalizeOutcome(opts.outcome) : state.completedOutcome;
+
+    setState({
+      view: normalized,
+      settingsTab: nextTab,
+      completedOutcome: nextOutcome,
+    });
+    syncViewState();
+
+    if (!opts.fromModelsModule) {
+      invokeModuleHook(registry.modelsModule, 'syncFromRoute', normalized);
+    }
+    if (!opts.skipURLSync) {
+      syncURL(opts.replace ? 'replace' : 'push');
+    }
+  }
+
+  function setCompletedOutcome(nextOutcome, options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const normalized = normalizeOutcome(nextOutcome);
+    if (state.completedOutcome === normalized) {
+      return;
+    }
+    setState({ completedOutcome: normalized });
+    syncOutcomeButtons();
+    renderAllCompletedView(Array.isArray(state.floor && state.floor.recently_moved) ? state.floor.recently_moved : []);
+    if (!opts.skipURLSync) {
+      syncURL(opts.replace ? 'replace' : 'push');
+    }
+  }
+
+  function goHome() {
+    setComboboxOpen(false, false);
+    const filtersCleared = state.project !== '' || state.query !== '';
+    const searchInput = byId('floor-search-input');
+    if (searchInput) {
+      searchInput.value = '';
+    }
+    syncSearchClearButton();
+
+    setState({
+      view: 'floor',
+      project: '',
+      query: '',
+      completedOutcome: 'all',
+      recentExpanded: false,
+      mobileSheetOpen: false,
+      urlRunExplicit: false,
+    });
+    syncViewState();
+    syncMobileSheetState();
+    updateComboboxTriggerLabel();
+    invokeModuleHook(registry.modelsModule, 'syncFromRoute', 'floor');
+    syncURL('push');
+
+    if (filtersCleared) {
+      refreshFloor();
+    } else {
+      renderFloor();
+    }
+  }
+
+  /* Collapsible Right Inspection Sheet */
+  function readStoredDetailsCollapsed() {
+    try {
+      return globalThis.localStorage && globalThis.localStorage.getItem(DETAILS_COLLAPSED_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  function syncDetailsCollapsedState() {
+    const shell = byId('cockpit-shell');
+    if (shell) {
+      shell.classList.toggle('is-details-collapsed', Boolean(state.detailsCollapsed));
+    }
+    const toggleBtn = byId('details-pane-toggle');
+    const toggleLabel = byId('details-pane-toggle-label');
+    if (toggleBtn) {
+      toggleBtn.classList.toggle('is-collapsed', Boolean(state.detailsCollapsed));
+      toggleBtn.setAttribute('aria-expanded', state.detailsCollapsed ? 'false' : 'true');
+    }
+    if (toggleLabel) {
+      toggleLabel.textContent = state.detailsCollapsed ? 'SHOW DETAILS' : 'HIDE DETAILS';
+    }
+  }
+
+  function setDetailsCollapsed(collapsed, persist) {
+    const next = Boolean(collapsed);
+    setState({ detailsCollapsed: next });
+    if (persist !== false) {
+      try {
+        if (globalThis.localStorage) {
+          globalThis.localStorage.setItem(DETAILS_COLLAPSED_STORAGE_KEY, next ? 'true' : 'false');
+        }
+      } catch {
+        // Ignore storage errors in restricted browsing modes.
+      }
+    }
+    syncDetailsCollapsedState();
+  }
+
   /* Tenant Switcher */
   function syncTenantButtons() {
     const buttons = document.querySelectorAll('.tenant-btn[data-env]');
@@ -194,7 +414,8 @@
     }
   }
 
-  function setEnv(nextEnv) {
+  function setEnv(nextEnv, options) {
+    const opts = options && typeof options === 'object' ? options : {};
     const normalized = nextEnv === 'staging' ? 'staging' : 'prod';
     if (normalized === 'staging' && !state.hasStaging) {
       return Promise.resolve(state.floor);
@@ -205,10 +426,16 @@
     setState({
       env: normalized,
       selectedRunId: '',
+      urlRunExplicit: false,
       mobileSheetOpen: false,
     });
     syncTenantButtons();
     syncMobileSheetState();
+    if (!opts.skipURLSync) {
+      syncURL(opts.replace ? 'replace' : 'push');
+    } else {
+      syncDocumentMeta();
+    }
     renderInspectionSheet();
     invokeModuleHook(registry.streamModule, 'onEnvChange', normalized);
     invokeModuleHook(registry.modelsModule, 'onEnvChange', normalized);
@@ -461,6 +688,7 @@
     }
     setState({ project: nextProject });
     updateComboboxTriggerLabel();
+    syncURL('push');
     refreshFloor();
   }
 
@@ -764,13 +992,14 @@
     );
   }
 
-  function renderSectionList(listId, countId, items, rowRenderer, emptyText) {
+  function renderSectionList(listId, countId, items, rowRenderer, emptyText, totalCount) {
     const listEl = byId(listId);
     const countEl = byId(countId);
     const safeItems = Array.isArray(items) ? items : [];
+    const displayCount = Number.isFinite(totalCount) ? totalCount : safeItems.length;
 
     if (countEl) {
-      countEl.textContent = `(${safeItems.length})`;
+      countEl.textContent = `(${displayCount})`;
     }
     if (!listEl) {
       return;
@@ -785,6 +1014,88 @@
       htmlParts.push(rowRenderer(item));
     }
     listEl.innerHTML = htmlParts.join('');
+  }
+
+  function syncRecentFoldState() {
+    const toggleBtn = byId('recent-fold-toggle');
+    const foldBody = byId('recent-fold-body');
+    if (toggleBtn) {
+      toggleBtn.setAttribute('aria-expanded', state.recentExpanded ? 'true' : 'false');
+    }
+    if (foldBody) {
+      foldBody.hidden = !state.recentExpanded;
+    }
+  }
+
+  function setRecentExpanded(expanded) {
+    setState({ recentExpanded: Boolean(expanded) });
+    syncRecentFoldState();
+  }
+
+  function renderRecentlyMovedSection(recentItems) {
+    const safeItems = Array.isArray(recentItems) ? recentItems : [];
+    const visibleItems = safeItems.slice(0, FLOOR_RECENT_LIMIT);
+
+    renderSectionList(
+      'list-recently-moved',
+      'count-recently-moved',
+      visibleItems,
+      renderRecentlyMovedRow,
+      'No recently completed runs.',
+      safeItems.length
+    );
+    syncRecentFoldState();
+
+    const headerAllBtn = byId('recent-header-all-btn');
+    if (headerAllBtn) {
+      headerAllBtn.hidden = safeItems.length === 0;
+    }
+
+    const footerEl = byId('recent-all-footer');
+    const metaEl = byId('recent-showing-meta');
+    const viewAllBtn = byId('recent-view-all-btn');
+    if (footerEl) {
+      footerEl.hidden = safeItems.length === 0;
+    }
+    if (metaEl && safeItems.length > 0) {
+      metaEl.textContent = safeItems.length > FLOOR_RECENT_LIMIT
+        ? `Showing top ${FLOOR_RECENT_LIMIT} of ${safeItems.length}`
+        : `Showing ${safeItems.length} of ${safeItems.length}`;
+    }
+    if (viewAllBtn && safeItems.length > 0) {
+      viewAllBtn.textContent = `VIEW ALL COMPLETED (${safeItems.length}) →`;
+    }
+  }
+
+  function matchesCompletedOutcome(item, outcome) {
+    if (outcome === 'all') {
+      return true;
+    }
+    const rowState = String((item && item.row_state) || '').toLowerCase();
+    if (outcome === 'testing') {
+      return rowState === 'testing';
+    }
+    if (outcome === 'failed') {
+      return rowState === 'failed';
+    }
+    return rowState !== 'testing' && rowState !== 'failed';
+  }
+
+  function renderAllCompletedView(recentItems) {
+    const safeItems = Array.isArray(recentItems) ? recentItems : [];
+    const filtered = safeItems.filter((item) => matchesCompletedOutcome(item, state.completedOutcome));
+    const emptyText = state.loading
+      ? 'Loading completed runs...'
+      : state.completedOutcome === 'all'
+        ? 'No completed runs found.'
+        : `No ${state.completedOutcome} runs match the current filter.`;
+    renderSectionList(
+      'list-all-completed',
+      'count-all-completed',
+      filtered,
+      renderRecentlyMovedRow,
+      emptyText
+    );
   }
 
   function renderPromotionBanner(promo) {
@@ -920,10 +1231,16 @@
     }
     renderPromotionBanner(floor.promotion);
     renderFloorBanner();
+
+    const needsYouItems = Array.isArray(floor.needs_you) ? floor.needs_you : [];
+    const needsSection = byId('section-needs-you');
+    if (needsSection) {
+      needsSection.hidden = needsYouItems.length === 0;
+    }
     renderSectionList(
       'list-needs-you',
       'count-needs-you',
-      floor.needs_you,
+      needsYouItems,
       renderNeedsYouRow,
       state.loading ? 'Loading dispatch floor...' : 'No items waiting on you.'
     );
@@ -934,13 +1251,8 @@
       renderActiveOrQueuedRow,
       state.loading ? 'Loading active runs...' : 'No active or queued runs.'
     );
-    renderSectionList(
-      'list-recently-moved',
-      'count-recently-moved',
-      floor.recently_moved,
-      renderRecentlyMovedRow,
-      'No recently completed runs.'
-    );
+    renderRecentlyMovedSection(floor.recently_moved);
+    renderAllCompletedView(floor.recently_moved);
   }
 
   /* Inspection Sheet & Selection */
@@ -1076,14 +1388,26 @@
   }
 
   function selectRun(runId, options) {
+    const opts = options && typeof options === 'object' ? options : {};
     const nextRunId = String(runId || '');
-    const openMobile = !(options && options.openMobile === false);
+    const openMobile = opts.openMobile !== false;
+    const expandDetails = opts.expandDetails !== false;
+    const explicit = opts.explicit !== false;
+
+    if (nextRunId !== '' && expandDetails && state.detailsCollapsed) {
+      setDetailsCollapsed(false, true);
+    }
+
     setState({
       selectedRunId: nextRunId,
+      urlRunExplicit: nextRunId !== '' && explicit,
       mobileSheetOpen: nextRunId !== '' && openMobile,
     });
     syncSelectedRowStyles();
     syncMobileSheetState();
+    if (!opts.skipURLSync) {
+      syncURL(opts.replace ? 'replace' : 'push');
+    }
     renderInspectionSheet();
     invokeModuleHook(registry.streamModule, 'onSelectRun', nextRunId, getState());
   }
@@ -1132,7 +1456,12 @@
       if (!state.selectedRunId) {
         const autoRunId = pickInitialRunId(data);
         if (autoRunId) {
-          selectRun(autoRunId, { openMobile: false });
+          selectRun(autoRunId, {
+            openMobile: false,
+            expandDetails: false,
+            explicit: false,
+            skipURLSync: true,
+          });
         }
       }
       invokeModuleHook(registry.streamModule, 'onFloorUpdate', data, getState());
@@ -1229,11 +1558,37 @@
     searchTimerId = globalThis.setTimeout(() => {
       searchTimerId = null;
       setState({ query: nextQuery });
+      syncURL('replace');
       refreshFloor();
     }, SEARCH_DEBOUNCE_MS);
   }
 
   function bindHeaderEvents() {
+    const brandHomeBtn = byId('brand-home-btn');
+    if (brandHomeBtn) {
+      brandHomeBtn.addEventListener('click', (event) => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+          return;
+        }
+        event.preventDefault();
+        goHome();
+      });
+    }
+
+    const detailsToggleBtn = byId('details-pane-toggle');
+    if (detailsToggleBtn) {
+      detailsToggleBtn.addEventListener('click', () => {
+        setDetailsCollapsed(!state.detailsCollapsed, true);
+      });
+    }
+
+    const sheetCollapseBtn = byId('sheet-collapse-btn');
+    if (sheetCollapseBtn) {
+      sheetCollapseBtn.addEventListener('click', () => {
+        setDetailsCollapsed(true, true);
+      });
+    }
+
     const tenantBtns = document.querySelectorAll('.tenant-btn[data-env]');
     for (const btn of tenantBtns) {
       btn.addEventListener('click', () => {
@@ -1327,6 +1682,7 @@
       searchInput.value = '';
       syncSearchClearButton();
       setState({ query: '' });
+      syncURL('replace');
       refreshFloor();
       return;
     }
@@ -1365,6 +1721,7 @@
         searchInput.value = '';
         syncSearchClearButton();
         setState({ query: '' });
+        syncURL('replace');
         searchInput.focus();
         refreshFloor();
       });
@@ -1404,6 +1761,41 @@
       floorPane.addEventListener('keydown', handleFloorRowKeydown);
     }
 
+    const recentFoldToggle = byId('recent-fold-toggle');
+    if (recentFoldToggle) {
+      recentFoldToggle.addEventListener('click', () => {
+        setRecentExpanded(!state.recentExpanded);
+      });
+    }
+
+    const recentViewAllBtn = byId('recent-view-all-btn');
+    if (recentViewAllBtn) {
+      recentViewAllBtn.addEventListener('click', () => {
+        setView('completed');
+      });
+    }
+
+    const recentHeaderAllBtn = byId('recent-header-all-btn');
+    if (recentHeaderAllBtn) {
+      recentHeaderAllBtn.addEventListener('click', () => {
+        setView('completed');
+      });
+    }
+
+    const completedBackBtn = byId('completed-back-btn');
+    if (completedBackBtn) {
+      completedBackBtn.addEventListener('click', () => {
+        setView('floor');
+      });
+    }
+
+    const outcomeBtns = document.querySelectorAll('.outcome-filter-btn[data-outcome]');
+    for (const btn of outcomeBtns) {
+      btn.addEventListener('click', () => {
+        setCompletedOutcome(btn.dataset.outcome);
+      });
+    }
+
     const backBtn = byId('mobile-back-to-floor');
     if (backBtn) {
       backBtn.addEventListener('click', () => {
@@ -1413,43 +1805,105 @@
     }
   }
 
-  function hydrateInitialParams() {
-    const params = new URLSearchParams(globalThis.location ? globalThis.location.search : '');
-    const env = params.get('env');
-    const project = params.get('project');
-    const query = params.get('q');
-    const run = params.get('run');
+  function parseRouteFromSearch(search) {
+    const params = new URLSearchParams(search || '');
+    const rawEnv = params.get('env');
+    const env = rawEnv === 'staging' ? 'staging' : 'prod';
+    const view = normalizeView(params.get('view'));
+    const rawTab = String(params.get('tab') || '').trim().toLowerCase();
+    const settingsTab = rawTab || 'models';
+    const completedOutcome = normalizeOutcome(params.get('outcome'));
+    const project = String(params.get('project') || '');
+    const query = String(params.get('q') || '');
+    const run = String(params.get('run') || '');
+    return { env, view, settingsTab, completedOutcome, project, query, run };
+  }
 
-    if (env === 'staging' || env === 'prod') {
-      state.env = env;
+  function applyRouteFromURL(route, isInitial) {
+    const prevEnv = state.env;
+    const prevProject = state.project;
+    const prevQuery = state.query;
+
+    state.env = route.env;
+    state.view = route.view;
+    state.settingsTab = route.settingsTab;
+    state.completedOutcome = route.completedOutcome;
+    state.project = route.project;
+    state.query = route.query;
+
+    const searchInput = byId('floor-search-input');
+    if (searchInput) {
+      searchInput.value = route.query;
     }
-    if (project) {
-      state.project = project;
-    }
-    if (query) {
-      state.query = query;
-      const input = byId('floor-search-input');
-      if (input) {
-        input.value = query;
-      }
-    }
-    if (run) {
-      state.selectedRunId = run;
+    syncSearchClearButton();
+
+    if (route.run) {
+      state.selectedRunId = route.run;
+      state.urlRunExplicit = true;
       state.mobileSheetOpen = true;
+    } else if (!isInitial) {
+      state.selectedRunId = '';
+      state.urlRunExplicit = false;
+      state.mobileSheetOpen = false;
     }
+
+    syncTenantButtons();
+    syncViewState();
+    syncMobileSheetState();
+    updateComboboxTriggerLabel();
+
+    if (isInitial) {
+      return;
+    }
+
+    const envChanged = prevEnv !== state.env;
+    const filterChanged = prevProject !== state.project || prevQuery !== state.query;
+
+    invokeModuleHook(registry.modelsModule, 'syncFromRoute', state.view);
+    if (envChanged) {
+      invokeModuleHook(registry.streamModule, 'onEnvChange', state.env);
+      invokeModuleHook(registry.modelsModule, 'onEnvChange', state.env);
+    }
+    if (envChanged || filterChanged) {
+      refreshFloor();
+    } else {
+      renderFloor();
+    }
+    syncSelectedRowStyles();
+    renderInspectionSheet();
+    invokeModuleHook(registry.streamModule, 'onSelectRun', state.selectedRunId, getState());
+  }
+
+  function hydrateInitialParams() {
+    const search = globalThis.location ? globalThis.location.search : '';
+    const route = parseRouteFromSearch(search);
+    applyRouteFromURL(route, true);
+  }
+
+  function handlePopState() {
+    const search = globalThis.location ? globalThis.location.search : '';
+    const route = parseRouteFromSearch(search);
+    applyRouteFromURL(route, false);
   }
 
   function boot() {
     state.theme = readCurrentTheme();
+    state.detailsCollapsed = readStoredDetailsCollapsed();
     hydrateInitialParams();
     syncThemeButtons(state.theme);
     syncTenantButtons();
+    syncDetailsCollapsedState();
+    syncViewState();
+    syncRecentFoldState();
     syncSearchClearButton();
     syncMobileSheetState();
     bindHeaderEvents();
     bindComboboxEvents();
     bindSearchEvents();
     bindFloorAndSheetEvents();
+    if (typeof globalThis.addEventListener === 'function') {
+      globalThis.addEventListener('popstate', handlePopState);
+    }
     renderFloor();
     renderInspectionSheet();
     refreshFloor();
@@ -1461,6 +1915,11 @@
     fetchFloor,
     selectRun,
     setEnv,
+    setView,
+    setCompletedOutcome,
+    setRecentExpanded,
+    setDetailsCollapsed,
+    goHome,
     renderFloor,
     onStateChange,
     registerSheetRenderer,
