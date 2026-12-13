@@ -45,5 +45,7 @@ iOS UI/UX Exploration, Mobbin Research & Concept Mockups:
    - Validate all generated concept mockups and links before finishing:
      `hatchery-mockup validate --dir .hatchery/design/proposal`
    - Write `.hatchery/design/proposal/walkthrough.md` comparing the 2–3 concept boards (embedding images via relative `![Caption](assets/<slug>.png)` links) with concrete named iOS apps and `mobbin_url` links backing each direction (no vague "best-in-class" or "industry-leading" puffery), and recommend one clear direction for human approval.
+   - Follow this style for `.hatchery/design/proposal/walkthrough.md`:
+{{ humanWritingStyle }}
    - Remember: `.hatchery/` is git-excluded and binary mockup images (and HTML sources under `.hatchery/`) must NEVER be committed to Git (Hatchery automatically publishes `.hatchery/design/proposal/` assets to the `[Proposal]` PR description).
 {{- end }}

@@ -303,7 +303,7 @@ func finalizeArtifactPRPublication(
 			return fmt.Errorf("%s: publish visual bundle to PR #%d: %w", cfg.kind, pr.Number, err)
 		}
 	}
-	comment := formatArtifactReviewComment(*state, cfg, pr, lastVerdict)
+	comment := formatArtifactReviewComment(cfg, pr, lastVerdict)
 	if err := rt.moveLinear(ctx, state.IssueID, "Plan Review", "Hatchery Planner", comment); err != nil {
 		return fmt.Errorf("%s: move issue to Plan Review: %w", cfg.kind, err)
 	}
@@ -966,6 +966,11 @@ func handleArtifactPRFeedbackRound(
 	return nil
 }
 
+const (
+	maxLinearReviewerSummaryChars = 280
+	maxPRReviewerSummaryChars     = 400
+)
+
 func buildArtifactPRBody(state devFlowState, cfg artifactStageConfig, lastVerdict reviewVerdict) string {
 	return buildArtifactPRBodyWithVisuals(state, cfg, lastVerdict, "")
 }
@@ -985,29 +990,32 @@ func buildArtifactPRBodyWithVisuals(state devFlowState, cfg artifactStageConfig,
 		b.WriteString(trimmed)
 		b.WriteString("\n")
 	}
-	if lastVerdict.Summary != "" {
-		fmt.Fprintf(&b, "\n### %s Reviewer (%s)\n\n%s\n", cfg.label, lastVerdict.Verdict, lastVerdict.Summary)
+	if summary := conciseReviewerSummary(lastVerdict.Summary, maxPRReviewerSummaryChars); summary != "" {
+		if strings.EqualFold(strings.TrimSpace(lastVerdict.Verdict), "approve") {
+			fmt.Fprintf(&b, "\n<details>\n<summary>Automated %s review: approved</summary>\n\n%s\n</details>\n", strings.ToLower(cfg.label), summary)
+		} else {
+			fmt.Fprintf(&b, "\n### %s Reviewer (%s)\n\n%s\n", cfg.label, lastVerdict.Verdict, summary)
+		}
 	}
-	b.WriteString("\n---\nLeave inline or general comments and submit **Request Changes** (or mention the bot) to revise, **Approve** (Hatchery will auto-merge) or **Merge** to advance, or **Close** to abort.")
+	b.WriteString("\n---\nReview actions: **Approve** (auto-merges) or **Merge** to advance, **Request Changes** (or mention `@hatchery-bot`) to revise, or **Close** to abort.")
 	return b.String()
 }
 
-func formatArtifactReviewComment(state devFlowState, cfg artifactStageConfig, pr forge.PullRequest, lastVerdict reviewVerdict) string {
+func formatArtifactReviewComment(cfg artifactStageConfig, pr forge.PullRequest, lastVerdict reviewVerdict) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s PR #%d ready for review: %s\n", cfg.label, pr.Number, pr.HTMLURL)
-	fmt.Fprintf(&b, "\nOpenSpec artifact: `%s` (change `%s`).\n", cfg.artifactFile, state.ChangeID)
-	if lastVerdict.Summary != "" {
-		fmt.Fprintf(&b, "\n**%s Reviewer (%s):** %s\n", cfg.label, lastVerdict.Verdict, lastVerdict.Summary)
+	fmt.Fprintf(&b, "%s PR #%d is ready for review: %s\n", cfg.label, pr.Number, pr.HTMLURL)
+	if summary := conciseReviewerSummary(lastVerdict.Summary, maxLinearReviewerSummaryChars); summary != "" {
+		fmt.Fprintf(&b, "\n**%s check (%s):** %s\n", cfg.label, lastVerdict.Verdict, summary)
 	}
-	b.WriteString("\nReview directly on the PR: submit **Request Changes** (or mention `@hatchery-bot`) to revise, **Approve** (auto-merges) or **Merge** to advance, or **Close** to abort.")
+	b.WriteString("\nReview on the PR: **Approve** (auto-merges), **Request Changes** (or mention `@hatchery-bot`) to revise, or **Close** to abort.")
 	return b.String()
 }
 
 func formatArtifactPRFeedbackReply(label string, round int, kindsSummary string, lastVerdict reviewVerdict, artifactFile, headSHA string, pushedNewCommit bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Updated OpenSpec %s (round %d: `%s`).\n\n", strings.ToLower(label), round, kindsSummary)
-	if lastVerdict.Summary != "" {
-		fmt.Fprintf(&b, "**%s Reviewer (%s):** %s\n\n", label, lastVerdict.Verdict, truncateText(lastVerdict.Summary, 2000))
+	if summary := conciseReviewerSummary(lastVerdict.Summary, maxPRReviewerSummaryChars); summary != "" {
+		fmt.Fprintf(&b, "**%s check (%s):** %s\n\n", label, lastVerdict.Verdict, summary)
 	}
 	if pushedNewCommit {
 		fmt.Fprintf(&b, "Updated `%s` in commit `%s`. Ready for re-review.", artifactFile, headSHA)
@@ -1015,4 +1023,19 @@ func formatArtifactPRFeedbackReply(label string, round int, kindsSummary string,
 		fmt.Fprintf(&b, "No changes were needed to `%s`.", artifactFile)
 	}
 	return b.String()
+}
+
+func conciseReviewerSummary(raw string, maxChars int) string {
+	clean := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+	if clean == "" || maxChars <= 0 || len(clean) <= maxChars {
+		return clean
+	}
+	cut := clean[:maxChars]
+	if idx := strings.LastIndexAny(cut, ".!?"); idx >= maxChars/2 {
+		return strings.TrimSpace(cut[:idx+1])
+	}
+	if idx := strings.LastIndexByte(cut, ' '); idx > 0 {
+		cut = cut[:idx]
+	}
+	return strings.TrimRight(cut, ",;:- ") + "..."
 }

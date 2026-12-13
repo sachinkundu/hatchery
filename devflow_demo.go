@@ -30,10 +30,10 @@ const (
 	designWalkthroughFile  = "walkthrough.md"
 	demoBundleMarkerPrefix = "DEMO_BUNDLE_B64="
 	visualBundleMarker     = "VISUAL_BUNDLE_B64="
-	maxDemoBundleBytes     = 16 << 20
+	maxDemoBundleBytes     = 32 << 20
 	maxDemoAssetBytes      = 8 << 20
 	maxDemoMarkdownBytes   = 512 << 10
-	maxDemoAssets          = 6
+	maxDemoAssets          = 20
 )
 
 var (
@@ -443,8 +443,11 @@ func collectVisualTarEntry(tr *tar.Reader, rawName, markdownFile string, bundle 
 		return nil
 	}
 	assetRel, isAsset := strings.CutPrefix(clean, "assets/")
-	if !isAsset || strings.Contains(assetRel, "/") || strings.HasPrefix(assetRel, ".") || !isSupportedDemoMediaExt(assetRel) || len(bundle.Assets) >= maxDemoAssets {
+	if !isAsset || strings.Contains(assetRel, "/") || strings.HasPrefix(assetRel, ".") || !isSupportedDemoMediaExt(assetRel) {
 		return nil
+	}
+	if len(bundle.Assets) >= maxDemoAssets {
+		return fmt.Errorf("visual bundle exceeds max %d assets (extra asset %s)", maxDemoAssets, assetRel)
 	}
 	data, err := readBoundedEntry(tr, maxDemoAssetBytes, totalBytes)
 	if err != nil {

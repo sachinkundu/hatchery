@@ -546,7 +546,9 @@ func NewRenderer(loader Loader) (*Renderer, error) {
 	return &Renderer{
 		loader: loader,
 		funcs: template.FuncMap{
-			"truncate": truncateText,
+			"truncate":           truncateText,
+			"humanWritingStyle":  humanWritingStyle,
+			"reviewSummaryStyle": reviewSummaryStyle,
 		},
 	}, nil
 }

@@ -34,7 +34,7 @@ const (
 	defaultDevFlowModel          = defaultImplModel
 	humanEventKey                = "linear:human:response"
 	devFlowOpenWIPPRNode         = "open-wip-pr"
-	maxApprovedDesignBundleBytes = 8 << 20
+	maxApprovedDesignBundleBytes = 16 << 20
 	defaultIOSPlanningImage      = "ios-planning.ext4"
 )
 

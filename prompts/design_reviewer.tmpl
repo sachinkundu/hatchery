@@ -38,7 +38,9 @@ Inspect `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, repository
      - The approved proposal direction or human proposal approval notes (`ProposalHumanNotes`) were ignored or contradicted.
      - Specified animations are gimmicky, sterile/omitted where transitions matter, or slow/blocking (`>400ms` or blocking user input).
      - `@Environment(\.accessibilityReduceMotion)` (or VoiceOver) graceful fallback is missing.
+     - `.hatchery/design/design/walkthrough.md` is a dense wall of text or leaks internal code symbols, method signatures, SwiftUI/CSS animation parameters, hex color codes, or file paths into human-facing PR captions/prose (those belong in `{{ .ChangeDir }}/design.md`, while `walkthrough.md` must stay brief and user-facing).
      - Files under `.hatchery/` are staged or tracked in Git (`git status`).
 {{- end }}
 
 Return a JSON object matching the required schema with verdict "approve" or "revise", a concise summary, and concrete feedback/issues if revisions are needed.
+{{ reviewSummaryStyle }}

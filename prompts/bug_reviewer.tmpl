@@ -34,3 +34,4 @@ Review the bugfix PR patch (`git diff origin/{{ .BaseBranch }}...HEAD`, falling 
 2. Collect, deduplicate, and synthesize all sub-agent results so overlapping findings on the same file/line are merged into a single clear, actionable item with accurate `path` (repo-relative) and `line` (1-based line number on the new/HEAD side of the diff).
 3. Do NOT modify files, commit, or push commits (ensure any temporary artifacts from read-only checks are cleaned so the working tree stays clean).
 4. Return a JSON object matching the required review verdict schema (`verdict` `"approve"` or `"revise"`, `summary`, `feedback`, and `findings` entries with `category`, `severity`, `path`, `line`, `title`, and `message`). Hatchery posts your summary and inline `path:line` findings directly onto the PR.
+{{ reviewSummaryStyle }}

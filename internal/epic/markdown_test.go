@@ -138,26 +138,49 @@ func TestMarkdownFormattersAndMarkers(t *testing.T) {
 		md := FormatExecutionPlanMarkdown("sac-500", subtree, plan)
 		for _, want := range []string{
 			"<!-- hatchery:epic-plan:SAC-500 -->",
-			"## Hatchery Epic Execution Plan — `SAC-500`: [Epic] Auth & Token Pipeline",
-			"Wave 1 builds TokenStore; Wave 2 verifies bug & runs ops.",
-			"| Wave | Issue | Mode | Blocked By | Cross-Slice Scope Boundary |",
-			"| Wave 1 | [`SAC-501`](https://linear.app/test/issue/SAC-501) — TokenStore \\| Interface | `dev_flow` | `EXT-42` | Owns internal/token/** \\| do not touch cmd/** |",
-			"| Wave 2 | `SAC-502` — Fix nil token crash | `bug_verify_after_features` | `SAC-501` | internal/token/nil_test.go |",
+			"## Epic Rollout Plan — `SAC-500`",
+			"Ordered **3** sub-issues into **2** waves and added **2** dependencies for rollout.",
+			"```mermaid\nflowchart LR",
+			`subgraph W1["Wave 1"]`,
+			`SAC_501["SAC-501: TokenStore / Interface"]`,
+			`subgraph W2["Wave 2"]`,
+			`SAC_502["SAC-502: Fix nil token crash"]`,
+			`SAC_503["SAC-503: (Ops) Provision KMS key"]`,
+			`EXT_EXT_42["EXT-42 (external)"]`,
+			`EXT_EXT_42 -.-> SAC_501`,
+			`SAC_501 --> SAC_502`,
+			`SAC_501 --> SAC_503`,
+			"- **Wave 1:** [`SAC-501`](https://linear.app/test/issue/SAC-501) — TokenStore | Interface",
+			"- **Wave 2:** `SAC-502` — Fix nil token crash (`bug_verify_after_features`); `SAC-503` — [Ops] Provision KMS key (`manual_ops`)",
+			"### Added Dependencies",
 			"- `SAC-501` blocks `SAC-502` (`bug_after_feature`): Verify after TokenStore",
 			"- `SAC-501` blocks `SAC-503` (`logical`)",
 			"### Dropped Cyclic Inferred Edges",
 			"Dropped `SAC-503` -> `SAC-501` (`file_collision`)",
+			"+++ Agent scope boundaries",
+			"| `SAC-501` | `dev_flow` | `EXT-42` | Owns internal/token/** \\| do not touch cmd/** |",
+			"| `SAC-502` | `bug_verify_after_features` | `SAC-501` | internal/token/nil_test.go |",
+			"+++",
 		} {
 			if !strings.Contains(md, want) {
 				t.Errorf("FormatExecutionPlanMarkdown missing %q\ngot:\n%s", want, md)
 			}
 		}
 
+		noNewDepsPlan := plan
+		noNewDepsPlan.NewRelations = nil
+		noNewDepsMD := FormatExecutionPlanMarkdown("sac-500", subtree, noNewDepsPlan)
+		if !strings.Contains(noNewDepsMD, "Ordered **3** sub-issues into **2** waves for rollout (existing dependencies kept).") {
+			t.Errorf("expected existing-dependencies status line, got:\n%s", noNewDepsMD)
+		}
+		if strings.Contains(noNewDepsMD, "### Added Dependencies") {
+			t.Errorf("did not expect Added Dependencies section when NewRelations is empty:\n%s", noNewDepsMD)
+		}
+
 		emptyPlanMD := FormatExecutionPlanMarkdown("SAC-999", Subtree{}, ExecutionPlan{})
 		for _, want := range []string{
 			"<!-- hatchery:epic-plan:SAC-999 -->",
-			"_No executable leaf issues found in this Epic subtree._",
-			"_None (all dependencies were already present in Linear or no cross-slice dependencies were required)._",
+			"_No executable sub-issues found in this epic._",
 		} {
 			if !strings.Contains(emptyPlanMD, want) {
 				t.Errorf("empty FormatExecutionPlanMarkdown missing %q\ngot:\n%s", want, emptyPlanMD)

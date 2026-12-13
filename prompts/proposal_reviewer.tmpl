@@ -27,7 +27,9 @@ Inspect `{{ .ChangeDir }}/proposal.md`, existing `openspec/specs/` capabilities,
    - References lack concrete named iOS apps + `mobbin_url` evidence (or rely on vague "best-in-class" puffery or desktop web references instead of iOS).
    - Mockups copy an external app's brand palette or typography instead of strictly using {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system{{ end }} tokens.
    - Variations are trivial color swaps rather than distinct, coherent iOS UX/interaction options (or fail to recommend one clear direction).
+   - `.hatchery/design/proposal/walkthrough.md` is a dense wall of text or dumps internal code symbols, file paths, or hex color codes into human-facing prose instead of brief, plain-English UX descriptions.
    - Binary mockup files under `.hatchery/` were staged or tracked in Git (`git status`).
 {{- end }}
 
 Return a JSON object matching the required schema with verdict "approve" or "revise", a concise summary, and concrete feedback/issues if revisions are needed.
+{{ reviewSummaryStyle }}

@@ -17,7 +17,7 @@ import (
 
 const (
 	hatcheryAttachmentPrefix = "hatchery-demo-"
-	maxForgejoPRAttachments  = 6
+	maxForgejoPRAttachments  = 20
 )
 
 // ReplacePRAttachments removes prior Hatchery demo attachments on PR #number
@@ -39,9 +39,11 @@ func (c *ForgejoClient) ReplacePRAttachments(ctx context.Context, repo string, n
 		return nil, nil
 	}
 
-	limit := min(len(assets), maxForgejoPRAttachments)
-	uploaded := make([]Attachment, 0, limit)
-	for _, asset := range assets[:limit] {
+	if len(assets) > maxForgejoPRAttachments {
+		return nil, fmt.Errorf("forge: PR #%d visual bundle has %d attachments (max %d)", number, len(assets), maxForgejoPRAttachments)
+	}
+	uploaded := make([]Attachment, 0, len(assets))
+	for _, asset := range assets {
 		att, err := c.uploadPRAttachment(ctx, owner, name, number, asset)
 		if err != nil {
 			return nil, err

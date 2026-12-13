@@ -148,7 +148,7 @@ func TestProposeAndDesignPRVisualBundlePublishing(t *testing.T) {
 		"![Direction B](https://forgejo.local/attachments/explore-b.png)",
 		"![Sheet Preview](https://forgejo.local/attachments/explore-motion.webp)",
 		"[Things 3](https://mobbin.com/screens/things-ios)",
-		"### Proposal Reviewer (approve)",
+		"<summary>Automated proposal review: approved</summary>",
 	} {
 		if !strings.Contains(propBody, want) {
 			t.Errorf("proposal PR body missing %q:\n%s", want, propBody)
@@ -163,7 +163,7 @@ func TestProposeAndDesignPRVisualBundlePublishing(t *testing.T) {
 		"## iOS Design States & Motion",
 		"![Default & Empty](https://forgejo.local/attachments/states-grid.png)",
 		"![Spring Sheet Transition](https://forgejo.local/attachments/sheet-spring-motion.webp)",
-		"### Design Reviewer (approve)",
+		"<summary>Automated design review: approved</summary>",
 	} {
 		if !strings.Contains(designBody, want) {
 			t.Errorf("design PR body missing %q:\n%s", want, designBody)
@@ -1386,5 +1386,36 @@ func TestArtifactAndFinalPRGates_IdempotentReplayAcrossHandledFeedback(t *testin
 	}
 	if codeOut.PRFeedbackCycles != 1 || !codeOut.PRApproved {
 		t.Fatalf("expected PRFeedbackCycles=1 and PRApproved=true, got %+v", codeOut)
+	}
+}
+
+func TestConciseReviewerSummaryAndFormatting(t *testing.T) {
+	longWall := strings.Repeat("Verified every token and every file path in the repo. ", 10)
+
+	got := conciseReviewerSummary(longWall, 120)
+	if len(got) > 120 {
+		t.Fatalf("conciseReviewerSummary length = %d, want <= 120: %q", len(got), got)
+	}
+	if !strings.HasSuffix(got, ".") {
+		t.Fatalf("expected sentence-boundary truncation, got: %q", got)
+	}
+
+	state := devFlowState{IssueID: "SAC-349", ChangeID: "sac-349", ChangeDir: "openspec/changes/sac-349"}
+	cfg := proposalStageConfig(&state)
+	pr := forge.PullRequest{Number: 17, HTMLURL: "https://forgejo.local/sachin/polestr/pulls/17"}
+	linearComment := formatArtifactReviewComment(cfg, pr, reviewVerdict{Verdict: "approve", Summary: longWall})
+	if strings.Contains(linearComment, "OpenSpec artifact:") {
+		t.Errorf("Linear comment should omit redundant OpenSpec artifact line:\n%s", linearComment)
+	}
+	if len(linearComment) > 520 {
+		t.Errorf("Linear comment too verbose (%d chars):\n%s", len(linearComment), linearComment)
+	}
+
+	reviseBody := buildArtifactPRBodyWithVisuals(state, cfg, reviewVerdict{
+		Verdict: "revise",
+		Summary: "Missing empty state mockup.",
+	}, "## Walkthrough")
+	if !strings.Contains(reviseBody, "### Proposal Reviewer (revise)") {
+		t.Errorf("expected expanded heading for non-approve verdict:\n%s", reviseBody)
 	}
 }

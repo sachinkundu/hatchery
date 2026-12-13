@@ -2,7 +2,7 @@
 
 This directory contains the 21 external Go `text/template` files rendered for Hatchery's `dev-flow`, `bug-flow`, `exploratory-flow`, `compound-flow`, `feedback-flow`, and `epic-launch` agent roles (`conclude` and `epic-reconcile` are pure-Go nodes and require no prompt templates). Prompts are loaded at runtime via `HATCHERY_PROMPTS_DIR` (default: `prompts`, or `/opt/hatchery/prompts` in `deploy/hatchery.service`) through the `prompts.Loader` / `prompts.Store` interfaces in `internal/prompts`.
 
-Templates are executed with `missingkey=error` and provide the helper function `truncate <string> <maxLen>`. Structured JSON output schemas for `bug_reproducer.tmpl` (`BugReproVerdictSchema`), `bug_verifier.tmpl` (`BugVerifyBatchSchema`), `exploratory_tester.tmpl` (`ExploratoryReportSchema`), `compounder.tmpl` (`CompoundProposalSchema`), `feedback_triager.tmpl` (`FeedbackTriageVerdictSchema`), and `epic_planner.tmpl` (`EpicPlanSchema`) are exported from `internal/prompts`.
+Templates are executed with `missingkey=error` and provide the helper functions `truncate <string> <maxLen>`, `humanWritingStyle` (Simplified Technical English style rules for human-facing PR walkthroughs and replies), and `reviewSummaryStyle` (concise plain-English reviewer summary rules). Structured JSON output schemas for `bug_reproducer.tmpl` (`BugReproVerdictSchema`), `bug_verifier.tmpl` (`BugVerifyBatchSchema`), `exploratory_tester.tmpl` (`ExploratoryReportSchema`), `compounder.tmpl` (`CompoundProposalSchema`), `feedback_triager.tmpl` (`FeedbackTriageVerdictSchema`), and `epic_planner.tmpl` (`EpicPlanSchema`) are exported from `internal/prompts`.
 
 ## Templates & Variables
 

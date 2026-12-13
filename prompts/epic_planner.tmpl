@@ -57,14 +57,15 @@ Execute a thorough, strictly read-only architectural dependency and scope-bounda
      - `"dev_flow"`: All other active code/documentation Feature or Task slices executed via Hatchery's OpenSpec `dev-flow`.
 
 6. **Emit concise Cross-Slice Scope Boundaries (`scope_boundary`):**
-   - For every leaf in `leaves`, write a crisp, concrete `scope_boundary` stating **which packages, directories, or files this slice owns** and **which sibling packages/files it must avoid touching** (e.g., `"Owns internal/token/**; do not edit cmd/server/routes.go (owned by SAC-503)."`).
-   - Every parallel child `dev-flow` inherits your Epic Execution Plan via `.hatchery/linear/<EPIC-ID>.md`, so explicit file/package ownership boundaries directly prevent sibling PR collisions.
+   - For every leaf in `leaves`, write one short sentence (`<= 25 words`) stating **which packages or directories this slice owns** and **which sibling areas it must avoid** (e.g., `"Owns internal/token/**; do not edit cmd/server/routes.go (owned by SAC-503)."`).
+   - Every parallel child `dev-flow` inherits your Epic Execution Plan via `.hatchery/linear/<EPIC-ID>.md`, so brief file/package ownership rules prevent sibling PR collisions without bloating the comment.
 
 7. **Strict JSON Verdict Output:**
+   - Keep `summary` to **1–2 short plain-English sentences (`<= 35 words`)** stating how the sub-issues were ordered and whether new dependencies were added (no file lists, symbol names, or wave-by-wave essays — the wave diagram shows the graph).
    - Return a single valid JSON object matching `EpicPlanSchema` (and no surrounding prose):
 ```json
 {
-  "summary": "Concise architectural summary of wave structure and dependency rationale.",
+  "summary": "Ordered 3 sub-issues into 2 waves and added 1 dependency for rollout.",
   "edges": [
     {
       "from": "SAC-501",

@@ -2540,3 +2540,51 @@ sys.stdout.write(ns["render_go_prompt_template"](tmpl, data))
 		}
 	})
 }
+
+func TestConciseSTEStyleGuidesRendered(t *testing.T) {
+	r, err := NewDirRenderer(filepath.Join("..", "..", "prompts"))
+	if err != nil {
+		t.Fatalf("NewDirRenderer: %v", err)
+	}
+
+	humanCases := []struct {
+		name Name
+		data any
+	}{
+		{Proposer, ProposerData{IssueID: "SAC-1", IOSUIDesignEnabled: true}},
+		{Designer, DesignerData{IssueID: "SAC-1", IOSUIDesignEnabled: true}},
+		{DemoPlanner, DemoPlannerData{IssueID: "SAC-1"}},
+		{Implementer, ImplementerData{IssueID: "SAC-1"}},
+		{PRFeedback, PRFeedbackData{IssueID: "SAC-1"}},
+	}
+	for _, tc := range humanCases {
+		out, renderErr := r.Render(tc.name, tc.data)
+		if renderErr != nil {
+			t.Fatalf("Render(%s): %v", tc.name, renderErr)
+		}
+		if !strings.Contains(out, "Simplified Technical English style") {
+			t.Errorf("Render(%s) missing STE humanWritingStyle guide", tc.name)
+		}
+	}
+
+	reviewCases := []struct {
+		name Name
+		data any
+	}{
+		{ProposalReviewer, ProposalReviewerData{IssueID: "SAC-1", IOSUIDesignEnabled: true}},
+		{DesignReviewer, DesignReviewerData{IssueID: "SAC-1", IOSUIDesignEnabled: true}},
+		{SpecTasksReviewer, SpecTasksReviewerData{IssueID: "SAC-1"}},
+		{CodeReviewer, CodeReviewerData{IssueID: "SAC-1"}},
+		{BugReviewer, BugReviewerData{IssueID: "SAC-1"}},
+		{DemoVerifier, DemoVerifierData{IssueID: "SAC-1"}},
+	}
+	for _, tc := range reviewCases {
+		out, renderErr := r.Render(tc.name, tc.data)
+		if renderErr != nil {
+			t.Fatalf("Render(%s): %v", tc.name, renderErr)
+		}
+		if !strings.Contains(out, `On "approve": write 1-2 short plain-English sentences`) {
+			t.Errorf("Render(%s) missing STE reviewSummaryStyle guide", tc.name)
+		}
+	}
+}

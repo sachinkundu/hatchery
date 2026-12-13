@@ -638,8 +638,8 @@ func TestDemoVerifyMeliousFlashOpenCodeDispatch(t *testing.T) {
 }
 
 func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
-	if maxDemoAssets != 6 {
-		t.Fatalf("maxDemoAssets = %d, want 6", maxDemoAssets)
+	if maxDemoAssets != 20 {
+		t.Fatalf("maxDemoAssets = %d, want 20", maxDemoAssets)
 	}
 
 	// Verify prefix stripping for demo, proposal, design, and relative asset paths.
@@ -717,8 +717,19 @@ func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unpackVisualBundle: %v", err)
 	}
-	if len(bundle.Assets) != 6 {
-		t.Fatalf("expected 6 assets (capped at maxDemoAssets), got %d: %+v", len(bundle.Assets), bundle.Assets)
+	if len(bundle.Assets) != 7 {
+		t.Fatalf("expected all 7 assets unpacked without silent truncation, got %d: %+v", len(bundle.Assets), bundle.Assets)
+	}
+
+	// Verify exceeding maxDemoAssets returns an explicit error instead of silently dropping files.
+	overflowFiles := map[string][]byte{
+		"walkthrough.md": []byte("## Overflow\n"),
+	}
+	for i := 1; i <= maxDemoAssets+1; i++ {
+		overflowFiles[fmt.Sprintf("assets/%02d-board.png", i)] = []byte("png")
+	}
+	if _, err := unpackVisualBundle(buildTestDemoBundleB64(t, overflowFiles), "walkthrough.md"); err == nil || !strings.Contains(err.Error(), "exceeds max") {
+		t.Fatalf("expected explicit error when bundle exceeds maxDemoAssets, got: %v", err)
 	}
 
 	// Verify uploadAndRewriteVisualAssets keeps inline image syntax for .png/.jpg/.jpeg/.svg/.gif/.webp and converts videos.

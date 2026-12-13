@@ -191,10 +191,34 @@ def _tokenize_go_template(template_text: str) -> list[tuple[str, str]]:
 def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> str:
     """Render Hatchery Go `text/template` prompt templates (`prompts/*.tmpl`).
 
-    Supports `{{ .Field }}`, `{{ truncate .Field N }}`, and nested
+    Supports `{{ .Field }}`, `{{ truncate .Field N }}`, shared style helpers
+    (`{{ humanWritingStyle }}`, `{{ reviewSummaryStyle }}`), and nested
     `{{ if .Field }} ... {{ else }} ... {{ end }}` blocks with `{{-` / `-}}`
     whitespace trimming identically to `internal/prompts/prompts.go`.
     """
+    const_funcs = {
+        "humanWritingStyle": (
+            "Writing style for human-facing output (Simplified Technical English style, "
+            "keeping project domain terms):\n"
+            "- Use short sentences (aim for <= 20 words, one idea per sentence) in active voice.\n"
+            "- Lead with what the user sees or can do. Let screenshots, diagrams, and motion "
+            "clips carry visual detail instead of repeating them in long paragraphs.\n"
+            "- Keep internal code details out of human prose: omit class/struct/type/method "
+            "names, file paths, SwiftUI/CSS animation parameters, hex color codes, and unit "
+            "test or dataset counts. Keep exact technical identifiers in design.md, specs, "
+            "tasks, and code diffs.\n"
+            "- Format for fast scanning: use brief headings and short bullets instead of "
+            "dense paragraphs."
+        ),
+        "reviewSummaryStyle": (
+            "Reviewer summary writing style (Simplified Technical English style):\n"
+            '- On "approve": write 1-2 short plain-English sentences (<= 35 words total) '
+            "stating the outcome only. Do NOT list every verified item, repeat counts, hex "
+            "tokens, file paths, or code symbols, or write a verification proof log.\n"
+            '- On "revise": write 1-2 short plain-English sentences naming the blocking issue; '
+            "put exact file/line details in feedback or findings."
+        ),
+    }
     tokens = _tokenize_go_template(template_text)
 
     def _eval_block(idx: int, active: bool) -> tuple[str, int]:
@@ -240,6 +264,12 @@ def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> st
                         parts.append(raw_val[:max_len] + "...")
                     else:
                         parts.append(raw_val)
+                cur += 1
+                continue
+
+            if expr in const_funcs:
+                if active:
+                    parts.append(const_funcs[expr])
                 cur += 1
                 continue
 

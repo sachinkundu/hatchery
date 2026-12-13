@@ -3,6 +3,7 @@ package forge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -511,9 +512,9 @@ func TestForgejoClient_UpdatePRBodyAndReplaceAttachments(t *testing.T) {
 		t.Fatalf("UpdatePRBody = (%+v, %v), patchedBody=%q", pr, err, patchedBody)
 	}
 
-	// Pass 7 assets to confirm capping at maxForgejoPRAttachments (6).
-	if maxForgejoPRAttachments != 6 {
-		t.Fatalf("maxForgejoPRAttachments = %d, want 6", maxForgejoPRAttachments)
+	// Verify 7 assets (e.g. 6 iOS states + 1 animated .webp) all upload cleanly without truncation.
+	if maxForgejoPRAttachments != 20 {
+		t.Fatalf("maxForgejoPRAttachments = %d, want 20", maxForgejoPRAttachments)
 	}
 	inputs := []AttachmentInput{
 		{Name: "assets/shot1.png", Data: []byte("png-1")},
@@ -531,17 +532,26 @@ func TestForgejoClient_UpdatePRBodyAndReplaceAttachments(t *testing.T) {
 	if !slices.Equal(deletedIDs, []string{"10"}) {
 		t.Fatalf("expected only hatchery-demo-* attachment (id 10) deleted, got %v", deletedIDs)
 	}
-	if len(uploaded) != 6 {
-		t.Fatalf("uploaded count = %d, want 6", len(uploaded))
+	if len(uploaded) != 7 {
+		t.Fatalf("uploaded count = %d, want 7", len(uploaded))
 	}
 	if uploaded[0].Name != "shot1.png" || uploaded[0].DownloadURL != srv.URL+"/attachments/uuid-hatchery-demo-shot1.png" {
 		t.Fatalf("unexpected first attachment: %+v", uploaded[0])
 	}
-	if uploaded[5].Name != "motion6.webp" || uploaded[5].DownloadURL != srv.URL+"/attachments/uuid-hatchery-demo-motion6.webp" {
-		t.Fatalf("unexpected 6th attachment: %+v", uploaded[5])
+	if uploaded[6].Name != "shot7.png" || uploaded[6].DownloadURL != srv.URL+"/attachments/uuid-hatchery-demo-shot7.png" {
+		t.Fatalf("unexpected 7th attachment: %+v", uploaded[6])
 	}
-	if uploadedContents[0] != "png-1" || uploadedContents[5] != "webp-6" {
-		t.Fatalf("unexpected uploadedContents: [0]=%q [5]=%q", uploadedContents[0], uploadedContents[5])
+	if uploadedContents[0] != "png-1" || uploadedContents[5] != "webp-6" || uploadedContents[6] != "png-7" {
+		t.Fatalf("unexpected uploadedContents: [0]=%q [5]=%q [6]=%q", uploadedContents[0], uploadedContents[5], uploadedContents[6])
+	}
+
+	// Verify exceeding maxForgejoPRAttachments returns an error rather than silently dropping assets.
+	tooMany := make([]AttachmentInput, maxForgejoPRAttachments+1)
+	for i := range tooMany {
+		tooMany[i] = AttachmentInput{Name: fmt.Sprintf("shot-%02d.png", i+1), Data: []byte("png")}
+	}
+	if _, err := client.ReplacePRAttachments(context.Background(), "sachin/hatchery-test", 15, tooMany); err == nil {
+		t.Fatal("expected error when attachments exceed maxForgejoPRAttachments")
 	}
 
 	if _, err := client.UpdatePRBody(context.Background(), "sachin/hatchery-test", 0, "x"); err == nil {

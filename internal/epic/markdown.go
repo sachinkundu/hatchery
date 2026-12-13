@@ -77,7 +77,9 @@ func FormatCycleReportMarkdown(epicID string, cycleErr *HumanCycleError) string 
 	return strings.TrimSpace(b.String())
 }
 
-// FormatExecutionPlanMarkdown renders the deterministic Epic Execution Plan Linear comment
+// FormatExecutionPlanMarkdown renders the compact Epic Rollout Plan Linear comment:
+// a short status line, a Mermaid topological wave diagram, a clickable wave list,
+// any newly added dependencies, and a collapsed agent scope-boundary section
 // (inherited automatically by child dev-flow runs via .hatchery/linear/<EPIC-ID>.md).
 func FormatExecutionPlanMarkdown(epicID string, rawSubtree Subtree, plan ExecutionPlan) string {
 	subtree := normalizeSubtree(rawSubtree)
@@ -86,60 +88,185 @@ func FormatExecutionPlanMarkdown(epicID string, rawSubtree Subtree, plan Executi
 	var b strings.Builder
 	b.WriteString(PlanMarker(id))
 	b.WriteString("\n")
+	fmt.Fprintf(&b, "## Epic Rollout Plan — `%s`\n\n", id)
 
-	if root, ok := subtree.Nodes[id]; ok && root.Title != "" {
-		fmt.Fprintf(&b, "## Hatchery Epic Execution Plan — `%s`: %s\n\n", id, sanitizeInline(root.Title))
-	} else {
-		fmt.Fprintf(&b, "## Hatchery Epic Execution Plan — `%s`\n\n", id)
+	if len(plan.Waves) == 0 {
+		b.WriteString("_No executable sub-issues found in this epic._\n")
+		return strings.TrimSpace(b.String())
 	}
 
-	if summary := strings.TrimSpace(plan.Summary); summary != "" {
-		b.WriteString(summary)
-		b.WriteString("\n\n")
-	}
-
-	writeExecutionWavesTable(&b, subtree, plan)
+	writeRolloutStatusLine(&b, plan)
+	writeRolloutMermaidDiagram(&b, subtree, plan)
+	writeRolloutWaveList(&b, subtree, plan)
 	writeNewRelationsSection(&b, plan.NewRelations)
 	writeDroppedEdgesSection(&b, plan.DroppedEdges)
+	writeCollapsedScopeBoundaries(&b, subtree, plan)
 
 	return strings.TrimSpace(b.String())
 }
 
-func writeExecutionWavesTable(b *strings.Builder, subtree Subtree, plan ExecutionPlan) {
-	b.WriteString("### Execution Waves & Cross-Slice Scope Boundaries\n\n")
-	if len(plan.Waves) == 0 {
-		b.WriteString("_No executable leaf issues found in this Epic subtree._\n\n")
+func writeRolloutStatusLine(b *strings.Builder, plan ExecutionPlan) {
+	leafCount := 0
+	for _, wave := range plan.Waves {
+		leafCount += len(wave)
+	}
+	waveCount := len(plan.Waves)
+	subIssueWord := pluralize(leafCount, "sub-issue", "sub-issues")
+	waveWord := pluralize(waveCount, "wave", "waves")
+	if len(plan.NewRelations) == 0 {
+		fmt.Fprintf(b, "Ordered **%d** %s into **%d** %s for rollout (existing dependencies kept).\n\n", leafCount, subIssueWord, waveCount, waveWord)
 		return
 	}
+	depWord := pluralize(len(plan.NewRelations), "dependency", "dependencies")
+	fmt.Fprintf(b, "Ordered **%d** %s into **%d** %s and added **%d** %s for rollout.\n\n", leafCount, subIssueWord, waveCount, waveWord, len(plan.NewRelations), depWord)
+}
 
-	blockersByLeaf := collectWaveBlockersByLeaf(subtree, plan.Edges)
+func writeRolloutMermaidDiagram(b *strings.Builder, subtree Subtree, plan ExecutionPlan) {
+	b.WriteString("```mermaid\nflowchart LR\n")
+	waveMembers := writeRolloutMermaidNodes(b, subtree, plan.Waves)
+	writeRolloutMermaidEdges(b, subtree, plan, waveMembers)
+	b.WriteString("```\n\n")
+}
+
+func writeRolloutMermaidNodes(b *strings.Builder, subtree Subtree, waves [][]string) map[string]bool {
+	waveMembers := make(map[string]bool)
+	for waveIdx, wave := range waves {
+		fmt.Fprintf(b, "  subgraph W%d[\"Wave %d\"]\n", waveIdx+1, waveIdx+1)
+		for _, issueID := range wave {
+			cid := canonicalID(issueID)
+			waveMembers[cid] = true
+			node := subtree.Nodes[cid]
+			fmt.Fprintf(b, "    %s[\"%s\"]\n", mermaidNodeID(cid), formatMermaidNodeLabel(cid, node.Title))
+		}
+		b.WriteString("  end\n")
+	}
+	for _, extID := range collectExternalWaveBlockers(subtree, waves) {
+		fmt.Fprintf(b, "  %s[\"%s (external)\"]\n", mermaidNodeID("EXT_"+extID), sanitizeMermaidLabel(extID))
+	}
+	return waveMembers
+}
+
+func writeRolloutMermaidEdges(b *strings.Builder, subtree Subtree, plan ExecutionPlan, waveMembers map[string]bool) {
+	seen := make(map[string]bool)
+	for _, wave := range plan.Waves {
+		for _, issueID := range wave {
+			writeExternalMermaidEdges(b, subtree.Nodes[canonicalID(issueID)], waveMembers, seen)
+		}
+	}
+	for _, edge := range plan.Edges {
+		from := canonicalID(edge.From)
+		to := canonicalID(edge.To)
+		key := from + "->" + to
+		if !waveMembers[from] || !waveMembers[to] || from == to || seen[key] {
+			continue
+		}
+		seen[key] = true
+		fmt.Fprintf(b, "  %s --> %s\n", mermaidNodeID(from), mermaidNodeID(to))
+	}
+}
+
+func writeExternalMermaidEdges(b *strings.Builder, node IssueNode, waveMembers, seen map[string]bool) {
+	cid := canonicalID(node.Identifier)
+	for _, br := range node.BlockedBy {
+		extID := canonicalID(cmp.Or(br.Identifier, br.ID))
+		key := "ext:" + extID + "->" + cid
+		if extID == "" || waveMembers[extID] || seen[key] {
+			continue
+		}
+		seen[key] = true
+		fmt.Fprintf(b, "  %s -.-> %s\n", mermaidNodeID("EXT_"+extID), mermaidNodeID(cid))
+	}
+}
+
+func collectExternalWaveBlockers(subtree Subtree, waves [][]string) []string {
+	inWaves := make(map[string]bool)
+	for _, wave := range waves {
+		for _, id := range wave {
+			inWaves[canonicalID(id)] = true
+		}
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, wave := range waves {
+		for _, id := range wave {
+			node := subtree.Nodes[canonicalID(id)]
+			for _, br := range node.BlockedBy {
+				extID := canonicalID(cmp.Or(br.Identifier, br.ID))
+				if extID == "" || inWaves[extID] || seen[extID] {
+					continue
+				}
+				seen[extID] = true
+				out = append(out, extID)
+			}
+		}
+	}
+	return out
+}
+
+func writeRolloutWaveList(b *strings.Builder, subtree Subtree, plan ExecutionPlan) {
 	leavesByID := plan.LeavesByID
 	if len(leavesByID) == 0 && len(plan.Leaves) > 0 {
 		leavesByID = indexPlannerLeaves(plan.Leaves)
 	}
-
-	b.WriteString("| Wave | Issue | Mode | Blocked By | Cross-Slice Scope Boundary |\n")
-	b.WriteString("| :--- | :--- | :--- | :--- | :--- |\n")
 	for waveIdx, wave := range plan.Waves {
-		waveLabel := fmt.Sprintf("Wave %d", waveIdx+1)
+		items := make([]string, 0, len(wave))
 		for _, issueID := range wave {
 			cid := canonicalID(issueID)
 			node := subtree.Nodes[cid]
+			pl := leavesByID[cid]
+			item := formatIssueBullet(cid, node)
+			if mode := cmp.Or(string(pl.Mode), string(ModeDevFlow)); mode != string(ModeDevFlow) {
+				item += fmt.Sprintf(" (`%s`)", sanitizeInline(mode))
+			}
+			items = append(items, item)
+		}
+		fmt.Fprintf(b, "- **Wave %d:** %s\n", waveIdx+1, strings.Join(items, "; "))
+	}
+	b.WriteString("\n")
+}
+
+func writeCollapsedScopeBoundaries(b *strings.Builder, subtree Subtree, plan ExecutionPlan) {
+	leavesByID := plan.LeavesByID
+	if len(leavesByID) == 0 && len(plan.Leaves) > 0 {
+		leavesByID = indexPlannerLeaves(plan.Leaves)
+	}
+	hasScope := false
+	for _, wave := range plan.Waves {
+		for _, issueID := range wave {
+			if strings.TrimSpace(leavesByID[canonicalID(issueID)].ScopeBoundary) != "" {
+				hasScope = true
+				break
+			}
+		}
+		if hasScope {
+			break
+		}
+	}
+	if !hasScope {
+		return
+	}
+
+	blockersByLeaf := collectWaveBlockersByLeaf(subtree, plan.Edges)
+	b.WriteString("\n+++ Agent scope boundaries\n")
+	b.WriteString("| Issue | Mode | Blocked By | Scope Boundary |\n")
+	b.WriteString("| :--- | :--- | :--- | :--- |\n")
+	for _, wave := range plan.Waves {
+		for _, issueID := range wave {
+			cid := canonicalID(issueID)
 			pl := leavesByID[cid]
 			mode := cmp.Or(string(pl.Mode), string(ModeDevFlow))
 			scope := sanitizeTableCell(cmp.Or(pl.ScopeBoundary, "—"))
 			fmt.Fprintf(
 				b,
-				"| %s | %s | `%s` | %s | %s |\n",
-				waveLabel,
-				formatIssueCell(cid, node),
+				"| `%s` | `%s` | %s | %s |\n",
+				cid,
 				sanitizeTableCell(mode),
 				formatBlockerListCell(blockersByLeaf[cid]),
 				scope,
 			)
 		}
 	}
-	b.WriteString("\n")
+	b.WriteString("+++\n")
 }
 
 func collectWaveBlockersByLeaf(subtree Subtree, edges []PlannerEdge) map[string][]string {
@@ -167,11 +294,10 @@ func collectWaveBlockersByLeaf(subtree Subtree, edges []PlannerEdge) map[string]
 }
 
 func writeNewRelationsSection(b *strings.Builder, relations []PlannerEdge) {
-	b.WriteString("### Newly Added Linear `blocks` Relations\n\n")
 	if len(relations) == 0 {
-		b.WriteString("_None (all dependencies were already present in Linear or no cross-slice dependencies were required)._\n")
 		return
 	}
+	b.WriteString("### Added Dependencies\n\n")
 	for _, rel := range relations {
 		from := canonicalID(rel.From)
 		to := canonicalID(rel.To)
@@ -200,6 +326,57 @@ func writeDroppedEdgesSection(b *strings.Builder, dropped []DroppedEdge) {
 			sanitizeInline(cmp.Or(d.Reason, "would introduce a cycle")),
 		)
 	}
+}
+
+func pluralize(n int, singular, plural string) string {
+	if n == 1 {
+		return singular
+	}
+	return plural
+}
+
+func mermaidNodeID(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "NODE"
+	}
+	return b.String()
+}
+
+func formatMermaidNodeLabel(id, title string) string {
+	cleanID := sanitizeMermaidLabel(id)
+	cleanTitle := sanitizeMermaidLabel(title)
+	if cleanTitle == "" {
+		return cleanID
+	}
+	const maxTitleRunes = 36
+	runes := []rune(cleanTitle)
+	if len(runes) > maxTitleRunes {
+		cleanTitle = strings.TrimSpace(string(runes[:maxTitleRunes-1])) + "…"
+	}
+	return cleanID + ": " + cleanTitle
+}
+
+func sanitizeMermaidLabel(s string) string {
+	clean := sanitizeInline(s)
+	replacer := strings.NewReplacer(
+		`"`, "'",
+		"`", "",
+		"[", "(",
+		"]", ")",
+		"<", "",
+		">", "",
+		"|", "/",
+	)
+	return strings.TrimSpace(replacer.Replace(clean))
 }
 
 // FormatCompletionRollupMarkdown renders the deterministic Epic Completion Rollup Linear comment
@@ -324,12 +501,12 @@ func describeRollupKind(node IssueNode) string {
 	}
 }
 
-func formatIssueCell(id string, node IssueNode) string {
+func formatIssueBullet(id string, node IssueNode) string {
 	link := formatIssueLinkOnly(id, node.URL)
 	if strings.TrimSpace(node.Title) == "" {
 		return link
 	}
-	return link + " — " + sanitizeTableCell(node.Title)
+	return link + " — " + sanitizeInline(node.Title)
 }
 
 func formatIssueLinkOnly(id, url string) string {
