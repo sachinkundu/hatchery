@@ -130,7 +130,7 @@ func TestHatchetMacSandboxRunner_StreamLogAndBundleTransport(t *testing.T) {
 		t.Fatalf("ReadLog mismatch: got %d bytes, want %d", len(gotLog), len(logPayload))
 	}
 
-	// PublishStreamBundle publishes raw tar.gz bytes cleanly onto ios:bundle:<kind>:<uuid>.
+	// PublishStreamBundle publishes raw tar.gz bytes cleanly onto deterministic ios:bundle:<kind>:<hash>.
 	tarGz := []byte("fake-tar-gz-bytes")
 	bundle, err := runner.PublishStreamBundle(
 		context.Background(),
@@ -145,7 +145,21 @@ func TestHatchetMacSandboxRunner_StreamLogAndBundleTransport(t *testing.T) {
 	if !strings.HasPrefix(bundle.Topic, "ios:bundle:design:") {
 		t.Fatalf("bundle topic = %q", bundle.Topic)
 	}
-	gotBundle, err := microvm.ReadStreamBytes(context.Background(), tr, bundle.Topic, maxApprovedDesignBundleBytes)
+	// Re-publishing on durable replay must yield the exact same topic and reset prior frames cleanly.
+	bundleReplay, err := runner.PublishStreamBundle(
+		context.Background(),
+		microvm.StreamBundleKindDesign,
+		microvm.StreamBundleTargetDesign,
+		tarGz,
+		maxApprovedDesignBundleBytes,
+	)
+	if err != nil {
+		t.Fatalf("PublishStreamBundle (replay): %v", err)
+	}
+	if bundleReplay.Topic != bundle.Topic {
+		t.Fatalf("replay topic = %q, want deterministic %q", bundleReplay.Topic, bundle.Topic)
+	}
+	gotBundle, err := microvm.ReadStreamBytes(context.Background(), tr, bundleReplay.Topic, maxApprovedDesignBundleBytes)
 	if err != nil {
 		t.Fatalf("ReadStreamBytes(bundle): %v", err)
 	}

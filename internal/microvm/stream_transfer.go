@@ -34,6 +34,8 @@ const (
 
 	// StreamBundleTargetDesign is the workspace-relative target for approved design bundles.
 	StreamBundleTargetDesign = ".hatchery/design/approved"
+	// StreamBundleDesignWalkthroughFile is the required walkthrough Markdown file inside an approved design bundle.
+	StreamBundleDesignWalkthroughFile = "walkthrough.md"
 	// StreamBundleTargetLinear is the workspace-relative target for Linear context bundles.
 	StreamBundleTargetLinear = ".hatchery/linear"
 

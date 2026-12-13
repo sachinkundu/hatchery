@@ -27,7 +27,7 @@ const (
 	macStreamTransferTimeout = 2 * time.Minute
 	macStreamMaxBundleFiles  = 256
 	macStreamMaxFileBytes    = 16 << 20
-	macDesignWalkthroughFile = "design.md"
+	macDesignWalkthroughFile = microvm.StreamBundleDesignWalkthroughFile
 )
 
 type hatchetRawStreamTransport struct {

@@ -3,7 +3,9 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/cockpit"
@@ -354,7 +355,7 @@ func (r hatchetMacSandboxRunner) PublishStreamBundle(
 	if tr == nil {
 		return microvm.StreamBundle{}, errors.New("macOS stream transport is not configured")
 	}
-	topic, err := microvm.BundleStreamTopic(kind, uuid.NewString())
+	topic, err := microvm.BundleStreamTopic(kind, deterministicStreamBundleNonce(ctx, kind, targetDir, tarGz))
 	if err != nil {
 		return microvm.StreamBundle{}, err
 	}
@@ -369,10 +370,29 @@ func (r hatchetMacSandboxRunner) PublishStreamBundle(
 	}
 	pubCtx, cancel := context.WithTimeout(ctx, macStreamTransferTimeout)
 	defer cancel()
+	_ = tr.Reset(pubCtx, topic)
 	if err := microvm.PublishStreamBytes(pubCtx, tr, topic, tarGz, false); err != nil {
 		return microvm.StreamBundle{}, fmt.Errorf("publish %s stream bundle: %w", kind, err)
 	}
 	return bundle, nil
+}
+
+// deterministicStreamBundleNonce produces a replay-stable 32-hex-char nonce so Hatchet
+// durable task replays pass identical StreamBundle topics to child ios-sandbox-job runs.
+func deterministicStreamBundleNonce(ctx context.Context, kind, targetDir string, tarGz []byte) string {
+	var runID string
+	if hctx, ok := ctx.(hatchet.Context); ok {
+		runID = safeWorkflowRunID(hctx, "")
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(strings.TrimSpace(runID)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.TrimSpace(kind)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.TrimSpace(targetDir)))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(tarGz)
+	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 func (r hatchetMacSandboxRunner) withProjectContext(cacheKey, developerDir string) hatchetMacSandboxRunner {

@@ -128,8 +128,8 @@ func TestMaterializeMacStreamBundles_DesignAndLinearRoundTrip(t *testing.T) {
 	linearTopic, _ := microvm.BundleStreamTopic(microvm.StreamBundleKindLinear, "linear-12345678")
 
 	designTar := buildTestTarGz(t, map[string][]byte{
-		"design.md":           []byte("# Approved Design\n"),
-		"assets/screen-1.png": []byte("png-bytes"),
+		microvm.StreamBundleDesignWalkthroughFile: []byte("# Approved Design\n"),
+		"assets/screen-1.png":                     []byte("png-bytes"),
 	})
 	linearTar := buildTestTarGz(t, map[string][]byte{
 		"SAC-349.md":           []byte("# Linear Context\n"),
@@ -151,9 +151,9 @@ func TestMaterializeMacStreamBundles_DesignAndLinearRoundTrip(t *testing.T) {
 		t.Fatalf("materializeMacStreamBundles: %v", err)
 	}
 
-	gotDesign, err := os.ReadFile(filepath.Join(workDir, ".hatchery/design/approved/design.md"))
+	gotDesign, err := os.ReadFile(filepath.Join(workDir, ".hatchery/design/approved", microvm.StreamBundleDesignWalkthroughFile))
 	if err != nil || string(gotDesign) != "# Approved Design\n" {
-		t.Fatalf("design.md = %q, err=%v", gotDesign, err)
+		t.Fatalf("%s = %q, err=%v", microvm.StreamBundleDesignWalkthroughFile, gotDesign, err)
 	}
 	gotAsset, err := os.ReadFile(filepath.Join(workDir, ".hatchery/design/approved/assets/screen-1.png"))
 	if err != nil || string(gotAsset) != "png-bytes" {
@@ -194,7 +194,7 @@ func TestMaterializeMacStreamBundles_RejectsUnsafeArchiveAndMissingDesignMD(t *t
 		}
 	})
 
-	t.Run("rejects design bundle without design.md", func(t *testing.T) {
+	t.Run("rejects design bundle without walkthrough.md", func(t *testing.T) {
 		t.Parallel()
 		workDir := t.TempDir()
 		tr := newFakeMacStreamTransport()
@@ -206,8 +206,8 @@ func TestMaterializeMacStreamBundles_RejectsUnsafeArchiveAndMissingDesignMD(t *t
 		err := materializeMacStreamBundles(context.Background(), tr, workDir, []microvm.StreamBundle{
 			{Kind: microvm.StreamBundleKindDesign, Topic: topic, TargetDir: microvm.StreamBundleTargetDesign},
 		})
-		if err == nil || !strings.Contains(err.Error(), "design.md") {
-			t.Fatalf("err = %v, want missing design.md error", err)
+		if err == nil || !strings.Contains(err.Error(), microvm.StreamBundleDesignWalkthroughFile) {
+			t.Fatalf("err = %v, want missing %s error", err, microvm.StreamBundleDesignWalkthroughFile)
 		}
 	})
 }

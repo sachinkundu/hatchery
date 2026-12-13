@@ -27,7 +27,7 @@ const (
 	demoMarkdownPath       = ".hatchery/demo/demo.md"
 	demoAssetsDirPath      = ".hatchery/demo/assets"
 	designBundleBaseDir    = ".hatchery/design"
-	designWalkthroughFile  = "walkthrough.md"
+	designWalkthroughFile  = microvm.StreamBundleDesignWalkthroughFile
 	demoBundleMarkerPrefix = "DEMO_BUNDLE_B64="
 	visualBundleMarker     = "VISUAL_BUNDLE_B64="
 	maxDemoBundleBytes     = 32 << 20
