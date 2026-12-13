@@ -21,6 +21,7 @@ func TestDescribeShellCommand(t *testing.T) {
 		{name: "go test", cmd: "go test -race ./...", want: "Running go test"},
 		{name: "openspec validate", cmd: "openspec validate sac-351 --strict", want: "Validating OpenSpec"},
 		{name: "git commit", cmd: "git add foo.swift && git commit -m 'fix'", want: "Running git"},
+		{name: "shell prelude skips set -euo pipefail", cmd: "set -euo pipefail\ncd /work/workspace\ntermshot --cols 100", want: "Running termshot"},
 		{name: "generic command strips env and secrets", cmd: "API_TOKEN=sk-mel-secret1234567890 termshot --cols 100", want: "Running termshot"},
 		{name: "empty command", cmd: "   ", want: "Running command"},
 	}
@@ -53,6 +54,9 @@ func TestDescribeStageAction(t *testing.T) {
 	}
 	if act := DescribeStageAction("custom-shell", "swift test", ""); act.Kind != ActionKindStageCommand || act.Label != "Running swift test" {
 		t.Errorf("custom shell action = %+v", act)
+	}
+	if act := DescribeStageAction("push-proposal", "set -euo pipefail\ngit push origin HEAD", ""); act.Kind != ActionKindStageCommand || act.Label != "Pushing branch" {
+		t.Errorf("push-proposal action = %+v", act)
 	}
 }
 

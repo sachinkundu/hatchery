@@ -51,6 +51,8 @@ func DescribeStageAction(stage, command, model string) ActiveAction {
 		return ActiveAction{Kind: ActionKindLLMThinking, Label: "Verifying demo"}
 	case lowerStage == "setup-workspace" || lowerStage == "design-sync-base":
 		return ActiveAction{Kind: ActionKindStageCommand, Label: "Syncing workspace"}
+	case strings.HasPrefix(lowerStage, "push"):
+		return ActiveAction{Kind: ActionKindStageCommand, Label: "Pushing branch"}
 	case lowerStage == "archive-change":
 		return ActiveAction{Kind: ActionKindStageCommand, Label: "Archiving change"}
 	case strings.TrimSpace(model) != "":
@@ -71,7 +73,8 @@ func DescribeStageAction(stage, command, model string) ActiveAction {
 // DescribeShellCommand classifies a shell command into a concise, secret-scrubbed
 // present-tense label suitable for Factory Cockpit display.
 func DescribeShellCommand(rawCommand string) string {
-	clean := conciseLine(Sanitize(rawCommand), maxCommandRunes)
+	sanitized := Sanitize(rawCommand)
+	clean := conciseLine(sanitized, maxCommandRunes)
 	if clean == "" {
 		return "Running command"
 	}
@@ -81,7 +84,7 @@ func DescribeShellCommand(rawCommand string) string {
 		return label
 	}
 
-	snippet := conciseShellSnippet(clean)
+	snippet := conciseShellSnippet(sanitized)
 	if snippet == "" {
 		return "Running command"
 	}
@@ -146,13 +149,10 @@ func (m shellCommandMatcher) matches(lower string) bool {
 	return false
 }
 
-func conciseShellSnippet(clean string) string {
-	// Take the first segment before shell control operators or pipes.
-	segment := clean
-	for _, sep := range []string{"&&", "||", ";", "|", "\n"} {
-		if idx := strings.Index(segment, sep); idx >= 0 {
-			segment = strings.TrimSpace(segment[:idx])
-		}
+func conciseShellSnippet(sanitized string) string {
+	segment := firstMeaningfulShellSegment(sanitized)
+	if segment == "" {
+		return ""
 	}
 	fields := strings.Fields(segment)
 	// Skip leading env assignments like FOO=bar.
@@ -173,6 +173,52 @@ func conciseShellSnippet(clean string) string {
 		}
 	}
 	return conciseLine(cmd, maxActionSnippetRunes)
+}
+
+func firstMeaningfulShellSegment(raw string) string {
+	var fallback string
+	for line := range strings.SplitSeq(raw, "\n") {
+		trimmedLine := strings.TrimSpace(line)
+		if trimmedLine == "" || strings.HasPrefix(trimmedLine, "#") {
+			continue
+		}
+		for _, part := range splitShellClauses(trimmedLine) {
+			if part == "" {
+				continue
+			}
+			if fallback == "" {
+				fallback = part
+			}
+			if !isShellPreludeClause(part) {
+				return part
+			}
+		}
+	}
+	return fallback
+}
+
+func splitShellClauses(line string) []string {
+	repl := strings.NewReplacer("&&", "\n", "||", "\n", ";", "\n", "|", "\n")
+	var out []string
+	for p := range strings.SplitSeq(repl.Replace(line), "\n") {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func isShellPreludeClause(clause string) bool {
+	fields := strings.Fields(clause)
+	if len(fields) == 0 {
+		return true
+	}
+	switch fields[0] {
+	case "set", "export", "cd", "umask", "shopt":
+		return true
+	default:
+		return false
+	}
 }
 
 func isEnvAssignmentToken(tok string) bool {
