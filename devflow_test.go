@@ -4470,6 +4470,11 @@ func TestParseReviewVerdict_ProseFallbackWithoutReCallingLLM(t *testing.T) {
 		wantErr     bool
 	}{
 		{
+			name:        "SAC-484 bug-flow TDD review synthesis with non-blocking polish items",
+			raw:         "All three review dimensions are complete and consistent. Synthesizing the final verdict now: the bugfix sub-agent empirically confirmed the regression tests crash and fail on old code and pass 5/5 + 2/2 on the PR HEAD; the quality and security sub-agents found only non-blocking polish items. Verified line numbers on the HEAD side; working tree remains clean.",
+			wantVerdict: "approve",
+		},
+		{
 			name:        "explicit markdown bold approve",
 			raw:         "**Verdict:** approve\n\nSummary: All three review passes completed with zero blocking findings.",
 			wantVerdict: "approve",

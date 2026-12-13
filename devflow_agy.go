@@ -1182,16 +1182,16 @@ var (
 			`\b(?:decision|outcome|recommendation)\s*(?:is|=|:)\s*["'` + "`" + `*]*\s*approve(?:d)?\b`,
 	)
 	proseReviewContextRe = regexp.MustCompile(
-		`(?i)\b(?:review\s+pass(?:es)?|openspec\s+compliance|code\s+quality|security\s+pass|demo\s+verif(?:y|ier|ication)|blocking\s+findings?|key\s+synthesis)\b`,
+		`(?i)\b(?:review\s+(?:pass(?:es)?|dimensions?)|openspec\s+compliance|code\s+quality|security\s+(?:pass|sub-?agents?)|demo\s+verif(?:y|ier|ication)|blocking\s+findings?|key\s+synthesis|synthesizing\s+the\s+(?:final|coordinated|overall)\s+verdict|sub-?agents?\s+(?:have\s+)?(?:reported|completed|confirmed))\b`,
 	)
 	proseNegatedDefectRe = regexp.MustCompile(
-		`(?i)\b(?:no|zero|0|without(?:\s+any)?)\s+(?:(?:blocking|critical|high[- ]severity|medium(?:\s+correctness)?)\s+)?(?:defects?|findings?|issues?|bugs?|divergences?|regressions?|violations?)\b`,
+		`(?i)\b(?:(?:no|zero|0|without(?:\s+any)?)\s+(?:(?:blocking|critical|high[- ]severity|medium(?:\s+correctness)?)\s+)?(?:defects?|findings?|issues?|bugs?|divergences?|regressions?|violations?)|(?:only\s+)?(?:non-blocking|low(?:-severity)?|minor|cosmetic)\s+(?:polish\s+|hardening\s+)?(?:items?|notes?|findings?|issues?|suggestions?)|regression\s+tests?|(?:crash(?:\s+and)?\s+)?fail(?:s|ed)?\s+on\s+(?:the\s+)?(?:old|unpatched|pre-fix|baseline|prior)\s+code)\b`,
 	)
 	proseBlockingDefectRe = regexp.MustCompile(
 		`(?i)\b(?:(?:blocking|critical|high[- ]severity|medium(?:\s+correctness)?)\s+(?:defects?|findings?|issues?|bugs?|divergences?)|gates\s+the\s+merge|must\s+be\s+fixed\s+before|requires?\s+revision|needs?\s+revision|cannot\s+approve|do\s+not\s+approve)\b`,
 	)
 	proseCleanPassRe = regexp.MustCompile(
-		`(?i)\b(?:(?:no|zero)\s+blocking\s+(?:findings?|issues?|defects?)|all\s+(?:three\s+)?(?:review\s+passes|checks|criteria)\s+(?:pass(?:ed)?|are\s+green|succeeded)|ready\s+(?:to|for)\s+(?:merge|human\s+review|approval))\b`,
+		`(?i)\b(?:(?:no|zero)\s+blocking\s+(?:findings?|issues?|defects?)|(?:found\s+)?only\s+(?:non-blocking|low(?:-severity)?|minor)\s+(?:polish\s+|hardening\s+)?(?:items?|notes?|findings?|issues?)|all\s+(?:three\s+)?(?:review\s+(?:passes|dimensions)|checks|criteria)\s+(?:pass(?:ed)?|are\s+(?:green|complete(?:\s+and\s+consistent)?)|succeeded)|ready\s+(?:to|for)\s+(?:merge|human\s+review|approval))\b`,
 	)
 	proseAnyDefectWordRe = regexp.MustCompile(
 		`(?i)\b(?:revise|defects?|bugs?|regressions?|divergences?|violations?|broken|failed|missing|blocking\s+issues?)\b`,
