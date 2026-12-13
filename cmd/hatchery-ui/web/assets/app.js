@@ -1541,13 +1541,6 @@
       });
     }
 
-    const sheetCollapseBtn = byId('sheet-collapse-btn');
-    if (sheetCollapseBtn) {
-      sheetCollapseBtn.addEventListener('click', () => {
-        setDetailsCollapsed(true, true);
-      });
-    }
-
     const tenantBtns = document.querySelectorAll('.tenant-btn[data-env]');
     for (const btn of tenantBtns) {
       btn.addEventListener('click', () => {

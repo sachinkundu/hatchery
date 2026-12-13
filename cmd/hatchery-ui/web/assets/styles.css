@@ -942,7 +942,7 @@ html.dark .theme-pill-dark {
 .inspection-pane {
   width: 38%;
   background-color: var(--paper);
-  padding: 16px 24px 24px;
+  padding: 24px;
   overflow-y: auto;
   position: relative;
   display: flex;
@@ -1714,38 +1714,10 @@ html.dark .theme-pill-dark {
 }
 
 /* Inspection Sheet Frame & Placeholder */
-.sheet-pane-bar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  margin-bottom: 10px;
-}
-
-.sheet-collapse-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  border: 1px solid var(--hairline);
-  background-color: var(--surface);
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  cursor: pointer;
-  transition: color 120ms ease, border-color 120ms ease;
-}
-
-.sheet-collapse-btn:hover {
-  color: var(--ink);
-  border-color: var(--hairline-strong);
-}
-
 .mobile-sheet-bar {
   display: none;
   flex: none;
+  margin-bottom: 12px;
 }
 
 .mobile-back-btn {
@@ -2433,14 +2405,8 @@ details > summary::-webkit-details-marker {
     display: flex;
   }
 
-  .details-toggle-btn,
-  .sheet-collapse-btn {
+  .details-toggle-btn {
     display: none;
-  }
-
-  .sheet-pane-bar {
-    justify-content: flex-start;
-    margin-bottom: 12px;
   }
 
   .mobile-sheet-bar {

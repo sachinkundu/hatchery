@@ -249,7 +249,7 @@ function bootSession(initialSearch = '', initialStorage = {}) {
     'cockpit-shell', 'brand-home-btn', 'slot-linux-vm', 'slot-macos-ios',
     'admin-models-slot', 'models-drawer-root', 'project-combobox-label',
     'floor-search-input', 'floor-search-clear', 'details-pane-toggle',
-    'details-pane-toggle-label', 'sheet-collapse-btn', 'floor-banner',
+    'details-pane-toggle-label', 'floor-banner',
     'floor-banner-text', 'section-needs-you', 'list-needs-you', 'count-needs-you',
     'section-active-queued', 'list-active-queued', 'count-active-queued',
     'section-recently-moved', 'recent-fold-toggle', 'recent-fold-body',
@@ -409,8 +409,8 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
   const failedRows = s.elements.get('list-all-completed').innerHTML.match(/data-run-id="/g) || [];
   assert.equal(failedRows.length, 5, 'FAILED outcome filter must show 5 failed runs');
 
-  // Collapsible right details pane: collapse, persist in storage, and re-expand on explicit row selection.
-  s.elements.get('sheet-collapse-btn').dispatch('click');
+  // Collapsible right details pane: collapse via toolbar toggle, persist in storage, and re-expand on explicit row selection.
+  s.elements.get('details-pane-toggle').dispatch('click');
   assert.equal(s.elements.get('cockpit-shell').classList.contains('is-details-collapsed'), true);
   assert.equal(s.elements.get('details-pane-toggle').getAttribute('aria-expanded'), 'false');
   assert.equal(s.elements.get('details-pane-toggle-label').textContent, 'SHOW DETAILS');
