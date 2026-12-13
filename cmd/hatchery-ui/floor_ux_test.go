@@ -381,6 +381,8 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
   assert.equal(s.elements.get('recent-view-all-btn').textContent, 'VIEW ALL COMPLETED (25) →');
   assert.equal(s.elements.get('recent-header-all-btn').hidden, false);
   assert.equal(s.loc.search, '', 'initial default floor must keep clean URL without forcing auto-selected run');
+  assert.equal(s.api.getState().selectedRunId, '', 'detail view must stay empty until a row is explicitly clicked');
+  assert.match(s.elements.get('inspection-sheet-body').innerHTML, /No work item selected/);
 
   // Unfold and re-fold Recently Completed.
   s.elements.get('recent-fold-toggle').dispatch('click');
@@ -432,11 +434,13 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
   assert.equal(s.elements.get('cockpit-shell').classList.contains('is-settings-open'), true);
   assert.match(s.elements.get('models-drawer-root').innerHTML, /SAVE STAGING ROUTING/);
 
-  // Click Brand Home button ("H | Hatchery"): closes Settings, returns to Floor, keeps STAGING env, cleans URL.
+  // Click Brand Home button ("H | Hatchery"): closes Settings, clears selection, returns to Floor, keeps STAGING env, cleans URL.
   s.elements.get('brand-home-btn').dispatch('click', { button: 0, preventDefault() {} });
   await wait(40);
   assert.equal(s.api.getState().view, 'floor');
   assert.equal(s.api.getState().env, 'staging');
+  assert.equal(s.api.getState().selectedRunId, '', 'clicking Home must clear detail selection');
+  assert.match(s.elements.get('inspection-sheet-body').innerHTML, /No work item selected/);
   assert.equal(s.elements.get('cockpit-shell').classList.contains('is-settings-open'), false);
   assert.equal(s.elements.get('cockpit-shell').classList.contains('is-completed-view'), false);
   assert.equal(s.loc.search, '?env=staging');

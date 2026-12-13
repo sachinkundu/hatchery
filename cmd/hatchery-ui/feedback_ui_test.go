@@ -248,7 +248,8 @@ assert.match(activeHTML, /TESTFLIGHT #F47AC10B/);
 assert.match(activeHTML, /status-phase[^>]*>INGEST<\/span>/);
 assert.match(activeHTML, /Ingesting feedback/);
 
-// 2. Active unlinked feedback-flow inspection sheet renders TRIAGE badge, 3 phase tabs, and zero broken links.
+// 2. Selecting active unlinked feedback-flow run renders TRIAGE badge, 3 phase tabs, and zero broken links.
+api.selectRun('fb-active-ingest');
 await new Promise((r) => setTimeout(r, 30));
 const activeSheetHTML = elements.get('inspection-sheet-body').innerHTML;
 assert.match(activeSheetHTML, /data-workflow="feedback-flow">TRIAGE<\/span>/);

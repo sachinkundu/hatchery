@@ -345,14 +345,18 @@
       query: '',
       completedOutcome: 'all',
       recentExpanded: false,
+      selectedRunId: '',
       mobileSheetOpen: false,
       urlRunExplicit: false,
     });
     syncViewState();
     syncMobileSheetState();
+    syncSelectedRowStyles();
     updateComboboxTriggerLabel();
     invokeModuleHook(registry.modelsModule, 'syncFromRoute', 'floor');
     syncURL('push');
+    renderInspectionSheet();
+    invokeModuleHook(registry.streamModule, 'onSelectRun', '', getState());
 
     if (filtersCleared) {
       refreshFloor();
@@ -1353,40 +1357,6 @@
     );
   }
 
-  function firstRunIdInList(list, filterFn) {
-    if (!Array.isArray(list)) {
-      return '';
-    }
-    for (const item of list) {
-      if (filterFn && !filterFn(item)) {
-        continue;
-      }
-      const id = resolveRunId(item);
-      if (id) {
-        return id;
-      }
-    }
-    return '';
-  }
-
-  function pickInitialRunId(floor) {
-    if (!floor || typeof floor !== 'object') {
-      return '';
-    }
-    const activeFirst = firstRunIdInList(
-      floor.active_and_queued,
-      (item) => !isQueuedFloorItem(item)
-    );
-    if (activeFirst) {
-      return activeFirst;
-    }
-    return (
-      firstRunIdInList(floor.active_and_queued) ||
-      firstRunIdInList(floor.needs_you) ||
-      firstRunIdInList(floor.recently_moved)
-    );
-  }
-
   function selectRun(runId, options) {
     const opts = options && typeof options === 'object' ? options : {};
     const nextRunId = String(runId || '');
@@ -1453,17 +1423,6 @@
         error: '',
       });
       renderFloor();
-      if (!state.selectedRunId) {
-        const autoRunId = pickInitialRunId(data);
-        if (autoRunId) {
-          selectRun(autoRunId, {
-            openMobile: false,
-            expandDetails: false,
-            explicit: false,
-            skipURLSync: true,
-          });
-        }
-      }
       invokeModuleHook(registry.streamModule, 'onFloorUpdate', data, getState());
       return data;
     } catch (err) {
