@@ -4441,3 +4441,92 @@ func TestDevFlow_PlanningRootfsImageSelectionAndPropagation(t *testing.T) {
 		}
 	})
 }
+
+func TestParseReviewVerdict_ProseFallbackWithoutReCallingLLM(t *testing.T) {
+	t.Parallel()
+
+	sac350Prose := "All three review passes are complete. Synthesizing the coordinated verdict now — deduplicating the overlapping UI-test findings, merging my first-hand confirmation of the medium defect with the quality agent's report, and folding the security and OpenSpec passes into the final result.\n\n" +
+		"Key synthesis: OpenSpec compliance is fully green (16/16 tasks verified, all 23 spec scenarios implemented and tested, `openspec validate sac-350 --strict` passes, change active, all 5 design decisions followed); security is a pass with only low-severity hardening notes; code quality found one genuine medium correctness defect (confirmed first-hand in `POSAMovePickerDraft+Presentation.swift:16-18`: a queued base-variation move displays the live `bis` badge while the commit path freezes the base payload) plus low-severity polish items. The medium display-vs-commit divergence gates the merge as \"revise\"."
+
+	got, err := parseAgyReviewVerdict(agyJSONOutput{Status: "SUCCESS", Response: sac350Prose})
+	if err != nil {
+		t.Fatalf("SAC-350 prose fallback failed: %v", err)
+	}
+	if got.Verdict != "revise" {
+		t.Fatalf("SAC-350 Verdict = %q, want revise", got.Verdict)
+	}
+	if !strings.HasPrefix(got.Summary, "OpenSpec compliance is fully green") {
+		t.Fatalf("SAC-350 Summary = %q", got.Summary)
+	}
+	if !strings.Contains(got.Feedback, "POSAMovePickerDraft+Presentation.swift:16-18") || len(got.Issues) != 1 {
+		t.Fatalf("SAC-350 Feedback/Issues missing defect details: %+v", got)
+	}
+
+	cases := []struct {
+		name        string
+		raw         string
+		wantVerdict string
+		wantBullets int
+		wantErr     bool
+	}{
+		{
+			name:        "explicit markdown bold approve",
+			raw:         "**Verdict:** approve\n\nSummary: All three review passes completed with zero blocking findings.",
+			wantVerdict: "approve",
+		},
+		{
+			name:        "clean review synthesis without explicit verdict label",
+			raw:         "All three review passes are green with no blocking findings; ready for human review.",
+			wantVerdict: "approve",
+		},
+		{
+			name:        "implicit defect synthesis with bullet findings",
+			raw:         "Code quality review pass identified blocking findings:\n- Fix nil pointer dereference in handler.go:44\n- Add regression test for empty batch",
+			wantVerdict: "revise",
+			wantBullets: 2,
+		},
+		{
+			name:        "sub-pass approve overridden by blocking defect fails safe to revise",
+			raw:         "Security pass verdict: approve (no blocking findings).\n\nCode quality found a high-severity defect in store.go:19 that must be fixed before merge.",
+			wantVerdict: "revise",
+			wantBullets: 1,
+		},
+		{
+			name:    "mid-turn non-verdict note still errors",
+			raw:     "I'm going to inspect the repository state and run git diff first.",
+			wantErr: true,
+		},
+		{
+			name:    "truncated json brace still errors",
+			raw:     `{"verdict": "approve", "summary": "unterminated`,
+			wantErr: true,
+		},
+		{
+			name:    "short arbitrary text still errors",
+			raw:     "not json",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			v, parseErr := parseReviewVerdict(tc.raw)
+			if tc.wantErr {
+				if parseErr == nil {
+					t.Fatalf("expected error for %q, got %+v", tc.raw, v)
+				}
+				return
+			}
+			if parseErr != nil {
+				t.Fatalf("unexpected error: %v", parseErr)
+			}
+			if v.Verdict != tc.wantVerdict {
+				t.Fatalf("Verdict = %q, want %q", v.Verdict, tc.wantVerdict)
+			}
+			if tc.wantBullets > 0 && len(v.Issues) != tc.wantBullets {
+				t.Fatalf("len(Issues) = %d, want %d (%v)", len(v.Issues), tc.wantBullets, v.Issues)
+			}
+		})
+	}
+}

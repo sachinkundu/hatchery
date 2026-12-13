@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"iter"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -1138,8 +1139,15 @@ func parseReviewVerdict(raw string) (reviewVerdict, error) {
 
 	verdict, err := unmarshalReviewVerdict(cleaned)
 	if err != nil {
+		if proseVerdict, ok := parseProseReviewVerdict(cleaned); ok {
+			return normalizeReviewVerdict(proseVerdict)
+		}
 		return reviewVerdict{}, err
 	}
+	return normalizeReviewVerdict(verdict)
+}
+
+func normalizeReviewVerdict(verdict reviewVerdict) (reviewVerdict, error) {
 	verdict.Verdict = strings.ToLower(strings.TrimSpace(verdict.Verdict))
 	if verdict.Verdict != "approve" && verdict.Verdict != "revise" {
 		return reviewVerdict{}, fmt.Errorf("invalid reviewer verdict %q (want approve or revise)", verdict.Verdict)
@@ -1156,6 +1164,129 @@ func parseReviewVerdict(raw string) (reviewVerdict, error) {
 		verdict.Feedback = verdict.Summary
 	}
 	return verdict, nil
+}
+
+var (
+	proseExplicitReviseRe = regexp.MustCompile(
+		`(?i)(?:\b(?:final|overall|coordinated)\s+)?\bverdict\b[^.\n]{0,40}?\b(?:is|=|:|->|as)\s*["'` + "`" + `*]*\s*(?:revise|needs[\s_-]*revision|request[\s_-]*changes|changes[\s_-]*requested|reject(?:ed)?)\b|` +
+			`\*\*verdict:?\*\*\s*["'` + "`" + `*]*\s*(?:revise|needs[\s_-]*revision|request[\s_-]*changes|changes[\s_-]*requested|reject(?:ed)?)\b|` +
+			`\bverdict\s*[:=-]\s*["'` + "`" + `*]*\s*(?:revise|needs[\s_-]*revision|request[\s_-]*changes|changes[\s_-]*requested|reject(?:ed)?)\b|` +
+			`\bgates\s+the\s+(?:merge|pr|stage|review|approval)\s+as\s*["'` + "`" + `*]*\s*(?:revise|blocked|reject(?:ed)?)\b|` +
+			`\b(?:decision|outcome|recommendation)\s*(?:is|=|:)\s*["'` + "`" + `*]*\s*(?:revise|request[\s_-]*changes|changes[\s_-]*requested)\b`,
+	)
+	proseExplicitApproveRe = regexp.MustCompile(
+		`(?i)(?:\b(?:final|overall|coordinated)\s+)?\bverdict\b[^.\n]{0,40}?\b(?:is|=|:|->|as)\s*["'` + "`" + `*]*\s*approve(?:d)?\b|` +
+			`\*\*verdict:?\*\*\s*["'` + "`" + `*]*\s*approve(?:d)?\b|` +
+			`\bverdict\s*[:=-]\s*["'` + "`" + `*]*\s*approve(?:d)?\b|` +
+			`\bgates\s+the\s+(?:merge|pr|stage|review|approval)\s+as\s*["'` + "`" + `*]*\s*approve(?:d)?\b|` +
+			`\b(?:decision|outcome|recommendation)\s*(?:is|=|:)\s*["'` + "`" + `*]*\s*approve(?:d)?\b`,
+	)
+	proseReviewContextRe = regexp.MustCompile(
+		`(?i)\b(?:review\s+pass(?:es)?|openspec\s+compliance|code\s+quality|security\s+pass|demo\s+verif(?:y|ier|ication)|blocking\s+findings?|key\s+synthesis)\b`,
+	)
+	proseNegatedDefectRe = regexp.MustCompile(
+		`(?i)\b(?:no|zero|0|without(?:\s+any)?)\s+(?:(?:blocking|critical|high[- ]severity|medium(?:\s+correctness)?)\s+)?(?:defects?|findings?|issues?|bugs?|divergences?|regressions?|violations?)\b`,
+	)
+	proseBlockingDefectRe = regexp.MustCompile(
+		`(?i)\b(?:(?:blocking|critical|high[- ]severity|medium(?:\s+correctness)?)\s+(?:defects?|findings?|issues?|bugs?|divergences?)|gates\s+the\s+merge|must\s+be\s+fixed\s+before|requires?\s+revision|needs?\s+revision|cannot\s+approve|do\s+not\s+approve)\b`,
+	)
+	proseCleanPassRe = regexp.MustCompile(
+		`(?i)\b(?:(?:no|zero)\s+blocking\s+(?:findings?|issues?|defects?)|all\s+(?:three\s+)?(?:review\s+passes|checks|criteria)\s+(?:pass(?:ed)?|are\s+green|succeeded)|ready\s+(?:to|for)\s+(?:merge|human\s+review|approval))\b`,
+	)
+	proseAnyDefectWordRe = regexp.MustCompile(
+		`(?i)\b(?:revise|defects?|bugs?|regressions?|divergences?|violations?|broken|failed|missing|blocking\s+issues?)\b`,
+	)
+)
+
+func parseProseReviewVerdict(cleaned string) (reviewVerdict, bool) {
+	trimmed := strings.TrimSpace(cleaned)
+	if len(trimmed) < 24 || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return reviewVerdict{}, false
+	}
+	decision, ok := classifyProseReviewDecision(trimmed)
+	if !ok {
+		return reviewVerdict{}, false
+	}
+	summary := extractProseReviewSummary(trimmed)
+	var issues []string
+	if decision == "revise" {
+		issues = extractProseReviewIssues(trimmed, summary)
+	}
+	return reviewVerdict{
+		Verdict:  decision,
+		Summary:  summary,
+		Feedback: trimmed,
+		Issues:   issues,
+	}, true
+}
+
+func classifyProseReviewDecision(trimmed string) (string, bool) {
+	scrubbed := proseNegatedDefectRe.ReplaceAllString(trimmed, " ")
+	if proseExplicitReviseRe.MatchString(trimmed) {
+		return "revise", true
+	}
+	if proseExplicitApproveRe.MatchString(trimmed) {
+		if proseBlockingDefectRe.MatchString(scrubbed) {
+			return "revise", true
+		}
+		return "approve", true
+	}
+	if !proseReviewContextRe.MatchString(trimmed) {
+		return "", false
+	}
+	if proseBlockingDefectRe.MatchString(scrubbed) {
+		return "revise", true
+	}
+	if proseCleanPassRe.MatchString(trimmed) && !proseAnyDefectWordRe.MatchString(scrubbed) {
+		return "approve", true
+	}
+	return "", false
+}
+
+func extractProseReviewSummary(trimmed string) string {
+	var paragraphs []string
+	for block := range strings.SplitSeq(trimmed, "\n\n") {
+		if p := collapseWhitespace(block); p != "" {
+			paragraphs = append(paragraphs, p)
+		}
+	}
+	chosen := collapseWhitespace(trimmed)
+	for _, p := range paragraphs {
+		lower := strings.ToLower(p)
+		if strings.HasPrefix(lower, "key synthesis:") || strings.HasPrefix(lower, "summary:") || strings.HasPrefix(lower, "overall:") {
+			chosen = strings.TrimSpace(p[strings.IndexByte(p, ':')+1:])
+			break
+		}
+	}
+	if chosen == collapseWhitespace(trimmed) && len(paragraphs) > 0 {
+		chosen = paragraphs[len(paragraphs)-1]
+	}
+	return truncateText(chosen, 240)
+}
+
+func extractProseReviewIssues(trimmed, fallbackSummary string) []string {
+	var bullets []string
+	for rawLine := range strings.SplitSeq(trimmed, "\n") {
+		line := strings.TrimSpace(rawLine)
+		for _, prefix := range []string{"- ", "* "} {
+			if item, ok := strings.CutPrefix(line, prefix); ok {
+				if clean := strings.TrimSpace(item); clean != "" {
+					bullets = append(bullets, clean)
+				}
+			}
+		}
+	}
+	if len(bullets) > 0 {
+		return bullets
+	}
+	if fallbackSummary != "" {
+		return []string{fallbackSummary}
+	}
+	return nil
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func unmarshalReviewVerdict(cleaned string) (reviewVerdict, error) {
