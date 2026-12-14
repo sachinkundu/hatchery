@@ -921,6 +921,12 @@ func TestBugFlowHelpersAndErrorBranches(t *testing.T) {
 			t.Fatalf("parseBugReproVerdict prose = (%+v, %v)", v, err)
 		}
 
+		repaired := "```json\n{\"status\":\"reproduced\",\"summary\":\"Failed on \\(code)\",\"root_cause\":\"bad cap\",)\n```"
+		v, err = parseBugReproVerdict(repaired)
+		if err != nil || v.Status != "reproduced" || v.RootCause != "bad cap" {
+			t.Fatalf("parseBugReproVerdict repaired = (%+v, %v)", v, err)
+		}
+
 		if _, err := parseBugReproVerdict("   "); err == nil {
 			t.Fatal("expected error on empty response")
 		}

@@ -2,10 +2,8 @@ package main
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
@@ -187,21 +185,10 @@ func parseBugReproVerdict(raw string) (bugReproVerdict, error) {
 }
 
 func unmarshalBugReproVerdict(cleaned string) (bugReproVerdict, error) {
-	var verdict bugReproVerdict
-	if err := json.Unmarshal([]byte(cleaned), &verdict); err == nil {
-		return verdict, nil
-	}
-	for _, rawLine := range slices.Backward(strings.Split(cleaned, "\n")) {
-		line := strings.TrimSpace(rawLine)
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var candidate bugReproVerdict
-		if err := json.Unmarshal([]byte(line), &candidate); err == nil && candidate.Status != "" {
-			return candidate, nil
-		}
-	}
-	if err := json.Unmarshal([]byte(cleaned), &verdict); err != nil {
+	verdict, err := unmarshalJSONObjectWithFallback(cleaned, func(v bugReproVerdict) bool {
+		return strings.TrimSpace(v.Status) != ""
+	})
+	if err != nil {
 		return bugReproVerdict{}, fmt.Errorf("parse bug reproducer verdict JSON: %w", err)
 	}
 	return verdict, nil

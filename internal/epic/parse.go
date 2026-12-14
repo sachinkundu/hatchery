@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"hatchery/internal/jsonrepair"
 )
 
 type rawPlannerEnvelope struct {
@@ -146,15 +148,18 @@ func extractBalancedJSONObject(text string) (PlannerOutput, bool, error) {
 		if text[start] != '{' {
 			continue
 		}
-		end := findMatchingObjectEnd(text, start)
-		if end < 0 {
+		raw, advance, ok := jsonrepair.DecodeLeadingObject(text[start:])
+		if !ok {
 			continue
 		}
-		if out, ok, err := tryDecodePlannerCandidate(text[start : end+1]); err != nil {
+		if out, ok, err := tryDecodePlannerCandidate(string(raw)); err != nil {
 			lastErr = err
 		} else if ok {
 			best = out
 			found = true
+		}
+		if advance > 0 {
+			start += advance
 		}
 	}
 	if found {
@@ -163,119 +168,8 @@ func extractBalancedJSONObject(text string) (PlannerOutput, bool, error) {
 	return PlannerOutput{}, false, lastErr
 }
 
-func findMatchingObjectEnd(s string, start int) int {
-	depth := 0
-	inString := false
-	escaped := false
-	for i := start; i < len(s); i++ {
-		ch := s[i]
-		if inString {
-			if escaped {
-				escaped = false
-				continue
-			}
-			switch ch {
-			case '\\':
-				escaped = true
-			case '"':
-				inString = false
-			}
-			continue
-		}
-		switch ch {
-		case '"':
-			inString = true
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
 func unmarshalWithEscapeRepair[T any](raw string, dst *T) error {
-	var candidate T
-	err := json.Unmarshal([]byte(raw), &candidate)
-	if err == nil {
-		*dst = candidate
-		return nil
-	}
-	repaired := repairInvalidJSONEscapes(raw)
-	if repaired == raw {
-		return err
-	}
-	var repairedCandidate T
-	if repairErr := json.Unmarshal([]byte(repaired), &repairedCandidate); repairErr == nil {
-		*dst = repairedCandidate
-		return nil
-	}
-	return err
-}
-
-func repairInvalidJSONEscapes(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	inString := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if !inString {
-			b.WriteByte(ch)
-			if ch == '"' {
-				inString = true
-			}
-			continue
-		}
-		switch ch {
-		case '"':
-			b.WriteByte(ch)
-			inString = false
-		case '\\':
-			i += writeRepairedEscape(&b, s, i)
-		default:
-			b.WriteByte(ch)
-		}
-	}
-	return b.String()
-}
-
-func writeRepairedEscape(b *strings.Builder, s string, idx int) int {
-	if idx+1 >= len(s) {
-		b.WriteString(`\\`)
-		return 0
-	}
-	next := s[idx+1]
-	switch next {
-	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-		b.WriteByte('\\')
-		b.WriteByte(next)
-		return 1
-	case 'u':
-		if hasFourHexDigits(s, idx+2) {
-			b.WriteString(s[idx : idx+6])
-			return 5
-		}
-	}
-	b.WriteString(`\\`)
-	b.WriteByte(next)
-	return 1
-}
-
-func hasFourHexDigits(s string, start int) bool {
-	if start+4 > len(s) {
-		return false
-	}
-	for i := start; i < start+4; i++ {
-		c := s[i]
-		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-		if !isHex {
-			return false
-		}
-	}
-	return true
+	return jsonrepair.Unmarshal(raw, dst)
 }
 
 func normalizeAndValidatePlannerOutput(in PlannerOutput) (PlannerOutput, error) {

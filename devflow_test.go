@@ -3784,6 +3784,9 @@ func TestOpenCodeDispatchAndReadOnlyGuardrails(t *testing.T) {
 		}
 
 		reviewCmd := buildOpenCodeCommand("inspect repo", agyModePlan, reviewVerdictSchema)
+		if strings.Contains(reviewCmd, "cksum") || !strings.Contains(reviewCmd, "git hash-object --stdin") {
+			t.Fatalf("read-only guard should use git hash-object --stdin instead of cksum:\n%s", reviewCmd)
+		}
 		execShell := func(extraEnv []string) ([]byte, error) {
 			c := exec.Command("sh", "-c", reviewCmd)
 			c.Dir = repoDir
@@ -3893,6 +3896,53 @@ func TestParseOpenCodeOutputAndVerdicts(t *testing.T) {
 		}
 		if out.ConversationID != "ses_err_1" || out.Status != "ERROR" || !strings.Contains(out.Error, "401 Unauthorized") {
 			t.Fatalf("unexpected opencode error output: %+v", out)
+		}
+	})
+
+	t.Run("classifyAgentAttemptOutcome surfaces parsed runner error and sanitized stderr on non-zero exit", func(t *testing.T) {
+		exitCode := 1
+		runErr := errors.New("guest run exited with status 1")
+		_, authFail, err := classifyAgentAttemptOutcome(
+			models.RunnerOpenCode,
+			"feedback-triage",
+			[]string{microvm.CredentialMelious},
+			microvm.Result{ExitStatus: &exitCode},
+			"",
+			"/bin/sh: warning",
+			agyJSONOutput{
+				Status: "ERROR",
+				Error:  "unknown: Cancelled a request for input this run cannot answer: Web Search",
+			},
+			runErr,
+			nil,
+		)
+		if authFail != stepAuthFailureNone {
+			t.Fatalf("authFail = %v, want none", authFail)
+		}
+		if !errors.Is(err, runErr) {
+			t.Fatalf("expected wrapped runErr, got: %v", err)
+		}
+		if !strings.Contains(err.Error(), "Cancelled a request for input this run cannot answer: Web Search") {
+			t.Fatalf("expected parsed error detail in message, got: %v", err)
+		}
+
+		// Falls back to sanitized stderr when parsed.Error is empty.
+		_, _, stderrErr := classifyAgentAttemptOutcome(
+			models.RunnerOpenCode,
+			"feedback-triage",
+			[]string{microvm.CredentialMelious},
+			microvm.Result{ExitStatus: &exitCode},
+			"",
+			"fatal: Authorization: Bearer secret-token-1234567890",
+			agyJSONOutput{},
+			runErr,
+			errors.New("empty stdout"),
+		)
+		if !errors.Is(stderrErr, runErr) {
+			t.Fatalf("expected wrapped runErr, got: %v", stderrErr)
+		}
+		if !strings.Contains(stderrErr.Error(), "stderr:") || strings.Contains(stderrErr.Error(), "secret-token-1234567890") {
+			t.Fatalf("expected sanitized stderr detail, got: %v", stderrErr)
 		}
 	})
 }
@@ -4533,5 +4583,38 @@ func TestParseReviewVerdict_ProseFallbackWithoutReCallingLLM(t *testing.T) {
 				t.Fatalf("len(Issues) = %d, want %d (%v)", len(v.Issues), tc.wantBullets, v.Issues)
 			}
 		})
+	}
+}
+
+func TestParseReviewVerdictStructuralJSONRepair(t *testing.T) {
+	t.Parallel()
+
+	// Exact malformed-JSON pattern observed in SAC-503 bug-flow:code-review cycle 1
+	// where the model closed the "issues" array with ')' instead of ']'.
+	sac503Raw := `{"verdict":"approve","summary":"Both root causes are fixed and verified; no blocking issues.","feedback":"All three passes are green.","issues":["Doc comment omits unrestricted-window case","Defensive fallback unreachable","Vacuous in-loop assertion","Queued base selections now suppress query bis variations (intended fix, covered by a new test)"),"findings":[{"category":"quality","severity":"low","path":"Sources/App/Picker.swift","line":10,"title":"Informational note","message":"No action needed."}]}`
+
+	v, err := parseReviewVerdict(sac503Raw)
+	if err != nil {
+		t.Fatalf("parseReviewVerdict failed on SAC-503 paren-closed array: %v", err)
+	}
+	if v.Verdict != "approve" {
+		t.Fatalf("Verdict = %q, want approve", v.Verdict)
+	}
+	if len(v.Issues) != 4 {
+		t.Fatalf("len(Issues) = %d, want 4 (%v)", len(v.Issues), v.Issues)
+	}
+	if len(v.Findings) != 1 || v.Findings[0].Path != "Sources/App/Picker.swift" || v.Findings[0].Line != 10 {
+		t.Fatalf("Findings = %+v, want 1 preserved finding", v.Findings)
+	}
+
+	embeddedMalformed := "Review passes complete.\n\n```json\n" +
+		`{"verdict":"revise","summary":"Fix "Eligible" filter","feedback":"See issue","issues":["Check "foo" in bar",),"findings":[{"category":"bugfix","severity":"high","path":"a.go","line":42,"title":"Nil check","message":"Guard nil",},],}` +
+		"\n```\nDone."
+	v2, err := parseReviewVerdict(embeddedMalformed)
+	if err != nil {
+		t.Fatalf("parseReviewVerdict failed on embedded malformed JSON: %v", err)
+	}
+	if v2.Verdict != "revise" || len(v2.Issues) != 1 || len(v2.Findings) != 1 || v2.Findings[0].Line != 42 {
+		t.Fatalf("unexpected embedded repaired verdict: %+v", v2)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/cockpit"
+	"hatchery/internal/jsonrepair"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
 	"hatchery/internal/prompts"
@@ -666,7 +667,7 @@ func buildOpenCodeCommand(prompt, mode, jsonSchema string) string {
 	if isReadOnly {
 		parts = append(parts,
 			`hatchery_ro_before=""`,
-			`if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then hatchery_ro_before="$(git diff HEAD -- . ':!.hatchery' 2>/dev/null | cksum || true)"; fi`,
+			`if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then hatchery_ro_before="$(git diff HEAD -- . ':!.hatchery' 2>/dev/null | git hash-object --stdin || true)"; fi`,
 		)
 	}
 	parts = append(parts, `set -- run --standalone --format json --auto --archived`)
@@ -679,7 +680,7 @@ func buildOpenCodeCommand(prompt, mode, jsonSchema string) string {
 	)
 	if isReadOnly {
 		parts = append(parts,
-			`if [ -n "$hatchery_ro_before" ]; then hatchery_ro_after="$(git diff HEAD -- . ':!.hatchery' 2>/dev/null | cksum || true)"; if [ "$hatchery_ro_after" != "$hatchery_ro_before" ]; then echo "read-only reviewer step mutated tracked workspace files" >&2; exit 1; fi; fi`,
+			`if [ -n "$hatchery_ro_before" ]; then hatchery_ro_after="$(git diff HEAD -- . ':!.hatchery' 2>/dev/null | git hash-object --stdin || true)"; if [ "$hatchery_ro_after" != "$hatchery_ro_before" ]; then echo "read-only reviewer step mutated tracked workspace files" >&2; exit 1; fi; fi`,
 		)
 	}
 	return strings.Join(parts, "\n")
@@ -1381,93 +1382,11 @@ func unmarshalJSONObjectWithFallback[T any](cleaned string, valid func(T) bool) 
 }
 
 func unmarshalJSONCandidate[T any](raw string, dst *T) error {
-	var candidate T
-	err := json.Unmarshal([]byte(raw), &candidate)
-	if err == nil {
-		*dst = candidate
-		return nil
-	}
-	repaired := repairInvalidJSONStringEscapes(raw)
-	if repaired == raw {
-		return err
-	}
-	var repairedCandidate T
-	if repairErr := json.Unmarshal([]byte(repaired), &repairedCandidate); repairErr == nil {
-		*dst = repairedCandidate
-		return nil
-	}
-	return err
+	return jsonrepair.Unmarshal(raw, dst)
 }
 
 func repairInvalidJSONStringEscapes(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	inString := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if !inString {
-			b.WriteByte(ch)
-			if ch == '"' {
-				inString = true
-			}
-			continue
-		}
-		switch ch {
-		case '"':
-			b.WriteByte(ch)
-			inString = false
-		case '\\':
-			i += writeRepairedJSONEscape(&b, s, i)
-		default:
-			b.WriteByte(ch)
-		}
-	}
-	return b.String()
-}
-
-func writeRepairedJSONEscape(b *strings.Builder, s string, i int) int {
-	if i+1 >= len(s) {
-		b.WriteString(`\\`)
-		return 0
-	}
-	next := s[i+1]
-	if isValidJSONSimpleEscape(next) {
-		b.WriteByte('\\')
-		b.WriteByte(next)
-		return 1
-	}
-	if next == 'u' && hasFourASCIIHexDigits(s, i+2) {
-		b.WriteString(s[i : i+6])
-		return 5
-	}
-	b.WriteString(`\\`)
-	b.WriteByte(next)
-	return 1
-}
-
-func isValidJSONSimpleEscape(b byte) bool {
-	switch b {
-	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-		return true
-	default:
-		return false
-	}
-}
-
-func hasFourASCIIHexDigits(s string, start int) bool {
-	if start+4 > len(s) {
-		return false
-	}
-	for j := start; j < start+4; j++ {
-		if !isASCIIHexDigit(s[j]) {
-			return false
-		}
-	}
-	return true
-}
-
-func isASCIIHexDigit(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+	return jsonrepair.Repair(s)
 }
 
 func unmarshalFencedJSON[T any](text string, valid func(T) bool) (T, bool) {
@@ -1525,21 +1444,7 @@ func unmarshalEmbeddedJSONObject[T any](text string, valid func(T) bool) (T, boo
 }
 
 func decodeEmbeddedJSONRaw(text string) (json.RawMessage, int, bool) {
-	dec := json.NewDecoder(strings.NewReader(text))
-	var raw json.RawMessage
-	if err := dec.Decode(&raw); err == nil {
-		return raw, int(dec.InputOffset()) - 1, true
-	}
-	repaired := repairInvalidJSONStringEscapes(text)
-	if repaired == text {
-		return nil, 0, false
-	}
-	repairedDec := json.NewDecoder(strings.NewReader(repaired))
-	var repairedRaw json.RawMessage
-	if err := repairedDec.Decode(&repairedRaw); err != nil {
-		return nil, 0, false
-	}
-	return repairedRaw, 0, true
+	return jsonrepair.DecodeLeadingObject(text)
 }
 
 func stripJSONFences(raw string) string {
@@ -1973,6 +1878,9 @@ func classifyAgentAttemptOutcome(
 	case runErr != nil && isStepAuthFailure(runnerLabel, res, stdout, stderr, runErr):
 		return agyJSONOutput{}, stepAuthFailureRunner, runErr
 	case runErr != nil:
+		if detail := formatAgentStepFailureDetail(parsed, stderr); detail != "" {
+			return agyJSONOutput{}, stepAuthFailureNone, fmt.Errorf("%s %s step failed: %s (%w)", runnerLabel, stage, detail, runErr)
+		}
 		return agyJSONOutput{}, stepAuthFailureNone, fmt.Errorf("%s %s step failed: %w", runnerLabel, stage, runErr)
 	case parseErr != nil:
 		return agyJSONOutput{}, stepAuthFailureNone, fmt.Errorf("%s %s output: %w", runnerLabel, stage, parseErr)
@@ -1983,6 +1891,16 @@ func classifyAgentAttemptOutcome(
 	default:
 		return parsed, stepAuthFailureNone, nil
 	}
+}
+
+func formatAgentStepFailureDetail(parsed agyJSONOutput, stderr string) string {
+	if msg := strings.TrimSpace(trajectory.Sanitize(parsed.Error)); msg != "" {
+		return truncateText(msg, 320)
+	}
+	if errTail := strings.TrimSpace(trajectory.Sanitize(stderr)); errTail != "" {
+		return "stderr: " + truncateText(errTail, 320)
+	}
+	return ""
 }
 
 func escalateAuthGate(

@@ -549,23 +549,7 @@ func parseExploratoryReport(raw string) (exploratoryReport, error) {
 }
 
 func unmarshalJSONWithLineFallback[T any](cleaned string, valid func(T) bool) (T, error) {
-	var parsed T
-	if err := json.Unmarshal([]byte(cleaned), &parsed); err == nil {
-		return parsed, nil
-	}
-	for _, rawLine := range slices.Backward(strings.Split(cleaned, "\n")) {
-		line := strings.TrimSpace(rawLine)
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var candidate T
-		if err := json.Unmarshal([]byte(line), &candidate); err == nil && valid(candidate) {
-			return candidate, nil
-		}
-	}
-	var zero T
-	err := json.Unmarshal([]byte(cleaned), &zero)
-	return zero, err
+	return unmarshalJSONObjectWithFallback(cleaned, valid)
 }
 
 func formatExistingIssuesJSON(issues []linear.Issue) string {
