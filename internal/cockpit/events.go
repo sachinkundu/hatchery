@@ -101,15 +101,20 @@ type LedgerStepPayload struct {
 	DurationSeconds float64                `json:"duration_seconds,omitempty"`
 }
 
+// AdversaryResolutionAutoApprovedMinor indicates a reviewer "revise" verdict with only
+// non-blocking minor/info/low/nit/suggestion findings was confirmed safe to ignore by the author.
+const AdversaryResolutionAutoApprovedMinor = "auto_approved_minor_ignored"
+
 // AdversaryFindingsPayload carries structured reviewer verdict outcomes and findings.
 type AdversaryFindingsPayload struct {
-	Phase    string                      `json:"phase,omitempty"`
-	StepID   string                      `json:"step_id,omitempty"`
-	Model    string                      `json:"model,omitempty"`
-	Verdict  string                      `json:"verdict"`
-	Summary  string                      `json:"summary,omitempty"`
-	Findings []trajectory.VerdictFinding `json:"findings,omitempty"`
-	CostUSD  float64                     `json:"cost_usd,omitempty"`
+	Phase      string                      `json:"phase,omitempty"`
+	StepID     string                      `json:"step_id,omitempty"`
+	Model      string                      `json:"model,omitempty"`
+	Verdict    string                      `json:"verdict"`
+	Resolution string                      `json:"resolution,omitempty"`
+	Summary    string                      `json:"summary,omitempty"`
+	Findings   []trajectory.VerdictFinding `json:"findings,omitempty"`
+	CostUSD    float64                     `json:"cost_usd,omitempty"`
 }
 
 // CostUpdatePayload reports incremental or cumulative model token and USD cost telemetry.

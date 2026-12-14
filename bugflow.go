@@ -472,8 +472,17 @@ func runSandboxedBugReview(
 	if err != nil {
 		return reviewVerdict{}, fmt.Errorf("code-review cycle %d: %w", reviewCycle, err)
 	}
+	verdict, triageCost := triageReviewVerdictIfNeeded(ctx, codeRT, in, state, minorTriageSpec{
+		Workflow:     "bug-flow",
+		Stage:        "code-review",
+		Cycle:        reviewCycle,
+		AuthorRole:   "bug_fixer",
+		AuthorModel:  in.Models.BugFixer,
+		ResumeFrom:   state.codeWorkspaceID(),
+		RestoreState: "In Progress",
+	}, verdict)
 	state.Trace = append(state.Trace, fmt.Sprintf("code-review:%d:%s", reviewCycle, verdict.Verdict))
-	codeRT.emitAdversaryFindings(ctx, state.IssueID, "fix", "code-review", in.Models.BugReviewer, verdict, codeRT.verdictCostUSD(in.Models.BugReviewer, out))
+	codeRT.emitAdversaryFindings(ctx, state.IssueID, "fix", "code-review", in.Models.BugReviewer, verdict, codeRT.verdictCostUSD(in.Models.BugReviewer, out)+triageCost)
 	return verdict, nil
 }
 

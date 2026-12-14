@@ -993,20 +993,26 @@ func applyAdversaryFindingsEnvelope(detail *cockpit.RunDetail, env cockpit.Strea
 			if af.CostUSD > 0 {
 				phase.Steps[i].CostUSD = math.Round(af.CostUSD*100) / 100
 			}
+			if af.Resolution != "" {
+				phase.Steps[i].Resolution = af.Resolution
+			}
 			return
 		}
 	}
 	title := fmt.Sprintf("Adversary Feedback · %d findings addressed", len(views))
-	if len(views) == 0 {
+	if af.Resolution == cockpit.AdversaryResolutionAutoApprovedMinor && len(views) > 0 {
+		title = fmt.Sprintf("Adversary Feedback · %d minor findings ignored by author", len(views))
+	} else if len(views) == 0 {
 		title = cmp.Or(cockpit.StripRoundClutter(af.Summary), "Adversary Feedback")
 	}
 	phase.Steps = append(phase.Steps, cockpit.LedgerStepView{
-		ID:       cmp.Or(stepID, "adversary-feedback"),
-		Title:    title,
-		State:    "done",
-		Model:    af.Model,
-		CostUSD:  math.Round(af.CostUSD*100) / 100,
-		Findings: views,
+		ID:         cmp.Or(stepID, "adversary-feedback"),
+		Title:      title,
+		State:      "done",
+		Model:      af.Model,
+		CostUSD:    math.Round(af.CostUSD*100) / 100,
+		Resolution: af.Resolution,
+		Findings:   views,
 	})
 }
 

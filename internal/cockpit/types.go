@@ -172,6 +172,7 @@ type LedgerStepView struct {
 	LinesDeleted    int                    `json:"lines_deleted,omitempty"`
 	Model           string                 `json:"model,omitempty"`
 	CostUSD         float64                `json:"cost_usd,omitempty"`
+	Resolution      string                 `json:"resolution,omitempty"`
 	Findings        []AdversaryFindingView `json:"findings,omitempty"`
 	FailureSummary  string                 `json:"failure_summary,omitempty"`
 }

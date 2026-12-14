@@ -493,7 +493,9 @@
   function renderAdversaryStepBody(step, openDrawerIds) {
     const count = step.findings.length;
     const noun = count === 1 ? 'finding' : 'findings';
-    const summaryLabel = `Adversary Feedback · ${count} ${noun} addressed`;
+    const summaryLabel = step.resolution === 'auto_approved_minor_ignored'
+      ? `Adversary Feedback · ${count} minor ${noun} ignored by author`
+      : `Adversary Feedback · ${count} ${noun} addressed`;
     const metaParts = [];
     if (step.model) {
       metaParts.push(step.model);

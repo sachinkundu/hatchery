@@ -733,18 +733,25 @@
       if (Number(af.cost_usd) > 0) {
         existing.cost_usd = roundCents(af.cost_usd);
       }
+      if (af.resolution) {
+        existing.resolution = af.resolution;
+      }
       return { changed: true, completedStepIds: [] };
     }
 
-    const title = views.length > 0
-      ? `Adversary Feedback · ${views.length} findings addressed`
-      : String(af.summary || 'Adversary Feedback');
+    let title = String(af.summary || 'Adversary Feedback');
+    if (views.length > 0) {
+      title = af.resolution === 'auto_approved_minor_ignored'
+        ? `Adversary Feedback · ${views.length} minor findings ignored by author`
+        : `Adversary Feedback · ${views.length} findings addressed`;
+    }
     phase.steps.push({
       id: stepId || 'adversary-feedback',
       title,
       state: 'done',
       model: af.model || '',
       cost_usd: Number(af.cost_usd) > 0 ? roundCents(af.cost_usd) : 0,
+      resolution: af.resolution || '',
       findings: views,
     });
     return { changed: true, completedStepIds: [] };

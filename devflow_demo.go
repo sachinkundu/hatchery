@@ -210,8 +210,17 @@ func runSandboxedDemoVerifyWithMode(
 	if err != nil {
 		return reviewVerdict{}, fmt.Errorf("demo-verify cycle %d: %w", cycle, err)
 	}
+	verdict, triageCost := triageReviewVerdictIfNeeded(ctx, codeRT, in, state, minorTriageSpec{
+		Workflow:     "dev-flow",
+		Stage:        "demo-verify",
+		Cycle:        cycle,
+		AuthorRole:   "implementer",
+		AuthorModel:  in.Models.Implementer,
+		ResumeFrom:   state.codeWorkspaceID(),
+		RestoreState: restoreState,
+	}, verdict)
 	state.Trace = append(state.Trace, fmt.Sprintf("demo-verify:%d:%s", cycle, verdict.Verdict))
-	codeRT.emitAdversaryFindings(ctx, state.IssueID, "build", "demo-verify", in.Models.DemoVerifier, verdict, codeRT.verdictCostUSD(in.Models.DemoVerifier, out))
+	codeRT.emitAdversaryFindings(ctx, state.IssueID, "build", "demo-verify", in.Models.DemoVerifier, verdict, codeRT.verdictCostUSD(in.Models.DemoVerifier, out)+triageCost)
 	return verdict, nil
 }
 

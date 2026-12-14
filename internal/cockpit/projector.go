@@ -1325,6 +1325,7 @@ func projectRichTaskSteps(taskName string, task RawTaskRun, rawSteps []any) ([]L
 			LinesDeleted:    getInt(m, "lines_deleted"),
 			Model:           getString(m, "model"),
 			CostUSD:         roundUSD(cost),
+			Resolution:      getString(m, "resolution"),
 			Findings:        extractFindingsFromMap(m),
 			FailureSummary:  StripRoundClutter(getString(m, "failure_summary")),
 		})
@@ -1359,6 +1360,7 @@ func synthesizeSingleTaskStep(rc runContext, taskName string, task RawTaskRun, n
 		LinesDeleted:    max(getInt(task.Metadata, "lines_deleted"), getInt(task.Output, "lines_deleted")),
 		Model:           model,
 		CostUSD:         roundUSD(cost),
+		Resolution:      cmp.Or(getString(task.Metadata, "resolution"), getString(task.Output, "resolution")),
 		Findings:        findings,
 		FailureSummary:  failure,
 	}

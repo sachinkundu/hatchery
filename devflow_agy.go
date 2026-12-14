@@ -636,12 +636,45 @@ type reviewFinding struct {
 	Message  string `json:"message"`
 }
 
+const reviewResolutionAutoApprovedMinor = "auto_approved_minor_ignored"
+
 type reviewVerdict struct {
-	Verdict  string          `json:"verdict"`
-	Summary  string          `json:"summary"`
-	Feedback string          `json:"feedback,omitempty"`
-	Issues   []string        `json:"issues,omitempty"`
-	Findings []reviewFinding `json:"findings,omitempty"`
+	Verdict           string          `json:"verdict"`
+	Summary           string          `json:"summary"`
+	Feedback          string          `json:"feedback,omitempty"`
+	Issues            []string        `json:"issues,omitempty"`
+	Findings          []reviewFinding `json:"findings,omitempty"`
+	Resolution        string          `json:"-"`
+	IgnoredRationales []string        `json:"-"`
+}
+
+type classifiedReviewFindings struct {
+	Blocking    []reviewFinding
+	NonBlocking []reviewFinding
+}
+
+func isNonBlockingSeverity(severity string) bool {
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case "minor", "low", "info", "nit", "suggestion":
+		return true
+	default:
+		return false
+	}
+}
+
+// classifyReviewFindings partitions structured findings into blocking
+// (critical, high, major, medium, or unlabelled/malformed) vs non-blocking
+// (minor, low, info, nit, suggestion) buckets.
+func classifyReviewFindings(verdict reviewVerdict) classifiedReviewFindings {
+	var out classifiedReviewFindings
+	for _, f := range verdict.Findings {
+		if strings.TrimSpace(f.Message) != "" && isNonBlockingSeverity(f.Severity) {
+			out.NonBlocking = append(out.NonBlocking, f)
+		} else {
+			out.Blocking = append(out.Blocking, f)
+		}
+	}
+	return out
 }
 
 func buildAgyCommand(prompt, mode, jsonSchema string) string {

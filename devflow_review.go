@@ -189,8 +189,17 @@ func runSandboxedCodeReview(
 	if err != nil {
 		return reviewVerdict{}, fmt.Errorf("code-review cycle %d: %w", cycle, err)
 	}
+	verdict, triageCost := triageReviewVerdictIfNeeded(ctx, codeRT, in, state, minorTriageSpec{
+		Workflow:     "dev-flow",
+		Stage:        "code-review",
+		Cycle:        cycle,
+		AuthorRole:   "implementer",
+		AuthorModel:  in.Models.Implementer,
+		ResumeFrom:   state.codeWorkspaceID(),
+		RestoreState: restoreState,
+	}, verdict)
 	state.Trace = append(state.Trace, fmt.Sprintf("code-review:%d:%s", cycle, verdict.Verdict))
-	codeRT.emitAdversaryFindings(ctx, state.IssueID, "build", "code-review", in.Models.CodeReviewer, verdict, codeRT.verdictCostUSD(in.Models.CodeReviewer, out))
+	codeRT.emitAdversaryFindings(ctx, state.IssueID, "build", "code-review", in.Models.CodeReviewer, verdict, codeRT.verdictCostUSD(in.Models.CodeReviewer, out)+triageCost)
 	return verdict, nil
 }
 
@@ -231,6 +240,8 @@ func formatAutomatedPRReviewBody(cycle int, headSHA string, verdict reviewVerdic
 	statusLabel := "APPROVED"
 	if verdict.Verdict != "approve" {
 		statusLabel = "REVISIONS NEEDED"
+	} else if verdict.Resolution == reviewResolutionAutoApprovedMinor {
+		statusLabel = "APPROVED (minor findings ignored by author)"
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "**[Hatchery · Code Review (cycle %d — %s)]**", cycle, statusLabel)
@@ -259,6 +270,12 @@ func formatAutomatedPRReviewBody(cycle int, headSHA string, verdict reviewVerdic
 			if trimmed := strings.TrimSpace(iss); trimmed != "" {
 				fmt.Fprintf(&b, "- %s\n", trimmed)
 			}
+		}
+	}
+	if len(verdict.IgnoredRationales) > 0 {
+		b.WriteString("\n### Author Minor-Findings Triage (Ignored)\n\n")
+		for _, note := range verdict.IgnoredRationales {
+			fmt.Fprintf(&b, "- %s\n", note)
 		}
 	}
 	return strings.TrimSpace(b.String())

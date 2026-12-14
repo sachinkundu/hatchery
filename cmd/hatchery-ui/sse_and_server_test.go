@@ -1802,3 +1802,40 @@ func TestFloorAndDetail_ActionAwareHeartbeatHydration(t *testing.T) {
 		t.Errorf("run detail = state=%q action=%q action_age=%.1f", detail.HeartbeatState, detail.CurrentAction, detail.ActionAgeSeconds)
 	}
 }
+
+func TestApplyAdversaryFindingsAutoApprovedMinor(t *testing.T) {
+	t.Parallel()
+
+	detail := &cockpit.RunDetail{
+		ActivePhase: "build",
+		Phases: []cockpit.PhaseDetail{
+			{Key: "build", Label: "Build"},
+		},
+	}
+	applyAdversaryFindingsEnvelope(detail, cockpit.StreamEnvelope{
+		Type:  cockpit.EventAdversaryFindings,
+		Phase: "build",
+		AdversaryFindings: &cockpit.AdversaryFindingsPayload{
+			Phase:      "build",
+			StepID:     "code-review",
+			Model:      "melious/glm-5.3",
+			Verdict:    "approve",
+			Resolution: cockpit.AdversaryResolutionAutoApprovedMinor,
+			Summary:    "Auto-approved (minor findings ignored by author): Minor nits",
+			Findings: []trajectory.VerdictFinding{
+				{Severity: "minor", Path: "main.go", Line: 10, Message: "Rename helper"},
+			},
+			CostUSD: 0.04,
+		},
+	})
+	if len(detail.Phases[0].Steps) != 1 {
+		t.Fatalf("steps count = %d, want 1", len(detail.Phases[0].Steps))
+	}
+	step := detail.Phases[0].Steps[0]
+	if step.Resolution != cockpit.AdversaryResolutionAutoApprovedMinor {
+		t.Fatalf("step.Resolution = %q, want %q", step.Resolution, cockpit.AdversaryResolutionAutoApprovedMinor)
+	}
+	if !strings.Contains(step.Title, "1 minor findings ignored by author") {
+		t.Fatalf("step.Title = %q, want minor findings ignored label", step.Title)
+	}
+}

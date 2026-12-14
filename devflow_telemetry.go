@@ -187,13 +187,14 @@ func (rt devFlowRuntime) emitAdversaryFindings(
 		IssueID: strings.TrimSpace(issueID),
 		Phase:   phase,
 		AdversaryFindings: &cockpit.AdversaryFindingsPayload{
-			Phase:    phase,
-			StepID:   stepID,
-			Model:    trajectory.Sanitize(model),
-			Verdict:  trajectory.Sanitize(verdict.Verdict),
-			Summary:  trajectory.Sanitize(verdict.Summary),
-			Findings: convertReviewFindings(verdict),
-			CostUSD:  costUSD,
+			Phase:      phase,
+			StepID:     stepID,
+			Model:      trajectory.Sanitize(model),
+			Verdict:    trajectory.Sanitize(verdict.Verdict),
+			Resolution: trajectory.Sanitize(verdict.Resolution),
+			Summary:    trajectory.Sanitize(verdict.Summary),
+			Findings:   convertReviewFindings(verdict),
+			CostUSD:    costUSD,
 		},
 	})
 }
@@ -296,7 +297,7 @@ func phaseForStage(workflow, stage string) string {
 }
 
 func bugFlowPhaseForStage(stage string) string {
-	switch stage {
+	switch strings.TrimSuffix(stage, "-minor-triage") {
 	case "reproduce", "intake", "intake-setup":
 		return "reproduce"
 	case "fix-bug", "open-pr", "code-review", "push-bug-fix":
@@ -311,7 +312,7 @@ func bugFlowPhaseForStage(stage string) string {
 }
 
 func devFlowPhaseForStage(stage string) string {
-	switch stage {
+	switch strings.TrimSuffix(stage, "-minor-triage") {
 	case "propose", "proposal-review", "openspec-bootstrap", "push-proposal", "push-proposal-feedback":
 		return "proposal"
 	case "design", "design-review", "design-sync-base", "push-design", "push-design-feedback":
@@ -346,6 +347,12 @@ var stageStepTitles = map[string]string{
 
 func stepTitleForStage(stage string) string {
 	s := strings.TrimSpace(stage)
+	if base, ok := strings.CutSuffix(s, "-minor-triage"); ok {
+		if baseTitle, found := stageStepTitles[base]; found {
+			return baseTitle + " · triage minor findings"
+		}
+		return "Triage minor review findings"
+	}
 	if title, ok := stageStepTitles[s]; ok {
 		return title
 	}

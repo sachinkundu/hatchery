@@ -511,8 +511,38 @@ func executePlanningReviewer(
 	if err != nil {
 		return reviewVerdict{}, revRes, fmt.Errorf("%s cycle %d: %w", stage, cycle, err)
 	}
-	rt.emitAdversaryFindings(ctx, state.IssueID, phaseForStage("dev-flow", stage), stage, model, verdict, rt.verdictCostUSD(model, revOut))
+	if revRes.ID != "" {
+		state.WorkspaceJobID = revRes.ID
+	}
+	authorRole, authorModel := planningAuthorForStage(stage, in.Models)
+	verdict, triageCost := triageReviewVerdictIfNeeded(ctx, rt, in, state, minorTriageSpec{
+		Workflow:     "dev-flow",
+		Stage:        stage,
+		Cycle:        cycle,
+		AuthorRole:   authorRole,
+		AuthorModel:  authorModel,
+		ResumeFrom:   state.WorkspaceJobID,
+		Image:        state.planningRootfsImage(),
+		RestoreState: "Planning",
+	}, verdict)
+	if state.WorkspaceJobID != "" {
+		revRes.ID = state.WorkspaceJobID
+	}
+	rt.emitAdversaryFindings(ctx, state.IssueID, phaseForStage("dev-flow", stage), stage, model, verdict, rt.verdictCostUSD(model, revOut)+triageCost)
 	return verdict, revRes, nil
+}
+
+func planningAuthorForStage(stage string, models devFlowModels) (role, model string) {
+	switch stage {
+	case "proposal-review":
+		return "proposer", models.Proposer
+	case "design-review":
+		return "designer", models.Designer
+	case "specs-tasks-review":
+		return "spec_tasks", models.SpecTasks
+	default:
+		return "proposer", models.Proposer
+	}
 }
 
 type artifactPushResult struct {
