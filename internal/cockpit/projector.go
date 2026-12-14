@@ -228,6 +228,7 @@ func ProjectFloor(
 	var failedItems []recentRowItem
 	var activeCandidates []pendingActive
 	var slotCandidates []SlotCandidate
+	var testingItems []recentRowItem
 	var recentItems []recentRowItem
 	sandboxHints := extractSandboxSlotHints(runs)
 
@@ -248,9 +249,12 @@ func ProjectFloor(
 		if isTerminalStatus(run.Status) {
 			row, finishedAt := buildRecentFloorRow(rc, phases, now)
 			item := recentRowItem{row: row, workKeyID: floorWorkItemIdentity(rc), createdAt: run.CreatedAt, finishedAt: finishedAt}
-			if row.RowState == rowStateFailed {
+			switch row.RowState {
+			case rowStateFailed:
 				failedItems = append(failedItems, item)
-			} else {
+			case rowStateTesting:
+				testingItems = append(testingItems, item)
+			default:
 				recentItems = append(recentItems, item)
 			}
 			continue
@@ -278,11 +282,12 @@ func ProjectFloor(
 		row := buildActiveFloorRow(item.rc, item.phases, assign, now)
 		activeRows = append(activeRows, activeRowItem{row: row, workKeyID: floorWorkItemIdentity(item.rc), createdAt: item.rc.run.CreatedAt})
 	}
-	failedItems = filterSupersededFailedItems(failedItems, needsYouCards, activeRows, recentItems)
+	failedItems = filterSupersededFailedItems(failedItems, needsYouCards, activeRows, slices.Concat(recentItems, testingItems))
 
 	needsYou := sortAndFilterNeedsYou(needsYouCards, filter, projIndex)
 	failedRows := sortAndFilterRecentRows(failedItems, filter, projIndex)
 	activeQueued := sortAndFilterActiveRows(activeRows, filter, projIndex)
+	inTesting := sortAndFilterRecentRows(testingItems, filter, projIndex)
 	recentlyMoved := sortAndFilterRecentRows(recentItems, filter, projIndex)
 
 	return FloorResponse{
@@ -295,6 +300,7 @@ func ProjectFloor(
 		NeedsYou:      needsYou,
 		Failed:        failedRows,
 		ActiveQueued:  activeQueued,
+		InTesting:     inTesting,
 		RecentlyMoved: recentlyMoved,
 	}
 }

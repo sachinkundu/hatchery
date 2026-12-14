@@ -1197,6 +1197,7 @@ html.dark .theme-pill-dark {
   color: var(--forest-text);
 }
 
+.section-toggle-btn[aria-expanded="true"] .disclosure-chevron,
 .section-toggle-btn[aria-expanded="true"] .recent-fold-chevron {
   transform: rotate(90deg);
 }
@@ -1221,6 +1222,7 @@ html.dark .theme-pill-dark {
   border-color: var(--hairline-strong);
 }
 
+.testing-fold-body,
 .recent-fold-body {
   display: flex;
   flex-direction: column;

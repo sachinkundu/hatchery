@@ -283,6 +283,7 @@
     addBucketStates(states, floor.needs_you, () => 'needs_you');
     addBucketStates(states, floor.failed, () => 'failed');
     addBucketStates(states, floor.active_and_queued, (item) => (isQueuedItem(item) ? 'queued' : 'active'));
+    addBucketStates(states, floor.in_testing, () => 'testing');
     addBucketStates(states, floor.recently_moved, () => 'recent');
     return states;
   }

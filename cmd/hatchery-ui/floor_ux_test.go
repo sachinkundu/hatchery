@@ -166,17 +166,40 @@ func TestFloorUX_FoldRecentURLPersistenceHomeButtonCollapseAndEmptyNeedsYou(t *t
 		},
 	}
 
+	stagingTesting := cockpit.RawRun{
+		RunID:      "run-stg-testing-1",
+		Workflow:   "bug-flow",
+		Status:     "COMPLETED",
+		CreatedAt:  now.Add(-12 * time.Minute),
+		StartedAt:  &started,
+		FinishedAt: &hb,
+		Input: map[string]any{
+			"issue_id": "SAC-953",
+			"repo":     "sachinkundu/hatchery-test",
+			"title":    "Staging bugfix awaiting QA",
+		},
+		Output: map[string]any{
+			"final_state":    "Testing",
+			"code_pr_number": 88,
+			"auto_merged":    true,
+		},
+		Tasks: []cockpit.RawTaskRun{
+			{TaskID: "stg-t-2", TaskName: "conclude", Status: "COMPLETED", CreatedAt: started, FinishedAt: &hb},
+		},
+	}
+
 	store := cockpit.NewStore(cockpit.StoreConfig{
 		ProdClient: &fakeTenantClient{
 			runs: prodRuns,
 			byID: prodByID,
 		},
 		StagingClient: &fakeTenantClient{
-			runs: []cockpit.RawRun{stagingNeedsRun, stagingFailed, stagingCancelled},
+			runs: []cockpit.RawRun{stagingNeedsRun, stagingFailed, stagingCancelled, stagingTesting},
 			byID: map[string]cockpit.RawRun{
 				stagingNeedsRun.RunID:  stagingNeedsRun,
 				stagingFailed.RunID:    stagingFailed,
 				stagingCancelled.RunID: stagingCancelled,
+				stagingTesting.RunID:   stagingTesting,
 			},
 		},
 		ProdProjects: map[string]linear.ProjectConfig{
@@ -297,6 +320,8 @@ function bootSession(initialSearch = '', initialStorage = {}) {
     'floor-banner-text', 'section-needs-you', 'list-needs-you', 'count-needs-you',
     'section-failed', 'list-failed', 'count-failed',
     'section-active-queued', 'list-active-queued', 'count-active-queued',
+    'section-in-testing', 'testing-fold-toggle', 'testing-fold-body',
+    'list-in-testing', 'count-in-testing',
     'section-recently-moved', 'recent-fold-toggle', 'recent-fold-body',
     'recent-header-all-btn', 'recent-all-footer', 'recent-showing-meta',
     'recent-view-all-btn', 'list-recently-moved', 'count-recently-moved',
@@ -309,6 +334,7 @@ function bootSession(initialSearch = '', initialStorage = {}) {
   }
   elements.get('section-needs-you').hidden = true;
   elements.get('section-failed').hidden = true;
+  elements.get('section-in-testing').hidden = true;
   elements.get('recent-fold-body').hidden = true;
   elements.get('section-completed-all').hidden = true;
 
@@ -427,6 +453,8 @@ const waitUntil = async (pred, timeoutMs = 2000) => {
   await waitUntil(() => s.elements.get('count-failed').textContent === '(3)' && s.elements.get('count-recently-moved').textContent === '(25)');
 
   assert.equal(s.elements.get('section-needs-you').hidden, true, 'Needs You must be hidden when 0 items waiting');
+  assert.equal(s.elements.get('section-in-testing').hidden, true, 'In Testing must be hidden when 0 items are in testing');
+  assert.equal(s.elements.get('count-in-testing').textContent, '(0)');
   assert.equal(s.elements.get('section-failed').hidden, false, 'Failed section must be visible and unfolded when failed runs exist');
   assert.equal(s.elements.get('count-failed').textContent, '(3)');
   const failedFloorRows = s.elements.get('list-failed').innerHTML.match(/data-run-id="/g) || [];
@@ -566,5 +594,72 @@ const waitUntil = async (pred, timeoutMs = 2000) => {
   await waitUntil(() => filtered.elements.get('section-failed').hidden === true && filtered.elements.get('count-recently-moved').textContent !== '');
 
   assert.equal(filtered.elements.get('section-failed').hidden, true, 'Failed section must hide when 0 failed runs match');
+}
+
+// 5. Dedicated collapsible In Testing section: visibility, count badge, persisted collapse, row selection, and live update sync.
+{
+  const testingSession = bootSession('?env=staging');
+  await waitUntil(() => testingSession.elements.get('count-in-testing').textContent === '(1)');
+
+  assert.equal(testingSession.elements.get('section-in-testing').hidden, false, 'In Testing must be visible when staging has a run in Testing');
+  assert.equal(testingSession.elements.get('count-in-testing').textContent, '(1)');
+  assert.equal(testingSession.elements.get('testing-fold-toggle').getAttribute('aria-expanded'), 'true', 'In Testing must be expanded by default');
+  assert.equal(testingSession.elements.get('testing-fold-body').hidden, false);
+  assert.match(testingSession.elements.get('list-in-testing').innerHTML, /SAC-953/);
+  assert.match(testingSession.elements.get('list-in-testing').innerHTML, /IN TESTING/);
+  assert.doesNotMatch(testingSession.elements.get('list-recently-moved').innerHTML, /SAC-953/, 'In Testing runs must not appear in Recently Completed');
+
+  // Selecting an In Testing row opens the Inspection Sheet and updates URL.
+  assert.ok(testingSession.api.findFloorItemByRunId('run-stg-testing-1'), 'findFloorItemByRunId must resolve runs in In Testing');
+  testingSession.api.selectRun('run-stg-testing-1');
+  assert.equal(testingSession.api.getState().selectedRunId, 'run-stg-testing-1');
+  assert.equal(testingSession.loc.search, '?env=staging&run=run-stg-testing-1');
+
+  // Collapse and persist state in localStorage.
+  testingSession.elements.get('testing-fold-toggle').dispatch('click');
+  assert.equal(testingSession.elements.get('testing-fold-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(testingSession.elements.get('testing-fold-body').hidden, true);
+  assert.equal(testingSession.storage.get('hatchery-cockpit-testing-collapsed'), 'true');
+
+  // Re-boot with persisted collapsed state.
+  const persistedCollapsed = bootSession('?env=staging', {
+    'hatchery-cockpit-testing-collapsed': 'true',
+  });
+  await waitUntil(() => persistedCollapsed.elements.get('count-in-testing').textContent === '(1)');
+  assert.equal(persistedCollapsed.elements.get('testing-fold-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(persistedCollapsed.elements.get('testing-fold-body').hidden, true);
+
+  // Live update sync: adding/removing In Testing rows via renderFloor keeps count and visibility in sync.
+  const currentFloor = persistedCollapsed.api.getState().floor;
+  persistedCollapsed.api.setState({
+    floor: {
+      ...currentFloor,
+      in_testing: [
+        ...currentFloor.in_testing,
+        {
+          run_id: 'run-stg-testing-2',
+          issue_id: 'SAC-954',
+          repo: 'sachinkundu/hatchery-test',
+          workflow: 'bug-flow',
+          title: 'Second testing item',
+          row_state: 'testing',
+          current_status: 'PR #89 auto-merged',
+        },
+      ],
+    },
+  });
+  persistedCollapsed.api.renderFloor();
+  assert.equal(persistedCollapsed.elements.get('count-in-testing').textContent, '(2)');
+  assert.match(persistedCollapsed.elements.get('list-in-testing').innerHTML, /SAC-954/);
+
+  persistedCollapsed.api.setState({
+    floor: {
+      ...currentFloor,
+      in_testing: [],
+    },
+  });
+  persistedCollapsed.api.renderFloor();
+  assert.equal(persistedCollapsed.elements.get('count-in-testing').textContent, '(0)');
+  assert.equal(persistedCollapsed.elements.get('section-in-testing').hidden, true);
 }
 `

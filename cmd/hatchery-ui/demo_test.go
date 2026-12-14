@@ -54,14 +54,17 @@ func TestDemoMode_EndToEndSmoke(t *testing.T) {
 	if prodFloor.ActiveQueued[2].IssueID != "QA SWEEP" || prodFloor.ActiveQueued[2].QueueBadge != "QUEUED #2 · VERIFYING SAC-341" {
 		t.Errorf("queued #2 = %+v", prodFloor.ActiveQueued[2])
 	}
-	if len(prodFloor.RecentlyMoved) != 2 {
-		t.Fatalf("recently moved len = %d (%+v), want 2", len(prodFloor.RecentlyMoved), prodFloor.RecentlyMoved)
+	if len(prodFloor.InTesting) != 1 {
+		t.Fatalf("in testing len = %d (%+v), want 1", len(prodFloor.InTesting), prodFloor.InTesting)
 	}
-	if prodFloor.RecentlyMoved[0].IssueID != "SAC-341" || prodFloor.RecentlyMoved[0].CurrentStatus != "PR #29 auto-merged" {
-		t.Errorf("recently moved[0] = %+v", prodFloor.RecentlyMoved[0])
+	if prodFloor.InTesting[0].IssueID != "SAC-341" || prodFloor.InTesting[0].CurrentStatus != "PR #29 auto-merged" {
+		t.Errorf("in testing[0] = %+v", prodFloor.InTesting[0])
 	}
-	if prodFloor.RecentlyMoved[1].IssueID != "SAC-472" || prodFloor.RecentlyMoved[1].Workflow != "feedback-flow" || prodFloor.RecentlyMoved[1].CurrentStatus != "Filed to Backlog" || prodFloor.RecentlyMoved[1].Slot != cockpit.SlotLinuxVM {
-		t.Errorf("recently moved[1] feedback-flow = %+v", prodFloor.RecentlyMoved[1])
+	if len(prodFloor.RecentlyMoved) != 1 {
+		t.Fatalf("recently moved len = %d (%+v), want 1", len(prodFloor.RecentlyMoved), prodFloor.RecentlyMoved)
+	}
+	if prodFloor.RecentlyMoved[0].IssueID != "SAC-472" || prodFloor.RecentlyMoved[0].Workflow != "feedback-flow" || prodFloor.RecentlyMoved[0].CurrentStatus != "Filed to Backlog" || prodFloor.RecentlyMoved[0].Slot != cockpit.SlotLinuxVM {
+		t.Errorf("recently moved[0] feedback-flow = %+v", prodFloor.RecentlyMoved[0])
 	}
 
 	// 2. Staging floor has distinct canary runs.
@@ -69,8 +72,11 @@ func TestDemoMode_EndToEndSmoke(t *testing.T) {
 	if stgFloor.Env != "staging" || len(stgFloor.ActiveQueued) != 1 || stgFloor.ActiveQueued[0].IssueID != "SAC-450" {
 		t.Fatalf("staging floor active = %+v", stgFloor.ActiveQueued)
 	}
-	if len(stgFloor.RecentlyMoved) != 1 || stgFloor.RecentlyMoved[0].IssueID != "SAC-448" {
-		t.Errorf("staging recently moved = %+v", stgFloor.RecentlyMoved)
+	if len(stgFloor.InTesting) != 1 || stgFloor.InTesting[0].IssueID != "SAC-448" {
+		t.Errorf("staging in testing = %+v", stgFloor.InTesting)
+	}
+	if len(stgFloor.RecentlyMoved) != 0 {
+		t.Errorf("staging recently moved = %+v, want empty", stgFloor.RecentlyMoved)
 	}
 
 	// 3. SAC-345 run detail matches 5-phase history, 5 design steps, 6 adversary findings, $0.38 / 142K TOK, 3 initial activity items.

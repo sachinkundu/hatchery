@@ -206,6 +206,31 @@
           <div id="list-active-queued" class="section-rows"></div>
         </section>
 
+        <!-- In Testing (Hidden when 0 items; collapsible with persisted fold state) -->
+        <section id="section-in-testing" class="floor-section floor-section--testing" aria-labelledby="heading-in-testing" hidden>
+          <div class="section-header section-header--collapsible mono-font">
+            <h2 id="heading-in-testing" class="section-heading section-heading--toggle">
+              <button
+                type="button"
+                id="testing-fold-toggle"
+                class="section-toggle-btn"
+                aria-expanded="true"
+                aria-controls="testing-fold-body"
+              >
+                <svg class="disclosure-chevron testing-fold-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true" focusable="false">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M9 6l6 6-6 6"/>
+                </svg>
+                <span class="slot-dot dot-gold" aria-hidden="true"></span>
+                <span>In Testing</span>
+                <span id="count-in-testing" class="section-count tabular">(0)</span>
+              </button>
+            </h2>
+          </div>
+          <div id="testing-fold-body" class="testing-fold-body">
+            <div id="list-in-testing" class="section-rows"></div>
+          </div>
+        </section>
+
         <!-- Recently Completed (Auto-folded, capped at top 20 with link to All Completed view) -->
         <section id="section-recently-moved" class="floor-section floor-section--last" aria-labelledby="heading-recently-moved">
           <div class="section-header section-header--collapsible mono-font">

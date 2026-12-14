@@ -519,9 +519,12 @@ func TestProjectFloor_ThreeSectionsAndZeroTelemetryURLs(t *testing.T) {
 		t.Errorf("ActiveQueued[3] = %+v", floor.ActiveQueued[3])
 	}
 
-	// Verify RecentlyMoved.
-	if len(floor.RecentlyMoved) != 1 || floor.RecentlyMoved[0].RowState != rowStateTesting || floor.RecentlyMoved[0].CurrentStatus != "PR #29 auto-merged" {
-		t.Errorf("RecentlyMoved = %+v", floor.RecentlyMoved)
+	// Verify InTesting and RecentlyMoved.
+	if len(floor.InTesting) != 1 || floor.InTesting[0].RowState != rowStateTesting || floor.InTesting[0].CurrentStatus != "PR #29 auto-merged" {
+		t.Errorf("InTesting = %+v", floor.InTesting)
+	}
+	if len(floor.RecentlyMoved) != 0 {
+		t.Errorf("RecentlyMoved = %+v, want empty", floor.RecentlyMoved)
 	}
 
 	// Ensure serialized JSON contains zero Hatchet or Langfuse URLs and uses expected snake_case keys.
@@ -535,7 +538,7 @@ func TestProjectFloor_ThreeSectionsAndZeroTelemetryURLs(t *testing.T) {
 			t.Errorf("serialized FloorResponse contains forbidden telemetry substring %q", forbidden)
 		}
 	}
-	for _, wantKey := range []string{`"active_and_queued"`, `"needs_you"`, `"failed"`, `"recently_moved"`, `"linux_vm"`, `"macos_ios"`, `"total_projects"`} {
+	for _, wantKey := range []string{`"active_and_queued"`, `"needs_you"`, `"failed"`, `"in_testing"`, `"recently_moved"`, `"linux_vm"`, `"macos_ios"`, `"total_projects"`} {
 		if !strings.Contains(string(rawJSON), wantKey) {
 			t.Errorf("serialized FloorResponse missing JSON key %s", wantKey)
 		}
@@ -928,8 +931,11 @@ func TestProjectFloor_SuppressesSupersededFailedRuns(t *testing.T) {
 	if len(floor.ActiveQueued) != 1 || floor.ActiveQueued[0].RunID != "sac-351-active" {
 		t.Fatalf("ActiveQueued = %+v, want sac-351-active", floor.ActiveQueued)
 	}
-	if len(floor.RecentlyMoved) != 2 || floor.RecentlyMoved[0].RunID != "sac-353-cancelled" || floor.RecentlyMoved[1].RunID != "sac-485-new-ok" {
-		t.Fatalf("RecentlyMoved = %+v, want [sac-353-cancelled, sac-485-new-ok]", floor.RecentlyMoved)
+	if len(floor.InTesting) != 1 || floor.InTesting[0].RunID != "sac-485-new-ok" {
+		t.Fatalf("InTesting = %+v, want [sac-485-new-ok]", floor.InTesting)
+	}
+	if len(floor.RecentlyMoved) != 1 || floor.RecentlyMoved[0].RunID != "sac-353-cancelled" {
+		t.Fatalf("RecentlyMoved = %+v, want [sac-353-cancelled]", floor.RecentlyMoved)
 	}
 }
 
@@ -1636,5 +1642,57 @@ func TestProjectFloor_AuthoritativeChildSandboxSlotOwnership(t *testing.T) {
 	}, "prod", projects[0], now)
 	if queuedDetail.RunState != rowStateQueued {
 		t.Fatalf("RunDetail.RunState = %q, want %q", queuedDetail.RunState, rowStateQueued)
+	}
+}
+
+func TestProjectFloor_InTestingRoutingAndDoneTransition(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-15 * time.Minute)
+	finishedTesting := now.Add(-2 * time.Minute)
+	finishedDone := now.Add(-5 * time.Minute)
+
+	projects := []ProjectMeta{
+		{Name: "hatchery", Repo: "sachin/hatchery", CodeRunner: "linux", Env: "prod"},
+	}
+
+	testingRun := RawRun{
+		RunID:      "run-testing-1",
+		Workflow:   workflowBugFlow,
+		Status:     statusCompleted,
+		CreatedAt:  started,
+		StartedAt:  &started,
+		FinishedAt: &finishedTesting,
+		Input:      map[string]any{"issue_id": "SAC-519", "repo": "sachin/hatchery", "title": "Fix Floor testing queue"},
+		Output:     map[string]any{"final_state": "Testing", "code_pr_number": 42, "auto_merged": true},
+	}
+	doneRun := RawRun{
+		RunID:      "run-done-1",
+		Workflow:   workflowDevFlow,
+		Status:     statusCompleted,
+		CreatedAt:  started,
+		StartedAt:  &started,
+		FinishedAt: &finishedDone,
+		Input:      map[string]any{"issue_id": "SAC-518", "repo": "sachin/hatchery", "title": "Already verified"},
+		Output:     map[string]any{"final_state": "Done", "code_pr_number": 41},
+	}
+
+	floor := ProjectFloor([]RawRun{testingRun, doneRun}, "prod", false, projects, FloorFilter{}, now)
+	if len(floor.InTesting) != 1 || floor.InTesting[0].RunID != "run-testing-1" || floor.InTesting[0].RowState != rowStateTesting {
+		t.Fatalf("InTesting = %+v, want [run-testing-1]", floor.InTesting)
+	}
+	if len(floor.RecentlyMoved) != 1 || floor.RecentlyMoved[0].RunID != "run-done-1" || floor.RecentlyMoved[0].RowState != rowStateDone {
+		t.Fatalf("RecentlyMoved = %+v, want [run-done-1] (excluding testing)", floor.RecentlyMoved)
+	}
+
+	// Verify that once verified Done, the run transitions out of InTesting into RecentlyMoved.
+	testingRun.Output["final_state"] = "Done"
+	floorAfter := ProjectFloor([]RawRun{testingRun, doneRun}, "prod", false, projects, FloorFilter{}, now)
+	if len(floorAfter.InTesting) != 0 {
+		t.Fatalf("InTesting after Done = %+v, want empty", floorAfter.InTesting)
+	}
+	if len(floorAfter.RecentlyMoved) != 2 || floorAfter.RecentlyMoved[0].RunID != "run-testing-1" || floorAfter.RecentlyMoved[0].RowState != rowStateDone {
+		t.Fatalf("RecentlyMoved after Done = %+v, want run-testing-1 first as rowStateDone", floorAfter.RecentlyMoved)
 	}
 }

@@ -4,6 +4,7 @@
 
   const THEME_STORAGE_KEY = 'hatchery-cockpit-theme';
   const DETAILS_COLLAPSED_STORAGE_KEY = 'hatchery-cockpit-details-collapsed';
+  const TESTING_COLLAPSED_STORAGE_KEY = 'hatchery-cockpit-testing-collapsed';
   const FLOOR_RECENT_LIMIT = 20;
   const SEARCH_DEBOUNCE_MS = 150;
   const VALID_VIEWS = new Set(['floor', 'completed', 'settings']);
@@ -18,6 +19,7 @@
     view: 'floor',
     settingsTab: 'models',
     completedOutcome: 'all',
+    testingExpanded: true,
     recentExpanded: false,
     detailsCollapsed: false,
     project: '',
@@ -324,7 +326,7 @@
     }
     setState({ completedOutcome: normalized });
     syncOutcomeButtons();
-    renderAllCompletedView(Array.isArray(state.floor && state.floor.recently_moved) ? state.floor.recently_moved : []);
+    renderAllCompletedView(allCompletedItems(state.floor));
     if (!opts.skipURLSync) {
       syncURL(opts.replace ? 'replace' : 'push');
     }
@@ -1055,6 +1057,40 @@
     listEl.innerHTML = htmlParts.join('');
   }
 
+  function readStoredTestingCollapsed() {
+    try {
+      return globalThis.localStorage && globalThis.localStorage.getItem(TESTING_COLLAPSED_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  }
+
+  function syncTestingFoldState() {
+    const toggleBtn = byId('testing-fold-toggle');
+    const foldBody = byId('testing-fold-body');
+    if (toggleBtn) {
+      toggleBtn.setAttribute('aria-expanded', state.testingExpanded ? 'true' : 'false');
+    }
+    if (foldBody) {
+      foldBody.hidden = !state.testingExpanded;
+    }
+  }
+
+  function setTestingExpanded(expanded, persist) {
+    const next = Boolean(expanded);
+    setState({ testingExpanded: next });
+    if (persist !== false) {
+      try {
+        if (globalThis.localStorage) {
+          globalThis.localStorage.setItem(TESTING_COLLAPSED_STORAGE_KEY, next ? 'false' : 'true');
+        }
+      } catch {
+        // Ignore storage errors in restricted browsing modes.
+      }
+    }
+    syncTestingFoldState();
+  }
+
   function syncRecentFoldState() {
     const toggleBtn = byId('recent-fold-toggle');
     const foldBody = byId('recent-fold-body');
@@ -1084,6 +1120,31 @@
       renderFailedRow,
       'No failed runs.'
     );
+  }
+
+  function renderInTestingSection(testingItems) {
+    const safeItems = Array.isArray(testingItems) ? testingItems : [];
+    const testingSection = byId('section-in-testing');
+    if (testingSection) {
+      testingSection.hidden = safeItems.length === 0;
+    }
+    renderSectionList(
+      'list-in-testing',
+      'count-in-testing',
+      safeItems,
+      renderRecentlyMovedRow,
+      'No runs in testing.'
+    );
+    syncTestingFoldState();
+  }
+
+  function allCompletedItems(floor) {
+    if (!floor || typeof floor !== 'object') {
+      return [];
+    }
+    const testing = Array.isArray(floor.in_testing) ? floor.in_testing : [];
+    const recent = Array.isArray(floor.recently_moved) ? floor.recently_moved : [];
+    return testing.concat(recent);
   }
 
   function renderRecentlyMovedSection(recentItems) {
@@ -1306,8 +1367,9 @@
       renderActiveOrQueuedRow,
       state.loading ? 'Loading active runs...' : 'No active or queued runs.'
     );
+    renderInTestingSection(floor.in_testing);
     renderRecentlyMovedSection(floor.recently_moved);
-    renderAllCompletedView(floor.recently_moved);
+    renderAllCompletedView(allCompletedItems(floor));
   }
 
   /* Inspection Sheet & Selection */
@@ -1319,6 +1381,7 @@
       state.floor.needs_you,
       state.floor.failed,
       state.floor.active_and_queued,
+      state.floor.in_testing,
       state.floor.recently_moved,
     ];
     for (const list of buckets) {
@@ -1765,6 +1828,13 @@
       floorPane.addEventListener('keydown', handleFloorRowKeydown);
     }
 
+    const testingFoldToggle = byId('testing-fold-toggle');
+    if (testingFoldToggle) {
+      testingFoldToggle.addEventListener('click', () => {
+        setTestingExpanded(!state.testingExpanded);
+      });
+    }
+
     const recentFoldToggle = byId('recent-fold-toggle');
     if (recentFoldToggle) {
       recentFoldToggle.addEventListener('click', () => {
@@ -1893,11 +1963,13 @@
   function boot() {
     state.theme = readCurrentTheme();
     state.detailsCollapsed = readStoredDetailsCollapsed();
+    state.testingExpanded = !readStoredTestingCollapsed();
     hydrateInitialParams();
     syncThemeButtons(state.theme);
     syncTenantButtons();
     syncDetailsCollapsedState();
     syncViewState();
+    syncTestingFoldState();
     syncRecentFoldState();
     syncSearchClearButton();
     syncMobileSheetState();
@@ -1921,6 +1993,7 @@
     setEnv,
     setView,
     setCompletedOutcome,
+    setTestingExpanded,
     setRecentExpanded,
     setDetailsCollapsed,
     goHome,
