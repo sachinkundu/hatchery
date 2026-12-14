@@ -33,38 +33,68 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Code style (gofmt & goimports)
-        run: make fmt-check
+      - name: Parallel static, tidy & cross-OS build/vet/test-compile checks
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+
+          make fmt-check >"${tmpdir}/fmt-check.log" 2>&1 &
+          pid_fmt=$!
+
+          make tidy-check >"${tmpdir}/tidy-check.log" 2>&1 &
+          pid_tidy=$!
+
+          (GOOS=linux go vet ./... && GOOS=linux go build ./... && GOOS=linux go test -exec=true -run='^$' ./...) >"${tmpdir}/linux-checks.log" 2>&1 &
+          pid_linux=$!
+
+          (GOOS=darwin go vet ./... && GOOS=darwin go build ./... && GOOS=darwin go test -exec=true -run='^$' ./...) >"${tmpdir}/darwin-checks.log" 2>&1 &
+          pid_darwin=$!
+
+          rc=0
+          rc_fmt=0; wait "${pid_fmt}" || rc_fmt=$?
+          rc_tidy=0; wait "${pid_tidy}" || rc_tidy=$?
+          rc_linux=0; wait "${pid_linux}" || rc_linux=$?
+          rc_darwin=0; wait "${pid_darwin}" || rc_darwin=$?
+
+          for pair in "fmt-check:${rc_fmt}" "tidy-check:${rc_tidy}" "linux-checks:${rc_linux}" "darwin-checks:${rc_darwin}"; do
+            name="${pair%%:*}"
+            code="${pair#*:}"
+            echo "=== ${name} (exit ${code}) ==="
+            cat "${tmpdir}/${name}.log"
+            if [ "${code}" -ne 0 ]; then
+              rc=1
+            fi
+          done
+
+          exit "${rc}"
 
       - name: Lint, complexity & gosec (linux & darwin)
         run: |
           GOOS=linux golangci-lint run --output.text.path=stdout --output.checkstyle.path=golangci-lint-linux.xml ./...
           GOOS=darwin golangci-lint run --output.text.path=stdout --output.checkstyle.path=golangci-lint-darwin.xml ./...
 
-      - name: Go vet (linux & darwin)
-        run: make vet
-
-      - name: Build (linux & darwin)
-        run: make build
-
-      - name: Tests (race, coverage & cross-OS compile)
+      - name: Tests (race & coverage)
         run: |
-          make test-compile
           set -o pipefail
           go test -race -coverprofile=coverage.out -json ./... | tee test-report.json | jq -r 'select(.Action == "pass" or .Action == "fail" or .Action == "skip") | select(.Test != null) | "[\(.Action | ascii_upcase)] \(.Package)/\(.Test) (\(.Elapsed // 0)s)"'
-
-      - name: Module tidiness
-        run: make tidy-check
 
       - name: Publish quality summary
         if: always()
         run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+
+          gocyclo -top 10 . >"${tmpdir}/gocyclo.txt" 2>&1 &
+          pid_gocyclo=$!
+          gocognit -top 10 . >"${tmpdir}/gocognit.txt" 2>&1 &
+          pid_gocognit=$!
+
           {
             echo "## Hatchery Code Quality Summary"
             echo ""
             echo "**SonarQube Dashboard:** https://homedesktop.tailde98db.ts.net:8461/dashboard?id=hatchery"
             echo ""
-            if [ -f test-report.json ]; then
+            if [ -f test-report.json ] && [ -f coverage.out ]; then
               PASSED=$(jq -s '[.[] | select(.Action == "pass" and .Test != null)] | length' test-report.json)
               FAILED=$(jq -s '[.[] | select(.Action == "fail" and .Test != null)] | length' test-report.json)
               SKIPPED=$(jq -s '[.[] | select(.Action == "skip" and .Test != null)] | length' test-report.json)
@@ -81,16 +111,18 @@ jobs:
               echo "| Statement coverage (Linux host) | ${TOTAL_COV} |"
               echo ""
             fi
+            wait "${pid_gocyclo}" || true
+            wait "${pid_gocognit}" || true
             echo "### Top Cyclomatic Complexity (\`gocyclo\`)"
             echo ""
             echo '```text'
-            gocyclo -top 10 .
+            cat "${tmpdir}/gocyclo.txt"
             echo '```'
             echo ""
             echo "### Top Cognitive Complexity (\`gocognit\`)"
             echo ""
             echo '```text'
-            gocognit -top 10 .
+            cat "${tmpdir}/gocognit.txt"
             echo '```'
           } >> "${GITHUB_STEP_SUMMARY}"
 
@@ -120,7 +152,6 @@ jobs:
 
   security:
     name: Security scans
-    needs: [quality]
     runs-on: ubuntu-latest
     container:
       image: hatchery-ci:go1.26
@@ -134,11 +165,33 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Go vulnerability check (govulncheck)
-        run: govulncheck ./...
+      - name: Parallel security scans (govulncheck, gitleaks, trivy)
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
 
-      - name: Secret scan (gitleaks)
-        run: gitleaks git --verbose .
+          govulncheck ./... >"${tmpdir}/govulncheck.log" 2>&1 &
+          pid_vuln=$!
 
-      - name: Dependency, Dockerfile & secret scan (trivy)
-        run: trivy fs --scanners vuln,misconfig,secret --severity HIGH,CRITICAL --exit-code 1 .
+          gitleaks git --verbose . >"${tmpdir}/gitleaks.log" 2>&1 &
+          pid_gitleaks=$!
+
+          trivy fs --scanners vuln,misconfig,secret --severity HIGH,CRITICAL --exit-code 1 . >"${tmpdir}/trivy.log" 2>&1 &
+          pid_trivy=$!
+
+          rc=0
+          rc_vuln=0; wait "${pid_vuln}" || rc_vuln=$?
+          rc_gitleaks=0; wait "${pid_gitleaks}" || rc_gitleaks=$?
+          rc_trivy=0; wait "${pid_trivy}" || rc_trivy=$?
+
+          for pair in "govulncheck:${rc_vuln}" "gitleaks:${rc_gitleaks}" "trivy:${rc_trivy}"; do
+            name="${pair%%:*}"
+            code="${pair#*:}"
+            echo "=== ${name} (exit ${code}) ==="
+            cat "${tmpdir}/${name}.log"
+            if [ "${code}" -ne 0 ]; then
+              rc=1
+            fi
+          done
+
+          exit "${rc}"
