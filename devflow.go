@@ -640,6 +640,7 @@ type devFlowState struct {
 	ReviewFeedback             string                `json:"review_feedback,omitempty"`
 	DemoVerdict                string                `json:"demo_verdict,omitempty"`
 	DemoFeedback               string                `json:"demo_feedback,omitempty"`
+	DemoNotes                  []string              `json:"demo_notes,omitempty"`
 	CIPassed                   bool                  `json:"ci_passed,omitempty"`
 	CICycles                   int                   `json:"ci_cycles,omitempty"`
 	VerifiedLocalCISHA         string                `json:"verified_local_ci_sha,omitempty"`

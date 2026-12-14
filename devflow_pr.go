@@ -504,18 +504,20 @@ func runPRFeedbackLoop(
 		if err != nil {
 			return "", fmt.Errorf("pr-feedback-review round %d cycle %d: %w", round, cycle, err)
 		}
+		if codeVerdict.Verdict != "approve" {
+			reviewFeedback = codeVerdict.Feedback
+			demoFeedback = ""
+			continue
+		}
 		demoApproved, nextDemoFeedback, err := verifyPRFeedbackDemo(ctx, rt, in, state, verifyDemo, round, cycle, stepCycle)
 		if err != nil {
 			return "", err
 		}
 		demoFeedback = nextDemoFeedback
-		if codeVerdict.Verdict == "approve" && demoApproved {
+		if demoApproved {
 			return summary, nil
 		}
 		reviewFeedback = ""
-		if codeVerdict.Verdict != "approve" {
-			reviewFeedback = codeVerdict.Feedback
-		}
 	}
 	return summary, nil
 }
@@ -537,6 +539,7 @@ func verifyPRFeedbackDemo(
 	}
 	state.DemoVerdict = demoVerdict.Verdict
 	state.DemoFeedback = demoVerdict.Feedback
+	state.DemoNotes = collectDemoNonBlockingNotes(demoVerdict)
 	if demoVerdict.Verdict == "approve" {
 		return true, "", nil
 	}

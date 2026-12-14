@@ -93,41 +93,63 @@ func runCodeReviewAndReviseLoop(
 		state.ReviewVerdict = codeVerdict.Verdict
 		state.ReviewFeedback = codeVerdict.Feedback
 
-		// Run clean-slate demo replay on cycle 1 or whenever tracked repository code changed;
-		// preserve existing .hatchery/demo/assets on demo-only fix cycles so fixing demo.md
-		// or a single failed capture does not wipe and re-record every passing screenshot.
-		cleanSlate := tracker.needsCleanSlateDemo(cycle, state.HeadSHA)
-		demoVerdict, err := runSandboxedDemoVerifyWithMode(ctx, codeRT, in, state, cycle, "In Progress", cleanSlate)
-		if err != nil {
-			return err
-		}
-		tracker.lastDemoSHA = strings.TrimSpace(state.HeadSHA)
-		state.DemoVerdict = demoVerdict.Verdict
-		state.DemoFeedback = demoVerdict.Feedback
+		var demoVerdict reviewVerdict
+		if codeVerdict.Verdict == "approve" {
+			// Demo is the LAST step: run clean-slate demo replay only after code review
+			// is clean (or whenever tracked repository code changed); preserve existing
+			// .hatchery/demo/assets on demo-only fix cycles so fixing demo.md or a
+			// single failed capture does not wipe and re-record every passing screenshot.
+			cleanSlate := tracker.needsCleanSlateDemo(cycle, state.HeadSHA)
+			demoVerdict, err = runSandboxedDemoVerifyWithMode(ctx, codeRT, in, state, cycle, "In Progress", cleanSlate)
+			if err != nil {
+				return err
+			}
+			tracker.lastDemoSHA = strings.TrimSpace(state.HeadSHA)
+			state.DemoVerdict = demoVerdict.Verdict
+			state.DemoFeedback = demoVerdict.Feedback
+			state.DemoNotes = collectDemoNonBlockingNotes(demoVerdict)
 
-		bothApproved := codeVerdict.Verdict == "approve" && demoVerdict.Verdict == "approve"
-		if bothApproved || state.ImplCycles >= in.MaxImplCycles {
+			if demoVerdict.Verdict == "approve" {
+				codeRT.recordStageFirstPass(ctx, "code-review", cycle, true)
+				codeRT.recordStageFirstPass(ctx, "demo-verify", cycle, true)
+				return nil
+			}
+		}
+
+		if state.ImplCycles >= in.MaxImplCycles {
 			codeRT.recordStageFirstPass(ctx, "code-review", cycle, codeVerdict.Verdict == "approve")
-			codeRT.recordStageFirstPass(ctx, "demo-verify", cycle, demoVerdict.Verdict == "approve")
+			if codeVerdict.Verdict == "approve" {
+				codeRT.recordStageFirstPass(ctx, "demo-verify", cycle, demoVerdict.Verdict == "approve")
+			}
 			return nil
 		}
 
-		prevSHA := strings.TrimSpace(state.HeadSHA)
-		combinedFeedback := combineVerificationFeedback(codeVerdict, demoVerdict)
-		if err := runSingleImplementCycle(ctx, codeRT, in, state, combinedFeedback); err != nil {
-			return err
-		}
-		if err := pushImplementationPatch(ctx, codeRT, state); err != nil {
-			return err
-		}
-		if err := refreshProjectRootfsImage(ctx, codeRT, state); err != nil {
-			return fmt.Errorf("code-review: %w", err)
-		}
-		codeRT = codeRT.withProjectImage(state.effectiveRootfsImage())
-		if err := runRevisionCIIfPushed(ctx, &codeRT, in, state, prevSHA); err != nil {
+		if err := runCodeReviewRevisionStep(ctx, &codeRT, in, state, codeVerdict, demoVerdict); err != nil {
 			return err
 		}
 	}
+}
+
+func runCodeReviewRevisionStep(
+	ctx hatchet.DurableContext,
+	codeRT *devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	codeVerdict, demoVerdict reviewVerdict,
+) error {
+	prevSHA := strings.TrimSpace(state.HeadSHA)
+	combinedFeedback := combineVerificationFeedback(codeVerdict, demoVerdict)
+	if err := runSingleImplementCycle(ctx, *codeRT, in, state, combinedFeedback); err != nil {
+		return err
+	}
+	if err := pushImplementationPatch(ctx, *codeRT, state); err != nil {
+		return err
+	}
+	if err := refreshProjectRootfsImage(ctx, *codeRT, state); err != nil {
+		return fmt.Errorf("code-review: %w", err)
+	}
+	*codeRT = codeRT.withProjectImage(state.effectiveRootfsImage())
+	return runRevisionCIIfPushed(ctx, codeRT, in, state, prevSHA)
 }
 
 func runRevisionCIIfPushed(

@@ -30,7 +30,7 @@ func appSupportDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(home, "Library", "Application Support", "hatchery-ios")
+	dir := filepath.Join(home, "hatchery-ios")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
 	}

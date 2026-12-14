@@ -210,18 +210,79 @@ func runSandboxedDemoVerifyWithMode(
 	if err != nil {
 		return reviewVerdict{}, fmt.Errorf("demo-verify cycle %d: %w", cycle, err)
 	}
-	verdict, triageCost := triageReviewVerdictIfNeeded(ctx, codeRT, in, state, minorTriageSpec{
-		Workflow:     "dev-flow",
-		Stage:        "demo-verify",
-		Cycle:        cycle,
-		AuthorRole:   "implementer",
-		AuthorModel:  in.Models.Implementer,
-		ResumeFrom:   state.codeWorkspaceID(),
-		RestoreState: restoreState,
-	}, verdict)
+	verdict = triageDemoVerifyVerdict(ctx, state, cycle, verdict)
 	state.Trace = append(state.Trace, fmt.Sprintf("demo-verify:%d:%s", cycle, verdict.Verdict))
-	codeRT.emitAdversaryFindings(ctx, state.IssueID, "build", "demo-verify", in.Models.DemoVerifier, verdict, codeRT.verdictCostUSD(in.Models.DemoVerifier, out)+triageCost)
+	codeRT.emitAdversaryFindings(ctx, state.IssueID, "build", "demo-verify", in.Models.DemoVerifier, verdict, codeRT.verdictCostUSD(in.Models.DemoVerifier, out))
 	return verdict, nil
+}
+
+// triageDemoVerifyVerdict prevents non-blocking/minor demo findings from triggering
+// an automated fix-and-redemo loop. When demo-verify returns "revise" with only
+// non-blocking findings (and no blocking findings or unstructured issues), it converts
+// the verdict to "approve" so the notes surface in the PR Review / Demo Walkthrough.
+func triageDemoVerifyVerdict(ctx hatchet.Context, state *devFlowState, cycle int, verdict reviewVerdict) reviewVerdict {
+	if verdict.Verdict != "revise" {
+		return verdict
+	}
+	classified := classifyReviewFindings(verdict)
+	if len(classified.Blocking) > 0 {
+		if len(classified.NonBlocking) > 0 {
+			verdict.Feedback = formatMixedSeverityFeedback(classified)
+			state.Trace = append(state.Trace, fmt.Sprintf("demo-verify:%d:mixed-blocking", cycle))
+		}
+		return verdict
+	}
+	if len(classified.NonBlocking) == 0 || len(verdict.Issues) > 0 {
+		return verdict
+	}
+	verdict.Verdict = "approve"
+	verdict.Resolution = reviewResolutionAutoApprovedMinor
+	if base := strings.TrimSpace(verdict.Summary); base == "" {
+		verdict.Summary = "Approved with non-blocking demo notes"
+	} else {
+		verdict.Summary = "Approved with non-blocking demo notes: " + base
+	}
+	state.Trace = append(state.Trace, fmt.Sprintf("demo-verify:%d:non-blocking-approved", cycle))
+	if ctx != nil {
+		ctx.Log(fmt.Sprintf("[demo-verify] cycle %d: %d non-blocking finding(s) surfaced to PR walkthrough without triggering automated fix loop", cycle, len(classified.NonBlocking)))
+	}
+	return verdict
+}
+
+func collectDemoNonBlockingNotes(verdict reviewVerdict) []string {
+	if verdict.Verdict != "approve" {
+		return nil
+	}
+	var notes []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		if _, exists := seen[trimmed]; exists {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		notes = append(notes, trimmed)
+	}
+	for _, n := range verdict.Notes {
+		add(n)
+	}
+	for _, w := range verdict.Warnings {
+		trimmed := strings.TrimSpace(w)
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(trimmed), "warning:") {
+			trimmed = "Warning: " + trimmed
+		}
+		add(trimmed)
+	}
+	for _, f := range verdict.Findings {
+		add(formatSingleFindingMarkdown(f))
+	}
+	return notes
 }
 
 func refreshDemoAfterCIFix(ctx hatchet.Context, rt devFlowRuntime, state *devFlowState) {
@@ -593,6 +654,18 @@ func extractLocalVisualAssetName(rawTarget string) (string, bool) {
 func formatDemoPRBody(state devFlowState, demoMarkdown string) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(demoMarkdown))
+	if len(state.DemoNotes) > 0 {
+		var rendered []string
+		for _, note := range state.DemoNotes {
+			if trimmed := strings.TrimSpace(note); trimmed != "" {
+				rendered = append(rendered, "- "+trimmed)
+			}
+		}
+		if len(rendered) > 0 {
+			b.WriteString("\n\n### Demo Verification Notes (Non-Blocking)\n\n")
+			b.WriteString(strings.Join(rendered, "\n"))
+		}
+	}
 
 	var refs []string
 	if state.IssueURL != "" {

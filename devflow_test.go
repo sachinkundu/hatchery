@@ -4703,7 +4703,7 @@ func TestCodeReviewRevisionLoopsThroughCI(t *testing.T) {
 		t.Fatalf("handleCodeReview: %v", err)
 	}
 	wantStages := []string{
-		"code-review:1", "demo-run:1", "demo-verify:1",
+		"code-review:1",
 		"implement:2", "push-pr:2", "verify-ci:1",
 		"code-review:2", "demo-run:2", "demo-verify:2",
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
@@ -19,10 +20,11 @@ const (
 )
 
 type macCloudScalerEnv struct {
-	ProviderName string
-	NoMac        maccloud.NoMacConfig
-	Start        maccloud.StartRequest
-	Bootstrap    maccloud.BootstrapConfig
+	ProviderName        string
+	BurstQueueThreshold int
+	NoMac               maccloud.NoMacConfig
+	Start               maccloud.StartRequest
+	Bootstrap           maccloud.BootstrapConfig
 }
 
 func loadMacCloudScalerConfig() (macCloudScalerEnv, bool, error) {
@@ -54,9 +56,19 @@ func loadNoMacScalerConfig() (macCloudScalerEnv, bool, error) {
 		return macCloudScalerEnv{}, false, errors.New("HATCHERY_MAC_CLOUD_PROVIDER=nomac requires HATCHET_IOS_CLOUD_TOKEN or HATCHET_CLIENT_TOKEN")
 	}
 
+	burstThreshold := 0
+	if raw := strings.TrimSpace(os.Getenv("HATCHERY_MAC_CLOUD_BURST_THRESHOLD")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			return macCloudScalerEnv{}, false, fmt.Errorf("invalid HATCHERY_MAC_CLOUD_BURST_THRESHOLD %q (want integer >= 1)", raw)
+		}
+		burstThreshold = n
+	}
+
 	drive := cmp.Or(strings.TrimSpace(os.Getenv("HATCHERY_NOMAC_DRIVE")), maccloud.DefaultDriveName)
 	cfg := macCloudScalerEnv{
-		ProviderName: "nomac",
+		ProviderName:        "nomac",
+		BurstQueueThreshold: burstThreshold,
 		NoMac: maccloud.NoMacConfig{
 			BaseURL:   strings.TrimSpace(os.Getenv("HATCHERY_NOMAC_BASE_URL")),
 			APIKey:    apiKey,
@@ -99,10 +111,11 @@ func startMacCloudScaler(ctx context.Context, client *hatchet.Client) error {
 	}
 	inspector := maccloud.NewHatchetQueueInspector(client)
 	scaler, err := maccloud.NewScaler(maccloud.ScalerConfig{
-		Provider:     provider,
-		Inspector:    inspector,
-		Bootstrap:    cfg.Bootstrap,
-		StartRequest: cfg.Start,
+		Provider:            provider,
+		Inspector:           inspector,
+		Bootstrap:           cfg.Bootstrap,
+		StartRequest:        cfg.Start,
+		BurstQueueThreshold: cfg.BurstQueueThreshold,
 	})
 	if err != nil {
 		return fmt.Errorf("create mac cloud failover scaler: %w", err)

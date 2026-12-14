@@ -332,6 +332,31 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		if err != nil || !strings.Contains(impl, "apply-change") || !strings.Contains(impl, "`make check`") || !strings.Contains(impl, ".hatchery/demo/run.sh") {
 			t.Fatalf("Implementer = (%q, %v)", impl, err)
 		}
+		assertContainsAll(t, "Implementer topo-sorted verification", impl, []string{
+			"topo-sorted verification order",
+			"Stage 1 — Static & Schema (Parallel)",
+			"`&` + `wait`",
+			"Stage 2 — Fast Targeted Unit Tests",
+			"-only-testing:",
+			"Stage 3 — Deadcode / Secondary Checks",
+			"periphery scan",
+			"Stage 4 — Demo Harness Pre-flight (No Simulator)",
+			"sh -n .hatchery/demo/run.sh",
+			"double-quoted",
+			"HATCHERY_IOS_SIM_LOCK",
+			"HATCHERY_IOS_DERIVED_DATA_DIR",
+			"HATCHERY_IOS_SIM_UDID",
+			"Stage 5 — Final Check (Once, No Simulator Demo Loop)",
+			"test-without-building",
+		})
+		s1 := strings.Index(impl, "Stage 1 — Static & Schema")
+		s2 := strings.Index(impl, "Stage 2 — Fast Targeted Unit Tests")
+		s3 := strings.Index(impl, "Stage 3 — Deadcode / Secondary Checks")
+		s4 := strings.Index(impl, "Stage 4 — Demo Harness Pre-flight")
+		s5 := strings.Index(impl, "Stage 5 — Final Check")
+		if s1 < 0 || s1 >= s2 || s2 >= s3 || s3 >= s4 || s4 >= s5 {
+			t.Fatalf("Implementer verification stages out of order: s1=%d s2=%d s3=%d s4=%d s5=%d", s1, s2, s3, s4, s5)
+		}
 		assertContainsNone(t, "non-iOS Implementer", impl, []string{".hatchery/design/approved", "sensoryFeedback", "accessibilityReduceMotion", "/usr/bin/lockf", "recordVideo", "libwebp"})
 
 		demoVer, err := r.Render(DemoVerifier, DemoVerifierData{
@@ -348,7 +373,14 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		if err != nil || !strings.Contains(demoVer, "read_file") || !strings.Contains(demoVer, "Anti-Slop Gate") || !strings.Contains(demoVer, "cycle 2") {
 			t.Fatalf("DemoVerifier = (%q, %v)", demoVer, err)
 		}
-		assertContainsAll(t, "non-iOS DemoVerifier", demoVer, []string{"Audit all four verification criteria"})
+		assertContainsAll(t, "non-iOS DemoVerifier", demoVer, []string{
+			"Audit all four verification criteria",
+			"Blocking vs. Non-Blocking Triage",
+			`Blocking failures (` + "`" + `"revise"` + "`" + `)`,
+			"App Crash / Broken Core Requirement",
+			`Non-blocking / minor / cosmetic / polish findings (` + "`" + `"approve"` + "`" + ` + structured notes)`,
+			"optional `notes` / `warnings` strings",
+		})
 		assertContainsNone(t, "non-iOS DemoVerifier", demoVer, []string{".hatchery/design/approved", "Criterion 5", "Multimodal iOS Design & Motion QA Critic", "Dynamic Type"})
 
 		codeRev, err := r.Render(CodeReviewer, CodeReviewerData{
@@ -439,6 +471,10 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		if err != nil || !strings.Contains(dpMac, "simctl bootstatus") || !strings.Contains(dpMac, "sips -Z 1280") {
 			t.Fatalf("DemoPlanner(macos) = (%q, %v)", dpMac, err)
 		}
+		assertContainsAll(t, "DemoPlanner(macos) env vars", dpMac, []string{
+			"HATCHERY_IOS_SIM_UDID",
+			"HATCHERY_IOS_DERIVED_DATA_DIR",
+		})
 
 		implMac, err := r.Render(Implementer, ImplementerData{
 			IssueID:       "SAC-10",
@@ -454,6 +490,12 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 		if err != nil || !strings.Contains(implMac, "simctl bootstatus") || !strings.Contains(implMac, "sips -Z 1280") {
 			t.Fatalf("Implementer(macos) = (%q, %v)", implMac, err)
 		}
+		assertContainsAll(t, "Implementer(macos) env vars & verify command", implMac, []string{
+			"`swift test`",
+			"HATCHERY_IOS_SIM_UDID",
+			"HATCHERY_IOS_DERIVED_DATA_DIR",
+			"HATCHERY_IOS_SIM_LOCK",
+		})
 	})
 
 	t.Run("ci_fixer & pr_feedback", func(t *testing.T) {

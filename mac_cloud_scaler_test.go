@@ -101,5 +101,19 @@ func TestLoadMacCloudScalerConfig(t *testing.T) {
 			cfg.Bootstrap.MeliousAPIKey != "sk-mel-cred" {
 			t.Fatalf("unexpected Bootstrap config: %+v", cfg.Bootstrap)
 		}
+		if cfg.BurstQueueThreshold != 0 {
+			t.Fatalf("default BurstQueueThreshold = %d, want 0 (defers to scaler default 1)", cfg.BurstQueueThreshold)
+		}
+
+		t.Setenv("HATCHERY_MAC_CLOUD_BURST_THRESHOLD", "3")
+		cfg, enabled, err = loadMacCloudScalerConfig()
+		if err != nil || !enabled || cfg.BurstQueueThreshold != 3 {
+			t.Fatalf("custom BurstQueueThreshold = (%d, %v, %v), want (3, true, nil)", cfg.BurstQueueThreshold, enabled, err)
+		}
+
+		t.Setenv("HATCHERY_MAC_CLOUD_BURST_THRESHOLD", "0")
+		if _, _, err := loadMacCloudScalerConfig(); err == nil {
+			t.Fatal("expected error for HATCHERY_MAC_CLOUD_BURST_THRESHOLD=0")
+		}
 	})
 }

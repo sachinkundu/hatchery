@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -120,6 +121,48 @@ func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir string) ([]stri
 	}
 
 	return env, microvm.RedactValues(secrets), nil
+}
+
+// applySlotEnv injects per-slot Simulator lock, DerivedData, and optional UDID
+// environment variables so concurrent local jobs do not collide.
+func applySlotEnv(env []string, cacheDir string, slot int) ([]string, error) {
+	if slot < 0 {
+		slot = 0
+	}
+	slotStr := strconv.Itoa(slot)
+	env = setEnvVar(env, "HATCHERY_IOS_SLOT", slotStr)
+	env = setEnvVar(env, "HATCHERY_IOS_SIM_LOCK", fmt.Sprintf("/tmp/hatchery-ios-sim-slot-%d.lock", slot))
+
+	if strings.TrimSpace(cacheDir) != "" {
+		derivedDataDir := filepath.Join(cacheDir, "slot-"+slotStr, "DerivedData")
+		if err := os.MkdirAll(derivedDataDir, 0750); err != nil {
+			return nil, fmt.Errorf("create per-slot DerivedData dir: %w", err)
+		}
+		env = setEnvVar(env, "HATCHERY_IOS_DERIVED_DATA_DIR", derivedDataDir)
+	}
+
+	if udid := resolveSlotSimUDID(slot); udid != "" {
+		env = setEnvVar(env, "HATCHERY_IOS_SIM_UDID", udid)
+	}
+	return env, nil
+}
+
+func resolveSlotSimUDID(slot int) string {
+	if slot < 0 {
+		return ""
+	}
+	if perSlot := strings.TrimSpace(os.Getenv(fmt.Sprintf("HATCHERY_IOS_SIM_UDID_%d", slot))); perSlot != "" {
+		return perSlot
+	}
+	rawList := strings.TrimSpace(os.Getenv("HATCHERY_IOS_SIM_UDIDS"))
+	if rawList == "" {
+		return ""
+	}
+	parts := strings.Split(rawList, ",")
+	if slot >= len(parts) {
+		return ""
+	}
+	return strings.TrimSpace(parts[slot])
 }
 
 func applyMacCredential(env []string, secrets map[string]string, cred, runtimeDir string) ([]string, error) {

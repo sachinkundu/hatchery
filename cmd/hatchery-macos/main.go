@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -40,17 +42,23 @@ const (
 	defaultTLSStrategy      = "tls"
 	defaultProfile          = "default"
 	iosScheduleTimeout      = 48 * time.Hour
-	iosExecutionTimeout     = 2*time.Hour + 10*time.Minute
-	defaultCommandLimit     = 2 * time.Hour
+	iosExecutionTimeout     = 24*time.Hour + 10*time.Minute
+	defaultCommandLimit     = 24 * time.Hour
+	defaultIdleTimeout      = 20 * time.Minute
 	macStreamPublishTimeout = 3 * time.Second
 	macStreamHeartbeatTick  = 2 * time.Second
 	macStreamQueueBuffer    = 128
 	macStreamSlotName       = "macos_ios"
+	defaultMacSlots         = 2
+	maxMacSlots             = 8
 )
 
 func main() {
+	slotsFlag := flag.Int("slots", 0, "number of concurrent iOS worker slots (overrides HATCHERY_IOS_SLOTS)")
+	flag.Parse()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := runWorker(ctx)
+	err := runWorker(ctx, *slotsFlag)
 	stop()
 	if err != nil {
 		log.Fatal(err)
@@ -162,7 +170,62 @@ func resolveMaxConcurrentRuns() (int32, error) {
 	return int32(n), nil //nolint:gosec // n verified in 1..8 above
 }
 
-func runWorker(ctx context.Context) error {
+func resolveMacSlots(flagSlots int) (int, error) {
+	if flagSlots != 0 {
+		if flagSlots < 1 || flagSlots > maxMacSlots {
+			return 0, fmt.Errorf("invalid -slots %d (want integer in 1..%d)", flagSlots, maxMacSlots)
+		}
+		return flagSlots, nil
+	}
+	raw := strings.TrimSpace(os.Getenv("HATCHERY_IOS_SLOTS"))
+	if raw == "" {
+		return defaultMacSlots, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > maxMacSlots {
+		return 0, fmt.Errorf("invalid HATCHERY_IOS_SLOTS %q (want integer in 1..%d)", raw, maxMacSlots)
+	}
+	return n, nil
+}
+
+type macSlotAllocator struct {
+	slots chan int
+}
+
+func newMacSlotAllocator(count int) *macSlotAllocator {
+	if count < 1 {
+		count = 1
+	}
+	ch := make(chan int, count)
+	for i := range count {
+		ch <- i
+	}
+	return &macSlotAllocator{slots: ch}
+}
+
+func (a *macSlotAllocator) Acquire(ctx context.Context) (int, error) {
+	if a == nil {
+		return 0, nil
+	}
+	select {
+	case slot := <-a.slots:
+		return slot, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func (a *macSlotAllocator) Release(slot int) {
+	if a == nil {
+		return
+	}
+	select {
+	case a.slots <- slot:
+	default:
+	}
+}
+
+func runWorker(ctx context.Context, flagSlots int) error {
 	if err := configureHatchetEnv(); err != nil {
 		return err
 	}
@@ -170,9 +233,16 @@ func runWorker(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	slots, err := resolveMacSlots(flagSlots)
+	if err != nil {
+		return err
+	}
 	maxRuns, err := resolveMaxConcurrentRuns()
 	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(os.Getenv("HATCHERY_IOS_MAX_CONCURRENT_RUNS")) == "" {
+		maxRuns = int32(slots) //nolint:gosec // slots is bounded to 1..maxMacSlots
 	}
 
 	client, err := hatchet.NewClient()
@@ -199,13 +269,14 @@ func runWorker(ctx context.Context) error {
 		LimitStrategy: &strategy,
 	})
 
+	slotAlloc := newMacSlotAllocator(slots)
 	streamPub := newHatchetMacStreamPublisher(client)
 	rawStreams := newHatchetRawStreamTransport(client)
 	sandbox := client.NewStandaloneTask("ios-sandbox-job", func(ctx hatchet.Context, input microvm.StepInput) (microvm.Result, error) {
 		if err := validateStepInput(input); err != nil {
 			return microvm.Result{}, err
 		}
-		return runIOSCommand(ctx, input, streamPub, rawStreams, workerID, tier)
+		return runIOSCommand(ctx, input, streamPub, rawStreams, workerID, tier, slotAlloc)
 	}, hatchet.WithScheduleTimeout(iosScheduleTimeout),
 		hatchet.WithExecutionTimeout(iosExecutionTimeout),
 		iosConcurrency,
@@ -224,6 +295,7 @@ func runWorker(ctx context.Context) error {
 	worker, err := client.NewWorker(
 		workerName,
 		hatchet.WithWorkflows(sandbox, readLog),
+		hatchet.WithSlots(slots),
 		hatchet.WithLabels(map[string]any{
 			"tier":      tier,
 			"worker_id": workerID,
@@ -233,7 +305,7 @@ func runWorker(ctx context.Context) error {
 		return fmt.Errorf("create Hatchet worker: %w", err)
 	}
 	worker.Use(instrumentor.Middleware())
-	log.Printf("starting %s (tier=%s worker_id=%s max_runs=%d) against %q", workerName, tier, workerID, maxRuns, os.Getenv("HATCHET_CLIENT_SERVER_URL")) //nolint:gosec // quoted server URL and validated worker metadata
+	log.Printf("starting %s (tier=%s worker_id=%s slots=%d max_runs=%d) against %q", workerName, tier, workerID, slots, maxRuns, os.Getenv("HATCHET_CLIENT_SERVER_URL")) //nolint:gosec // quoted server URL and validated worker metadata
 	if err := worker.StartBlocking(ctx); err != nil {
 		return fmt.Errorf("run Hatchet worker: %w", err)
 	}
@@ -259,6 +331,7 @@ func runIOSCommand(
 	pub macStreamPublisher,
 	rawStreams microvm.StreamTransport,
 	workerID, workerTier string,
+	slotAlloc *macSlotAllocator,
 ) (microvm.Result, error) {
 	base, err := jobsBaseDir()
 	if err != nil {
@@ -288,11 +361,21 @@ func runIOSCommand(
 	if err != nil {
 		return microvm.Result{}, err
 	}
+	slot, err := slotAlloc.Acquire(ctx)
+	if err != nil {
+		return microvm.Result{}, fmt.Errorf("acquire mac slot: %w", err)
+	}
+	defer slotAlloc.Release(slot)
+
+	env, err = applySlotEnv(env, cacheDir, slot)
+	if err != nil {
+		return microvm.Result{}, err
+	}
 	stage := strings.TrimSpace(input.Stage)
 	if stage == "" {
 		stage = "run"
 	}
-	ctx.Log(fmt.Sprintf("Running macOS/iOS job %s (stage=%s worker=%s tier=%s) in %s (artifacts at %s)", jobID, stage, workerID, workerTier, workDir, jobDir))
+	ctx.Log(fmt.Sprintf("Running macOS/iOS job %s (stage=%s worker=%s tier=%s slot=%d) in %s (artifacts at %s)", jobID, stage, workerID, workerTier, slot, workDir, jobDir))
 	return executeMacCommand(ctx, macExecSpec{
 		JobID:                jobID,
 		JobDir:               jobDir,
@@ -352,12 +435,80 @@ type macExecSpec struct {
 	Publisher            macStreamPublisher
 	LogPublisher         microvm.StreamPublisher
 	StreamBundlesApplied bool
+	IdleTimeout          time.Duration
+}
+
+var errIdleTimeout = errors.New("idle timeout")
+
+type activityWriter struct {
+	w       io.Writer
+	onWrite func()
+}
+
+func (a *activityWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && a.onWrite != nil {
+		a.onWrite()
+	}
+	return a.w.Write(p)
+}
+
+type idleWatchdog struct {
+	timeout time.Duration
+	timer   *time.Timer
+	mu      sync.Mutex
+	stopped bool
+	stopCh  chan struct{}
+	done    chan struct{}
+}
+
+func startIdleWatchdog(parent context.Context, timeout time.Duration, onTimeout func()) *idleWatchdog {
+	w := &idleWatchdog{
+		timeout: timeout,
+		timer:   time.NewTimer(timeout),
+		stopCh:  make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	go func() {
+		defer close(w.done)
+		select {
+		case <-w.timer.C:
+			onTimeout()
+		case <-w.stopCh:
+		case <-parent.Done():
+		}
+	}()
+	return w
+}
+
+func (w *idleWatchdog) Touch() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.stopped {
+		w.timer.Reset(w.timeout)
+	}
+}
+
+func (w *idleWatchdog) Stop() {
+	w.mu.Lock()
+	if !w.stopped {
+		w.stopped = true
+		w.timer.Stop()
+		close(w.stopCh)
+	}
+	w.mu.Unlock()
+	<-w.done
 }
 
 func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, error) {
 	createdAt := time.Now().UTC()
+	idleTimeout := spec.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
+	}
 	runCtx, cancel := context.WithTimeout(ctx, defaultCommandLimit)
 	defer cancel()
+	watchCtx, cancelWatch := context.WithCancelCause(runCtx)
+	defer cancelWatch(nil)
 
 	stdoutFile, err := os.OpenFile(filepath.Join(spec.JobDir, "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
@@ -374,16 +525,21 @@ func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, e
 	outCapture := executil.NewBoundedLogWriter(stdoutFile, microvm.MacMaxLogBytes, microvm.PreviewBytes, spec.Redact)
 	errCapture := executil.NewBoundedLogWriter(stderrFile, microvm.MacMaxLogBytes, microvm.PreviewBytes, spec.Redact)
 
-	tap := startMacLiveStreamTap(runCtx, ctx, spec)
+	tap := startMacLiveStreamTap(watchCtx, ctx, spec)
 	if tap != nil {
 		outCapture.SetLineObserver(tap.ObserveLine)
 	}
 
-	cmd := exec.CommandContext(runCtx, "/bin/zsh", "-lc", spec.Command) //nolint:gosec // macOS worker intentionally executes workflow shell commands
+	watchdog := startIdleWatchdog(watchCtx, idleTimeout, func() {
+		cancelWatch(fmt.Errorf("%w: no output for %s", errIdleTimeout, idleTimeout))
+	})
+	defer watchdog.Stop()
+
+	cmd := exec.CommandContext(watchCtx, "/bin/zsh", "-lc", spec.Command) //nolint:gosec // macOS worker intentionally executes workflow shell commands
 	cmd.Dir = spec.WorkDir
 	cmd.Env = spec.Env
-	cmd.Stdout = outCapture
-	cmd.Stderr = errCapture
+	cmd.Stdout = &activityWriter{w: outCapture, onWrite: watchdog.Touch}
+	cmd.Stderr = &activityWriter{w: errCapture, onWrite: watchdog.Touch}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
@@ -394,6 +550,7 @@ func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, e
 	cmd.WaitDelay = 5 * time.Second
 
 	runErr := cmd.Run()
+	watchdog.Stop()
 	if tap != nil {
 		outCapture.FlushObserver()
 		tap.Close()
@@ -420,7 +577,7 @@ func executeMacCommand(ctx hatchet.Context, spec macExecSpec) (microvm.Result, e
 		FinishedAt:              &finishedAt,
 	}
 
-	applyRunError(runCtx, runErr, &result)
+	applyRunError(watchCtx, runErr, &result)
 	result.Error = microvm.RedactString(result.Error, spec.Redact)
 	if result.TimedOut || result.State == "cancelled" {
 		shutdownBootedSimulators()
@@ -451,6 +608,14 @@ func applyRunError(runCtx context.Context, runErr error, result *microvm.Result)
 	}
 	var exitErr *exec.ExitError
 	switch {
+	case errors.Is(context.Cause(runCtx), errIdleTimeout):
+		result.State = "failed"
+		result.TimedOut = true
+		if errors.As(runErr, &exitErr) {
+			code := exitErr.ExitCode()
+			result.ExitStatus = &code
+		}
+		result.Error = context.Cause(runCtx).Error()
 	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 		result.State = "failed"
 		result.TimedOut = true

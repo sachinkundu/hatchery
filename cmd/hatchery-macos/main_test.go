@@ -1157,3 +1157,250 @@ func TestMacLiveStreamTap_ActiveToolAndKeepaliveHeartbeats(t *testing.T) {
 		t.Fatalf("5m demo keepalive = (%+v, %v), want live Running demo action_seconds=300 idle=0", env, ok)
 	}
 }
+
+func TestDefaultMacDataDirIsSpaceFree(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("HATCHERY_IOS_DATA_DIR", "")
+
+	dir, err := appSupportDir()
+	if err != nil {
+		t.Fatalf("appSupportDir error = %v", err)
+	}
+	want := filepath.Join(fakeHome, "hatchery-ios")
+	if dir != want {
+		t.Fatalf("appSupportDir() = %q, want %q", dir, want)
+	}
+	if strings.Contains(strings.TrimPrefix(dir, fakeHome), " ") {
+		t.Fatalf("default data dir suffix contains spaces: %q", dir)
+	}
+
+	jobsDir, err := jobsBaseDir()
+	if err != nil {
+		t.Fatalf("jobsBaseDir error = %v", err)
+	}
+	if jobsDir != filepath.Join(want, "jobs") {
+		t.Fatalf("jobsBaseDir() = %q, want %q", jobsDir, filepath.Join(want, "jobs"))
+	}
+
+	// Explicit env override must still take precedence.
+	customDir := filepath.Join(t.TempDir(), "custom-ios-data")
+	t.Setenv("HATCHERY_IOS_DATA_DIR", customDir)
+	gotOverride, err := appSupportDir()
+	if err != nil {
+		t.Fatalf("appSupportDir(override) error = %v", err)
+	}
+	if gotOverride != customDir {
+		t.Fatalf("appSupportDir(override) = %q, want %q", gotOverride, customDir)
+	}
+}
+
+func TestMacTimeoutConstants(t *testing.T) {
+	if defaultCommandLimit != 24*time.Hour {
+		t.Fatalf("defaultCommandLimit = %s, want 24h", defaultCommandLimit)
+	}
+	if iosExecutionTimeout != 24*time.Hour+10*time.Minute {
+		t.Fatalf("iosExecutionTimeout = %s, want 24h10m", iosExecutionTimeout)
+	}
+	if defaultIdleTimeout != 20*time.Minute {
+		t.Fatalf("defaultIdleTimeout = %s, want 20m", defaultIdleTimeout)
+	}
+}
+
+func TestExecuteMacCommandIdleWatchdogFiresOnSilence(t *testing.T) {
+	hctx := &fakeMacHatchetContext{ctx: context.Background(), runID: "idle-timeout-job"}
+	start := time.Now()
+	res, err := executeMacCommand(hctx, macExecSpec{
+		JobID:       "idle-timeout-job",
+		JobDir:      t.TempDir(),
+		WorkDir:     t.TempDir(),
+		Stage:       "implement",
+		Command:     "sleep 5",
+		IdleTimeout: 100 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected idle timeout error, got nil (res=%+v)", res)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("idle watchdog took too long to fire: %s", elapsed)
+	}
+	if res.State != "failed" || !res.TimedOut {
+		t.Fatalf("res = %+v, want State=failed TimedOut=true", res)
+	}
+	if !strings.Contains(res.Error, "idle timeout") || strings.Contains(res.Error, "time limit") {
+		t.Fatalf("res.Error = %q, want distinct idle timeout error", res.Error)
+	}
+}
+
+func TestExecuteMacCommandIdleWatchdogResetsOnOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cmd  string
+	}{
+		{
+			name: "stdout",
+			cmd:  "for i in 1 2 3 4; do echo tick-$i; sleep 0.08; done",
+		},
+		{
+			name: "stderr",
+			cmd:  "for i in 1 2 3 4; do echo tick-$i >&2; sleep 0.08; done",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hctx := &fakeMacHatchetContext{ctx: context.Background(), runID: "idle-reset-" + tc.name}
+			res, err := executeMacCommand(hctx, macExecSpec{
+				JobID:       "idle-reset-" + tc.name,
+				JobDir:      t.TempDir(),
+				WorkDir:     t.TempDir(),
+				Stage:       "implement",
+				Command:     tc.cmd,
+				IdleTimeout: 180 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("executeMacCommand(%s) unexpected error = %v (res=%+v)", tc.name, err, res)
+			}
+			if res.State != "completed" || res.TimedOut {
+				t.Fatalf("res = %+v, want State=completed TimedOut=false", res)
+			}
+		})
+	}
+}
+
+func TestResolveMacSlots(t *testing.T) {
+	t.Run("default 2", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_SLOTS", "")
+		got, err := resolveMacSlots(0)
+		if err != nil || got != 2 {
+			t.Fatalf("resolveMacSlots(0) = (%d, %v), want (2, nil)", got, err)
+		}
+	})
+	t.Run("env overrides default", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_SLOTS", "3")
+		got, err := resolveMacSlots(0)
+		if err != nil || got != 3 {
+			t.Fatalf("resolveMacSlots(0) = (%d, %v), want (3, nil)", got, err)
+		}
+	})
+	t.Run("flag overrides env", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_SLOTS", "3")
+		got, err := resolveMacSlots(4)
+		if err != nil || got != 4 {
+			t.Fatalf("resolveMacSlots(4) = (%d, %v), want (4, nil)", got, err)
+		}
+	})
+	for _, bad := range []string{"0", "-1", "9", "abc"} {
+		t.Run("invalid env "+bad, func(t *testing.T) {
+			t.Setenv("HATCHERY_IOS_SLOTS", bad)
+			if _, err := resolveMacSlots(0); err == nil {
+				t.Fatalf("expected error for HATCHERY_IOS_SLOTS=%q", bad)
+			}
+		})
+	}
+	for _, bad := range []int{-1, 9} {
+		t.Run("invalid flag", func(t *testing.T) {
+			t.Setenv("HATCHERY_IOS_SLOTS", "")
+			if _, err := resolveMacSlots(bad); err == nil {
+				t.Fatalf("expected error for flagSlots=%d", bad)
+			}
+		})
+	}
+}
+
+func envLookup(env []string, key string) (string, bool) {
+	prefix := key + "="
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, prefix); ok {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func TestMacSlotAllocatorAndEnvIsolation(t *testing.T) {
+	alloc := newMacSlotAllocator(2)
+
+	s0, err := alloc.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire slot 0: %v", err)
+	}
+	s1, err := alloc.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire slot 1: %v", err)
+	}
+	if s0 == s1 {
+		t.Fatalf("acquired duplicate slots: %d and %d", s0, s1)
+	}
+	if s0 < 0 || s0 > 1 || s1 < 0 || s1 > 1 {
+		t.Fatalf("slots out of range 0..1: %d, %d", s0, s1)
+	}
+
+	// Third concurrent acquire blocks until context expires or a slot is released.
+	waitCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := alloc.Acquire(waitCtx); err == nil {
+		t.Fatal("expected third Acquire to block until timeout")
+	}
+
+	alloc.Release(s0)
+	reused, err := alloc.Acquire(context.Background())
+	if err != nil || reused != s0 {
+		t.Fatalf("reused Acquire = (%d, %v), want (%d, nil)", reused, err, s0)
+	}
+	alloc.Release(reused)
+	alloc.Release(s1)
+
+	cacheDir := t.TempDir()
+	t.Setenv("HATCHERY_IOS_SIM_UDIDS", "UDID-SLOT-0, UDID-SLOT-1")
+	t.Setenv("HATCHERY_IOS_SIM_UDID_0", "")
+	t.Setenv("HATCHERY_IOS_SIM_UDID_1", "UDID-OVERRIDE-1")
+
+	env0, err := applySlotEnv([]string{"PATH=/usr/bin"}, cacheDir, 0)
+	if err != nil {
+		t.Fatalf("applySlotEnv(0): %v", err)
+	}
+	env1, err := applySlotEnv([]string{"PATH=/usr/bin"}, cacheDir, 1)
+	if err != nil {
+		t.Fatalf("applySlotEnv(1): %v", err)
+	}
+
+	lock0, _ := envLookup(env0, "HATCHERY_IOS_SIM_LOCK")
+	lock1, _ := envLookup(env1, "HATCHERY_IOS_SIM_LOCK")
+	if lock0 != "/tmp/hatchery-ios-sim-slot-0.lock" || lock1 != "/tmp/hatchery-ios-sim-slot-1.lock" || lock0 == lock1 {
+		t.Fatalf("per-slot sim locks = (%q, %q)", lock0, lock1)
+	}
+
+	dd0, _ := envLookup(env0, "HATCHERY_IOS_DERIVED_DATA_DIR")
+	dd1, _ := envLookup(env1, "HATCHERY_IOS_DERIVED_DATA_DIR")
+	wantDD0 := filepath.Join(cacheDir, "slot-0", "DerivedData")
+	wantDD1 := filepath.Join(cacheDir, "slot-1", "DerivedData")
+	if dd0 != wantDD0 || dd1 != wantDD1 || dd0 == dd1 {
+		t.Fatalf("per-slot DerivedData = (%q, %q), want (%q, %q)", dd0, dd1, wantDD0, wantDD1)
+	}
+	if info, err := os.Stat(dd0); err != nil || !info.IsDir() {
+		t.Fatalf("slot-0 DerivedData dir not created: %v", err)
+	}
+	if info, err := os.Stat(dd1); err != nil || !info.IsDir() {
+		t.Fatalf("slot-1 DerivedData dir not created: %v", err)
+	}
+
+	udid0, ok0 := envLookup(env0, "HATCHERY_IOS_SIM_UDID")
+	udid1, ok1 := envLookup(env1, "HATCHERY_IOS_SIM_UDID")
+	if !ok0 || udid0 != "UDID-SLOT-0" {
+		t.Fatalf("slot-0 HATCHERY_IOS_SIM_UDID = (%q, %v), want UDID-SLOT-0", udid0, ok0)
+	}
+	if !ok1 || udid1 != "UDID-OVERRIDE-1" {
+		t.Fatalf("slot-1 HATCHERY_IOS_SIM_UDID = (%q, %v), want UDID-OVERRIDE-1", udid1, ok1)
+	}
+
+	// Without UDID env vars, HATCHERY_IOS_SIM_UDID is omitted.
+	t.Setenv("HATCHERY_IOS_SIM_UDIDS", "")
+	t.Setenv("HATCHERY_IOS_SIM_UDID_1", "")
+	envNoUDID, err := applySlotEnv([]string{"PATH=/usr/bin"}, cacheDir, 1)
+	if err != nil {
+		t.Fatalf("applySlotEnv(no udid): %v", err)
+	}
+	if v, ok := envLookup(envNoUDID, "HATCHERY_IOS_SIM_UDID"); ok {
+		t.Fatalf("expected HATCHERY_IOS_SIM_UDID unset, got %q", v)
+	}
+}

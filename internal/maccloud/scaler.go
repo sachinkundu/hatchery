@@ -23,6 +23,7 @@ const (
 	defaultIdleCooldown      = 5 * time.Minute
 	defaultExtendThreshold   = 15 * time.Minute
 	defaultExtendMinutes     = 60
+	defaultBurstThreshold    = 1
 	defaultRunsLookback      = 24 * time.Hour
 	defaultRunsListLimit     = int64(200)
 )
@@ -245,21 +246,22 @@ func isIOSSandboxRun(row rest.V1TaskSummary) bool {
 // BootstrapFunc bootstraps a newly started or recovered cloud macOS worker.
 type BootstrapFunc func(ctx context.Context, provider MacHostProvider, session HostSession, cfg BootstrapConfig) error
 
-// ScalerConfig configures the cloud macOS failover autoscaler loop.
+// ScalerConfig configures the cloud macOS failover/burst autoscaler loop.
 type ScalerConfig struct {
-	Provider          MacHostProvider
-	Inspector         QueueInspector
-	Bootstrap         BootstrapConfig
-	StartRequest      StartRequest
-	PollInterval      time.Duration
-	FailoverGrace     time.Duration
-	KeepaliveInterval time.Duration
-	IdleCooldown      time.Duration
-	ExtendThreshold   time.Duration
-	ExtendMinutes     int
-	Now               func() time.Time
-	Logf              func(format string, args ...any)
-	BootstrapFn       BootstrapFunc
+	Provider            MacHostProvider
+	Inspector           QueueInspector
+	Bootstrap           BootstrapConfig
+	StartRequest        StartRequest
+	PollInterval        time.Duration
+	FailoverGrace       time.Duration
+	KeepaliveInterval   time.Duration
+	IdleCooldown        time.Duration
+	ExtendThreshold     time.Duration
+	ExtendMinutes       int
+	BurstQueueThreshold int
+	Now                 func() time.Time
+	Logf                func(format string, args ...any)
+	BootstrapFn         BootstrapFunc
 }
 
 // Scaler monitors Hatchet iOS queue demand and scales an on-demand cloud macOS
@@ -298,6 +300,9 @@ func NewScaler(cfg ScalerConfig) (*Scaler, error) {
 	}
 	if cfg.ExtendMinutes <= 0 {
 		cfg.ExtendMinutes = defaultExtendMinutes
+	}
+	if cfg.BurstQueueThreshold == 0 {
+		cfg.BurstQueueThreshold = defaultBurstThreshold
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -356,21 +361,34 @@ func (s *Scaler) Tick(ctx context.Context) error {
 
 func (s *Scaler) reconcileScaleUp(ctx context.Context, snap IOSDemandSnapshot, now time.Time) error {
 	needsFailover := snap.QueuedIOSRuns > 0 && !snap.LocalWorkerOnline && !snap.CloudWorkerOnline
-	if !needsFailover {
+	needsBurst := s.cfg.BurstQueueThreshold > 0 &&
+		snap.LocalWorkerOnline &&
+		!snap.CloudWorkerOnline &&
+		snap.QueuedIOSRuns >= s.cfg.BurstQueueThreshold
+	if !needsFailover && !needsBurst {
 		s.failoverSince = time.Time{}
 		return nil
 	}
 	if s.failoverSince.IsZero() {
 		s.failoverSince = now
-		s.cfg.Logf("[maccloud] queued iOS demand (%d) with no local/cloud worker online; waiting %s grace period",
-			snap.QueuedIOSRuns, s.cfg.FailoverGrace)
+		if needsBurst {
+			s.cfg.Logf("[maccloud] queued iOS demand (%d >= burst threshold %d) with local worker online; waiting %s grace period",
+				snap.QueuedIOSRuns, s.cfg.BurstQueueThreshold, s.cfg.FailoverGrace)
+		} else {
+			s.cfg.Logf("[maccloud] queued iOS demand (%d) with no local/cloud worker online; waiting %s grace period",
+				snap.QueuedIOSRuns, s.cfg.FailoverGrace)
+		}
 		return nil
 	}
 	if now.Sub(s.failoverSince) < s.cfg.FailoverGrace {
 		return nil
 	}
 
-	s.cfg.Logf("[maccloud] starting cloud macOS failover session via %s (queued=%d)", s.cfg.Provider.Name(), snap.QueuedIOSRuns)
+	mode := "failover"
+	if needsBurst {
+		mode = "burst"
+	}
+	s.cfg.Logf("[maccloud] starting cloud macOS %s session via %s (queued=%d)", mode, s.cfg.Provider.Name(), snap.QueuedIOSRuns)
 	sess, err := s.cfg.Provider.EnsureRunning(ctx, s.cfg.StartRequest)
 	if err != nil {
 		return fmt.Errorf("ensure cloud macOS session running: %w", err)
@@ -387,7 +405,8 @@ func (s *Scaler) reconcileScaleUp(ctx context.Context, snap IOSDemandSnapshot, n
 }
 
 func (s *Scaler) reconcileActiveSession(ctx context.Context, snap IOSDemandSnapshot, now time.Time) error {
-	isIdle := snap.CloudRunningIOSRuns == 0 && (snap.QueuedIOSRuns == 0 || snap.LocalWorkerOnline)
+	burstActive := s.cfg.BurstQueueThreshold > 0 && snap.LocalWorkerOnline && snap.QueuedIOSRuns >= s.cfg.BurstQueueThreshold
+	isIdle := snap.CloudRunningIOSRuns == 0 && (snap.QueuedIOSRuns == 0 || (snap.LocalWorkerOnline && !burstActive))
 	stopped, err := s.reconcileIdleCooldown(ctx, isIdle, now)
 	if err != nil || stopped {
 		return err

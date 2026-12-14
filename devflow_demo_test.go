@@ -977,6 +977,7 @@ func TestCodeReviewLoop_DemoOnlyRetrySkipsCodeReviewAndPreservesAssets(t *testin
 	rt := devFlowRuntime{
 		sandbox: sb,
 		prompts: mustTestPrompts(t),
+		forge:   func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
 	}
 	in := devFlowInput{
 		IssueID:       "SAC-351",
@@ -1068,4 +1069,301 @@ func TestBuildIncrementalDemoReplayCommand_PreservesExistingAssets(t *testing.T)
 	if _, err := os.Stat(filepath.Join(assetsDir, "01.png")); err != nil {
 		t.Fatalf("expected existing asset 01.png to be preserved: %v", err)
 	}
+}
+
+func TestCodeReviewLoop_DemoRunsOnlyAfterCodeReviewApproves(t *testing.T) {
+	t.Parallel()
+
+	var stages []string
+	var demoRunCmds []string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			stages = append(stages, fmt.Sprintf("%s:%d", call.stage, call.cycle))
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "code-review":
+				if call.cycle < 3 {
+					return microvm.Result{
+						ID:     id,
+						State:  "completed",
+						Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf(`{"verdict":"revise","summary":"Code needs work (cycle %d)","feedback":"Fix bug %d"}`, call.cycle, call.cycle)}),
+					}, nil
+				}
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Code is clean"}`}),
+				}, nil
+			case "implement":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Fixed code"})}, nil
+			case "push-pr":
+				return microvm.Result{ID: id, State: "completed", Stdout: fmt.Sprintf("HEAD_SHA=sha%d\n", call.cycle)}, nil
+			case "demo-run":
+				demoRunCmds = append(demoRunCmds, call.req.Command)
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "demo-verify":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Demo verified"}`}),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %s-%d", call.stage, call.cycle)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := devFlowRuntime{
+		sandbox: sb,
+		prompts: mustTestPrompts(t),
+		forge:   func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+	}
+	in := devFlowInput{IssueID: "SAC-601", MaxImplCycles: 4}.withDefaults()
+	state := &devFlowState{
+		IssueID:        "SAC-601",
+		Title:          "Demo last ordering",
+		Repo:           "sachin/hatchery-test",
+		BaseBranch:     "main",
+		Branch:         "hatchery/sac-601",
+		HeadSHA:        "sha1",
+		WorkspaceJobID: "job-apply-1",
+		ImplCycles:     1,
+	}
+
+	if err := runCodeReviewAndReviseLoop(&fakeDurableContext{}, rt, in, state); err != nil {
+		t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+	}
+	wantStages := []string{
+		"code-review:1", "implement:2", "push-pr:2",
+		"code-review:2", "implement:3", "push-pr:3",
+		"code-review:3", "demo-run:3", "demo-verify:3",
+	}
+	if !slices.Equal(stages, wantStages) {
+		t.Fatalf("stages = %v, want %v", stages, wantStages)
+	}
+	if len(demoRunCmds) != 1 || !strings.Contains(demoRunCmds[0], "rm -rf") {
+		t.Fatalf("expected single clean-slate demo-run after code review approval, got %d cmds", len(demoRunCmds))
+	}
+}
+
+func TestDemoVerify_NonBlockingFindingsSurfaceToPRWithoutFixLoop(t *testing.T) {
+	t.Parallel()
+
+	t.Run("approve with notes warnings and minor findings skips fix loop and publishes to PR", func(t *testing.T) {
+		t.Parallel()
+
+		bundle := buildTestDemoBundleB64(t, map[string][]byte{
+			"demo.md":           []byte("## Visual Demo\n\n![Screen](assets/screen.png)\n"),
+			"assets/screen.png": []byte("png-bytes"),
+		})
+		var stages []string
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				stages = append(stages, call.stage)
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "code-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`})}, nil
+				case "demo-run":
+					return microvm.Result{ID: id, State: "completed"}, nil
+				case "demo-verify":
+					resp := mustJSON(t, reviewVerdict{
+						Verdict:  "approve",
+						Summary:  "Core flows work; minor visual polish notes attached",
+						Notes:    []string{"Footer padding is 2pt tighter than mockup"},
+						Warnings: []string{"Dark mode contrast on secondary label is slightly low"},
+						Findings: []reviewFinding{
+							{Category: "polish", Severity: "minor", Title: "Icon alignment", Message: "Badge icon is 1px off-center"},
+						},
+					})
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: resp})}, nil
+				case "demo-bundle":
+					return microvm.Result{ID: id, State: "completed", Stdout: "DEMO_BUNDLE_B64=" + bundle + "\n"}, nil
+				default:
+					t.Fatalf("unexpected stage %q (expected no automated fix loop)", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		fg := &fakeForgeProvider{}
+		rt := devFlowRuntime{
+			sandbox: sb,
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		in := devFlowInput{IssueID: "SAC-602", MaxImplCycles: 3}.withDefaults()
+		state := &devFlowState{
+			IssueID:        "SAC-602",
+			Title:          "Non-blocking demo notes",
+			GitProvider:    "forgejo",
+			GitRemote:      "https://forgejo.local/sachin/hatchery-test.git",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-602",
+			PRNumber:       42,
+			HeadSHA:        "sha1",
+			WorkspaceJobID: "job-apply-1",
+			ImplCycles:     1,
+		}
+
+		if err := runCodeReviewAndReviseLoop(&fakeDurableContext{}, rt, in, state); err != nil {
+			t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+		}
+		if !slices.Equal(stages, []string{"code-review", "demo-run", "demo-verify"}) {
+			t.Fatalf("stages = %v, want [code-review demo-run demo-verify]", stages)
+		}
+		if state.DemoVerdict != "approve" {
+			t.Fatalf("DemoVerdict = %q, want approve", state.DemoVerdict)
+		}
+		if len(state.DemoNotes) != 3 {
+			t.Fatalf("DemoNotes = %v, want 3 entries", state.DemoNotes)
+		}
+
+		published, err := publishDemoToPR(&fakeDurableContext{}, rt, fg, state)
+		if err != nil || !published || len(fg.updatedPRBodies) != 1 {
+			t.Fatalf("publishDemoToPR = (%v, %v), bodies=%d", published, err, len(fg.updatedPRBodies))
+		}
+		prBody := fg.updatedPRBodies[0]
+		for _, want := range []string{
+			"### Demo Verification Notes (Non-Blocking)",
+			"Footer padding is 2pt tighter than mockup",
+			"Warning: Dark mode contrast on secondary label is slightly low",
+			"**[polish/minor]** **Icon alignment**: Badge icon is 1px off-center",
+		} {
+			if !strings.Contains(prBody, want) {
+				t.Errorf("PR body missing %q\ngot:\n%s", want, prBody)
+			}
+		}
+	})
+
+	t.Run("revise with only minor findings auto-approves without fix loop", func(t *testing.T) {
+		t.Parallel()
+
+		var stages []string
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				stages = append(stages, call.stage)
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "code-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`})}, nil
+				case "demo-run":
+					return microvm.Result{ID: id, State: "completed"}, nil
+				case "demo-verify":
+					resp := mustJSON(t, reviewVerdict{
+						Verdict: "revise",
+						Summary: "Minor caption nit",
+						Findings: []reviewFinding{
+							{Category: "copy", Severity: "nit", Message: "Caption could be one sentence shorter"},
+						},
+					})
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: resp})}, nil
+				default:
+					t.Fatalf("unexpected stage %q (minor-only demo findings must not trigger fix loop)", call.stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := devFlowRuntime{sandbox: sb, prompts: mustTestPrompts(t)}
+		in := devFlowInput{IssueID: "SAC-603", MaxImplCycles: 3}.withDefaults()
+		state := &devFlowState{
+			IssueID:        "SAC-603",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-603",
+			HeadSHA:        "sha1",
+			WorkspaceJobID: "job-apply-1",
+			ImplCycles:     1,
+		}
+
+		if err := runCodeReviewAndReviseLoop(&fakeDurableContext{}, rt, in, state); err != nil {
+			t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+		}
+		if !slices.Equal(stages, []string{"code-review", "demo-run", "demo-verify"}) {
+			t.Fatalf("stages = %v, want [code-review demo-run demo-verify]", stages)
+		}
+		if state.DemoVerdict != "approve" {
+			t.Fatalf("DemoVerdict = %q, want approve", state.DemoVerdict)
+		}
+		if !slices.Contains(state.Trace, "demo-verify:1:non-blocking-approved") {
+			t.Fatalf("expected non-blocking-approved trace marker, got %v", state.Trace)
+		}
+		if len(state.DemoNotes) != 1 || !strings.Contains(state.DemoNotes[0], "Caption could be one sentence shorter") {
+			t.Fatalf("DemoNotes = %v, want caption nit note", state.DemoNotes)
+		}
+	})
+
+	t.Run("blocking demo failure still triggers automated remediation", func(t *testing.T) {
+		t.Parallel()
+
+		var stages []string
+		var implPrompts []string
+		sb := &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				stages = append(stages, fmt.Sprintf("%s:%d", call.stage, call.cycle))
+				id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+				switch call.stage {
+				case "code-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`})}, nil
+				case "demo-run":
+					return microvm.Result{ID: id, State: "completed"}, nil
+				case "demo-verify":
+					if call.cycle == 1 {
+						resp := mustJSON(t, reviewVerdict{
+							Verdict: "revise",
+							Summary: "App crashed on primary action",
+							Findings: []reviewFinding{
+								{Category: "crash", Severity: "critical", Message: "App crashes with SIGABRT when tapping Save"},
+								{Category: "polish", Severity: "minor", Message: "Minor spacing nit"},
+							},
+						})
+						return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: resp})}, nil
+					}
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Crash fixed"}`})}, nil
+				case "implement":
+					implPrompts = append(implPrompts, extractDecodedPromptFromAgyCmd(t, call.req.Command))
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Fixed crash"})}, nil
+				case "push-pr":
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=sha2\n"}, nil
+				default:
+					t.Fatalf("unexpected stage %s-%d", call.stage, call.cycle)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := devFlowRuntime{
+			sandbox: sb,
+			prompts: mustTestPrompts(t),
+			forge:   func(_, _ string) (forge.Provider, error) { return &fakeForgeProvider{}, nil },
+		}
+		in := devFlowInput{IssueID: "SAC-604", MaxImplCycles: 3}.withDefaults()
+		state := &devFlowState{
+			IssueID:        "SAC-604",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-604",
+			HeadSHA:        "sha1",
+			WorkspaceJobID: "job-apply-1",
+			ImplCycles:     1,
+		}
+
+		if err := runCodeReviewAndReviseLoop(&fakeDurableContext{}, rt, in, state); err != nil {
+			t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+		}
+		wantStages := []string{
+			"code-review:1", "demo-run:1", "demo-verify:1",
+			"implement:2", "push-pr:2",
+			"code-review:2", "demo-run:2", "demo-verify:2",
+		}
+		if !slices.Equal(stages, wantStages) {
+			t.Fatalf("stages = %v, want %v", stages, wantStages)
+		}
+		if len(implPrompts) != 1 || !strings.Contains(implPrompts[0], "App crashes with SIGABRT when tapping Save") {
+			t.Fatalf("expected blocking crash finding in implement prompt, got %v", implPrompts)
+		}
+	})
 }

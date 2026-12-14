@@ -31,7 +31,7 @@ const (
 	agyModePlan = "plan"
 	agyModeAuto = "auto"
 
-	reviewVerdictSchema = `{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","revise"]},"summary":{"type":"string"},"feedback":{"type":"string"},"issues":{"type":"array","items":{"type":"string"}},"findings":{"type":"array","items":{"type":"object","properties":{"category":{"type":"string"},"severity":{"type":"string"},"path":{"type":"string"},"line":{"type":"integer"},"title":{"type":"string"},"message":{"type":"string"}},"required":["message"]}}},"required":["verdict","summary"]}`
+	reviewVerdictSchema = `{"type":"object","properties":{"verdict":{"type":"string","enum":["approve","revise"]},"summary":{"type":"string"},"feedback":{"type":"string"},"issues":{"type":"array","items":{"type":"string"}},"notes":{"type":"array","items":{"type":"string"}},"warnings":{"type":"array","items":{"type":"string"}},"findings":{"type":"array","items":{"type":"object","properties":{"category":{"type":"string"},"severity":{"type":"string"},"path":{"type":"string"},"line":{"type":"integer"},"title":{"type":"string"},"message":{"type":"string"}},"required":["message"]}}},"required":["verdict","summary"]}`
 
 	authEscalationComment = "Sandboxed `agy` invocation failed due to missing or expired OAuth credentials.\n\n" +
 		"To refresh the token from macOS, run:\n" +
@@ -643,6 +643,8 @@ type reviewVerdict struct {
 	Summary           string          `json:"summary"`
 	Feedback          string          `json:"feedback,omitempty"`
 	Issues            []string        `json:"issues,omitempty"`
+	Notes             []string        `json:"notes,omitempty"`
+	Warnings          []string        `json:"warnings,omitempty"`
 	Findings          []reviewFinding `json:"findings,omitempty"`
 	Resolution        string          `json:"-"`
 	IgnoredRationales []string        `json:"-"`
@@ -1268,6 +1270,8 @@ func normalizeReviewVerdict(verdict reviewVerdict) (reviewVerdict, error) {
 	}
 	verdict.Summary = strings.TrimSpace(verdict.Summary)
 	verdict.Feedback = strings.TrimSpace(verdict.Feedback)
+	verdict.Notes = trimNonEmptyStrings(verdict.Notes)
+	verdict.Warnings = trimNonEmptyStrings(verdict.Warnings)
 	if verdict.Feedback == "" && len(verdict.Findings) > 0 {
 		verdict.Feedback = formatFindingsAsFeedback(verdict.Findings)
 	}
@@ -1411,6 +1415,19 @@ func unmarshalReviewVerdict(cleaned string) (reviewVerdict, error) {
 		return reviewVerdict{}, fmt.Errorf("parse reviewer verdict JSON: %w", err)
 	}
 	return verdict, nil
+}
+
+func trimNonEmptyStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	var out []string
+	for _, item := range items {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func unmarshalJSONObjectWithFallback[T any](cleaned string, valid func(T) bool) (T, error) {
