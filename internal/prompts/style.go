@@ -8,7 +8,8 @@ const (
 - Use short sentences (aim for <= 20 words, one idea per sentence) in active voice.
 - Lead with what the user sees or can do. Let screenshots, diagrams, and motion clips carry visual detail instead of repeating them in long paragraphs.
 - Keep internal code details out of human prose: omit class/struct/type/method names, file paths, SwiftUI/CSS animation parameters, hex color codes, and unit test or dataset counts. Keep exact technical identifiers in design.md, specs, tasks, and code diffs.
-- Format for fast scanning: use brief headings and short bullets instead of dense paragraphs.`
+- Format for fast scanning: use brief headings and short bullets instead of dense paragraphs.
+- Co-locate each visual asset with its explanation (best-effort layout): give every screenshot, diagram, or motion clip its own ` + "`### <Short Descriptive Title>`" + ` heading, **What this shows:** ... and **What to check:** ... lines immediately adjacent to the embedded ` + "`![Caption](assets/...)`" + ` link in one self-contained section per asset, rather than grouping unexplained images at the top.`
 
 	// reviewSummaryStyleGuide defines ASD-STE100-inspired brevity rules for
 	// automated reviewer JSON summary fields posted to Linear and PRs.

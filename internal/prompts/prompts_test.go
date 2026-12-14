@@ -2614,6 +2614,16 @@ func TestConciseSTEStyleGuidesRendered(t *testing.T) {
 		if !strings.Contains(out, "Simplified Technical English style") {
 			t.Errorf("Render(%s) missing STE humanWritingStyle guide", tc.name)
 		}
+		for _, want := range []string{
+			"### <Short Descriptive Title>",
+			"**What this shows:**",
+			"**What to check:**",
+			"best-effort layout",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("Render(%s) missing co-located walkthrough visual guidance %q", tc.name, want)
+			}
+		}
 	}
 
 	reviewCases := []struct {

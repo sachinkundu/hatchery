@@ -208,7 +208,12 @@ def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> st
             "test or dataset counts. Keep exact technical identifiers in design.md, specs, "
             "tasks, and code diffs.\n"
             "- Format for fast scanning: use brief headings and short bullets instead of "
-            "dense paragraphs."
+            "dense paragraphs.\n"
+            "- Co-locate each visual asset with its explanation (best-effort layout): give "
+            "every screenshot, diagram, or motion clip its own `### <Short Descriptive Title>` "
+            "heading, **What this shows:** ... and **What to check:** ... lines immediately "
+            "adjacent to the embedded `![Caption](assets/...)` link in one self-contained "
+            "section per asset, rather than grouping unexplained images at the top."
         ),
         "reviewSummaryStyle": (
             "Reviewer summary writing style (Simplified Technical English style):\n"
