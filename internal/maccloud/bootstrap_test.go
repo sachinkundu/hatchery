@@ -43,6 +43,7 @@ func TestBootstrapCloudWorkerKeepsSecretsOutOfArgv(t *testing.T) {
 		ForgejoToken:         "fg_secret_token_abcd",
 		ForgejoUser:          "hatchery-bot",
 		MeliousAPIKey:        "sk-mel-secret-key-xyz",
+		ExaAPIKey:            "exa-secret-key-xyz",
 		GitHubAppID:          "6130524",
 		GitHubInstallationID: "190790156",
 		GitHubPrivateKeyPEM:  "-----BEGIN RSA PRIVATE KEY-----\nSUPERSECRETPEMBODY\n-----END RSA PRIVATE KEY-----",
@@ -76,6 +77,7 @@ func TestBootstrapCloudWorkerKeepsSecretsOutOfArgv(t *testing.T) {
 		"HATCHERY_AGY_OAUTH_TOKEN=",
 		"HATCHERY_FORGEJO_TOKEN=",
 		"HATCHERY_MELIOUS_API_KEY=",
+		"HATCHERY_EXA_API_KEY=",
 		"HATCHERY_GITHUB_APP_PRIVATE_KEY_FILE='/tmp/.hatchery-github-app.pem'",
 	} {
 		if !strings.Contains(envContent, want) {
@@ -96,6 +98,7 @@ func TestBootstrapCloudWorkerKeepsSecretsOutOfArgv(t *testing.T) {
 		"1//secret-refresh-token",
 		cfg.ForgejoToken,
 		cfg.MeliousAPIKey,
+		cfg.ExaAPIKey,
 		"SUPERSECRETPEMBODY",
 	} {
 		if strings.Contains(argvJoined, secret) {

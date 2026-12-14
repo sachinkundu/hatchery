@@ -267,6 +267,7 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 
 	t.Run("loads melious from env and writes opencode.json", func(t *testing.T) {
 		t.Setenv("HATCHERY_MELIOUS_API_KEY", "sk-mel-env-secret")
+		t.Setenv("HATCHERY_EXA_API_KEY", "exa-env-secret-99")
 		readKeychainSecret = func(_, _ string) (string, error) {
 			return "", errors.New("should not query keychain when env set")
 		}
@@ -279,12 +280,14 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 		if err != nil {
 			t.Fatalf("prepareJobEnv: %v", err)
 		}
-		if !slices.Contains(redact, "sk-mel-env-secret") {
-			t.Fatalf("redact = %v, missing MELIOUS_API_KEY", redact)
+		if !slices.Contains(redact, "sk-mel-env-secret") || !slices.Contains(redact, "exa-env-secret-99") {
+			t.Fatalf("redact = %v, missing MELIOUS_API_KEY or EXA_API_KEY", redact)
 		}
 		wantCfg := filepath.Join(runtimeDir, "opencode.json")
-		if !slices.Contains(env, "MELIOUS_API_KEY=sk-mel-env-secret") || !slices.Contains(env, "OPENCODE_CONFIG="+wantCfg) {
-			t.Fatalf("missing melious env vars in %v", env)
+		if !slices.Contains(env, "MELIOUS_API_KEY=sk-mel-env-secret") ||
+			!slices.Contains(env, "EXA_API_KEY=exa-env-secret-99") ||
+			!slices.Contains(env, "OPENCODE_CONFIG="+wantCfg) {
+			t.Fatalf("missing melious/exa env vars in %v", env)
 		}
 		info, err := os.Stat(wantCfg)
 		if err != nil || info.Mode().Perm() != 0600 {
@@ -294,8 +297,8 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(raw), "sk-mel-env-secret") {
-			t.Fatal("opencode.json must not embed raw MELIOUS_API_KEY")
+		if strings.Contains(string(raw), "sk-mel-env-secret") || strings.Contains(string(raw), "exa-env-secret-99") {
+			t.Fatal("opencode.json must not embed raw MELIOUS_API_KEY or EXA_API_KEY")
 		}
 		var doc map[string]any
 		if err := json.Unmarshal(raw, &doc); err != nil {
@@ -305,10 +308,14 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 
 	t.Run("loads melious from keychain user account then empty fallback", func(t *testing.T) {
 		t.Setenv("HATCHERY_MELIOUS_API_KEY", "")
+		t.Setenv("HATCHERY_EXA_API_KEY", "")
 		t.Setenv("USER", "alice")
 		readKeychainSecret = func(service, account string) (string, error) {
 			if service == meliousKeychainService && account == "alice" {
 				return "sk-mel-user-keychain", nil
+			}
+			if service == exaKeychainService && account == "alice" {
+				return "exa-user-keychain", nil
 			}
 			return "", errors.New("not found")
 		}
@@ -319,7 +326,8 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 		if err != nil {
 			t.Fatalf("prepareJobEnv user keychain: %v", err)
 		}
-		if !slices.Contains(env, "MELIOUS_API_KEY=sk-mel-user-keychain") || !slices.Contains(redact, "sk-mel-user-keychain") {
+		if !slices.Contains(env, "MELIOUS_API_KEY=sk-mel-user-keychain") || !slices.Contains(redact, "sk-mel-user-keychain") ||
+			!slices.Contains(env, "EXA_API_KEY=exa-user-keychain") || !slices.Contains(redact, "exa-user-keychain") {
 			t.Fatalf("unexpected user keychain result: redact=%v", redact)
 		}
 

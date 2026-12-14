@@ -28,6 +28,7 @@ var allowedSecretKeys = []string{
 	"AGY_OAUTH_TOKEN",
 	"GEMINI_API_KEY",
 	"MELIOUS_API_KEY",
+	"EXA_API_KEY",
 	"MOBBIN_OAUTH_TOKEN",
 	"FORGEJO_TOKEN",
 	"FORGEJO_USER",
@@ -502,11 +503,12 @@ func redactValuesForGuest(secrets map[string]string) []string {
 	if len(secrets) == 0 {
 		return nil
 	}
-	sensitive := make(map[string]string, 6)
+	sensitive := make(map[string]string, 7)
 	for _, key := range []string{
 		"AGY_OAUTH_TOKEN",
 		"GEMINI_API_KEY",
 		"MELIOUS_API_KEY",
+		"EXA_API_KEY",
 		"MOBBIN_OAUTH_TOKEN",
 		"FORGEJO_TOKEN",
 		"GIT_TOKEN",

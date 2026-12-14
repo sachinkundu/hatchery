@@ -32,6 +32,7 @@ const (
 	githubBotKeychainAccount          = "x-access-token"
 	githubFallbackService             = "github"
 	meliousKeychainService            = "hatchery-melious"
+	exaKeychainService                = "hatchery-exa"
 	mobbinKeychainService             = "hatchery-mobbin"
 	antigravityPluginsKeychainService = "antigravity.plugins"
 	mobbinMCPAccountSuffix            = "mcp-oauth:mobbin:https://api.mobbin.com/mcp"
@@ -136,6 +137,10 @@ func applyMacCredential(env []string, secrets map[string]string, cred, runtimeDi
 		}
 		secrets["MELIOUS_API_KEY"] = key
 		env = setEnvVar(env, "MELIOUS_API_KEY", key)
+		if exaKey := loadOptionalExaCredential(); exaKey != "" {
+			secrets["EXA_API_KEY"] = exaKey
+			env = setEnvVar(env, "EXA_API_KEY", exaKey)
+		}
 		return setEnvVar(env, "OPENCODE_CONFIG", cfgPath), nil
 	case microvm.CredentialMobbin:
 		return applyMobbinCredential(env, secrets)
@@ -317,6 +322,21 @@ func loadMeliousCredential() (string, error) {
 		return key, nil
 	}
 	return "", fmt.Errorf("melious credential not found in macOS Keychain (tried service=%s)", meliousKeychainService)
+}
+
+func loadOptionalExaCredential() string {
+	if key := strings.TrimSpace(os.Getenv("HATCHERY_EXA_API_KEY")); key != "" {
+		return key
+	}
+	if user := strings.TrimSpace(os.Getenv("USER")); user != "" {
+		if key, err := readKeychainSecret(exaKeychainService, user); err == nil && key != "" {
+			return key
+		}
+	}
+	if key, err := readKeychainSecret(exaKeychainService, ""); err == nil && key != "" {
+		return key
+	}
+	return ""
 }
 
 func loadMobbinCredential() (string, string, error) {

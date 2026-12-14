@@ -476,8 +476,13 @@ type openCodeConfig struct {
 	Update      bool                        `json:"update"`
 	Share       string                      `json:"share"`
 	Automations bool                        `json:"automations"`
+	WebSearch   openCodeWebSearch           `json:"websearch"`
 	Providers   map[string]openCodeProvider `json:"providers"`
 	Agents      map[string]openCodeAgent    `json:"agents"`
+}
+
+type openCodeWebSearch struct {
+	Provider string `json:"provider"`
 }
 
 type openCodeProvider struct {
@@ -524,6 +529,9 @@ func OpenCodeMeliousConfigJSON() ([]byte, error) {
 		Update:      false,
 		Share:       "disabled",
 		Automations: false,
+		WebSearch: openCodeWebSearch{
+			Provider: "exa",
+		},
 		Providers: map[string]openCodeProvider{
 			"melious": {
 				Package: "@ai-sdk/openai-compatible",

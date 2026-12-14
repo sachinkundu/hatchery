@@ -11,4 +11,6 @@ LoadCredential=nomac-api-key:/etc/hatchery/nomac-api-key
 LoadCredential=tailscale-ephemeral-authkey:/etc/hatchery/tailscale-ephemeral-authkey
 LoadCredential=hatchet-ios-cloud-token:/etc/hatchery/hatchet-token
 LoadCredential=melious-api-key:/etc/hatchery/melious-api-key
+# Optional: provision /etc/hatchery/exa-api-key (0600) to authenticate Exa web search on cloud macOS workers.
+# LoadCredential=exa-api-key:/etc/hatchery/exa-api-key
 LoadCredential=forgejo-user:/etc/hatchery/forgejo-user

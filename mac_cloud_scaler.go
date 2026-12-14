@@ -76,6 +76,7 @@ func loadNoMacScalerConfig() (macCloudScalerEnv, bool, error) {
 			ForgejoToken:           loadOptionalSecret("FORGEJO_TOKEN", "forgejo-token"),
 			ForgejoUser:            loadOptionalSecret("FORGEJO_USER", "forgejo-user"),
 			MeliousAPIKey:          loadOptionalSecret("MELIOUS_API_KEY", "melious-api-key"),
+			ExaAPIKey:              loadOptionalSecret("EXA_API_KEY", "exa-api-key"),
 			GitHubAppID:            loadOptionalSecret("GITHUB_APP_ID", "github-app-id"),
 			GitHubInstallationID:   loadOptionalSecret("GITHUB_INSTALLATION_ID", "github-installation-id"),
 			GitHubPrivateKeyPEM:    loadOptionalSecret("GITHUB_APP_PRIVATE_KEY", "github-app-private-key"),

@@ -176,12 +176,12 @@ flowchart LR
 ### Credentials & Secret Isolation
 - **`internal/microvm/protocol.go`:** Add `CredentialMelious = "melious"` alongside `CredentialAgy`, `CredentialForgejo`, and `CredentialGitHub`.
 - **Linux Firecracker (`cmd/hatchery-runner/credentials.go`, `deploy/hatchery-runner.service`, `cmd/hatchery-guest/secrets.go`):**
-  - Store the Melious API key root-only (`0600`) at `/etc/hatchery/melious-api-key` and expose via `LoadCredential=melious-api-key:/etc/hatchery/melious-api-key` in `deploy/hatchery-runner.service`.
-  - Add `MELIOUS_API_KEY` to `allowedSecretKeys` and both runner and guest secret redaction sets (`secretValuesForRedaction`, `redactValuesForGuest`).
-  - Inside the guest (`cmd/hatchery-guest/secrets.go`), when `MELIOUS_API_KEY` is present, write an ephemeral `0600` OpenCode config on RAM-only `tmpfs` at `/run/hatchery/home/.config/opencode/opencode.json` configuring the `melious` provider (`@ai-sdk/openai-compatible`, `baseURL: "https://api.melious.ai/v1"`, API key via `{env:MELIOUS_API_KEY}`, and model modality metadata including `input: ["text", "image"]` for `glm-5.3-flash`), and symlink `/usr/share/hatchery/openspec-skills` into the guest `$HOME` skill directories (`.agents/skills`, `.config/opencode/skills`).
+  - Store the Melious API key root-only (`0600`) at `/etc/hatchery/melious-api-key` and optional Exa web search key at `/etc/hatchery/exa-api-key` (may be empty to fall back to keyless Exa MCP search) and expose both via `LoadCredential=` in `deploy/hatchery-runner.service`.
+  - Add `MELIOUS_API_KEY` and `EXA_API_KEY` to `allowedSecretKeys` and both runner and guest secret redaction sets (`secretValuesForRedaction`, `redactValuesForGuest`).
+  - Inside the guest (`cmd/hatchery-guest/secrets.go`), when `MELIOUS_API_KEY` is present, write an ephemeral `0600` OpenCode config on RAM-only `tmpfs` at `/run/hatchery/home/.config/opencode/opencode.json` configuring the `melious` provider (`@ai-sdk/openai-compatible`, `baseURL: "https://api.melious.ai/v1"`, API key via `{env:MELIOUS_API_KEY}`, model modality metadata including `input: ["text", "image"]` for `glm-5.3-flash`) and `"websearch": {"provider": "exa"}` (automatically using `EXA_API_KEY` when injected, or keyless Exa MCP otherwise, with zero interactive setup prompt), and symlink `/usr/share/hatchery/openspec-skills` into the guest `$HOME` skill directories (`.agents/skills`, `.config/opencode/skills`).
   - Outbound HTTPS to `https://api.melious.ai/v1` works directly through Firecracker's existing TAP/NAT (`deploy/hatchery-net.sh`) with **zero firewall or DNAT changes**.
 - **macOS/iOS Worker (`cmd/hatchery-macos/env.go`):**
-  - Load `MELIOUS_API_KEY` from macOS Keychain (`service: "hatchery-melious"`, fallback env `HATCHERY_MELIOUS_API_KEY`), redact it from captured logs, ensure `~/.opencode/bin` is on `PATH`, and materialize an ephemeral `$TMPDIR/opencode.json` pointed to by `OPENCODE_CONFIG`.
+  - Load `MELIOUS_API_KEY` from macOS Keychain (`service: "hatchery-melious"`, fallback env `HATCHERY_MELIOUS_API_KEY`) and optional `EXA_API_KEY` from macOS Keychain (`service: "hatchery-exa"`, fallback env `HATCHERY_EXA_API_KEY`), redact both from captured logs, ensure `~/.opencode/bin` is on `PATH`, and materialize an ephemeral `$TMPDIR/opencode.json` pointed to by `OPENCODE_CONFIG`.
 
 ### 5-Binary Guest Harness & Rootfs Packaging
 - **`deploy/build-guest.sh`:** Install the **glibc** `@opencode/cli-linux-x64` (`linux-arm64`) binary into `/usr/bin/opencode` (with optional `HATCHERY_OPENCODE` local override), resolve its dynamic shared-library dependencies via `copy_elf_deps`, verify `/usr/bin/opencode --version` at build time (because `@opencode/cli-linux-x64-musl` dynamically links `/lib/ld-musl-x86_64.so.1`), and include `opencode` in `export_harness` (`/var/lib/hatchery-firecracker/harness`).
@@ -200,7 +200,7 @@ flowchart LR
 
 Both batch `trajectory.Parse` (`internal/trajectory/parser.go`) and the incremental `trajectory.StreamAccumulator` (`internal/trajectory/stream.go`, `SAC-424`) auto-detect `agy` `stream-json` vs `opencode --format json` NDJSON records:
 - Normalize `opencode` session metadata, reasoning/text deltas, tool invocations (`read`, `edit`, `write`, `bash`, `glob`, `grep`, `task` subagent calls), skills/instructions accessed, token usage, and final response text into the shared `trajectory.Parsed`, `ATIF-v1.6`, Langfuse v4 OTLP spans (`internal/otel`), and Cockpit `SemanticDelta` events (`FOCUS`, `READ`, `EDIT`, `VERIFY`, `VERDICT`, `STEP_STATE`).
-- Apply `trajectory.Sanitize` (extended with `MELIOUS_API_KEY` / `sk-mel-*` patterns) across every field before emitting spans, ATIF files, or Cockpit SSE events.
+- Apply `trajectory.Sanitize` (extended with `MELIOUS_API_KEY` / `sk-mel-*` and `EXA_API_KEY` / `exaApiKey` patterns) across every field before emitting spans, ATIF files, or Cockpit SSE events.
 
 ---
 

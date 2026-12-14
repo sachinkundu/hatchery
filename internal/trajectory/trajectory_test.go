@@ -44,6 +44,7 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		"env1=MELIOUS_API_KEY=" + melEnvVal + "; echo ok",
 		`env2=export MELIOUS_API_KEY="` + melQuotedVal + `"`,
 		`env3=export MELIOUS_API_KEY='` + melSingleVal + `'`,
+		`env3b=EXA_API_KEY=exaEnvVal123; export EXA_API_KEY="exaDouble456" EXA_API_KEY='exaSingle789'`,
 		"env4=MOBBIN_OAUTH_TOKEN=" + mobEnvVal + "; echo mob",
 		`env5=export MOBBIN_OAUTH_TOKEN="` + mobDoubleVal + `"`,
 		`env6=export MOBBIN_OAUTH_TOKEN='` + mobSingleVal + `'`,
@@ -51,9 +52,9 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		"prose=MELIOUS_API_KEY is loaded from systemd credentials",
 		"prose2=MOBBIN_OAUTH_TOKEN is loaded from systemd credentials",
 		"url=https://gituser:" + urlSecret + "@forgejo.local/owner/repo.git",
-		`json={"access_token":"tok123","refresh_token":"ref456","id_token":"id789","client_secret":"sec000","api_key":"key111","melious_api_key":"meljson123","mobbin_oauth_token":"mobjson123","password":"pw222"}`,
-		`escaped={\"access_token\":\"escTok\",\"melious_api_key\":\"escMel\",\"mobbin_oauth_token\":\"escMob\",\"authorization\":\"escAuth\"}`,
-		`query=https://api.example.com/cb?access_token=qtok&client_secret=qsec&melious_api_key=qmel&mobbin_oauth_token=qmob&ok=keepme`,
+		`json={"access_token":"tok123","refresh_token":"ref456","id_token":"id789","client_secret":"sec000","api_key":"key111","melious_api_key":"meljson123","exa_api_key":"exajson123","mobbin_oauth_token":"mobjson123","password":"pw222"}`,
+		`escaped={\"access_token\":\"escTok\",\"melious_api_key\":\"escMel\",\"exaApiKey\":\"escExa\",\"mobbin_oauth_token\":\"escMob\",\"authorization\":\"escAuth\"}`,
+		`query=https://mcp.exa.ai/mcp?access_token=qtok&client_secret=qsec&melious_api_key=qmel&exaApiKey=qexa123&mobbin_oauth_token=qmob&ok=keepme`,
 	}, "\n")
 
 	got := Sanitize(input)
@@ -70,6 +71,9 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		melEnvVal,
 		melQuotedVal,
 		melSingleVal,
+		"exaEnvVal123",
+		"exaDouble456",
+		"exaSingle789",
 		mobEnvVal,
 		"mobDoubleAcc",
 		"mobSingleAcc",
@@ -82,15 +86,18 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		"sec000",
 		"key111",
 		"meljson123",
+		"exajson123",
 		"mobjson123",
 		"pw222",
 		"escTok",
 		"escMel",
+		"escExa",
 		"escMob",
 		"escAuth",
 		"qtok",
 		"qsec",
 		"qmel",
+		"qexa123",
 		"qmob",
 	} {
 		if strings.Contains(got, forbidden) {
@@ -115,6 +122,9 @@ func TestSanitizeAndTruncate(t *testing.T) {
 		"Authorization":      "rawHeader",
 		"MELIOUS_API_KEY":    "rawMeliousEnvKey",
 		"melious-api-key":    "rawMeliousDashKey",
+		"EXA_API_KEY":        "rawExaEnvKey",
+		"exa-api-key":        "rawExaDashKey",
+		"exaApiKey":          "rawExaCamelKey",
 		"MOBBIN_OAUTH_TOKEN": "rawMobbinEnvKey",
 		"mobbin-oauth-token": "rawMobbinDashKey",
 		"nested": map[string]any{
@@ -129,6 +139,8 @@ func TestSanitizeAndTruncate(t *testing.T) {
 	cleanMap := SanitizeMap(nested)
 	if cleanMap["Access-Token"] != RedactedPlaceholder || cleanMap["Authorization"] != RedactedPlaceholder ||
 		cleanMap["MELIOUS_API_KEY"] != RedactedPlaceholder || cleanMap["melious-api-key"] != RedactedPlaceholder ||
+		cleanMap["EXA_API_KEY"] != RedactedPlaceholder || cleanMap["exa-api-key"] != RedactedPlaceholder ||
+		cleanMap["exaApiKey"] != RedactedPlaceholder ||
 		cleanMap["MOBBIN_OAUTH_TOKEN"] != RedactedPlaceholder || cleanMap["mobbin-oauth-token"] != RedactedPlaceholder {
 		t.Fatalf("expected direct secret keys masked, got %#v", cleanMap)
 	}
@@ -138,6 +150,7 @@ func TestSanitizeAndTruncate(t *testing.T) {
 	}
 	for _, secret := range []string{
 		"rawSecretValue", "rawHeader", "rawMeliousEnvKey", "rawMeliousDashKey",
+		"rawExaEnvKey", "rawExaDashKey", "rawExaCamelKey",
 		"rawMobbinEnvKey", "rawMobbinDashKey", "nestedKey", "nestedMeliousKey",
 		"nestedMobbinKey", keyringBlob, lfSk, linAPI, ghTok, melKey,
 	} {

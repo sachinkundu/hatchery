@@ -28,6 +28,7 @@ const (
 	credFileAgyOAuthToken        = "agy-oauth-token"
 	credFileGeminiAPIKey         = "gemini-api-key"
 	credFileMeliousAPIKey        = "melious-api-key"
+	credFileExaAPIKey            = "exa-api-key"
 	credFileMobbinOAuthToken     = "mobbin-oauth-token"
 	credFileForgejoToken         = "forgejo-token"
 	credFileForgejoUser          = "forgejo-user"
@@ -115,6 +116,18 @@ func (s *jobServer) loadCredentials(names []string) (map[string]string, error) {
 	return secrets, nil
 }
 
+func loadMeliousCredentialProfile(dir string, dst map[string]string) error {
+	key, err := readRequiredCredential(dir, credFileMeliousAPIKey)
+	if err != nil {
+		return err
+	}
+	dst["MELIOUS_API_KEY"] = key
+	if exaKey, ok := readOptionalCredential(dir, credFileExaAPIKey); ok {
+		dst["EXA_API_KEY"] = exaKey
+	}
+	return nil
+}
+
 func loadCredentialProfile(dir, name string, dst map[string]string) error {
 	switch name {
 	case microvm.CredentialAgy:
@@ -128,12 +141,7 @@ func loadCredentialProfile(dir, name string, dst map[string]string) error {
 		}
 		return nil
 	case microvm.CredentialMelious:
-		key, err := readRequiredCredential(dir, credFileMeliousAPIKey)
-		if err != nil {
-			return err
-		}
-		dst["MELIOUS_API_KEY"] = key
-		return nil
+		return loadMeliousCredentialProfile(dir, dst)
 	case microvm.CredentialMobbin:
 		raw, err := readRequiredCredential(dir, credFileMobbinOAuthToken)
 		if err != nil {
@@ -516,11 +524,12 @@ func secretValuesForRedaction(secrets map[string]string) []string {
 	if len(secrets) == 0 {
 		return nil
 	}
-	sensitive := make(map[string]string, 6)
+	sensitive := make(map[string]string, 7)
 	for _, key := range []string{
 		"AGY_OAUTH_TOKEN",
 		"GEMINI_API_KEY",
 		"MELIOUS_API_KEY",
+		"EXA_API_KEY",
 		"MOBBIN_OAUTH_TOKEN",
 		"FORGEJO_TOKEN",
 		"GIT_TOKEN",

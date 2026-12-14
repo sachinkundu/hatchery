@@ -478,7 +478,10 @@ func TestValidCredentialAndOpenCodeMeliousConfig(t *testing.T) {
 		Update      bool   `json:"update"`
 		Share       string `json:"share"`
 		Automations bool   `json:"automations"`
-		Providers   map[string]struct {
+		WebSearch   struct {
+			Provider string `json:"provider"`
+		} `json:"websearch"`
+		Providers map[string]struct {
 			Package  string   `json:"package"`
 			Name     string   `json:"name"`
 			Env      []string `json:"env"`
@@ -510,6 +513,9 @@ func TestValidCredentialAndOpenCodeMeliousConfig(t *testing.T) {
 	}
 	if parsed.Update || parsed.Automations || parsed.Share != "disabled" {
 		t.Fatalf("unexpected top-level flags: update=%v automations=%v share=%q", parsed.Update, parsed.Automations, parsed.Share)
+	}
+	if parsed.WebSearch.Provider != "exa" {
+		t.Fatalf("websearch.provider = %q, want %q", parsed.WebSearch.Provider, "exa")
 	}
 	mel, ok := parsed.Providers["melious"]
 	if !ok {

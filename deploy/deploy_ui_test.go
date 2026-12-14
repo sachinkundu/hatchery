@@ -112,6 +112,7 @@ func TestHatcheryUIServiceHardeningAndCredentialBoundary(t *testing.T) {
 	forbiddenSecrets := []string{
 		"agy-oauth-token",
 		"melious-api-key",
+		"exa-api-key",
 		"mobbin-oauth-token",
 		"forgejo-token",
 		"forgejo-webhook-secret",

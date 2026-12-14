@@ -43,8 +43,8 @@ func TestSystemdUnitsMountModelsConfigReadOnlyAndIsolateSecrets(t *testing.T) {
 					strings.Contains(trimmed, "hatchery-config") {
 					t.Errorf("%s must not mount hatchery-config read-write: %s", unit, trimmed)
 				}
-				if strings.Contains(trimmed, "melious-api-key") {
-					t.Errorf("%s must not load melious-api-key (only hatchery-runner.service should): %s", unit, trimmed)
+				if strings.Contains(trimmed, "melious-api-key") || strings.Contains(trimmed, "exa-api-key") {
+					t.Errorf("%s must not load melious-api-key or exa-api-key (only hatchery-runner.service should): %s", unit, trimmed)
 				}
 				if strings.HasPrefix(trimmed, "LoadCredential=") && strings.Contains(trimmed, "/var/lib/hatchery-config") {
 					t.Errorf("%s must load secrets strictly from /etc/hatchery/, not /var/lib/hatchery-config: %s", unit, trimmed)
@@ -59,13 +59,16 @@ func TestSystemdUnitsMountModelsConfigReadOnlyAndIsolateSecrets(t *testing.T) {
 		})
 	}
 
-	t.Run("hatchery-runner.service loads melious-api-key from /etc/hatchery", func(t *testing.T) {
+	t.Run("hatchery-runner.service loads melious-api-key and exa-api-key from /etc/hatchery", func(t *testing.T) {
 		raw, err := os.ReadFile("hatchery-runner.service")
 		if err != nil {
 			t.Fatalf("read hatchery-runner.service: %v", err)
 		}
 		if !strings.Contains(string(raw), "LoadCredential=melious-api-key:/etc/hatchery/melious-api-key") {
 			t.Errorf("hatchery-runner.service missing LoadCredential=melious-api-key:/etc/hatchery/melious-api-key")
+		}
+		if !strings.Contains(string(raw), "LoadCredential=exa-api-key:/etc/hatchery/exa-api-key") {
+			t.Errorf("hatchery-runner.service missing LoadCredential=exa-api-key:/etc/hatchery/exa-api-key")
 		}
 	})
 }

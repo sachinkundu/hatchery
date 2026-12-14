@@ -34,6 +34,7 @@ type BootstrapConfig struct {
 	ForgejoToken           string
 	ForgejoUser            string
 	MeliousAPIKey          string
+	ExaAPIKey              string
 	GitHubAppID            string
 	GitHubInstallationID   string
 	GitHubPrivateKeyPEM    string
@@ -132,6 +133,9 @@ func buildBootstrapEnvFile(session HostSession, cfg BootstrapConfig) string {
 	if v := strings.TrimSpace(cfg.MeliousAPIKey); v != "" {
 		lines = append(lines, "HATCHERY_MELIOUS_API_KEY="+shellSingleQuote(v))
 	}
+	if v := strings.TrimSpace(cfg.ExaAPIKey); v != "" {
+		lines = append(lines, "HATCHERY_EXA_API_KEY="+shellSingleQuote(v))
+	}
 	if v := strings.TrimSpace(cfg.GitHubAppID); v != "" {
 		lines = append(lines, "HATCHERY_GITHUB_APP_ID="+shellSingleQuote(v))
 	}
@@ -228,6 +232,7 @@ func collectBootstrapSecrets(cfg BootstrapConfig) []string {
 		"HATCHERY_AGY_OAUTH":      cfg.AgyOAuthToken,
 		"HATCHERY_FORGEJO_TOKEN":  cfg.ForgejoToken,
 		"HATCHERY_MELIOUS_KEY":    cfg.MeliousAPIKey,
+		"HATCHERY_EXA_KEY":        cfg.ExaAPIKey,
 		"HATCHERY_GITHUB_APP_PEM": cfg.GitHubPrivateKeyPEM,
 	}
 	return microvm.RedactValues(m)

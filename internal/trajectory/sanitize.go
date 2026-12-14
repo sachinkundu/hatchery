@@ -26,18 +26,18 @@ var (
 	linearKeyPattern             = regexp.MustCompile(`\blin_(?:api|oauth)_[A-Za-z0-9_-]{6,}\b`)
 	meliousKeyPattern            = regexp.MustCompile(`\bsk-mel-[A-Za-z0-9_-]{6,}\b`)
 	goKeyringBase64Pattern       = regexp.MustCompile(`go-keyring-base64:[A-Za-z0-9+/=]+`)
-	secretEnvDoubleQuotedPattern = regexp.MustCompile(`(?i)\b(MELIOUS_API_KEY|MOBBIN_OAUTH_TOKEN)="((?:[^"\\]|\\.)+)"`)
-	secretEnvSingleQuotedPattern = regexp.MustCompile(`(?i)\b(MELIOUS_API_KEY|MOBBIN_OAUTH_TOKEN)='([^']+)'`)
+	secretEnvDoubleQuotedPattern = regexp.MustCompile(`(?i)\b(MELIOUS_API_KEY|EXA_API_KEY|MOBBIN_OAUTH_TOKEN)="((?:[^"\\]|\\.)+)"`)
+	secretEnvSingleQuotedPattern = regexp.MustCompile(`(?i)\b(MELIOUS_API_KEY|EXA_API_KEY|MOBBIN_OAUTH_TOKEN)='([^']+)'`)
 	urlUserInfoPattern           = regexp.MustCompile(`(https?://)[^/\s:@]+:[^/\s@]+@`)
 
 	jsonSecretPattern = regexp.MustCompile(
-		`(?i)"(access_token|refresh_token|id_token|client_secret|api_key|apikey|melious_api_key|mobbin_oauth_token|password|authorization)"(\s*:\s*)"([^"\\]*(?:\\.[^"\\]*)*)"`,
+		`(?i)"(access_token|refresh_token|id_token|client_secret|api_key|apikey|melious_api_key|exa_api_key|exaapikey|mobbin_oauth_token|password|authorization)"(\s*:\s*)"([^"\\]*(?:\\.[^"\\]*)*)"`,
 	)
 	escapedJSONSecretPattern = regexp.MustCompile(
-		`(?i)\\"(access_token|refresh_token|id_token|client_secret|api_key|apikey|melious_api_key|mobbin_oauth_token|password|authorization)\\"(\s*:\s*)\\"([^"\\]*)\\"`,
+		`(?i)\\"(access_token|refresh_token|id_token|client_secret|api_key|apikey|melious_api_key|exa_api_key|exaapikey|mobbin_oauth_token|password|authorization)\\"(\s*:\s*)\\"([^"\\]*)\\"`,
 	)
 	querySecretPattern = regexp.MustCompile(
-		`(?i)\b(access_token|refresh_token|id_token|client_secret|api_key|apikey|melious_api_key|mobbin_oauth_token|password|authorization)=([^&;\s"'` + "`" + `|)]+)`,
+		`(?i)\b(access_token|refresh_token|id_token|client_secret|api_key|apikey|melious_api_key|exa_api_key|exaapikey|mobbin_oauth_token|password|authorization)=([^&;\s"'` + "`" + `|)]+)`,
 	)
 )
 
@@ -115,6 +115,8 @@ func isSecretKey(key string) bool {
 		"api_key",
 		"apikey",
 		"melious_api_key",
+		"exa_api_key",
+		"exaapikey",
 		"mobbin_oauth_token",
 		"password",
 		"authorization":

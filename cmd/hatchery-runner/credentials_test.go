@@ -41,6 +41,7 @@ func TestLoadCredentials(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(dir, credFileAgyOAuthToken), []byte("oauth-secret-123\n"), 0600)
 		_ = os.WriteFile(filepath.Join(dir, credFileGeminiAPIKey), []byte("gem-key-456\n"), 0600)
 		_ = os.WriteFile(filepath.Join(dir, credFileMeliousAPIKey), []byte("sk-mel-secret-999\n"), 0600)
+		_ = os.WriteFile(filepath.Join(dir, credFileExaAPIKey), []byte("exa-key-secret-321\n"), 0600)
 		_ = os.WriteFile(filepath.Join(dir, credFileForgejoToken), []byte("forgejo-pat-789\n"), 0600)
 		_ = os.WriteFile(filepath.Join(dir, credFileForgejoUser), []byte("hatchery-bot\n"), 0600)
 
@@ -52,27 +53,40 @@ func TestLoadCredentials(t *testing.T) {
 		if secrets["AGY_OAUTH_TOKEN"] != "oauth-secret-123" ||
 			secrets["GEMINI_API_KEY"] != "gem-key-456" ||
 			secrets["MELIOUS_API_KEY"] != "sk-mel-secret-999" ||
+			secrets["EXA_API_KEY"] != "exa-key-secret-321" ||
 			secrets["FORGEJO_TOKEN"] != "forgejo-pat-789" ||
 			secrets["FORGEJO_USER"] != "hatchery-bot" {
 			t.Fatalf("unexpected secrets map: %+v", secrets)
 		}
 
-		// Redaction list must include MELIOUS_API_KEY and exclude FORGEJO_USER.
+		// Redaction list must include MELIOUS_API_KEY and EXA_API_KEY and exclude FORGEJO_USER.
 		redact := secretValuesForRedaction(secrets)
-		if len(redact) != 4 {
-			t.Fatalf("secretValuesForRedaction len = %d (%v), want 4", len(redact), redact)
+		if len(redact) != 5 {
+			t.Fatalf("secretValuesForRedaction len = %d (%v), want 5", len(redact), redact)
 		}
-		hasMelious := false
-		for _, v := range redact {
-			if v == "hatchery-bot" {
-				t.Fatal("FORGEJO_USER must not be included in redaction values")
-			}
-			if v == "sk-mel-secret-999" {
-				hasMelious = true
-			}
+		if !slices.Contains(redact, "sk-mel-secret-999") || !slices.Contains(redact, "exa-key-secret-321") {
+			t.Fatalf("MELIOUS_API_KEY or EXA_API_KEY missing from redaction values: %v", redact)
 		}
-		if !hasMelious {
-			t.Fatalf("MELIOUS_API_KEY missing from redaction values: %v", redact)
+		if slices.Contains(redact, "hatchery-bot") {
+			t.Fatal("FORGEJO_USER must not be included in redaction values")
+		}
+	})
+
+	t.Run("melious succeeds without optional exa-api-key", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, credFileMeliousAPIKey), []byte("sk-mel-only\n"), 0600)
+		_ = os.WriteFile(filepath.Join(dir, credFileExaAPIKey), []byte("   \n"), 0600)
+
+		srv := &jobServer{credentialsDir: dir}
+		secrets, err := srv.loadCredentials([]string{microvm.CredentialMelious})
+		if err != nil {
+			t.Fatalf("loadCredentials: %v", err)
+		}
+		if secrets["MELIOUS_API_KEY"] != "sk-mel-only" {
+			t.Fatalf("MELIOUS_API_KEY = %q, want sk-mel-only", secrets["MELIOUS_API_KEY"])
+		}
+		if _, exists := secrets["EXA_API_KEY"]; exists {
+			t.Fatalf("blank exa-api-key should not populate EXA_API_KEY: %+v", secrets)
 		}
 	})
 

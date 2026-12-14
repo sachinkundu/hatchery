@@ -368,6 +368,7 @@ func TestPrepareRuntimeEnvMeliousAndOpenCodeConfig(t *testing.T) {
 			},
 			Secrets: map[string]string{
 				"MELIOUS_API_KEY": "sk-mel-test-secret",
+				"EXA_API_KEY":     "exa-test-secret-42",
 				"GIT_TOKEN":       "ghs-install-token-xyz",
 			},
 		}
@@ -389,6 +390,7 @@ func TestPrepareRuntimeEnvMeliousAndOpenCodeConfig(t *testing.T) {
 		}
 		for _, want := range []string{
 			"MELIOUS_API_KEY=sk-mel-test-secret",
+			"EXA_API_KEY=exa-test-secret-42",
 			"HOME=" + wantHome,
 			"OPENCODE_CONFIG=" + wantCfg,
 		} {
@@ -405,8 +407,8 @@ func TestPrepareRuntimeEnvMeliousAndOpenCodeConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read opencode.json: %v", err)
 		}
-		if strings.Contains(string(raw), "sk-mel-test-secret") {
-			t.Fatal("opencode.json must not embed raw MELIOUS_API_KEY")
+		if strings.Contains(string(raw), "sk-mel-test-secret") || strings.Contains(string(raw), "exa-test-secret-42") {
+			t.Fatal("opencode.json must not embed raw MELIOUS_API_KEY or EXA_API_KEY")
 		}
 		var doc map[string]any
 		if err := json.Unmarshal(raw, &doc); err != nil {
@@ -419,10 +421,10 @@ func TestPrepareRuntimeEnvMeliousAndOpenCodeConfig(t *testing.T) {
 			t.Fatalf("opencode.json missing agents: %s", raw)
 		}
 
-		// Redaction must include both MELIOUS_API_KEY and GIT_TOKEN.
+		// Redaction must include MELIOUS_API_KEY, EXA_API_KEY, and GIT_TOKEN.
 		redact := redactValuesForGuest(input.Secrets)
-		if !slices.Contains(redact, "sk-mel-test-secret") || !slices.Contains(redact, "ghs-install-token-xyz") {
-			t.Fatalf("redactValuesForGuest = %v, want MELIOUS_API_KEY and GIT_TOKEN", redact)
+		if !slices.Contains(redact, "sk-mel-test-secret") || !slices.Contains(redact, "exa-test-secret-42") || !slices.Contains(redact, "ghs-install-token-xyz") {
+			t.Fatalf("redactValuesForGuest = %v, want MELIOUS_API_KEY, EXA_API_KEY, and GIT_TOKEN", redact)
 		}
 	})
 
