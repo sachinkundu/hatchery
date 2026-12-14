@@ -479,9 +479,7 @@ func reconcileVerifyAndPushCodeBranch(
 		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
-	if syncRes.ID != "" {
-		state.setCodeWorkspaceID(syncRes.ID)
-	}
+	state.recordCodeWorkspaceResult(syncRes)
 	if err != nil {
 		return fmt.Errorf("auto-rebase sync %s into %s: %w", state.BaseBranch, state.Branch, err)
 	}
@@ -497,9 +495,7 @@ func reconcileVerifyAndPushCodeBranch(
 			state.codeWorkspaceID(), state.effectiveRootfsImage(),
 			outcome.conflictFiles, nil, attempt,
 		)
-		if res.ID != "" {
-			state.setCodeWorkspaceID(res.ID)
-		}
+		state.recordCodeWorkspaceResult(res)
 		if resolveErr != nil {
 			return fmt.Errorf("auto-rebase resolve conflicts: %w", resolveErr)
 		}
@@ -511,9 +507,7 @@ func reconcileVerifyAndPushCodeBranch(
 		Image:       state.effectiveRootfsImage(),
 		Credentials: []string{state.gitCredential()},
 	})
-	if pushRes.ID != "" {
-		state.setCodeWorkspaceID(pushRes.ID)
-	}
+	state.recordCodeWorkspaceResult(pushRes)
 	if err != nil {
 		return fmt.Errorf("auto-rebase push %s: %w", state.Branch, err)
 	}
@@ -543,9 +537,7 @@ func reverifyCodeBranchAfterRebase(
 			ResumeFrom: state.codeWorkspaceID(),
 			Image:      state.effectiveRootfsImage(),
 		})
-		if demoRes.ID != "" {
-			state.setCodeWorkspaceID(demoRes.ID)
-		}
+		state.recordCodeWorkspaceResult(demoRes)
 		if demoErr != nil {
 			state.Trace = append(state.Trace, fmt.Sprintf("demo-run:rebase-%d:fail", attempt))
 			return fmt.Errorf("post-rebase clean-slate demo-run failed: %w", demoErr)

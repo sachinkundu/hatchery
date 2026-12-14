@@ -672,7 +672,7 @@ func materializeLinearContextViaStream(
 	if err != nil {
 		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-linear-context: %w", err)
 	}
-	state.setCodeWorkspaceID(res.ID)
+	state.recordCodeWorkspaceResult(res)
 	state.Trace = append(state.Trace, traceMarker)
 	state.LinearContextBundleB64 = ""
 	return microvm.StreamBundle{}, false, nil

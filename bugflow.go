@@ -94,7 +94,7 @@ func handleBugIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (
 	if err != nil {
 		return devFlowState{}, fmt.Errorf("intake: clone repo %s: %w", state.Repo, err)
 	}
-	state.setCodeWorkspaceID(res.ID)
+	state.recordCodeWorkspaceResult(res)
 	if sha := parseHeadSHA(res.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
@@ -131,9 +131,7 @@ func runDeferredBugSetup(ctx hatchet.Context, codeRT devFlowRuntime, state *devF
 	if err != nil {
 		return fmt.Errorf("intake: run setup_command on %s: %w", state.Repo, err)
 	}
-	if setupRes.ID != "" {
-		state.setCodeWorkspaceID(setupRes.ID)
-	}
+	state.recordCodeWorkspaceResult(setupRes)
 	if sha := parseHeadSHA(setupRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
@@ -145,7 +143,7 @@ func handleBugReproduce(ctx hatchet.DurableContext, raw devFlowInput, parent *ha
 	if err != nil {
 		return devFlowState{}, err
 	}
-	in, err := rt.resolveBugFlowInput(raw, state.Repo)
+	in, err := rt.resolveBugFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("reproduce: %w", err)
 	}
@@ -174,9 +172,7 @@ func handleBugReproduce(ctx hatchet.DurableContext, raw devFlowInput, parent *ha
 			ResumeFrom:   state.codeWorkspaceID(),
 			RestoreState: "In Progress",
 		})
-		if res.ID != "" {
-			state.setCodeWorkspaceID(res.ID)
-		}
+		state.recordCodeWorkspaceResult(res)
 		if runErr != nil {
 			return state, runErr
 		}
@@ -265,7 +261,7 @@ func handleFixBug(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.
 	if state.ShortCircuited {
 		return state, nil
 	}
-	in, err := rt.resolveBugFlowInput(raw, state.Repo)
+	in, err := rt.resolveBugFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("fix-bug: %w", err)
 	}
@@ -311,7 +307,7 @@ func runSingleBugFixCycle(
 	if err != nil {
 		return err
 	}
-	state.setCodeWorkspaceID(res.ID)
+	state.recordCodeWorkspaceResult(res)
 	state.Diff = strings.TrimSpace(out.Response)
 	state.Trace = append(state.Trace, fmt.Sprintf("fix-bug:%d", state.ImplCycles))
 	return nil
@@ -345,7 +341,7 @@ func handleBugOpenPR(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Task
 	if err != nil {
 		return state, fmt.Errorf("open-pr: push branch %s: %w", state.Branch, err)
 	}
-	state.setCodeWorkspaceID(pushRes.ID)
+	state.recordCodeWorkspaceResult(pushRes)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
@@ -381,7 +377,7 @@ func handleBugCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 	if state.ShortCircuited {
 		return state, nil
 	}
-	in, err := rt.resolveBugFlowInput(raw, state.Repo)
+	in, err := rt.resolveBugFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("code-review: %w", err)
 	}
@@ -468,9 +464,7 @@ func runSandboxedBugReview(
 		ResumeFrom:   state.codeWorkspaceID(),
 		RestoreState: "In Progress",
 	})
-	if res.ID != "" {
-		state.setCodeWorkspaceID(res.ID)
-	}
+	state.recordCodeWorkspaceResult(res)
 	if err != nil {
 		return reviewVerdict{}, err
 	}
@@ -495,7 +489,7 @@ func pushBugReviewPatch(ctx hatchet.Context, codeRT devFlowRuntime, state *devFl
 	if err != nil {
 		return fmt.Errorf("code-review: push bug fix cycle %d to %s: %w", cycle, state.Branch, err)
 	}
-	state.setCodeWorkspaceID(pushRes.ID)
+	state.recordCodeWorkspaceResult(pushRes)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
@@ -511,7 +505,7 @@ func handleBugCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hat
 	if state.ShortCircuited {
 		return state, nil
 	}
-	in, err := rt.resolveBugFlowInput(raw, state.Repo)
+	in, err := rt.resolveBugFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: %w", err)
 	}
@@ -527,7 +521,7 @@ func handleBugMergePR(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 	if state.ShortCircuited {
 		return state, nil
 	}
-	in, err := rt.resolveBugFlowInput(raw, state.Repo)
+	in, err := rt.resolveBugFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("merge-pr: %w", err)
 	}

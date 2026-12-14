@@ -426,7 +426,7 @@ func handlePRFeedbackRound(
 	if err != nil {
 		return fmt.Errorf("pr-review: push feedback round %d commits: %w", round, err)
 	}
-	state.setCodeWorkspaceID(pushRes.ID)
+	state.recordCodeWorkspaceResult(pushRes)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
@@ -488,7 +488,7 @@ func runPRFeedbackLoop(
 		if err != nil {
 			return "", err
 		}
-		state.setCodeWorkspaceID(implRes.ID)
+		state.recordCodeWorkspaceResult(implRes)
 		summary = strings.TrimSpace(implOut.Response)
 		state.Diff = summary
 		if err := refreshProjectRootfsImage(ctx, rt, state); err != nil {

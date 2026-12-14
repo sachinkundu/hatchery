@@ -329,12 +329,34 @@ func (rt devFlowRuntime) resolveBugFlowInput(raw devFlowInput, repoOverride stri
 	if err != nil {
 		return devFlowInput{}, err
 	}
+	return withBugFlowBranchDefault(in), nil
+}
+
+func withBugFlowBranchDefault(in devFlowInput) devFlowInput {
 	if strings.TrimSpace(in.Branch) == "" {
 		in.Branch = "hatchery/fix-" + openSpecChangeID(in.IssueID)
 	} else {
 		in.Branch = strings.TrimSpace(in.Branch)
 	}
-	return in, nil
+	return in
+}
+
+func (rt devFlowRuntime) resolveDevFlowInputForState(raw devFlowInput, state devFlowState) (devFlowInput, error) {
+	if state.ResolvedModels != (devFlowModels{}) {
+		in := raw.withBaseDefaults()
+		in.Models = state.ResolvedModels
+		return in, nil
+	}
+	return rt.resolveDevFlowInput(raw, state.Repo)
+}
+
+func (rt devFlowRuntime) resolveBugFlowInputForState(raw devFlowInput, state devFlowState) (devFlowInput, error) {
+	if state.ResolvedModels != (devFlowModels{}) {
+		in := raw.withBaseDefaults()
+		in.Models = state.ResolvedModels
+		return withBugFlowBranchDefault(in), nil
+	}
+	return rt.resolveBugFlowInput(raw, state.Repo)
 }
 
 func (rt devFlowRuntime) now() time.Time {
@@ -471,7 +493,8 @@ func (rt devFlowRuntime) withCodeRunner(state devFlowState) (devFlowRuntime, err
 	codeRT := rt
 	if mac, ok := rt.macosSandbox.(hatchetMacSandboxRunner); ok {
 		mac = mac.withProjectContext(state.Repo, state.DeveloperDir).
-			withGitFallback(state.GitRemote, state.Branch, state.BaseBranch, state.gitCredential())
+			withGitFallback(state.GitRemote, state.Branch, state.BaseBranch, state.gitCredential()).
+			withDurableWorkspaceHints(state.CodeWorkspaceJobID, state.CodeWorkerID, state.MacStreamTransferSupported)
 		mac.issueID = state.IssueID
 		mac.repo = state.Repo
 		codeRT.sandbox = mac
@@ -552,83 +575,86 @@ type devFlowInput struct {
 }
 
 type devFlowState struct {
-	IssueID                  string                `json:"issue_id"`
-	IssueDescription         string                `json:"issue_description,omitempty"`
-	IssueComments            string                `json:"issue_comments,omitempty"`
-	IssueLinks               string                `json:"issue_links,omitempty"`
-	IssueURL                 string                `json:"issue_url,omitempty"`
-	Title                    string                `json:"title"`
-	GitProvider              string                `json:"git_provider,omitempty"`
-	GitRemote                string                `json:"git_remote,omitempty"`
-	VMGitRemote              string                `json:"vm_git_remote,omitempty"`
-	Repo                     string                `json:"repo"`
-	BaseBranch               string                `json:"base_branch,omitempty"`
-	BotUsername              string                `json:"bot_username,omitempty"`
-	Branch                   string                `json:"branch"`
-	ChangeID                 string                `json:"change_id,omitempty"`
-	ChangeDir                string                `json:"change_dir,omitempty"`
-	ArchivedChangeDir        string                `json:"archived_change_dir,omitempty"`
-	CodeRunner               string                `json:"code_runner,omitempty"`
-	CIMode                   string                `json:"ci_mode,omitempty"`
-	SetupCommand             string                `json:"setup_command,omitempty"`
-	VerifyCommand            string                `json:"verify_command,omitempty"`
-	DeveloperDir             string                `json:"developer_dir,omitempty"`
-	Dockerfile               string                `json:"dockerfile,omitempty"`
-	StagingCD                bool                  `json:"staging_cd,omitempty"`
-	UIDesign                 linear.UIDesignConfig `json:"ui_design,omitzero"`
-	SkipLinear               bool                  `json:"skip_linear,omitempty"`
-	StagingVersion           string                `json:"staging_version,omitempty"`
-	RootfsImage              string                `json:"rootfs_image,omitempty"`
-	WorkspaceJobID           string                `json:"workspace_job_id,omitempty"`
-	CodeWorkspaceJobID       string                `json:"code_workspace_job_id,omitempty"`
-	Plan                     string                `json:"plan,omitempty"`
-	ProposalBranch           string                `json:"proposal_branch,omitempty"`
-	ProposalPRNumber         int                   `json:"proposal_pr_number,omitempty"`
-	ProposalPRURL            string                `json:"proposal_pr_url,omitempty"`
-	ProposalCycles           int                   `json:"proposal_cycles,omitempty"`
-	ProposalFeedbackCycles   int                   `json:"proposal_feedback_cycles,omitempty"`
-	ProposalHumanNotes       string                `json:"proposal_human_notes,omitempty"`
-	DesignBranch             string                `json:"design_branch,omitempty"`
-	DesignPRNumber           int                   `json:"design_pr_number,omitempty"`
-	DesignPRURL              string                `json:"design_pr_url,omitempty"`
-	DesignCycles             int                   `json:"design_cycles,omitempty"`
-	DesignFeedbackCycles     int                   `json:"design_feedback_cycles,omitempty"`
-	ApprovedDesignBundleKey  string                `json:"approved_design_bundle_key,omitempty"`
-	ApprovedDesignBundleB64  string                `json:"approved_design_bundle_b64,omitempty"`
-	HasApprovedDesignMockups bool                  `json:"has_approved_design_mockups,omitempty"`
-	LinearContextBundleKey   string                `json:"linear_context_bundle_key,omitempty"`
-	LinearContextBundleB64   string                `json:"linear_context_bundle_b64,omitempty"`
-	HasLinearContextFiles    bool                  `json:"has_linear_context_files,omitempty"`
-	SpecTasksCycles          int                   `json:"spec_tasks_cycles,omitempty"`
-	DemoPlanCycles           int                   `json:"demo_plan_cycles,omitempty"`
-	PlanPRNumber             int                   `json:"plan_pr_number,omitempty"`
-	PlanPRURL                string                `json:"plan_pr_url,omitempty"`
-	PlanCycles               int                   `json:"plan_cycles,omitempty"`
-	PlanFeedbackCycles       int                   `json:"plan_feedback_cycles,omitempty"`
-	PRNumber                 int                   `json:"pr_number,omitempty"`
-	PRURL                    string                `json:"pr_url,omitempty"`
-	HeadSHA                  string                `json:"head_sha,omitempty"`
-	Diff                     string                `json:"diff,omitempty"`
-	ImplCycles               int                   `json:"impl_cycles,omitempty"`
-	ReviewVerdict            string                `json:"review_verdict,omitempty"`
-	ReviewFeedback           string                `json:"review_feedback,omitempty"`
-	DemoVerdict              string                `json:"demo_verdict,omitempty"`
-	DemoFeedback             string                `json:"demo_feedback,omitempty"`
-	CIPassed                 bool                  `json:"ci_passed,omitempty"`
-	CICycles                 int                   `json:"ci_cycles,omitempty"`
-	PRApproved               bool                  `json:"pr_approved,omitempty"`
-	PRFeedbackCycles         int                   `json:"pr_feedback_cycles,omitempty"`
-	BugReproStatus           string                `json:"bug_repro_status,omitempty"`
-	RootCause                string                `json:"root_cause,omitempty"`
-	ReproTestPath            string                `json:"repro_test_path,omitempty"`
-	ReproCommand             string                `json:"repro_command,omitempty"`
-	FailureExcerpt           string                `json:"failure_excerpt,omitempty"`
-	AutoMerged               bool                  `json:"auto_merged,omitempty"`
-	ShortCircuited           bool                  `json:"short_circuited,omitempty"`
-	FinalState               string                `json:"final_state,omitempty"`
-	CompoundLog              string                `json:"compound_log,omitempty"`
-	Report                   string                `json:"report,omitempty"`
-	Trace                    []string              `json:"trace,omitempty"`
+	IssueID                    string                `json:"issue_id"`
+	IssueDescription           string                `json:"issue_description,omitempty"`
+	IssueComments              string                `json:"issue_comments,omitempty"`
+	IssueLinks                 string                `json:"issue_links,omitempty"`
+	IssueURL                   string                `json:"issue_url,omitempty"`
+	Title                      string                `json:"title"`
+	GitProvider                string                `json:"git_provider,omitempty"`
+	GitRemote                  string                `json:"git_remote,omitempty"`
+	VMGitRemote                string                `json:"vm_git_remote,omitempty"`
+	Repo                       string                `json:"repo"`
+	BaseBranch                 string                `json:"base_branch,omitempty"`
+	BotUsername                string                `json:"bot_username,omitempty"`
+	Branch                     string                `json:"branch"`
+	ChangeID                   string                `json:"change_id,omitempty"`
+	ChangeDir                  string                `json:"change_dir,omitempty"`
+	ArchivedChangeDir          string                `json:"archived_change_dir,omitempty"`
+	CodeRunner                 string                `json:"code_runner,omitempty"`
+	CIMode                     string                `json:"ci_mode,omitempty"`
+	SetupCommand               string                `json:"setup_command,omitempty"`
+	VerifyCommand              string                `json:"verify_command,omitempty"`
+	DeveloperDir               string                `json:"developer_dir,omitempty"`
+	Dockerfile                 string                `json:"dockerfile,omitempty"`
+	StagingCD                  bool                  `json:"staging_cd,omitempty"`
+	UIDesign                   linear.UIDesignConfig `json:"ui_design,omitzero"`
+	SkipLinear                 bool                  `json:"skip_linear,omitempty"`
+	StagingVersion             string                `json:"staging_version,omitempty"`
+	RootfsImage                string                `json:"rootfs_image,omitempty"`
+	WorkspaceJobID             string                `json:"workspace_job_id,omitempty"`
+	CodeWorkspaceJobID         string                `json:"code_workspace_job_id,omitempty"`
+	CodeWorkerID               string                `json:"code_worker_id,omitempty"`
+	MacStreamTransferSupported bool                  `json:"mac_stream_transfer_supported,omitempty"`
+	ResolvedModels             devFlowModels         `json:"resolved_models,omitzero"`
+	Plan                       string                `json:"plan,omitempty"`
+	ProposalBranch             string                `json:"proposal_branch,omitempty"`
+	ProposalPRNumber           int                   `json:"proposal_pr_number,omitempty"`
+	ProposalPRURL              string                `json:"proposal_pr_url,omitempty"`
+	ProposalCycles             int                   `json:"proposal_cycles,omitempty"`
+	ProposalFeedbackCycles     int                   `json:"proposal_feedback_cycles,omitempty"`
+	ProposalHumanNotes         string                `json:"proposal_human_notes,omitempty"`
+	DesignBranch               string                `json:"design_branch,omitempty"`
+	DesignPRNumber             int                   `json:"design_pr_number,omitempty"`
+	DesignPRURL                string                `json:"design_pr_url,omitempty"`
+	DesignCycles               int                   `json:"design_cycles,omitempty"`
+	DesignFeedbackCycles       int                   `json:"design_feedback_cycles,omitempty"`
+	ApprovedDesignBundleKey    string                `json:"approved_design_bundle_key,omitempty"`
+	ApprovedDesignBundleB64    string                `json:"approved_design_bundle_b64,omitempty"`
+	HasApprovedDesignMockups   bool                  `json:"has_approved_design_mockups,omitempty"`
+	LinearContextBundleKey     string                `json:"linear_context_bundle_key,omitempty"`
+	LinearContextBundleB64     string                `json:"linear_context_bundle_b64,omitempty"`
+	HasLinearContextFiles      bool                  `json:"has_linear_context_files,omitempty"`
+	SpecTasksCycles            int                   `json:"spec_tasks_cycles,omitempty"`
+	DemoPlanCycles             int                   `json:"demo_plan_cycles,omitempty"`
+	PlanPRNumber               int                   `json:"plan_pr_number,omitempty"`
+	PlanPRURL                  string                `json:"plan_pr_url,omitempty"`
+	PlanCycles                 int                   `json:"plan_cycles,omitempty"`
+	PlanFeedbackCycles         int                   `json:"plan_feedback_cycles,omitempty"`
+	PRNumber                   int                   `json:"pr_number,omitempty"`
+	PRURL                      string                `json:"pr_url,omitempty"`
+	HeadSHA                    string                `json:"head_sha,omitempty"`
+	Diff                       string                `json:"diff,omitempty"`
+	ImplCycles                 int                   `json:"impl_cycles,omitempty"`
+	ReviewVerdict              string                `json:"review_verdict,omitempty"`
+	ReviewFeedback             string                `json:"review_feedback,omitempty"`
+	DemoVerdict                string                `json:"demo_verdict,omitempty"`
+	DemoFeedback               string                `json:"demo_feedback,omitempty"`
+	CIPassed                   bool                  `json:"ci_passed,omitempty"`
+	CICycles                   int                   `json:"ci_cycles,omitempty"`
+	PRApproved                 bool                  `json:"pr_approved,omitempty"`
+	PRFeedbackCycles           int                   `json:"pr_feedback_cycles,omitempty"`
+	BugReproStatus             string                `json:"bug_repro_status,omitempty"`
+	RootCause                  string                `json:"root_cause,omitempty"`
+	ReproTestPath              string                `json:"repro_test_path,omitempty"`
+	ReproCommand               string                `json:"repro_command,omitempty"`
+	FailureExcerpt             string                `json:"failure_excerpt,omitempty"`
+	AutoMerged                 bool                  `json:"auto_merged,omitempty"`
+	ShortCircuited             bool                  `json:"short_circuited,omitempty"`
+	FinalState                 string                `json:"final_state,omitempty"`
+	CompoundLog                string                `json:"compound_log,omitempty"`
+	Report                     string                `json:"report,omitempty"`
+	Trace                      []string              `json:"trace,omitempty"`
 }
 
 func (s *devFlowState) ensureOpenSpecDefaults() {
@@ -763,6 +789,21 @@ func (s *devFlowState) setCodeWorkspaceID(id string) {
 		return
 	}
 	s.WorkspaceJobID = id
+}
+
+func (s *devFlowState) recordCodeWorkspaceResult(res microvm.Result) {
+	if res.ID != "" {
+		s.setCodeWorkspaceID(res.ID)
+	}
+	if !s.usesMacOSCodeRunner() {
+		return
+	}
+	if w := strings.TrimSpace(res.WorkerID); w != "" {
+		s.CodeWorkerID = w
+	}
+	if res.StreamTransferSupported {
+		s.MacStreamTransferSupported = true
+	}
 }
 
 type humanGateResponse struct {
@@ -950,6 +991,12 @@ func wrapResolvedDurableTask(
 	fn func(hatchet.DurableContext, devFlowInput, *hatchet.Task, devFlowRuntime) (devFlowState, error),
 ) func(hatchet.DurableContext, devFlowInput) (devFlowState, error) {
 	return func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
+		state, stateErr := readParentState(ctx, parent)
+		if stateErr == nil && state.ResolvedModels != (devFlowModels{}) {
+			in := raw.withBaseDefaults()
+			in.Models = state.ResolvedModels
+			return fn(ctx, in, parent, rt.withLinearFor(in.SkipLinear))
+		}
 		in, err := rt.resolveDevFlowInput(raw, "")
 		if err != nil {
 			return devFlowState{}, err
@@ -1065,6 +1112,7 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 		StagingCD:      in.StagingCD || rt.resolveProjectStagingCD(in.Repo),
 		UIDesign:       rt.resolveProjectUIDesign(in.Repo, in.UIDesign),
 		SkipLinear:     in.SkipLinear,
+		ResolvedModels: in.Models,
 	}
 
 	rt = rt.withLinearFor(state.SkipLinear)
@@ -1186,7 +1234,7 @@ func ensureCodeWorkspace(ctx hatchet.Context, codeRT devFlowRuntime, in devFlowI
 	if err != nil {
 		return fmt.Errorf("implement-and-review: macos checkout %s: %w", state.Branch, err)
 	}
-	state.CodeWorkspaceJobID = res.ID
+	state.recordCodeWorkspaceResult(res)
 	if sha := parseHeadSHA(res.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
@@ -1242,7 +1290,7 @@ func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return devFlowState{}, err
 	}
-	in, err := rt.resolveDevFlowInput(raw, state.Repo)
+	in, err := rt.resolveDevFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: %w", err)
 	}
@@ -1527,7 +1575,7 @@ func runCIFixStep(
 	if err != nil {
 		return err
 	}
-	state.setCodeWorkspaceID(fixRes.ID)
+	state.recordCodeWorkspaceResult(fixRes)
 
 	pushCmd := buildPushCIFixCommand(state.Branch, state.IssueID, state.CICycles)
 	pushRes, err := rt.sandbox.RunStep(ctx, "push-ci-fix", state.CICycles, microvm.Request{
@@ -1539,7 +1587,7 @@ func runCIFixStep(
 	if err != nil {
 		return fmt.Errorf("ci-and-fix: push fix cycle %d to %s: %w", state.CICycles, state.Branch, err)
 	}
-	state.setCodeWorkspaceID(pushRes.ID)
+	state.recordCodeWorkspaceResult(pushRes)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
@@ -1571,7 +1619,7 @@ func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return devFlowState{}, err
 	}
-	in, err := rt.resolveDevFlowInput(raw, state.Repo)
+	in, err := rt.resolveDevFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("pr-review: %w", err)
 	}
@@ -1782,7 +1830,7 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 	if err != nil {
 		return devFlowState{}, err
 	}
-	in, err := rt.resolveDevFlowInput(raw, state.Repo)
+	in, err := rt.resolveDevFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("archive-change: %w", err)
 	}

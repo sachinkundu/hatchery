@@ -113,7 +113,7 @@ func runSingleImplementCycleWithBundles(
 	if err != nil {
 		return err
 	}
-	state.setCodeWorkspaceID(implRes.ID)
+	state.recordCodeWorkspaceResult(implRes)
 	state.Diff = strings.TrimSpace(implOut.Response)
 	state.Trace = append(state.Trace, fmt.Sprintf("implement:%d", state.ImplCycles))
 	return nil
@@ -131,7 +131,7 @@ func pushImplementationPatch(ctx hatchet.Context, codeRT devFlowRuntime, state *
 	if err != nil {
 		return fmt.Errorf("push-pr: push commits to %s: %w", state.Branch, err)
 	}
-	state.setCodeWorkspaceID(pushRes.ID)
+	state.recordCodeWorkspaceResult(pushRes)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
@@ -333,7 +333,7 @@ func materializeApprovedDesignViaStream(
 	if err != nil {
 		return microvm.StreamBundle{}, false, fmt.Errorf("materialize-approved-design: %w", err)
 	}
-	state.setCodeWorkspaceID(res.ID)
+	state.recordCodeWorkspaceResult(res)
 	state.Trace = append(state.Trace, "design:approved-materialized")
 	state.ApprovedDesignBundleB64 = ""
 	return microvm.StreamBundle{}, false, nil
@@ -349,7 +349,7 @@ func runMaterializeApprovedDesignSteps(ctx hatchet.Context, codeRT devFlowRuntim
 		if err != nil {
 			return fmt.Errorf("materialize-approved-design: %w", err)
 		}
-		state.setCodeWorkspaceID(res.ID)
+		state.recordCodeWorkspaceResult(res)
 		return nil
 	}
 
@@ -363,7 +363,7 @@ func runMaterializeApprovedDesignSteps(ctx hatchet.Context, codeRT devFlowRuntim
 		if err != nil {
 			return fmt.Errorf("materialize-approved-design chunk %d/%d: %w", i+1, len(chunks), err)
 		}
-		state.setCodeWorkspaceID(res.ID)
+		state.recordCodeWorkspaceResult(res)
 	}
 	return nil
 }

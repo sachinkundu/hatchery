@@ -48,7 +48,7 @@ func handlePlanDemo(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return devFlowState{}, err
 	}
-	in, err := rt.resolveDevFlowInput(raw, state.Repo)
+	in, err := rt.resolveDevFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("plan-demo: %w", err)
 	}
@@ -159,9 +159,7 @@ func runSandboxedDemoVerifyWithMode(
 		ResumeFrom: state.codeWorkspaceID(),
 		Image:      state.effectiveRootfsImage(),
 	})
-	if runRes.ID != "" {
-		state.setCodeWorkspaceID(runRes.ID)
-	}
+	state.recordCodeWorkspaceResult(runRes)
 	if runErr != nil {
 		stdout, stderr := readFullStepLogs(ctx, codeRT.sandbox, runRes)
 		detail := strings.TrimSpace(strings.TrimSpace(stdout) + "\n" + strings.TrimSpace(stderr))
@@ -233,9 +231,7 @@ func refreshDemoAfterCIFix(ctx hatchet.Context, rt devFlowRuntime, state *devFlo
 		ctx.Log(fmt.Sprintf("[ci-and-fix] post-CI demo refresh failed (continuing with previous demo): %v", runErr))
 		return
 	}
-	if res.ID != "" {
-		state.setCodeWorkspaceID(res.ID)
-	}
+	state.recordCodeWorkspaceResult(res)
 	state.Trace = append(state.Trace, "demo-refresh:ci")
 }
 

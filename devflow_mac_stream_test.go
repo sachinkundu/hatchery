@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"iter"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 
 	"hatchery/internal/forge"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 )
 
 type fakeRootStreamTransport struct {
@@ -289,5 +291,116 @@ func TestNonDurableContextAndFreshMacLogTopicGuard(t *testing.T) {
 	}
 	if shouldRecordFreshMacLogTopics(microvm.Result{FinishedAt: &stale}, now) {
 		t.Fatal("10m-old memoized FinishedAt must skip one-shot log stream topics")
+	}
+}
+
+func TestDurableMacWorkspaceHintsSurviveWorkerRestart(t *testing.T) {
+	t.Parallel()
+
+	state := devFlowState{
+		IssueID:    "SAC-503",
+		Repo:       "sachin/polestr",
+		CodeRunner: "macos",
+		Branch:     "hatchery/fix-sac-503",
+		BaseBranch: "main",
+	}
+	state.recordCodeWorkspaceResult(microvm.Result{
+		ID:                      "job-ios-1",
+		WorkerID:                "worker-mac-local-1",
+		StreamTransferSupported: true,
+	})
+	if state.CodeWorkspaceJobID != "job-ios-1" || state.CodeWorkerID != "worker-mac-local-1" || !state.MacStreamTransferSupported {
+		t.Fatalf("unexpected durable workspace state: %+v", state)
+	}
+
+	// Simulate hatchery.service restart with a cold, empty in-memory macJobWorkerRegistry.
+	restartedRT := devFlowRuntime{
+		macosSandbox: hatchetMacSandboxRunner{
+			streams: newFakeRootStreamTransport(),
+			workers: newMacJobWorkerRegistry(),
+		},
+	}
+	codeRT, err := restartedRT.withCodeRunner(state)
+	if err != nil {
+		t.Fatalf("withCodeRunner: %v", err)
+	}
+	mac, ok := codeRT.sandbox.(hatchetMacSandboxRunner)
+	if !ok {
+		t.Fatalf("sandbox = %T, want hatchetMacSandboxRunner", codeRT.sandbox)
+	}
+	if !mac.SupportsStreamBundles(state.CodeWorkspaceJobID) {
+		t.Fatal("SupportsStreamBundles = false after worker restart, want true from durable state")
+	}
+	sbLabels := mac.desiredSandboxLabels(state.CodeWorkspaceJobID)
+	if sbLabels["worker_id"] == nil || sbLabels["worker_id"].Value != "worker-mac-local-1" {
+		t.Fatalf("desiredSandboxLabels = %+v, want worker_id=worker-mac-local-1", sbLabels)
+	}
+	logLabels := mac.desiredReadLogLabels(state.CodeWorkspaceJobID)
+	if logLabels["worker_id"] == nil || logLabels["worker_id"].Value != "worker-mac-local-1" || !logLabels["worker_id"].Required {
+		t.Fatalf("desiredReadLogLabels = %+v, want required worker_id=worker-mac-local-1", logLabels)
+	}
+}
+
+func TestDurableTaskUsesPinnedResolvedModelsAcrossModelsJSONEdit(t *testing.T) {
+	t.Parallel()
+
+	modelsPath := filepath.Join(t.TempDir(), "models.json")
+	cfg := models.DefaultConfig()
+	cfg.Envs[models.EnvProd] = models.EnvRouting{ActiveProfile: models.ProfileMeliousReviews}
+	saved := saveTestModelsConfig(t, modelsPath, cfg, 0)
+
+	rt := devFlowRuntime{
+		modelsFile: modelsPath,
+		workerEnv:  models.EnvProd,
+	}
+	initialIn, err := rt.resolveBugFlowInput(devFlowInput{IssueID: "SAC-503", Repo: "sachin/polestr"}, "")
+	if err != nil {
+		t.Fatalf("resolveBugFlowInput: %v", err)
+	}
+	state := newBugFlowState(initialIn)
+	if state.ResolvedModels.BugReviewer != "melious/glm-5.3" {
+		t.Fatalf("initial BugReviewer = %q, want melious/glm-5.3", state.ResolvedModels.BugReviewer)
+	}
+
+	// Mutate models.json mid-run to switch profile to all-ultra.
+	cfg.Envs[models.EnvProd] = models.EnvRouting{ActiveProfile: models.ProfileAllUltra}
+	saveTestModelsConfig(t, modelsPath, cfg, saved.Version)
+
+	// In-flight run must keep its pinned models so durable replays stay deterministic.
+	pinnedBugIn, err := rt.resolveBugFlowInputForState(devFlowInput{IssueID: "SAC-503", Repo: "sachin/polestr"}, state)
+	if err != nil {
+		t.Fatalf("resolveBugFlowInputForState: %v", err)
+	}
+	if pinnedBugIn.Models.BugReviewer != "melious/glm-5.3" {
+		t.Fatalf("pinned BugReviewer drifted to %q after models.json edit", pinnedBugIn.Models.BugReviewer)
+	}
+
+	pinnedDevIn, err := rt.resolveDevFlowInputForState(devFlowInput{IssueID: "SAC-503", Repo: "sachin/polestr"}, state)
+	if err != nil {
+		t.Fatalf("resolveDevFlowInputForState: %v", err)
+	}
+	if pinnedDevIn.Models.CodeReviewer != state.ResolvedModels.CodeReviewer {
+		t.Fatalf("pinned CodeReviewer drifted to %q, want %q", pinnedDevIn.Models.CodeReviewer, state.ResolvedModels.CodeReviewer)
+	}
+
+	var wrappedModel string
+	wrapped := wrapResolvedDurableTask(rt, nil, func(_ hatchet.DurableContext, in devFlowInput, _ *hatchet.Task, _ devFlowRuntime) (devFlowState, error) {
+		wrappedModel = in.Models.CodeReviewer
+		return state, nil
+	})
+	if _, err := wrapped(&fakeDurableContext{parentState: state}, devFlowInput{IssueID: "SAC-503", Repo: "sachin/polestr"}); err != nil {
+		t.Fatalf("wrapped: %v", err)
+	}
+	if wrappedModel != state.ResolvedModels.CodeReviewer {
+		t.Fatalf("wrapped CodeReviewer = %q, want pinned %q", wrappedModel, state.ResolvedModels.CodeReviewer)
+	}
+
+	// A fresh run starting at intake picks up the newly edited models.json immediately.
+	freshIn, err := rt.resolveBugFlowInput(devFlowInput{IssueID: "SAC-505", Repo: "sachin/polestr"}, "")
+	if err != nil {
+		t.Fatalf("fresh resolveBugFlowInput: %v", err)
+	}
+	if freshIn.Models.BugReviewer == "melious/glm-5.3" {
+		t.Fatalf("fresh run should pick up updated all-ultra profile, got %q", freshIn.Models.BugReviewer)
 	}
 }

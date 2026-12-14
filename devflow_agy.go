@@ -319,18 +319,20 @@ func (reg *macJobWorkerRegistry) SupportsStreamTransfer(jobID string) bool {
 }
 
 type hatchetMacSandboxRunner struct {
-	client        *hatchet.Client
-	streams       microvm.StreamTransport
-	workers       *macJobWorkerRegistry
-	cacheKey      string
-	developerDir  string
-	issueID       string
-	repo          string
-	phase         string
-	gitRemote     string
-	gitBranch     string
-	gitBaseBranch string
-	gitCredential string
+	client                *hatchet.Client
+	streams               microvm.StreamTransport
+	workers               *macJobWorkerRegistry
+	cacheKey              string
+	developerDir          string
+	issueID               string
+	repo                  string
+	phase                 string
+	gitRemote             string
+	gitBranch             string
+	gitBaseBranch         string
+	gitCredential         string
+	defaultWorkerID       string
+	defaultStreamTransfer bool
 }
 
 func (r hatchetMacSandboxRunner) effectiveStreams() microvm.StreamTransport {
@@ -344,7 +346,13 @@ func (r hatchetMacSandboxRunner) effectiveStreams() microvm.StreamTransport {
 }
 
 func (r hatchetMacSandboxRunner) SupportsStreamBundles(workspaceJobID string) bool {
-	return r.effectiveStreams() != nil && r.workers != nil && r.workers.SupportsStreamTransfer(workspaceJobID)
+	if r.effectiveStreams() == nil {
+		return false
+	}
+	if r.defaultStreamTransfer {
+		return true
+	}
+	return r.workers != nil && r.workers.SupportsStreamTransfer(workspaceJobID)
 }
 
 func (r hatchetMacSandboxRunner) PublishStreamBundle(
@@ -411,11 +419,28 @@ func (r hatchetMacSandboxRunner) withGitFallback(remote, branch, baseBranch, cre
 	return r
 }
 
-func (r hatchetMacSandboxRunner) workerForJob(jobID string) string {
-	if r.workers == nil {
-		return ""
+func (r hatchetMacSandboxRunner) withDurableWorkspaceHints(jobID, workerID string, streamSupported bool) hatchetMacSandboxRunner {
+	r.defaultWorkerID = strings.TrimSpace(workerID)
+	r.defaultStreamTransfer = streamSupported
+	cleanJobID := strings.TrimSpace(jobID)
+	if r.workers != nil && cleanJobID != "" {
+		if r.defaultWorkerID != "" && r.workers.Lookup(cleanJobID) == "" {
+			r.workers.Record(cleanJobID, r.defaultWorkerID)
+		}
+		if streamSupported {
+			r.workers.RecordStreamSupport(cleanJobID, true)
+		}
 	}
-	return r.workers.Lookup(jobID)
+	return r
+}
+
+func (r hatchetMacSandboxRunner) workerForJob(jobID string) string {
+	if r.workers != nil {
+		if w := r.workers.Lookup(jobID); w != "" {
+			return w
+		}
+	}
+	return r.defaultWorkerID
 }
 
 func (r hatchetMacSandboxRunner) recordJobWorker(jobID, workerID string) {
