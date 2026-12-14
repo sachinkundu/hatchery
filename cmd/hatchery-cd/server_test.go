@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -868,7 +869,7 @@ func TestConfigListenerAndUnixServerLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadCDConfig: %v", err)
 	}
-	if cfg.forgejoToken != "local-cred-value" || cfg.sockPath != sockPath || cfg.deployScript != filepath.Join(dir, "src", "deploy", "deploy-staging.sh") {
+	if cfg.forgejoToken != "local-cred-value" || cfg.sockPath != sockPath || cfg.deployScript != filepath.Join(dir, "src", "deploy", "deploy-staging.sh") || cfg.uiDeployScript != filepath.Join(dir, "src", "deploy", "deploy-ui.sh") {
 		t.Fatalf("unexpected cfg: %+v", cfg)
 	}
 
@@ -1012,4 +1013,105 @@ func (r ctxCheckRunner) Run(ctx context.Context, _ string, _ ...string) ([]byte,
 		r.onRun(ctx)
 	}
 	return nil, nil
+}
+
+func TestSyncMainDeploysUI(t *testing.T) {
+	const uiScript = "/opt/hatchery/src/deploy/deploy-ui.sh"
+
+	t.Run("deploys both staging and ui on green CI", func(t *testing.T) {
+		var srv *cdServer
+		runner := &fakeCmdRunner{fn: func(name string, args []string) ([]byte, error) {
+			switch name {
+			case "git":
+				return []byte(testMainSHA + "\n"), nil
+			case srv.deployScript:
+				_ = os.WriteFile(filepath.Join(srv.stagingDir, "VERSION"), []byte(testMainSHA+" 2026-12-14T12:00:00Z\n"), 0o600)
+				return []byte("deployed staging"), nil
+			case srv.uiDeployScript:
+				if len(args) != 2 || args[0] != "--ref" || args[1] != testMainSHA {
+					t.Fatalf("unexpected uiDeployScript args: %v", args)
+				}
+				_ = os.WriteFile(filepath.Join(srv.prodDir, "UI_VERSION"), []byte(testMainSHA+" 2026-12-14T12:00:05Z\n"), 0o600)
+				return []byte("deployed ui"), nil
+			default:
+				return nil, fmt.Errorf("unexpected cmd %s", name)
+			}
+		}}
+		srv = newTestCDServer(t, &fakeCIChecker{getStatus: forge.CIStatus{State: forge.CIStateSuccess}}, runner)
+		srv.uiDeployScript = uiScript
+
+		rec := httptest.NewRecorder()
+		srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sync-main", http.NoBody))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		var resp syncMainResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if resp.Action != "deployed" || !versionHasSHA(resp.Version, testMainSHA) || !versionHasSHA(resp.UIVersion, testMainSHA) {
+			t.Fatalf("unexpected resp: %+v", resp)
+		}
+	})
+
+	t.Run("deploys stale ui when staging already matches main", func(t *testing.T) {
+		var srv *cdServer
+		runner := &fakeCmdRunner{fn: func(name string, _ []string) ([]byte, error) {
+			switch name {
+			case "git":
+				return []byte(testMainSHA + "\n"), nil
+			case srv.uiDeployScript:
+				_ = os.WriteFile(filepath.Join(srv.prodDir, "UI_VERSION"), []byte(testMainSHA+" 2026-12-14T12:00:05Z\n"), 0o600)
+				return []byte("deployed ui"), nil
+			default:
+				return nil, fmt.Errorf("unexpected cmd %s", name)
+			}
+		}}
+		srv = newTestCDServer(t, &fakeCIChecker{getStatus: forge.CIStatus{State: forge.CIStateSuccess}}, runner)
+		srv.uiDeployScript = uiScript
+		if err := os.WriteFile(filepath.Join(srv.stagingDir, "VERSION"), []byte(testMainSHA+" 2026-12-14T12:00:00Z\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srv.prodDir, "UI_VERSION"), []byte(testParentSHA+" 2026-12-14T11:00:00Z\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		rec := httptest.NewRecorder()
+		srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sync-main", http.NoBody))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		var resp syncMainResponse
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if resp.Action != "deployed_ui" || !versionHasSHA(resp.UIVersion, testMainSHA) {
+			t.Fatalf("unexpected resp: %+v", resp)
+		}
+	})
+
+	t.Run("returns 500 when ui deploy fails so timer retries", func(t *testing.T) {
+		var srv *cdServer
+		runner := &fakeCmdRunner{fn: func(name string, _ []string) ([]byte, error) {
+			switch name {
+			case "git":
+				return []byte(testMainSHA + "\n"), nil
+			case srv.deployScript:
+				_ = os.WriteFile(filepath.Join(srv.stagingDir, "VERSION"), []byte(testMainSHA+" 2026-12-14T12:00:00Z\n"), 0o600)
+				return []byte("deployed staging"), nil
+			case srv.uiDeployScript:
+				return []byte("ui build failed"), errors.New("exit 1")
+			default:
+				return nil, fmt.Errorf("unexpected cmd %s", name)
+			}
+		}}
+		srv = newTestCDServer(t, &fakeCIChecker{getStatus: forge.CIStatus{State: forge.CIStateSuccess}}, runner)
+		srv.uiDeployScript = uiScript
+
+		rec := httptest.NewRecorder()
+		srv.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sync-main", http.NoBody))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+		}
+	})
 }

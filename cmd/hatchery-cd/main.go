@@ -37,6 +37,7 @@ type cdConfig struct {
 	stagingPrevDir    string
 	prodDir           string
 	deployScript      string
+	uiDeployScript    string
 	rollbackScript    string
 	promoteScript     string
 	runtimeDir        string
@@ -75,6 +76,7 @@ func loadCDConfig() (cdConfig, error) {
 		stagingPrevDir:    envOrDefault("HATCHERY_STAGING_PREV_DIR", defaultStagingPrevDir),
 		prodDir:           envOrDefault("HATCHERY_PROD_DIR", defaultProdDir),
 		deployScript:      envOrDefault("HATCHERY_DEPLOY_SCRIPT", filepath.Join(srcDir, "deploy", "deploy-staging.sh")),
+		uiDeployScript:    envOrDefault("HATCHERY_UI_DEPLOY_SCRIPT", filepath.Join(srcDir, "deploy", "deploy-ui.sh")),
 		rollbackScript:    envOrDefault("HATCHERY_ROLLBACK_SCRIPT", filepath.Join(srcDir, "deploy", "rollback-staging.sh")),
 		promoteScript:     envOrDefault("HATCHERY_PROMOTE_SCRIPT", filepath.Join(srcDir, "deploy", "promote-prod.sh")),
 		runtimeDir:        strings.TrimSpace(os.Getenv("RUNTIME_DIRECTORY")),
@@ -121,6 +123,7 @@ func newCDServer(cfg cdConfig) (*cdServer, func(), error) {
 		stagingPrevDir: cfg.stagingPrevDir,
 		prodDir:        cfg.prodDir,
 		deployScript:   cfg.deployScript,
+		uiDeployScript: cfg.uiDeployScript,
 		rollbackScript: cfg.rollbackScript,
 		promoteScript:  cfg.promoteScript,
 		ci:             ci,

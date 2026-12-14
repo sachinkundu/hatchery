@@ -141,6 +141,7 @@ type cdServer struct {
 	stagingPrevDir      string
 	prodDir             string
 	deployScript        string
+	uiDeployScript      string
 	rollbackScript      string
 	promoteScript       string
 	ci                  ciChecker
@@ -186,11 +187,12 @@ type deployStagingResponse struct {
 }
 
 type syncMainResponse struct {
-	Status  string `json:"status"`
-	Action  string `json:"action"`
-	Reason  string `json:"reason,omitempty"`
-	SHA     string `json:"sha,omitempty"`
-	Version string `json:"version,omitempty"`
+	Status    string `json:"status"`
+	Action    string `json:"action"`
+	Reason    string `json:"reason,omitempty"`
+	SHA       string `json:"sha,omitempty"`
+	Version   string `json:"version,omitempty"`
+	UIVersion string `json:"ui_version,omitempty"`
 }
 
 type rollbackStagingResponse struct {
@@ -363,12 +365,7 @@ func (s *cdServer) handleSyncMain(w http.ResponseWriter, r *http.Request) {
 
 	curVer := readFirstLine(filepath.Join(s.stagingDir, "VERSION"))
 	if versionHasSHA(curVer, mainSHA) {
-		writeJSON(w, http.StatusOK, syncMainResponse{
-			Status: "ok",
-			Action: "noop",
-			Reason: "already_deployed",
-			SHA:    mainSHA,
-		})
+		s.handleSyncMainAlreadyDeployed(r.Context(), w, mainSHA, curVer)
 		return
 	}
 
@@ -403,6 +400,38 @@ func (s *cdServer) handleSyncMain(w http.ResponseWriter, r *http.Request) {
 	s.applySyncMainCI(r.Context(), w, mainSHA, ciStatus)
 }
 
+func (s *cdServer) handleSyncMainAlreadyDeployed(ctx context.Context, w http.ResponseWriter, mainSHA, curVer string) {
+	if s.uiNeedsDeploy(mainSHA) {
+		ciStatus, err := s.ci.GetCIStatus(ctx, s.repo, mainSHA)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("check Forgejo CI on %s: %v", mainSHA, err))
+			return
+		}
+		if ciStatus.State == forge.CIStateSuccess {
+			uiVer, err := s.syncUIIfNeeded(ctx, mainSHA)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			log.Printf("sync-main deployed hatchery-ui sha=%s version=%q", mainSHA, uiVer)
+			writeJSON(w, http.StatusOK, syncMainResponse{
+				Status:    "ok",
+				Action:    "deployed_ui",
+				SHA:       mainSHA,
+				Version:   curVer,
+				UIVersion: uiVer,
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, syncMainResponse{
+		Status: "ok",
+		Action: "noop",
+		Reason: "already_deployed",
+		SHA:    mainSHA,
+	})
+}
+
 func (s *cdServer) applySyncMainCI(ctx context.Context, w http.ResponseWriter, mainSHA string, ciStatus forge.CIStatus) {
 	switch ciStatus.State {
 	case forge.CIStatePending:
@@ -418,11 +447,20 @@ func (s *cdServer) applySyncMainCI(ctx context.Context, w http.ResponseWriter, m
 			return
 		}
 		log.Printf("sync-main deployed staging sha=%s version=%q", mainSHA, newVer)
+		uiVer, uiErr := s.syncUIIfNeeded(ctx, mainSHA)
+		if uiErr != nil {
+			writeError(w, http.StatusInternalServerError, uiErr.Error())
+			return
+		}
+		if uiVer != "" {
+			log.Printf("sync-main deployed hatchery-ui sha=%s version=%q", mainSHA, uiVer)
+		}
 		writeJSON(w, http.StatusOK, syncMainResponse{
-			Status:  "ok",
-			Action:  "deployed",
-			SHA:     mainSHA,
-			Version: newVer,
+			Status:    "ok",
+			Action:    "deployed",
+			SHA:       mainSHA,
+			Version:   newVer,
+			UIVersion: uiVer,
 		})
 	default:
 		writeJSON(w, http.StatusOK, syncMainResponse{
@@ -617,6 +655,28 @@ func (s *cdServer) runDeployScript(ctx context.Context, mainSHA string, force bo
 		return "", fmt.Errorf("%s", s.formatCommandError("deploy-staging", err, out))
 	}
 	return readFirstLine(filepath.Join(s.stagingDir, "VERSION")), nil
+}
+
+func (s *cdServer) uiNeedsDeploy(mainSHA string) bool {
+	if strings.TrimSpace(s.uiDeployScript) == "" || mainSHA == "" {
+		return false
+	}
+	curUIVer := readFirstLine(filepath.Join(s.prodDir, "UI_VERSION"))
+	return !versionHasSHA(curUIVer, mainSHA)
+}
+
+func (s *cdServer) syncUIIfNeeded(ctx context.Context, mainSHA string) (string, error) {
+	if !s.uiNeedsDeploy(mainSHA) {
+		return readFirstLine(filepath.Join(s.prodDir, "UI_VERSION")), nil
+	}
+	scriptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deployScriptTimeout)
+	defer cancel()
+
+	out, err := s.execRunner().Run(scriptCtx, s.uiDeployScript, "--ref", mainSHA)
+	if err != nil {
+		return "", fmt.Errorf("%s", s.formatCommandError("deploy-ui", err, out))
+	}
+	return readFirstLine(filepath.Join(s.prodDir, "UI_VERSION")), nil
 }
 
 func (s *cdServer) formatCommandError(action string, err error, out []byte) string {
