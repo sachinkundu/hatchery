@@ -247,7 +247,7 @@ func ProjectFloor(
 
 		if isTerminalStatus(run.Status) {
 			row, finishedAt := buildRecentFloorRow(rc, phases, now)
-			item := recentRowItem{row: row, createdAt: run.CreatedAt, finishedAt: finishedAt}
+			item := recentRowItem{row: row, workKeyID: floorWorkItemIdentity(rc), createdAt: run.CreatedAt, finishedAt: finishedAt}
 			if row.RowState == rowStateFailed {
 				failedItems = append(failedItems, item)
 			} else {
@@ -259,7 +259,7 @@ func ProjectFloor(
 		incrementActiveCount(activeCountByRepo, rc)
 
 		if card, ok := buildNeedsYouCard(rc, phases, now); ok {
-			needsYouCards = append(needsYouCards, needsYouItem{card: card, createdAt: run.CreatedAt})
+			needsYouCards = append(needsYouCards, needsYouItem{card: card, workKeyID: floorWorkItemIdentity(rc), createdAt: run.CreatedAt})
 			continue
 		}
 
@@ -276,7 +276,7 @@ func ProjectFloor(
 	for _, item := range activeCandidates {
 		assign := assignments[item.rc.run.RunID]
 		row := buildActiveFloorRow(item.rc, item.phases, assign, now)
-		activeRows = append(activeRows, activeRowItem{row: row, createdAt: item.rc.run.CreatedAt})
+		activeRows = append(activeRows, activeRowItem{row: row, workKeyID: floorWorkItemIdentity(item.rc), createdAt: item.rc.run.CreatedAt})
 	}
 	failedItems = filterSupersededFailedItems(failedItems, needsYouCards, activeRows, recentItems)
 
@@ -2337,18 +2337,28 @@ func roundUSD(v float64) float64 {
 
 type needsYouItem struct {
 	card      FloorCard
+	workKeyID string
 	createdAt time.Time
 }
 
 type activeRowItem struct {
 	row       FloorRow
+	workKeyID string
 	createdAt time.Time
 }
 
 type recentRowItem struct {
 	row        FloorRow
+	workKeyID  string
 	createdAt  time.Time
 	finishedAt time.Time
+}
+
+func floorWorkItemIdentity(rc runContext) string {
+	if rc.workflow == workflowFeedbackFlow && strings.TrimSpace(rc.submissionID) != "" {
+		return strings.TrimSpace(rc.submissionID)
+	}
+	return strings.TrimSpace(rc.issueID)
 }
 
 type floorWorkItemKey struct {
@@ -2408,24 +2418,24 @@ func filterSupersededFailedItems(
 		}
 	}
 	for _, it := range needsYou {
-		record(it.card.Repo, it.card.IssueID, it.card.Workflow, floorRunStamp{createdAt: it.createdAt, runID: it.card.RunID})
+		record(it.card.Repo, cmp.Or(it.workKeyID, it.card.IssueID), it.card.Workflow, floorRunStamp{createdAt: it.createdAt, runID: it.card.RunID})
 	}
 	for _, it := range active {
-		record(it.row.Repo, it.row.IssueID, it.row.Workflow, floorRunStamp{createdAt: it.createdAt, runID: it.row.RunID})
+		record(it.row.Repo, cmp.Or(it.workKeyID, it.row.IssueID), it.row.Workflow, floorRunStamp{createdAt: it.createdAt, runID: it.row.RunID})
 	}
 	for _, it := range recent {
 		if it.row.RowState == rowStateCancelled {
 			continue
 		}
-		record(it.row.Repo, it.row.IssueID, it.row.Workflow, floorRunStamp{createdAt: it.createdAt, finishedAt: it.finishedAt, runID: it.row.RunID})
+		record(it.row.Repo, cmp.Or(it.workKeyID, it.row.IssueID), it.row.Workflow, floorRunStamp{createdAt: it.createdAt, finishedAt: it.finishedAt, runID: it.row.RunID})
 	}
 	for _, it := range failed {
-		record(it.row.Repo, it.row.IssueID, it.row.Workflow, floorRunStamp{createdAt: it.createdAt, finishedAt: it.finishedAt, runID: it.row.RunID})
+		record(it.row.Repo, cmp.Or(it.workKeyID, it.row.IssueID), it.row.Workflow, floorRunStamp{createdAt: it.createdAt, finishedAt: it.finishedAt, runID: it.row.RunID})
 	}
 
 	out := make([]recentRowItem, 0, len(failed))
 	for _, it := range failed {
-		key, ok := floorWorkItemKeyFor(it.row.Repo, it.row.IssueID, it.row.Workflow)
+		key, ok := floorWorkItemKeyFor(it.row.Repo, cmp.Or(it.workKeyID, it.row.IssueID), it.row.Workflow)
 		if !ok {
 			out = append(out, it)
 			continue

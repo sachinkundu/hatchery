@@ -562,3 +562,90 @@ func TestFeedbackHelpers_EdgeCases(t *testing.T) {
 		t.Errorf("triage subtitle without severity = %q, want Verdict: non_actionable", sub)
 	}
 }
+
+func TestProjectFloor_FeedbackFlowFailedRunSupersededBySubmissionID(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 14, 7, 0, 0, 0, time.UTC)
+	failedStart := now.Add(-2 * time.Hour)
+	failedEnd := failedStart.Add(time.Minute)
+	okStart := now.Add(-15 * time.Minute)
+	okEnd := okStart.Add(time.Minute)
+
+	projects := []ProjectMeta{
+		{Name: "polestr", Repo: "sachin/polestr", Env: EnvProd, CodeRunner: "macos"},
+	}
+
+	runs := []RawRun{
+		{
+			RunID:        "run-fb-failed",
+			Workflow:     workflowFeedbackFlow,
+			Status:       statusFailed,
+			CreatedAt:    failedStart,
+			StartedAt:    &failedStart,
+			FinishedAt:   &failedEnd,
+			ErrorMessage: "triage-submission: guest run exited with status 1",
+			Input: map[string]any{
+				"project":       "polestr",
+				"source":        "testflight",
+				"submission_id": "AL0b8VYl_jWHD4xqtqedJn8",
+				"kind":          "screenshot",
+			},
+			Output: map[string]any{
+				"project":       "polestr",
+				"repo":          "sachin/polestr",
+				"source":        "testflight",
+				"submission_id": "AL0b8VYl_jWHD4xqtqedJn8",
+				"kind":          "screenshot",
+			},
+		},
+		{
+			RunID:      "run-fb-succeeded",
+			Workflow:   workflowFeedbackFlow,
+			Status:     statusCompleted,
+			CreatedAt:  okStart,
+			StartedAt:  &okStart,
+			FinishedAt: &okEnd,
+			Input: map[string]any{
+				"project":       "polestr",
+				"source":        "testflight",
+				"submission_id": "AL0b8VYl_jWHD4xqtqedJn8",
+				"kind":          "screenshot",
+			},
+			Output: map[string]any{
+				"project":       "polestr",
+				"repo":          "sachin/polestr",
+				"source":        "testflight",
+				"submission_id": "AL0b8VYl_jWHD4xqtqedJn8",
+				"kind":          "screenshot",
+				"disposition":   "new_improvement",
+				"issue_id":      "SAC-513",
+				"issue_url":     "https://linear.app/sachinkundu/issue/SAC-513",
+				"title":         "Surface official POSA 2026 rule provenance",
+			},
+		},
+		{
+			RunID:        "run-fb-other-failed",
+			Workflow:     workflowFeedbackFlow,
+			Status:       statusFailed,
+			CreatedAt:    failedStart,
+			StartedAt:    &failedStart,
+			FinishedAt:   &failedEnd,
+			ErrorMessage: "unrelated submission failure",
+			Input: map[string]any{
+				"project":       "polestr",
+				"source":        "testflight",
+				"submission_id": "DIFFERENT_SUBMISSION_99",
+				"kind":          "screenshot",
+			},
+		},
+	}
+
+	floor := ProjectFloor(runs, EnvProd, false, projects, FloorFilter{Env: EnvProd}, now)
+	if len(floor.Failed) != 1 || floor.Failed[0].RunID != "run-fb-other-failed" {
+		t.Fatalf("floor.Failed = %+v, want only run-fb-other-failed (run-fb-failed should be superseded by run-fb-succeeded)", floor.Failed)
+	}
+	if len(floor.RecentlyMoved) != 1 || floor.RecentlyMoved[0].RunID != "run-fb-succeeded" || floor.RecentlyMoved[0].IssueID != "SAC-513" {
+		t.Fatalf("floor.RecentlyMoved = %+v, want run-fb-succeeded (SAC-513)", floor.RecentlyMoved)
+	}
+}
