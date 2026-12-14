@@ -410,12 +410,21 @@ function bootSession(initialSearch = '', initialStorage = {}) {
 }
 
 const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+const waitUntil = async (pred, timeoutMs = 2000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() >= deadline) {
+      return;
+    }
+    await wait(15);
+  }
+};
 
 // 1. Default PROD floor: empty Needs You is hidden; Failed runs are shown prominently & unfolded;
 //    Recently Completed contains ONLY completed/cancelled runs, auto-folded + capped at 20 + footer link.
 {
   const s = bootSession('');
-  await wait(80);
+  await waitUntil(() => s.elements.get('count-failed').textContent === '(3)' && s.elements.get('count-recently-moved').textContent === '(25)');
 
   assert.equal(s.elements.get('section-needs-you').hidden, true, 'Needs You must be hidden when 0 items waiting');
   assert.equal(s.elements.get('section-failed').hidden, false, 'Failed section must be visible and unfolded when failed runs exist');
@@ -497,14 +506,14 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
 
   // Open Settings -> Models while on STAGING: URL captures env=staging&view=settings&tab=models.
   s.api.setView('settings', { tab: 'models' });
-  await wait(40);
+  await waitUntil(() => /SAVE STAGING ROUTING/.test(s.elements.get('models-drawer-root').innerHTML));
   assert.equal(s.loc.search, '?env=staging&view=settings&tab=models');
   assert.equal(s.elements.get('cockpit-shell').classList.contains('is-settings-open'), true);
   assert.match(s.elements.get('models-drawer-root').innerHTML, /SAVE STAGING ROUTING/);
 
   // Click Brand Home button ("H | Hatchery"): closes Settings, clears selection, returns to Floor, keeps STAGING env, cleans URL.
   s.elements.get('brand-home-btn').dispatch('click', { button: 0, preventDefault() {} });
-  await wait(40);
+  await waitUntil(() => s.api.getState().view === 'floor' && s.elements.get('cockpit-shell').classList.contains('is-settings-open') === false);
   assert.equal(s.api.getState().view, 'floor');
   assert.equal(s.api.getState().env, 'staging');
   assert.equal(s.api.getState().selectedRunId, '', 'clicking Home must clear detail selection');
@@ -516,7 +525,7 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
 
   // Browser Back (popstate) returns to Staging Settings -> Models.
   s.goBack();
-  await wait(40);
+  await waitUntil(() => s.api.getState().view === 'settings');
   assert.equal(s.api.getState().view, 'settings');
   assert.equal(s.api.getState().env, 'staging');
   assert.equal(s.elements.get('cockpit-shell').classList.contains('is-settings-open'), true);
@@ -527,7 +536,7 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
   const refreshed = bootSession('?env=staging&view=settings&tab=models', {
     'hatchery-cockpit-details-collapsed': 'true',
   });
-  await wait(100);
+  await waitUntil(() => /SAVE STAGING ROUTING/.test(refreshed.elements.get('models-drawer-root').innerHTML));
 
   assert.equal(refreshed.api.getState().env, 'staging');
   assert.equal(refreshed.api.getState().view, 'settings');
@@ -540,7 +549,7 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
 // 3. Simulated Refresh on ?env=staging&view=completed&outcome=cancelled restores Completed view + CANCELLED filter.
 {
   const refreshed = bootSession('?env=staging&view=completed&outcome=cancelled');
-  await wait(100);
+  await waitUntil(() => /SAC-952/.test(refreshed.elements.get('list-all-completed').innerHTML));
 
   assert.equal(refreshed.api.getState().env, 'staging');
   assert.equal(refreshed.api.getState().view, 'completed');
@@ -554,7 +563,7 @@ const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
 // 4. Filtering to a query with zero failed runs hides the Failed section cleanly.
 {
   const filtered = bootSession('?q=SAC-900');
-  await wait(100);
+  await waitUntil(() => filtered.elements.get('section-failed').hidden === true && filtered.elements.get('count-recently-moved').textContent !== '');
 
   assert.equal(filtered.elements.get('section-failed').hidden, true, 'Failed section must hide when 0 failed runs match');
 }
