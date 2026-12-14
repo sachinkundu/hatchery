@@ -642,6 +642,7 @@ type devFlowState struct {
 	DemoFeedback               string                `json:"demo_feedback,omitempty"`
 	CIPassed                   bool                  `json:"ci_passed,omitempty"`
 	CICycles                   int                   `json:"ci_cycles,omitempty"`
+	VerifiedLocalCISHA         string                `json:"verified_local_ci_sha,omitempty"`
 	PRApproved                 bool                  `json:"pr_approved,omitempty"`
 	PRFeedbackCycles           int                   `json:"pr_feedback_cycles,omitempty"`
 	BugReproStatus             string                `json:"bug_repro_status,omitempty"`
@@ -1028,15 +1029,15 @@ func buildDevFlow(client *hatchet.Client, rt devFlowRuntime) (hatchet.WorkflowBa
 
 	applyChange := wf.NewDurableTask("apply-change", wrapResolvedDurableTask(rt, openWIPPR, handleApplyChange), sandboxTaskOpts(openWIPPR)...)
 
-	codeReview := wf.NewDurableTask("code-review", wrapResolvedDurableTask(rt, applyChange, handleCodeReview), sandboxTaskOpts(applyChange)...)
-
 	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handleCIAndFix(ctx, raw, codeReview, rt.withLinearFor(raw.SkipLinear))
-	}, sandboxTaskOpts(codeReview)...)
+		return handleCIAndFix(ctx, raw, applyChange, rt.withLinearFor(raw.SkipLinear))
+	}, sandboxTaskOpts(applyChange)...)
+
+	codeReview := wf.NewDurableTask("code-review", wrapResolvedDurableTask(rt, ciAndFix, handleCodeReview), sandboxTaskOpts(ciAndFix)...)
 
 	prReview := wf.NewDurableTask("pr-review", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
-		return handlePRReview(ctx, raw, ciAndFix, rt.withLinearFor(raw.SkipLinear))
-	}, sandboxTaskOpts(ciAndFix)...)
+		return handlePRReview(ctx, raw, codeReview, rt.withLinearFor(raw.SkipLinear))
+	}, sandboxTaskOpts(codeReview)...)
 
 	archiveChange := wf.NewDurableTask("archive-change", func(ctx hatchet.DurableContext, raw devFlowInput) (devFlowState, error) {
 		return handleArchiveChange(ctx, raw, prReview, rt.withLinearFor(raw.SkipLinear))
@@ -1054,8 +1055,8 @@ func buildDevFlow(client *hatchet.Client, rt devFlowRuntime) (hatchet.WorkflowBa
 		planDemo,
 		openWIPPR,
 		applyChange,
-		codeReview,
 		ciAndFix,
+		codeReview,
 		prReview,
 		archiveChange,
 		conclude,
@@ -1294,12 +1295,7 @@ func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatche
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: %w", err)
 	}
-	preCISHA := state.HeadSHA
-	out, err := runCIAndFix(ctx, in, state, rt)
-	if err == nil && strings.TrimSpace(out.ChangeID) != "" && out.HeadSHA != "" && out.HeadSHA != preCISHA {
-		refreshDemoAfterCIFix(ctx, rt, &out)
-	}
-	return out, err
+	return runCIAndFix(ctx, in, state, rt)
 }
 
 func runCIAndFix(ctx hatchet.DurableContext, in devFlowInput, state devFlowState, rt devFlowRuntime) (devFlowState, error) {
@@ -1415,7 +1411,7 @@ func escalateCIFailure(
 		return "", fmt.Errorf("ci-and-fix: restore issue state %s: %w", restoreState, err)
 	}
 	state.Trace = append(state.Trace, "linear:"+restoreState)
-	rt.emitPhaseTransition(ctx, state.IssueID, "build", "running", "Verifying CI & demo", "ci-and-fix", "")
+	rt.emitPhaseTransition(ctx, state.IssueID, "build", "running", "Verifying CI", "ci-and-fix", "")
 	return gate.Feedback, nil
 }
 
@@ -1528,12 +1524,20 @@ func observeLocalCIOnce(ctx hatchet.Context, rt devFlowRuntime, state *devFlowSt
 	if verifyCmd == "" {
 		return false, "", "", errors.New("ci_mode=local requires verify_command to be configured")
 	}
+	headSHA := strings.TrimSpace(state.HeadSHA)
+	if headSHA != "" && strings.TrimSpace(state.VerifiedLocalCISHA) == headSHA {
+		ctx.Log(fmt.Sprintf("[ci-and-fix] skipping local verify_command (already passed on HEAD %s)", headSHA))
+		return true, "local verification already passed on " + headSHA, "", nil
+	}
 	res, runErr := rt.sandbox.RunStep(ctx, "verify-ci", state.CICycles, microvm.Request{
 		Command:    verifyCmd,
 		ResumeFrom: state.codeWorkspaceID(),
 		Image:      state.effectiveRootfsImage(),
 	})
 	if runErr == nil {
+		if headSHA != "" {
+			state.VerifiedLocalCISHA = headSHA
+		}
 		return true, "local verification passed: " + verifyCmd, "", nil
 	}
 	stdout, stderr := readFullStepLogs(ctx, rt.sandbox, res)

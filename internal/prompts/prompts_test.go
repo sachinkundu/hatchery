@@ -364,7 +364,7 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			BaseBranch: "main",
 			Cycle:      1,
 		})
-		if err != nil || !strings.Contains(codeRev, "git diff main...HEAD") || !strings.Contains(codeRev, "sub-agents") || !strings.Contains(codeRev, "PR #42") {
+		if err != nil || !strings.Contains(codeRev, "git diff main...HEAD") || !strings.Contains(codeRev, "sub-agents") || !strings.Contains(codeRev, "PR #42") || !strings.Contains(codeRev, "do NOT re-run CLI static/security scanners") {
 			t.Fatalf("CodeReviewer = (%q, %v)", codeRev, err)
 		}
 

@@ -1990,14 +1990,19 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 		t.Fatalf("open-wip-pr: %v", err)
 	}
 	ctx.parentState = state
-	state, err = runTestImplementationDAG(ctx, in, rt)
+	state, err = handleApplyChange(ctx, in, nil, rt)
 	if err != nil {
-		t.Fatalf("implementation DAG: %v", err)
+		t.Fatalf("apply-change: %v", err)
 	}
 	ctx.parentState = state
 	state, err = handleCIAndFix(ctx, in, nil, rt)
 	if err != nil {
 		t.Fatalf("ci-and-fix: %v", err)
+	}
+	ctx.parentState = state
+	state, err = handleCodeReview(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("code-review: %v", err)
 	}
 	ctx.parentState = state
 	state, err = handlePRReview(ctx, in, nil, rt)
@@ -2026,8 +2031,9 @@ func TestDevFlowHybridMacOSAndLocalCI(t *testing.T) {
 	}
 	wantMac := []string{
 		"macos-checkout",
-		"implement", "push-pr", "code-review", "demo-run", "demo-verify",
-		"verify-ci", "fix-ci", "push-ci-fix", "verify-ci", "demo-run",
+		"implement", "push-pr",
+		"verify-ci", "fix-ci", "push-ci-fix", "verify-ci",
+		"code-review", "demo-run", "demo-verify",
 		"demo-bundle",
 	}
 	if !slices.Equal(linuxStages, wantLinux) {
@@ -2199,9 +2205,9 @@ func TestDevFlow_ProjectRootfsImagePropagationAndRefresh(t *testing.T) {
 			t.Fatalf("open-wip-pr: %v", err)
 		}
 		ctx.parentState = state
-		state, err = runTestImplementationDAG(ctx, in, rt)
+		state, err = handleApplyChange(ctx, in, nil, rt)
 		if err != nil {
-			t.Fatalf("implementation DAG: %v", err)
+			t.Fatalf("apply-change: %v", err)
 		}
 		if state.RootfsImage != imgV2 {
 			t.Fatalf("post-impl RootfsImage = %q, want refreshed %s", state.RootfsImage, imgV2)
@@ -2213,6 +2219,11 @@ func TestDevFlow_ProjectRootfsImagePropagationAndRefresh(t *testing.T) {
 		}
 		if state.RootfsImage != imgV3 {
 			t.Fatalf("post-ci RootfsImage = %q, want refreshed %s", state.RootfsImage, imgV3)
+		}
+		ctx.parentState = state
+		state, err = handleCodeReview(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("code-review: %v", err)
 		}
 		ctx.parentState = state
 		state, err = handlePRReview(ctx, in, nil, rt)
@@ -2250,9 +2261,13 @@ func TestDevFlow_ProjectRootfsImagePropagationAndRefresh(t *testing.T) {
 				if call.req.Image != imgV1 {
 					t.Errorf("stage %s cycle %d Image=%q, want %s", call.stage, call.cycle, call.req.Image, imgV1)
 				}
-			case "code-review", "demo-verify", "fix-ci", "push-ci-fix":
+			case "fix-ci", "push-ci-fix":
 				if call.req.Image != imgV2 {
 					t.Errorf("stage %s cycle %d Image=%q, want %s", call.stage, call.cycle, call.req.Image, imgV2)
+				}
+			case "code-review", "demo-verify":
+				if call.req.Image != imgV3 {
+					t.Errorf("stage %s cycle %d Image=%q, want %s", call.stage, call.cycle, call.req.Image, imgV3)
 				}
 			case "verify-ci":
 				seenVerifyCI++
@@ -2264,9 +2279,8 @@ func TestDevFlow_ProjectRootfsImagePropagationAndRefresh(t *testing.T) {
 					t.Errorf("verify-ci #%d Image=%q, want %s", seenVerifyCI, call.req.Image, want)
 				}
 			case "demo-run":
-				// Cycle 1 runs in code-review (imgV2); post-CI demo refresh runs on imgV3.
-				if call.req.Image != imgV2 && call.req.Image != imgV3 {
-					t.Errorf("demo-run cycle %d Image=%q, want %s or %s", call.cycle, call.req.Image, imgV2, imgV3)
+				if call.req.Image != imgV3 {
+					t.Errorf("demo-run cycle %d Image=%q, want %s", call.cycle, call.req.Image, imgV3)
 				}
 			case "demo-bundle", "archive-checkout", "openspec-archive", "archive-push":
 				if call.req.Image != imgV3 {
@@ -2370,8 +2384,8 @@ func TestDevFlowDAGRegistersOpenWIPPR(t *testing.T) {
 		"plan-demo",
 		"open-wip-pr",
 		"apply-change",
-		"code-review",
 		"ci-and-fix",
+		"code-review",
 		"pr-review",
 		"archive-change",
 		"conclude",
@@ -2992,14 +3006,19 @@ func TestDevFlowSkipLinearMakesZeroLinearCalls(t *testing.T) {
 			t.Fatalf("open-wip-pr: %v", err)
 		}
 		ctx.parentState = state
-		state, err = runTestImplementationDAG(ctx, downstreamIn, rt)
+		state, err = handleApplyChange(ctx, downstreamIn, nil, rt)
 		if err != nil {
-			t.Fatalf("implementation DAG: %v", err)
+			t.Fatalf("apply-change: %v", err)
 		}
 		ctx.parentState = state
 		state, err = handleCIAndFix(ctx, downstreamIn, nil, rt)
 		if err != nil {
 			t.Fatalf("ci-and-fix: %v", err)
+		}
+		ctx.parentState = state
+		state, err = handleCodeReview(ctx, downstreamIn, nil, rt)
+		if err != nil {
+			t.Fatalf("code-review: %v", err)
 		}
 		ctx.parentState = state
 		state, err = handlePRReview(ctx, downstreamIn, nil, rt)
@@ -4616,5 +4635,202 @@ func TestParseReviewVerdictStructuralJSONRepair(t *testing.T) {
 	}
 	if v2.Verdict != "revise" || len(v2.Issues) != 1 || len(v2.Findings) != 1 || v2.Findings[0].Line != 42 {
 		t.Fatalf("unexpected embedded repaired verdict: %+v", v2)
+	}
+}
+
+func TestCodeReviewRevisionLoopsThroughCI(t *testing.T) {
+	t.Parallel()
+
+	var stages []string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			stages = append(stages, fmt.Sprintf("%s:%d", call.stage, call.cycle))
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "code-review":
+				if call.cycle == 1 {
+					return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"revise","summary":"Add edge case guard","feedback":"Handle empty input"}`})}, nil
+				}
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`})}, nil
+			case "demo-run":
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "demo-verify":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Demo verified"}`})}, nil
+			case "implement":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Added guard"})}, nil
+			case "push-pr":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=bbbb2222\n"}, nil
+			case "verify-ci":
+				return microvm.Result{ID: id, State: "completed"}, nil
+			default:
+				return microvm.Result{}, fmt.Errorf("unexpected stage %s", call.stage)
+			}
+		},
+	}
+
+	fg := &fakeForgeProvider{}
+	rt := devFlowRuntime{
+		sandbox: sb,
+		prompts: mustTestPrompts(t),
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+	}
+	in := devFlowInput{
+		IssueID:       "SAC-516",
+		MaxImplCycles: 3,
+		MaxCICycles:   3,
+		SkipLinear:    true,
+	}.withDefaults()
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-516",
+			Title:          "Reorder dev-flow",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-516",
+			ChangeID:       "sac-516",
+			ChangeDir:      "openspec/changes/sac-516",
+			HeadSHA:        "aaaa1111",
+			CIMode:         "local",
+			VerifyCommand:  "make check",
+			WorkspaceJobID: "job-apply-1",
+			ImplCycles:     1,
+			SkipLinear:     true,
+		},
+	}
+
+	out, err := handleCodeReview(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleCodeReview: %v", err)
+	}
+	wantStages := []string{
+		"code-review:1", "demo-run:1", "demo-verify:1",
+		"implement:2", "push-pr:2", "verify-ci:1",
+		"code-review:2", "demo-run:2", "demo-verify:2",
+	}
+	if !slices.Equal(stages, wantStages) {
+		t.Fatalf("stages = %v, want %v", stages, wantStages)
+	}
+	if out.HeadSHA != "bbbb2222" || out.VerifiedLocalCISHA != "bbbb2222" {
+		t.Fatalf("HeadSHA=%q VerifiedLocalCISHA=%q, want bbbb2222", out.HeadSHA, out.VerifiedLocalCISHA)
+	}
+}
+
+func TestLocalCISkipsDuplicateVerifyCommandOnSameHeadSHA(t *testing.T) {
+	t.Parallel()
+
+	var verifyCalls []string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			if call.stage == "verify-ci" {
+				verifyCalls = append(verifyCalls, call.req.Command)
+				return microvm.Result{ID: fmt.Sprintf("job-verify-%d", len(verifyCalls)), State: "completed"}, nil
+			}
+			return microvm.Result{}, fmt.Errorf("unexpected stage %s", call.stage)
+		},
+	}
+	rt := devFlowRuntime{sandbox: sb}
+	state := &devFlowState{
+		IssueID:        "SAC-516",
+		CIMode:         "local",
+		VerifyCommand:  "swift test",
+		HeadSHA:        "sha1111",
+		WorkspaceJobID: "job-1",
+		CICycles:       1,
+	}
+
+	passed, _, _, err := observeLocalCIOnce(&fakeDurableContext{}, rt, state)
+	if err != nil || !passed {
+		t.Fatalf("first observeLocalCIOnce = (%v, %v), want (true, nil)", passed, err)
+	}
+	if len(verifyCalls) != 1 || state.VerifiedLocalCISHA != "sha1111" {
+		t.Fatalf("after first run: verifyCalls=%v VerifiedLocalCISHA=%q", verifyCalls, state.VerifiedLocalCISHA)
+	}
+
+	// Second call on identical HeadSHA must skip re-running verify_command.
+	state.CICycles++
+	passed, summary, _, err := observeLocalCIOnce(&fakeDurableContext{}, rt, state)
+	if err != nil || !passed || !strings.Contains(summary, "sha1111") {
+		t.Fatalf("second observeLocalCIOnce = (%v, %q, %v)", passed, summary, err)
+	}
+	if len(verifyCalls) != 1 {
+		t.Fatalf("expected verify_command to be skipped on same HeadSHA, got calls=%v", verifyCalls)
+	}
+
+	// Advancing HeadSHA must re-run verify_command.
+	state.HeadSHA = "sha2222"
+	state.CICycles++
+	passed, _, _, err = observeLocalCIOnce(&fakeDurableContext{}, rt, state)
+	if err != nil || !passed {
+		t.Fatalf("third observeLocalCIOnce = (%v, %v), want (true, nil)", passed, err)
+	}
+	if len(verifyCalls) != 2 || state.VerifiedLocalCISHA != "sha2222" {
+		t.Fatalf("after HeadSHA change: verifyCalls=%v VerifiedLocalCISHA=%q", verifyCalls, state.VerifiedLocalCISHA)
+	}
+}
+
+func TestHandleCIAndFix_DoesNotRedundantlyRefreshDemo(t *testing.T) {
+	t.Parallel()
+
+	var stages []string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			stages = append(stages, call.stage)
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "verify-ci":
+				if call.cycle == 1 {
+					return microvm.Result{ID: id, State: "failed", Stderr: "test failed"}, errors.New("exit 1")
+				}
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "fix-ci":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Fixed"})}, nil
+			case "push-ci-fix":
+				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=cccc3333\n"}, nil
+			case "demo-run":
+				t.Fatalf("ci-and-fix must not run demo-run redundantly before code-review")
+				return microvm.Result{}, nil
+			default:
+				return microvm.Result{}, fmt.Errorf("unexpected stage %s", call.stage)
+			}
+		},
+	}
+
+	fg := &fakeForgeProvider{}
+	rt := devFlowRuntime{
+		sandbox: sb,
+		prompts: mustTestPrompts(t),
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+	}
+	in := devFlowInput{
+		IssueID:     "SAC-516",
+		MaxCICycles: 3,
+		SkipLinear:  true,
+	}.withDefaults()
+	ctx := &fakeDurableContext{
+		parentState: devFlowState{
+			IssueID:        "SAC-516",
+			Title:          "CI before review",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-516",
+			ChangeID:       "sac-516",
+			ChangeDir:      "openspec/changes/sac-516",
+			HeadSHA:        "aaaa1111",
+			CIMode:         "local",
+			VerifyCommand:  "make check",
+			WorkspaceJobID: "job-apply-1",
+			SkipLinear:     true,
+		},
+	}
+
+	out, err := handleCIAndFix(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleCIAndFix: %v", err)
+	}
+	if !out.CIPassed || out.HeadSHA != "cccc3333" {
+		t.Fatalf("unexpected ci-and-fix state: %+v", out)
+	}
+	if slices.Contains(stages, "demo-run") {
+		t.Fatalf("expected no demo-run inside handleCIAndFix, got stages=%v", stages)
 	}
 }

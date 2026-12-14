@@ -434,8 +434,12 @@ func handlePRFeedbackRound(
 	pushedNewCommit := state.HeadSHA != "" && state.HeadSHA != prevSHA
 	if pushedNewCommit {
 		state.Trace = append(state.Trace, fmt.Sprintf("pr:feedback-push:%d", round))
+		preCISHA := state.HeadSHA
 		if err := ensureCIGreen(ctx, rt, in, provider, state, "PR Review"); err != nil {
 			return err
+		}
+		if strings.TrimSpace(state.ChangeID) != "" && state.HeadSHA != "" && state.HeadSHA != preCISHA {
+			refreshDemoAfterCIFix(ctx, rt, state)
 		}
 	}
 

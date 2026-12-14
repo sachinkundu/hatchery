@@ -112,6 +112,7 @@ func runCodeReviewAndReviseLoop(
 			return nil
 		}
 
+		prevSHA := strings.TrimSpace(state.HeadSHA)
 		combinedFeedback := combineVerificationFeedback(codeVerdict, demoVerdict)
 		if err := runSingleImplementCycle(ctx, codeRT, in, state, combinedFeedback); err != nil {
 			return err
@@ -123,7 +124,39 @@ func runCodeReviewAndReviseLoop(
 			return fmt.Errorf("code-review: %w", err)
 		}
 		codeRT = codeRT.withProjectImage(state.effectiveRootfsImage())
+		if err := runRevisionCIIfPushed(ctx, &codeRT, in, state, prevSHA); err != nil {
+			return err
+		}
 	}
+}
+
+func runRevisionCIIfPushed(
+	ctx hatchet.DurableContext,
+	codeRT *devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	prevSHA string,
+) error {
+	newSHA := strings.TrimSpace(state.HeadSHA)
+	if newSHA == "" || newSHA == prevSHA {
+		return nil
+	}
+	var provider forge.Provider
+	if codeRT.forge != nil {
+		var err error
+		provider, err = codeRT.forge(state.GitProvider, state.GitRemote)
+		if err != nil {
+			return fmt.Errorf("code-review: init forge provider for CI: %w", err)
+		}
+	}
+	if provider == nil && !state.usesLocalCI() {
+		return errors.New("code-review: forge provider is not configured for CI")
+	}
+	if err := ensureCIGreen(ctx, *codeRT, in, provider, state, "In Progress"); err != nil {
+		return err
+	}
+	*codeRT = codeRT.withProjectImage(state.effectiveRootfsImage())
+	return nil
 }
 
 func runSandboxedCodeReview(

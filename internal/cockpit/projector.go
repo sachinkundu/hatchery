@@ -938,7 +938,7 @@ func phaseSpecsForWorkflow(workflow string) []phaseSpec {
 			{key: "proposal", label: "PROPOSAL", title: "Proposal Phase Ledger", tasks: []string{"propose-and-review"}},
 			{key: "design", label: "DESIGN", title: "Design Phase Ledger", tasks: []string{"design-and-review"}},
 			{key: "specs", label: "SPECS", title: "Specs Phase Ledger", tasks: []string{"specs-and-tasks", "plan-demo"}},
-			{key: "build", label: "BUILD", title: "Build Phase Ledger", tasks: []string{"open-wip-pr", "apply-change", "code-review", "ci-and-fix"}},
+			{key: "build", label: "BUILD", title: "Build Phase Ledger", tasks: []string{"open-wip-pr", "apply-change", "ci-and-fix", "code-review"}},
 			{key: "final_pr", label: "FINAL PR", title: "Final PR Phase Ledger", tasks: []string{"pr-review"}},
 		}
 	case workflowBugFlow:
@@ -1507,7 +1507,7 @@ var taskDisplayTitles = map[string][2]string{
 	"open-wip-pr":        {"Opened WIP Draft PR", "Open WIP Draft PR"},
 	"apply-change":       {"Implemented changes", "Implement changes"},
 	"code-review":        {"Completed adversary code review", "Adversary code review"},
-	"ci-and-fix":         {"Passed CI & demo verification", "Verify CI & demo"},
+	"ci-and-fix":         {"Passed CI verification", "Verify CI"},
 	"pr-review":          {"Approved final PR", "Final PR review"},
 	"reproduce":          {"Reproduced bug with failing test", "Reproduce bug"},
 	"fix-bug":            {"Implemented bug fix", "Implement bug fix"},
@@ -2062,7 +2062,7 @@ var taskPresentTenseStatus = map[string]string{
 	"open-wip-pr":        "Opening WIP Draft PR",
 	"apply-change":       "Implementing changes",
 	"code-review":        "Running code review",
-	"ci-and-fix":         "Verifying CI & demo",
+	"ci-and-fix":         "Verifying CI",
 	"pr-review":          "Awaiting PR approval",
 	"archive-change":     "Finalizing merge",
 	"conclude":           "Finalizing merge",

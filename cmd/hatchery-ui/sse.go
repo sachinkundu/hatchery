@@ -925,7 +925,7 @@ var synthesizedTaskTitles = map[string]bool{
 	"Author demo plan":            true,
 	"Implement changes":           true,
 	"Adversary code review":       true,
-	"Verify CI & demo":            true,
+	"Verify CI":                   true,
 	"Final PR review":             true,
 	"Reproduce bug":               true,
 	"Implement bug fix":           true,

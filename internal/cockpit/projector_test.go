@@ -704,11 +704,11 @@ func TestProjectRunDetail_SynthesizedStepsGatesAndModels(t *testing.T) {
 	if len(buildSteps) != 4 {
 		t.Fatalf("len(buildSteps) = %d, want 4", len(buildSteps))
 	}
-	if buildSteps[2].Model != "melious/glm-5.3" || len(buildSteps[2].Findings) != 1 || strings.Contains(buildSteps[2].Findings[0].Message, "Round") {
-		t.Errorf("code-review step = %+v", buildSteps[2])
+	if buildSteps[2].Subtitle != "CI checks green" {
+		t.Errorf("ci-and-fix subtitle = %q, want CI checks green", buildSteps[2].Subtitle)
 	}
-	if buildSteps[3].Subtitle != "CI checks green" {
-		t.Errorf("ci-and-fix subtitle = %q, want CI checks green", buildSteps[3].Subtitle)
+	if buildSteps[3].Model != "melious/glm-5.3" || len(buildSteps[3].Findings) != 1 || strings.Contains(buildSteps[3].Findings[0].Message, "Round") {
+		t.Errorf("code-review step = %+v", buildSteps[3])
 	}
 
 	// Verify this run appears in NeedsYou as an Awaiting PR Approval gate.
