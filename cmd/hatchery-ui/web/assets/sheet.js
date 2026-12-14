@@ -27,6 +27,14 @@
     '<svg class="disclosure-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true" focusable="false">' +
     '<path stroke-linecap="round" stroke-linejoin="round" d="M9 6l6 6-6 6"/></svg>';
 
+  const MAXIMIZE_12_SVG =
+    '<svg class="icon-12" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">' +
+    '<path stroke-linecap="round" stroke-linejoin="round" d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>';
+
+  const RESTORE_12_SVG =
+    '<svg class="icon-12" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false">' +
+    '<path stroke-linecap="round" stroke-linejoin="round" d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></svg>';
+
   const sheetState = {
     bodyEl: null,
     env: 'prod',
@@ -34,6 +42,8 @@
     detail: null,
     selectedPhaseKey: '',
     userPickedPhase: false,
+    ledgerCollapsed: false,
+    liveActivityMaximized: false,
     autoScrollPaused: false,
     unreadCount: 0,
     renderedRunKey: '',
@@ -584,16 +594,60 @@
     return ids;
   }
 
+  function formatLedgerSummary(steps) {
+    const total = Array.isArray(steps) ? steps.length : 0;
+    if (total === 0) {
+      return '0 steps';
+    }
+    let doneCount = 0;
+    let currentStep = null;
+    for (const step of steps) {
+      const state = normalizeStepState(step && step.state);
+      if (state === 'done') {
+        doneCount += 1;
+      } else if (!currentStep && (state === 'active' || state === 'failed')) {
+        currentStep = step;
+      }
+    }
+    const baseCount = `${doneCount}/${total}`;
+    if (currentStep) {
+      const label = String(currentStep.title || currentStep.id || '').trim();
+      if (label) {
+        return `${baseCount} · ${label}`;
+      }
+    }
+    return `${baseCount} steps`;
+  }
+
+  function renderLedgerHeadingButton(heading, summaryText) {
+    const expanded = sheetState.ledgerCollapsed ? 'false' : 'true';
+    return (
+      '<h3 class="ledger-heading mono-font">' +
+        `<button type="button" class="ledger-toggle-btn" data-ledger-toggle aria-expanded="${expanded}">` +
+          '<span class="ledger-toggle-left">' +
+            CHEVRON_14_SVG +
+            `<span class="ledger-heading-title">${escapeHTML(heading)}</span>` +
+          '</span>' +
+          `<span class="ledger-heading-summary tabular" data-ledger-summary>${escapeHTML(summaryText)}</span>` +
+        '</button>' +
+      '</h3>'
+    );
+  }
+
   function renderPhaseLedgerInner(phase, openDrawerIds) {
+    const hiddenAttr = sheetState.ledgerCollapsed ? ' hidden' : '';
     if (!phase) {
-      return '<div class="ledger-empty mono-font">No phase steps recorded yet.</div>';
+      return (
+        renderLedgerHeadingButton('Phase Ledger', '0 steps') +
+        `<div class="ledger-empty mono-font"${hiddenAttr}>No phase steps recorded yet.</div>`
+      );
     }
     const heading = String(phase.title || `${phase.label || phase.key} Phase Ledger`);
     const steps = Array.isArray(phase.steps) ? phase.steps : [];
     if (steps.length === 0) {
       return (
-        `<h3 class="ledger-heading mono-font">${escapeHTML(heading)}</h3>` +
-        '<div class="ledger-empty mono-font">Waiting for phase steps...</div>'
+        renderLedgerHeadingButton(heading, '0 steps') +
+        `<div class="ledger-empty mono-font"${hiddenAttr}>Waiting for phase steps...</div>`
       );
     }
 
@@ -602,8 +656,8 @@
       items.push(renderLedgerStep(step, openDrawerIds));
     }
     return (
-      `<h3 class="ledger-heading mono-font">${escapeHTML(heading)}</h3>` +
-      '<div class="ledger-timeline">' +
+      renderLedgerHeadingButton(heading, formatLedgerSummary(steps)) +
+      `<div class="ledger-timeline"${hiddenAttr}>` +
         '<div class="ledger-rail" aria-hidden="true"></div>' +
         items.join('') +
       '</div>'
@@ -612,8 +666,11 @@
 
   function renderPhaseLedgerSection(detail, openDrawerIds) {
     const phase = resolveSelectedPhase(detail);
+    const collapsedClass = sheetState.ledgerCollapsed ? ' phase-ledger--collapsed' : '';
     return (
-      `<div class="phase-ledger" data-phase-ledger data-phase-key="${escapeHTML(phase ? phase.key : '')}">` +
+      `<div class="phase-ledger${collapsedClass}" data-phase-ledger ` +
+      `data-phase-key="${escapeHTML(phase ? phase.key : '')}" ` +
+      `data-ledger-collapsed="${sheetState.ledgerCollapsed ? 'true' : 'false'}">` +
         renderPhaseLedgerInner(phase, openDrawerIds) +
       '</div>'
     );
@@ -710,6 +767,18 @@
     };
   }
 
+  function renderMaximizeButtonHTML(maximized) {
+    return (
+      '<button type="button" class="live-activity-maximize-btn mono-font" data-live-maximize-toggle ' +
+      `aria-pressed="${maximized ? 'true' : 'false'}" ` +
+      `aria-label="${maximized ? 'Restore live activity panel' : 'Maximize live activity panel'}" ` +
+      `title="${maximized ? 'Restore' : 'Maximize'}">` +
+        (maximized ? RESTORE_12_SVG : MAXIMIZE_12_SVG) +
+        `<span>${maximized ? 'RESTORE' : 'MAXIMIZE'}</span>` +
+      '</button>'
+    );
+  }
+
   function renderLiveActivityPanel(detail) {
     const entries = Array.isArray(detail && detail.live_activity) ? detail.live_activity : [];
     const panelMeta = resolveActivityPanelMeta(detail, entries.length);
@@ -725,6 +794,7 @@
             `<span class="${panelMeta.dotClass}" data-live-activity-dot aria-hidden="true"></span>` +
             `<span data-live-activity-title>${escapeHTML(panelMeta.title)}</span>` +
           '</span>' +
+          renderMaximizeButtonHTML(sheetState.liveActivityMaximized) +
         '</div>' +
         '<div class="live-activity-scroll-wrap">' +
           '<div class="live-activity-feed mono-font tabular" data-live-feed role="log" aria-live="polite" aria-relevant="additions">' +
@@ -805,8 +875,45 @@
     }
   }
 
+  function applySheetViewState(bodyEl) {
+    if (!bodyEl) {
+      return;
+    }
+    bodyEl.classList.toggle('is-ledger-collapsed', sheetState.ledgerCollapsed);
+    bodyEl.classList.toggle('is-live-activity-maximized', sheetState.liveActivityMaximized);
+    bodyEl.dataset.ledgerCollapsed = sheetState.ledgerCollapsed ? 'true' : 'false';
+    bodyEl.dataset.liveMaximized = sheetState.liveActivityMaximized ? 'true' : 'false';
+  }
+
+  function clearSheetViewState(bodyEl) {
+    if (!bodyEl) {
+      return;
+    }
+    bodyEl.classList.remove('is-ledger-collapsed', 'is-live-activity-maximized');
+    delete bodyEl.dataset.ledgerCollapsed;
+    delete bodyEl.dataset.liveMaximized;
+  }
+
+  function syncMaximizeButton(bodyEl) {
+    if (!bodyEl) {
+      return;
+    }
+    const btn = bodyEl.querySelector('[data-live-maximize-toggle]');
+    if (!btn) {
+      return;
+    }
+    const maximized = sheetState.liveActivityMaximized;
+    btn.setAttribute('aria-pressed', maximized ? 'true' : 'false');
+    btn.setAttribute('aria-label', maximized ? 'Restore live activity panel' : 'Maximize live activity panel');
+    btn.setAttribute('title', maximized ? 'Restore' : 'Maximize');
+    btn.innerHTML =
+      (maximized ? RESTORE_12_SVG : MAXIMIZE_12_SVG) +
+      `<span>${maximized ? 'RESTORE' : 'MAXIMIZE'}</span>`;
+  }
+
   /* Placeholder, Loading & Error States */
   function renderEmptyState(bodyEl) {
+    clearSheetViewState(bodyEl);
     sheetState.renderedRunKey = '';
     bodyEl.dataset.runId = '';
     bodyEl.innerHTML =
@@ -833,6 +940,7 @@
   }
 
   function renderLoadingState(bodyEl, runId) {
+    clearSheetViewState(bodyEl);
     sheetState.renderedRunKey = '';
     bodyEl.dataset.runId = runId;
     const preview = resolvePreviewMetadata(runId);
@@ -846,6 +954,7 @@
   }
 
   function renderErrorState(bodyEl, runId, message) {
+    clearSheetViewState(bodyEl);
     sheetState.renderedRunKey = '';
     bodyEl.dataset.runId = runId;
     const preview = resolvePreviewMetadata(runId);
@@ -886,6 +995,7 @@
       renderLiveActivityPanel(detail);
 
     sheetState.renderedRunKey = runKey;
+    applySheetViewState(bodyEl);
     bindLiveFeedScrollListener(bodyEl);
     if (!sheetState.autoScrollPaused) {
       scrollFeedToBottom(bodyEl);
@@ -1008,10 +1118,14 @@
     }
     const phase = resolveSelectedPhase(nextDetail);
     ledgerEl.dataset.phaseKey = phase ? phase.key : '';
+    ledgerEl.dataset.ledgerCollapsed = sheetState.ledgerCollapsed ? 'true' : 'false';
+    ledgerEl.classList.toggle('phase-ledger--collapsed', sheetState.ledgerCollapsed);
     ledgerEl.innerHTML = renderPhaseLedgerInner(phase, openDrawerIds);
 
     bodyEl.dataset.activePhase = String(nextDetail.active_phase || '');
     bodyEl.dataset.selectedPhase = String(phase ? phase.key : '');
+    applySheetViewState(bodyEl);
+    syncMaximizeButton(bodyEl);
 
     const prevActivities = Array.isArray(prevDetail && prevDetail.live_activity)
       ? prevDetail.live_activity
@@ -1044,8 +1158,52 @@
     const ledgerEl = sheetState.bodyEl.querySelector('[data-phase-ledger]');
     if (ledgerEl) {
       ledgerEl.dataset.phaseKey = target.key;
+      ledgerEl.dataset.ledgerCollapsed = sheetState.ledgerCollapsed ? 'true' : 'false';
+      ledgerEl.classList.toggle('phase-ledger--collapsed', sheetState.ledgerCollapsed);
       ledgerEl.innerHTML = renderPhaseLedgerInner(target, new Set());
     }
+  }
+
+  function togglePhaseLedger() {
+    if (!sheetState.bodyEl) {
+      return;
+    }
+    sheetState.ledgerCollapsed = !sheetState.ledgerCollapsed;
+    const ledgerEl = sheetState.bodyEl.querySelector('[data-phase-ledger]');
+    if (ledgerEl) {
+      ledgerEl.classList.toggle('phase-ledger--collapsed', sheetState.ledgerCollapsed);
+      ledgerEl.dataset.ledgerCollapsed = sheetState.ledgerCollapsed ? 'true' : 'false';
+      const toggleBtn = ledgerEl.querySelector('[data-ledger-toggle]');
+      if (toggleBtn) {
+        toggleBtn.setAttribute('aria-expanded', sheetState.ledgerCollapsed ? 'false' : 'true');
+      }
+      const timeline = ledgerEl.querySelector('.ledger-timeline');
+      if (timeline) {
+        timeline.hidden = sheetState.ledgerCollapsed;
+      }
+      const emptyEl = ledgerEl.querySelector('.ledger-empty');
+      if (emptyEl) {
+        emptyEl.hidden = sheetState.ledgerCollapsed;
+      }
+    }
+    applySheetViewState(sheetState.bodyEl);
+    if (!sheetState.autoScrollPaused) {
+      scrollFeedToBottom(sheetState.bodyEl);
+    }
+    updateJumpButton(sheetState.bodyEl);
+  }
+
+  function toggleLiveActivityMaximize() {
+    if (!sheetState.bodyEl) {
+      return;
+    }
+    sheetState.liveActivityMaximized = !sheetState.liveActivityMaximized;
+    applySheetViewState(sheetState.bodyEl);
+    syncMaximizeButton(sheetState.bodyEl);
+    if (!sheetState.autoScrollPaused) {
+      scrollFeedToBottom(sheetState.bodyEl);
+    }
+    updateJumpButton(sheetState.bodyEl);
   }
 
   /* Live Activity Append Hook (Used by SAC-430 SSE Module) */
@@ -1197,6 +1355,18 @@
       return;
     }
 
+    const ledgerToggleBtn = event.target.closest('[data-ledger-toggle]');
+    if (ledgerToggleBtn) {
+      togglePhaseLedger();
+      return;
+    }
+
+    const maximizeBtn = event.target.closest('[data-live-maximize-toggle]');
+    if (maximizeBtn) {
+      toggleLiveActivityMaximize();
+      return;
+    }
+
     const jumpBtn = event.target.closest('[data-jump-to-live]');
     if (jumpBtn && sheetState.bodyEl) {
       sheetState.autoScrollPaused = false;
@@ -1226,6 +1396,8 @@
     sheetState.detail = null;
     sheetState.selectedPhaseKey = '';
     sheetState.userPickedPhase = false;
+    sheetState.ledgerCollapsed = false;
+    sheetState.liveActivityMaximized = false;
     renderEmptyState(bodyEl);
   }
 
@@ -1265,6 +1437,8 @@
     if (changedSelection) {
       sheetState.userPickedPhase = false;
       sheetState.selectedPhaseKey = '';
+      sheetState.ledgerCollapsed = false;
+      sheetState.liveActivityMaximized = false;
     }
 
     hydrateCachedOrLoading(bodyEl, env, nextRunId);
