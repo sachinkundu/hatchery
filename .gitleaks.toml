@@ -31,3 +31,8 @@ regexes = ['^asc-private-key-p8$']
 description = "Synthetic redaction unit-test fixture sk-mel-secret1234567890 in internal/trajectory/action_test.go"
 paths = ['^internal/trajectory/action_test\.go$']
 regexes = ['^sk-mel-secret1234567890$']
+
+[[allowlists]]
+description = "Repository cacheKey fixture sachin/polestr in internal/workflowrt/agy_test.go (not a secret)"
+paths = ['^internal/workflowrt/agy_test\.go$']
+regexes = ['^sachin/polestr$']
