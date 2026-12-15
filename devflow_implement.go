@@ -24,6 +24,9 @@ import (
 )
 
 func handleApplyChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "apply-change"); err != nil || skipped {
+		return state, err
+	}
 	in := raw.withDefaults()
 	state, err := readParentState(ctx, parent)
 	if err != nil {
@@ -47,22 +50,9 @@ func handleApplyChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hat
 	if err := ensureCodeWorkspace(ctx, codeRT, in, &state); err != nil {
 		return state, err
 	}
-	var pendingBundles []microvm.StreamBundle
-	if state.usesMacOSCodeRunner() {
-		linearBundle, staged, err := materializeOrStageLinearContextBundle(ctx, codeRT, &state, true, linearContextMacOSMaterialized, "", true)
-		if err != nil {
-			return state, err
-		}
-		if staged {
-			pendingBundles = append(pendingBundles, linearBundle)
-		}
-	}
-	designBundle, staged, err := materializeOrStageApprovedDesignBundle(ctx, codeRT, &state, true)
+	pendingBundles, err := stageApplyChangeBundles(ctx, codeRT, &state)
 	if err != nil {
 		return state, err
-	}
-	if staged {
-		pendingBundles = append(pendingBundles, designBundle)
 	}
 	if err := runSingleImplementCycleWithBundles(ctx, codeRT, in, &state, "", pendingBundles); err != nil {
 		return state, err
@@ -74,6 +64,27 @@ func handleApplyChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hat
 		return state, fmt.Errorf("apply-change: %w", err)
 	}
 	return state, nil
+}
+
+func stageApplyChangeBundles(ctx hatchet.DurableContext, codeRT devFlowRuntime, state *devFlowState) ([]microvm.StreamBundle, error) {
+	var pendingBundles []microvm.StreamBundle
+	if state.usesMacOSCodeRunner() {
+		linearBundle, staged, err := materializeOrStageLinearContextBundle(ctx, codeRT, state, true, linearContextMacOSMaterialized, "", true)
+		if err != nil {
+			return nil, err
+		}
+		if staged {
+			pendingBundles = append(pendingBundles, linearBundle)
+		}
+	}
+	designBundle, staged, err := materializeOrStageApprovedDesignBundle(ctx, codeRT, state, true)
+	if err != nil {
+		return nil, err
+	}
+	if staged {
+		pendingBundles = append(pendingBundles, designBundle)
+	}
+	return pendingBundles, nil
 }
 
 func runSingleImplementCycle(
@@ -134,6 +145,9 @@ func pushImplementationPatch(ctx hatchet.Context, codeRT devFlowRuntime, state *
 	state.recordCodeWorkspaceResult(pushRes)
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
+	}
+	if files := parseChangedFiles(pushRes.Stdout); len(files) > 0 {
+		state.LastChangedFiles = append(state.LastChangedFiles, files...)
 	}
 	state.Trace = append(state.Trace, "implement:push")
 	return nil

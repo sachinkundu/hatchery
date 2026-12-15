@@ -13,6 +13,9 @@ import (
 )
 
 func handleCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "code-review"); err != nil || skipped {
+		return state, err
+	}
 	if rt.forge == nil {
 		return devFlowState{}, errors.New("code-review: forge provider is not configured")
 	}
@@ -47,7 +50,66 @@ func handleCodeReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatc
 type codeReviewCycleTracker struct {
 	lastCodeVerdict     reviewVerdict
 	lastCodeReviewedSHA string
+	lastDemoVerdict     reviewVerdict
 	lastDemoSHA         string
+	pendingCodeDirty    bool
+	pendingDemoDirty    bool
+	pendingCleanSlate   bool
+}
+
+func isDemoMetaFile(path string) bool {
+	norm := strings.TrimPrefix(strings.TrimSpace(path), "./")
+	return strings.HasPrefix(norm, ".hatchery/demo/") || strings.HasSuffix(norm, "/demo-plan.md") || norm == "demo-plan.md"
+}
+
+func isNonRuntimeTestOrCIFile(path string) bool {
+	norm := strings.TrimPrefix(strings.TrimSpace(path), "./")
+	lower := strings.ToLower(norm)
+	if strings.HasPrefix(lower, "tests/") || strings.HasPrefix(lower, "test/") ||
+		strings.Contains(lower, "/tests/") || strings.HasSuffix(lower, "_test.go") ||
+		strings.HasSuffix(lower, "tests.swift") {
+		return true
+	}
+	return strings.HasPrefix(lower, ".forgejo/") || strings.HasPrefix(lower, ".github/") ||
+		(strings.HasSuffix(lower, ".md") && !isDemoMetaFile(norm))
+}
+
+func classifyRevisionFiles(files []string) (codeDirty, demoDirty, cleanSlate bool) {
+	for _, f := range files {
+		switch {
+		case isDemoMetaFile(f):
+			demoDirty = true
+		case isNonRuntimeTestOrCIFile(f):
+			// Test/CI/doc fixes do not alter app runtime behavior or visual demo assets.
+			if strings.Contains(strings.ToLower(f), "test") {
+				codeDirty = true
+			}
+		default:
+			codeDirty = true
+			demoDirty = true
+			cleanSlate = true
+		}
+	}
+	return codeDirty, demoDirty, cleanSlate
+}
+
+func (t *codeReviewCycleTracker) recordRevision(prevSHA, currSHA string, changedFiles []string) {
+	prev := strings.TrimSpace(prevSHA)
+	curr := strings.TrimSpace(currSHA)
+	if curr == "" || curr == prev {
+		return
+	}
+	if len(changedFiles) == 0 {
+		// Unknown diff (e.g. mocked sandbox without CHANGED_FILES): fall back safely.
+		t.pendingCodeDirty = true
+		t.pendingDemoDirty = true
+		t.pendingCleanSlate = true
+		return
+	}
+	codeDirty, demoDirty, cleanSlate := classifyRevisionFiles(changedFiles)
+	t.pendingCodeDirty = t.pendingCodeDirty || codeDirty
+	t.pendingDemoDirty = t.pendingDemoDirty || demoDirty
+	t.pendingCleanSlate = t.pendingCleanSlate || cleanSlate
 }
 
 func (t *codeReviewCycleTracker) evaluateCodeReview(
@@ -58,8 +120,8 @@ func (t *codeReviewCycleTracker) evaluateCodeReview(
 	cycle int,
 ) (reviewVerdict, error) {
 	currentSHA := strings.TrimSpace(state.HeadSHA)
-	if cycle > 1 && t.lastCodeVerdict.Verdict == "approve" && currentSHA != "" && currentSHA == t.lastCodeReviewedSHA {
-		ctx.Log(fmt.Sprintf("[code-review] cycle %d: skipping code review (already approved at %s; demo-only revision)", cycle, currentSHA))
+	if cycle > 1 && t.lastCodeVerdict.Verdict == "approve" && !t.pendingCodeDirty {
+		ctx.Log(fmt.Sprintf("[code-review] cycle %d: skipping code review (already approved; no app/test code changed)", cycle))
 		state.Trace = append(state.Trace, fmt.Sprintf("code-review:%d:skip-approved", cycle))
 		return t.lastCodeVerdict, nil
 	}
@@ -69,12 +131,38 @@ func (t *codeReviewCycleTracker) evaluateCodeReview(
 	}
 	t.lastCodeVerdict = verdict
 	t.lastCodeReviewedSHA = currentSHA
+	t.pendingCodeDirty = false
 	return verdict, nil
 }
 
 func (t *codeReviewCycleTracker) needsCleanSlateDemo(cycle int, headSHA string) bool {
 	currentSHA := strings.TrimSpace(headSHA)
-	return cycle == 1 || currentSHA == "" || currentSHA != t.lastDemoSHA
+	return cycle == 1 || currentSHA == "" || t.pendingCleanSlate
+}
+
+func (t *codeReviewCycleTracker) evaluateDemoVerify(
+	ctx hatchet.DurableContext,
+	codeRT devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	cycle int,
+) (reviewVerdict, error) {
+	currentSHA := strings.TrimSpace(state.HeadSHA)
+	if cycle > 1 && t.lastDemoVerdict.Verdict == "approve" && currentSHA != "" && !t.pendingDemoDirty {
+		ctx.Log(fmt.Sprintf("[demo-verify] cycle %d: skipping demo-run & demo-verify (already approved; no app/demo files changed)", cycle))
+		state.Trace = append(state.Trace, fmt.Sprintf("demo-verify:%d:skip-approved", cycle))
+		return t.lastDemoVerdict, nil
+	}
+	cleanSlate := t.needsCleanSlateDemo(cycle, state.HeadSHA)
+	verdict, err := runSandboxedDemoVerifyWithMode(ctx, codeRT, in, state, cycle, "In Progress", cleanSlate)
+	if err != nil {
+		return reviewVerdict{}, err
+	}
+	t.lastDemoVerdict = verdict
+	t.lastDemoSHA = strings.TrimSpace(state.HeadSHA)
+	t.pendingDemoDirty = false
+	t.pendingCleanSlate = false
+	return verdict, nil
 }
 
 func runCodeReviewAndReviseLoop(
@@ -99,12 +187,10 @@ func runCodeReviewAndReviseLoop(
 			// is clean (or whenever tracked repository code changed); preserve existing
 			// .hatchery/demo/assets on demo-only fix cycles so fixing demo.md or a
 			// single failed capture does not wipe and re-record every passing screenshot.
-			cleanSlate := tracker.needsCleanSlateDemo(cycle, state.HeadSHA)
-			demoVerdict, err = runSandboxedDemoVerifyWithMode(ctx, codeRT, in, state, cycle, "In Progress", cleanSlate)
+			demoVerdict, err = tracker.evaluateDemoVerify(ctx, codeRT, in, state, cycle)
 			if err != nil {
 				return err
 			}
-			tracker.lastDemoSHA = strings.TrimSpace(state.HeadSHA)
 			state.DemoVerdict = demoVerdict.Verdict
 			state.DemoFeedback = demoVerdict.Feedback
 			state.DemoNotes = collectDemoNonBlockingNotes(demoVerdict)
@@ -124,9 +210,12 @@ func runCodeReviewAndReviseLoop(
 			return nil
 		}
 
+		prevSHA := strings.TrimSpace(state.HeadSHA)
+		state.LastChangedFiles = nil
 		if err := runCodeReviewRevisionStep(ctx, &codeRT, in, state, codeVerdict, demoVerdict); err != nil {
 			return err
 		}
+		tracker.recordRevision(prevSHA, state.HeadSHA, state.LastChangedFiles)
 	}
 }
 

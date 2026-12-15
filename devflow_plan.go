@@ -17,6 +17,9 @@ import (
 )
 
 func handleProposeAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "propose-and-review"); err != nil || skipped {
+		return state, err
+	}
 	if err := validatePlanningRuntime(rt, "propose-and-review"); err != nil {
 		return devFlowState{}, err
 	}
@@ -28,6 +31,9 @@ func handleProposeAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent
 }
 
 func handleDesignAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "design-and-review"); err != nil || skipped {
+		return state, err
+	}
 	if err := validatePlanningRuntime(rt, "design-and-review"); err != nil {
 		return devFlowState{}, err
 	}
@@ -39,6 +45,9 @@ func handleDesignAndReview(ctx hatchet.DurableContext, raw devFlowInput, parent 
 }
 
 func handleSpecsAndTasks(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "specs-and-tasks"); err != nil || skipped {
+		return state, err
+	}
 	if rt.sandbox == nil {
 		return devFlowState{}, errors.New("specs-and-tasks: sandbox runner is not configured")
 	}

@@ -543,35 +543,40 @@ type devFlowModels struct {
 }
 
 type devFlowInput struct {
-	IssueID               string                `json:"issue_id,omitempty"`
-	Title                 string                `json:"title,omitempty"`
-	GitProvider           string                `json:"git_provider,omitempty"`
-	GitRemote             string                `json:"git_remote,omitempty"`
-	VMGitRemote           string                `json:"vm_git_remote,omitempty"`
-	Repo                  string                `json:"repo,omitempty"`
-	BaseBranch            string                `json:"base_branch,omitempty"`
-	Branch                string                `json:"branch,omitempty"`
-	BotUsername           string                `json:"bot_username,omitempty"`
-	GitAuthorName         string                `json:"git_author_name,omitempty"`
-	GitAuthorEmail        string                `json:"git_author_email,omitempty"`
-	MaxPlanCycles         int                   `json:"max_plan_cycles,omitempty"`
-	MaxImplCycles         int                   `json:"max_impl_cycles,omitempty"`
-	MaxCICycles           int                   `json:"max_ci_cycles,omitempty"`
-	WaitForHuman          bool                  `json:"wait_for_human,omitempty"`
-	SkipLinear            bool                  `json:"skip_linear,omitempty"`
-	AutoMerge             *bool                 `json:"auto_merge,omitempty"`
-	SimulatePlanRevisions int                   `json:"simulate_plan_revisions,omitempty"`
-	SimulateImplRevisions int                   `json:"simulate_impl_revisions,omitempty"`
-	SimulateCIFailures    int                   `json:"simulate_ci_failures,omitempty"`
-	Models                devFlowModels         `json:"models,omitzero"`
-	CodeRunner            string                `json:"code_runner,omitempty"`
-	CIMode                string                `json:"ci_mode,omitempty"`
-	SetupCommand          string                `json:"setup_command,omitempty"`
-	VerifyCommand         string                `json:"verify_command,omitempty"`
-	DeveloperDir          string                `json:"developer_dir,omitempty"`
-	Dockerfile            string                `json:"dockerfile,omitempty"`
-	StagingCD             bool                  `json:"staging_cd,omitempty"`
-	UIDesign              linear.UIDesignConfig `json:"ui_design,omitzero"`
+	IssueID                 string                `json:"issue_id,omitempty"`
+	Title                   string                `json:"title,omitempty"`
+	GitProvider             string                `json:"git_provider,omitempty"`
+	GitRemote               string                `json:"git_remote,omitempty"`
+	VMGitRemote             string                `json:"vm_git_remote,omitempty"`
+	Repo                    string                `json:"repo,omitempty"`
+	BaseBranch              string                `json:"base_branch,omitempty"`
+	Branch                  string                `json:"branch,omitempty"`
+	StartFrom               string                `json:"start_from,omitempty"`
+	StopAfter               string                `json:"stop_after,omitempty"`
+	ChangeID                string                `json:"change_id,omitempty"`
+	PRNumber                int                   `json:"pr_number,omitempty"`
+	ApprovedDesignBundleKey string                `json:"approved_design_bundle_key,omitempty"`
+	BotUsername             string                `json:"bot_username,omitempty"`
+	GitAuthorName           string                `json:"git_author_name,omitempty"`
+	GitAuthorEmail          string                `json:"git_author_email,omitempty"`
+	MaxPlanCycles           int                   `json:"max_plan_cycles,omitempty"`
+	MaxImplCycles           int                   `json:"max_impl_cycles,omitempty"`
+	MaxCICycles             int                   `json:"max_ci_cycles,omitempty"`
+	WaitForHuman            bool                  `json:"wait_for_human,omitempty"`
+	SkipLinear              bool                  `json:"skip_linear,omitempty"`
+	AutoMerge               *bool                 `json:"auto_merge,omitempty"`
+	SimulatePlanRevisions   int                   `json:"simulate_plan_revisions,omitempty"`
+	SimulateImplRevisions   int                   `json:"simulate_impl_revisions,omitempty"`
+	SimulateCIFailures      int                   `json:"simulate_ci_failures,omitempty"`
+	Models                  devFlowModels         `json:"models,omitzero"`
+	CodeRunner              string                `json:"code_runner,omitempty"`
+	CIMode                  string                `json:"ci_mode,omitempty"`
+	SetupCommand            string                `json:"setup_command,omitempty"`
+	VerifyCommand           string                `json:"verify_command,omitempty"`
+	DeveloperDir            string                `json:"developer_dir,omitempty"`
+	Dockerfile              string                `json:"dockerfile,omitempty"`
+	StagingCD               bool                  `json:"staging_cd,omitempty"`
+	UIDesign                linear.UIDesignConfig `json:"ui_design,omitzero"`
 }
 
 type devFlowState struct {
@@ -634,6 +639,7 @@ type devFlowState struct {
 	PRNumber                   int                   `json:"pr_number,omitempty"`
 	PRURL                      string                `json:"pr_url,omitempty"`
 	HeadSHA                    string                `json:"head_sha,omitempty"`
+	LastChangedFiles           []string              `json:"last_changed_files,omitempty"`
 	Diff                       string                `json:"diff,omitempty"`
 	ImplCycles                 int                   `json:"impl_cycles,omitempty"`
 	ReviewVerdict              string                `json:"review_verdict,omitempty"`
@@ -1076,21 +1082,129 @@ func readParentState(ctx hatchet.Context, parent *hatchet.Task) (devFlowState, e
 	return state, nil
 }
 
-func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (devFlowState, error) {
-	if rt.sandbox == nil {
-		return devFlowState{}, errors.New("intake: sandbox runner is not configured")
-	}
-	in, err := rt.resolveDevFlowInput(raw, "")
-	if err != nil {
-		return devFlowState{}, fmt.Errorf("intake: %w", err)
-	}
-	cloneURL := in.cloneURL()
-	if cloneURL == "" {
-		return devFlowState{}, errors.New("intake: git_remote or vm_git_remote is required")
-	}
+var devFlowStageOrder = []string{
+	"intake",
+	"propose-and-review",
+	"design-and-review",
+	"specs-and-tasks",
+	"plan-demo",
+	devFlowOpenWIPPRNode,
+	"apply-change",
+	"ci-and-fix",
+	"code-review",
+	"pr-review",
+	"archive-change",
+	"conclude",
+}
 
-	branch := "hatchery/" + strings.ToLower(in.IssueID)
-	changeID := openSpecChangeID(in.IssueID)
+func devFlowStageIndex(stage string) (int, bool) {
+	norm := strings.ToLower(strings.TrimSpace(stage))
+	if norm == "" {
+		return -1, false
+	}
+	idx := slices.Index(devFlowStageOrder, norm)
+	return idx, idx >= 0
+}
+
+func validateDevFlowStageRange(startFrom, stopAfter string) error {
+	var startIdx, stopIdx int
+	var hasStart, hasStop bool
+	if strings.TrimSpace(startFrom) != "" {
+		idx, ok := devFlowStageIndex(startFrom)
+		if !ok {
+			return fmt.Errorf("invalid start_from stage %q (valid: %s)", startFrom, strings.Join(devFlowStageOrder, ", "))
+		}
+		startIdx, hasStart = idx, true
+	}
+	if strings.TrimSpace(stopAfter) != "" {
+		idx, ok := devFlowStageIndex(stopAfter)
+		if !ok {
+			return fmt.Errorf("invalid stop_after stage %q (valid: %s)", stopAfter, strings.Join(devFlowStageOrder, ", "))
+		}
+		stopIdx, hasStop = idx, true
+	}
+	if hasStart && hasStop && startIdx > stopIdx {
+		return fmt.Errorf("stop_after %q cannot precede start_from %q", stopAfter, startFrom)
+	}
+	return nil
+}
+
+func shouldSkipDevFlowStage(raw devFlowInput, currentStage string) bool {
+	currIdx, okCurr := devFlowStageIndex(currentStage)
+	if !okCurr {
+		return false
+	}
+	if strings.TrimSpace(raw.StartFrom) != "" {
+		if startIdx, okStart := devFlowStageIndex(raw.StartFrom); okStart && currIdx < startIdx {
+			return true
+		}
+	}
+	if strings.TrimSpace(raw.StopAfter) != "" {
+		if stopIdx, okStop := devFlowStageIndex(raw.StopAfter); okStop && currIdx > stopIdx {
+			return true
+		}
+	}
+	return false
+}
+
+func skipDevFlowStageIfNeeded(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Task, stage string) (devFlowState, bool, error) {
+	if !shouldSkipDevFlowStage(raw, stage) {
+		return devFlowState{}, false, nil
+	}
+	state, err := readParentState(ctx, parent)
+	if err != nil {
+		return devFlowState{}, false, err
+	}
+	ctx.Log(fmt.Sprintf("[skip:%s] start_from=%q stop_after=%q; passing parent state through", stage, strings.TrimSpace(raw.StartFrom), strings.TrimSpace(raw.StopAfter)))
+	state.Trace = append(state.Trace, "skip:"+stage)
+	return state, true, nil
+}
+
+func seedIntakeOpenPR(ctx context.Context, rt devFlowRuntime, in devFlowInput, state *devFlowState) {
+	if state == nil {
+		return
+	}
+	if in.PRNumber > 0 {
+		state.PRNumber = in.PRNumber
+	}
+	if rt.forge == nil {
+		return
+	}
+	provider, err := rt.forge(state.GitProvider, state.GitRemote)
+	if err != nil {
+		return
+	}
+	if state.PRNumber > 0 {
+		if pr, err := provider.GetPR(ctx, state.Repo, state.PRNumber); err == nil {
+			state.PRURL = pr.HTMLURL
+			if strings.TrimSpace(pr.HeadSHA) != "" {
+				state.HeadSHA = strings.TrimSpace(pr.HeadSHA)
+			}
+		}
+		return
+	}
+	if finder, ok := provider.(forge.OpenPRFinder); ok {
+		if pr, found, err := finder.FindOpenPR(ctx, state.Repo, state.Branch, state.BaseBranch); err == nil && found {
+			state.PRNumber = pr.Number
+			state.PRURL = pr.HTMLURL
+			if strings.TrimSpace(pr.HeadSHA) != "" {
+				state.HeadSHA = strings.TrimSpace(pr.HeadSHA)
+			}
+		}
+	}
+}
+
+func initDevFlowStateFromInput(rt devFlowRuntime, in devFlowInput) (devFlowState, bool) {
+	branch := strings.TrimSpace(in.Branch)
+	if branch == "" {
+		branch = "hatchery/" + strings.ToLower(in.IssueID)
+	}
+	changeID := strings.TrimSpace(in.ChangeID)
+	if changeID == "" {
+		changeID = openSpecChangeID(in.IssueID)
+	}
+	startIdx, hasStartFrom := devFlowStageIndex(in.StartFrom)
+	resumeExistingBranch := hasStartFrom && startIdx > 0
 	state := devFlowState{
 		IssueID:        in.IssueID,
 		Title:          in.Title,
@@ -1116,6 +1230,64 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 		SkipLinear:     in.SkipLinear,
 		ResolvedModels: in.Models,
 	}
+	if key := strings.TrimSpace(in.ApprovedDesignBundleKey); key != "" {
+		state.ApprovedDesignBundleKey = key
+		state.HasApprovedDesignMockups = true
+	}
+	return state, resumeExistingBranch
+}
+
+func cloneIntakeWorkspace(
+	ctx hatchet.Context,
+	rt devFlowRuntime,
+	in devFlowInput,
+	state *devFlowState,
+	cloneURL string,
+	resumeExistingBranch bool,
+) error {
+	cmd := buildCloneCommand(cloneURL, state.BaseBranch, state.Branch, in.GitAuthorName, in.GitAuthorEmail)
+	if resumeExistingBranch {
+		cmd = buildCodeCheckoutCommand(cloneURL, state.Branch, in.GitAuthorName, in.GitAuthorEmail, "")
+	}
+	res, err := rt.sandbox.RunStep(ctx, "intake", 1, microvm.Request{
+		Command:     cmd,
+		Credentials: []string{state.gitCredential()},
+	})
+	if err != nil {
+		return fmt.Errorf("intake: clone repo %s: %w", state.Repo, err)
+	}
+	state.WorkspaceJobID = res.ID
+	if sha := parseHeadSHA(res.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	if !resumeExistingBranch {
+		state.Trace = append(state.Trace, "intake:clone")
+		return nil
+	}
+	state.Trace = append(state.Trace, "intake:checkout-existing")
+	if shouldSkipDevFlowStage(in, "apply-change") || in.PRNumber > 0 {
+		seedIntakeOpenPR(ctx, rt, in, state)
+	}
+	return nil
+}
+
+func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (devFlowState, error) {
+	if rt.sandbox == nil {
+		return devFlowState{}, errors.New("intake: sandbox runner is not configured")
+	}
+	if err := validateDevFlowStageRange(raw.StartFrom, raw.StopAfter); err != nil {
+		return devFlowState{}, fmt.Errorf("intake: %w", err)
+	}
+	in, err := rt.resolveDevFlowInput(raw, "")
+	if err != nil {
+		return devFlowState{}, fmt.Errorf("intake: %w", err)
+	}
+	cloneURL := in.cloneURL()
+	if cloneURL == "" {
+		return devFlowState{}, errors.New("intake: git_remote or vm_git_remote is required")
+	}
+
+	state, resumeExistingBranch := initDevFlowStateFromInput(rt, in)
 
 	rt = rt.withLinearFor(state.SkipLinear)
 	if lin := rt.linearFor(state.SkipLinear); lin != nil {
@@ -1130,20 +1302,9 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 		ctx.Log(fmt.Sprintf("[linear] skip_linear=true; skipping Linear API calls for %s", state.IssueID))
 	}
 
-	cmd := buildCloneCommand(cloneURL, state.BaseBranch, state.Branch, in.GitAuthorName, in.GitAuthorEmail)
-	res, err := rt.sandbox.RunStep(ctx, "intake", 1, microvm.Request{
-		Command:     cmd,
-		Credentials: []string{state.gitCredential()},
-	})
-	if err != nil {
-		return devFlowState{}, fmt.Errorf("intake: clone repo %s: %w", state.Repo, err)
+	if err := cloneIntakeWorkspace(ctx, rt, in, &state, cloneURL, resumeExistingBranch); err != nil {
+		return devFlowState{}, err
 	}
-	state.WorkspaceJobID = res.ID
-	if sha := parseHeadSHA(res.Stdout); sha != "" {
-		state.HeadSHA = sha
-	}
-	state.Trace = append(state.Trace, "intake:clone")
-
 	if err := ensureIntakeRootfsImage(ctx, rt, &state); err != nil {
 		return state, err
 	}
@@ -1151,10 +1312,12 @@ func handleIntake(ctx hatchet.Context, raw devFlowInput, rt devFlowRuntime) (dev
 		return state, fmt.Errorf("intake: %w", err)
 	}
 
-	if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
-		return state, fmt.Errorf("intake: move linear issue to Planning: %w", err)
+	if !shouldSkipDevFlowStage(in, "propose-and-review") {
+		if err := rt.moveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
+			return state, fmt.Errorf("intake: move linear issue to Planning: %w", err)
+		}
+		state.Trace = append(state.Trace, "linear:Planning")
 	}
-	state.Trace = append(state.Trace, "linear:Planning")
 	return state, nil
 }
 
@@ -1166,6 +1329,9 @@ func formatOpenWIPPRComment(state devFlowState) string {
 }
 
 func handleOpenWIPPR(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, devFlowOpenWIPPRNode); err != nil || skipped {
+		return state, err
+	}
 	if rt.sandbox == nil {
 		return devFlowState{}, errors.New("open-wip-pr: sandbox runner is not configured")
 	}
@@ -1193,6 +1359,9 @@ func handleOpenWIPPR(ctx hatchet.Context, raw devFlowInput, parent *hatchet.Task
 	state.WorkspaceJobID = pushRes.ID
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
+	}
+	if files := parseChangedFiles(pushRes.Stdout); len(files) > 0 {
+		state.LastChangedFiles = append(state.LastChangedFiles, files...)
 	}
 
 	provider, err := rt.forge(state.GitProvider, state.GitRemote)
@@ -1285,6 +1454,9 @@ func forgeBaseURLFromRemote(gitRemote string) (string, error) {
 }
 
 func handleCIAndFix(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "ci-and-fix"); err != nil || skipped {
+		return state, err
+	}
 	if rt.forge == nil {
 		return devFlowState{}, errors.New("ci-and-fix: forge provider is not configured")
 	}
@@ -1596,6 +1768,9 @@ func runCIFixStep(
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
+	if files := parseChangedFiles(pushRes.Stdout); len(files) > 0 {
+		state.LastChangedFiles = append(state.LastChangedFiles, files...)
+	}
 	if err := refreshProjectRootfsImage(ctx, rt, state); err != nil {
 		return fmt.Errorf("ci-and-fix: %w", err)
 	}
@@ -1617,6 +1792,9 @@ func formatCIEscalationComment(state devFlowState, maxCycles int, summary, logs 
 }
 
 func handlePRReview(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "pr-review"); err != nil || skipped {
+		return state, err
+	}
 	if rt.forge == nil {
 		return devFlowState{}, errors.New("pr-review: forge provider is not configured")
 	}
@@ -1828,6 +2006,9 @@ func fetchMergedPRSHA(ctx context.Context, provider forge.Provider, repo string,
 }
 
 func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "archive-change"); err != nil || skipped {
+		return state, err
+	}
 	if rt.sandbox == nil {
 		return devFlowState{}, errors.New("archive-change: sandbox runner is not configured")
 	}
@@ -1891,6 +2072,9 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 	if sha := parseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
+	if files := parseChangedFiles(pushRes.Stdout); len(files) > 0 {
+		state.LastChangedFiles = append(state.LastChangedFiles, files...)
+	}
 	if archivedDir := parseArchivedDir(pushRes.Stdout); archivedDir != "" {
 		state.ArchivedChangeDir = archivedDir
 	}
@@ -1899,6 +2083,9 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw devFlowInput, parent *h
 }
 
 func handleConclude(ctx hatchet.DurableContext, raw devFlowInput, parent *hatchet.Task, rt devFlowRuntime) (devFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "conclude"); err != nil || skipped {
+		return state, err
+	}
 	state, err := readParentState(ctx, parent)
 	if err != nil {
 		return devFlowState{}, err

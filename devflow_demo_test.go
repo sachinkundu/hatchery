@@ -1367,3 +1367,129 @@ func TestDemoVerify_NonBlockingFindingsSurfaceToPRWithoutFixLoop(t *testing.T) {
 		}
 	})
 }
+
+func TestCodeReviewCycleTracker_TestOnlyCommitDoesNotMarkDemoDirty(t *testing.T) {
+	t.Parallel()
+
+	var tracker codeReviewCycleTracker
+	tracker.lastCodeVerdict = reviewVerdict{Verdict: "approve"}
+	tracker.lastDemoVerdict = reviewVerdict{Verdict: "approve"}
+	tracker.recordRevision("abc1234", "def5678", []string{"Tests/PolestrUITests/PolestrMovePickerUITests.swift"})
+
+	if tracker.pendingDemoDirty || tracker.pendingCleanSlate {
+		t.Fatalf("test-only commit must not dirty demo or require clean-slate: demoDirty=%v cleanSlate=%v", tracker.pendingDemoDirty, tracker.pendingCleanSlate)
+	}
+	if !tracker.pendingCodeDirty {
+		t.Fatal("test-only commit should mark codeDirty so code-review inspects test changes")
+	}
+	if tracker.needsCleanSlateDemo(2, "def5678") {
+		t.Fatal("test-only commit must not trigger clean-slate demo-run")
+	}
+
+	var codeReviewCalls int
+	rt := devFlowRuntime{
+		sandbox: &fakeSandboxRunner{
+			runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+				if call.stage == "code-review" {
+					codeReviewCalls++
+					return microvm.Result{ID: "job-cr-2", State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","feedback":"ok"}`})}, nil
+				}
+				return microvm.Result{}, fmt.Errorf("unexpected stage %s (demo must be skipped)", call.stage)
+			},
+		},
+		prompts: mustTestPrompts(t),
+	}
+	st := &devFlowState{IssueID: "SAC-493", HeadSHA: "def5678"}
+	verdict, err := tracker.evaluateDemoVerify(&fakeDurableContext{}, rt, devFlowInput{}.withDefaults(), st, 2)
+	if err != nil {
+		t.Fatalf("evaluateDemoVerify: %v", err)
+	}
+	if verdict.Verdict != "approve" || !slices.Contains(st.Trace, "demo-verify:2:skip-approved") {
+		t.Fatalf("expected approved demo skip, got verdict=%+v trace=%v", verdict, st.Trace)
+	}
+	if codeReviewCalls != 0 {
+		t.Fatalf("expected 0 code-review calls in evaluateDemoVerify, got %d", codeReviewCalls)
+	}
+}
+
+func TestRunCodeReviewAndReviseLoop_SkipsCodeReviewOnDemoOnlyCommit(t *testing.T) {
+	var codeReviewCalls, demoVerifyCalls int
+	var demoRunCmds []string
+	sb := &fakeSandboxRunner{
+		runFn: func(call recordedSandboxCall) (microvm.Result, error) {
+			id := fmt.Sprintf("job-%s-%d", call.stage, call.cycle)
+			switch call.stage {
+			case "code-review":
+				codeReviewCalls++
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","feedback":"clean"}`}),
+				}, nil
+			case "demo-run":
+				demoRunCmds = append(demoRunCmds, call.req.Command)
+				return microvm.Result{ID: id, State: "completed"}, nil
+			case "demo-verify":
+				demoVerifyCalls++
+				verdict := "revise"
+				if demoVerifyCalls > 1 {
+					verdict = "approve"
+				}
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: fmt.Sprintf(`{"verdict":"%s","feedback":"fix demo"}`, verdict)}),
+				}, nil
+			case "implement":
+				return microvm.Result{ID: id, State: "completed", Stdout: mustJSON(t, agyJSONOutput{Status: "SUCCESS", Response: "Updated demo-plan.md"})}, nil
+			case "push-pr":
+				return microvm.Result{
+					ID:     id,
+					State:  "completed",
+					Stdout: "HEAD_SHA=demo999\nCHANGED_FILES=openspec/changes/sac-493/demo-plan.md,\n",
+				}, nil
+			case "verify-ci":
+				return microvm.Result{ID: id, State: "completed"}, nil
+			default:
+				return microvm.Result{}, fmt.Errorf("unexpected sandbox stage %s", call.stage)
+			}
+		},
+	}
+
+	fg := &fakeForgeProvider{}
+	rt := devFlowRuntime{
+		sandbox: sb,
+		prompts: mustTestPrompts(t),
+		forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+	}
+	in := devFlowInput{
+		IssueID:       "SAC-493",
+		MaxImplCycles: 3,
+		CIMode:        "local",
+	}.withDefaults()
+	state := &devFlowState{
+		IssueID:        "SAC-493",
+		Title:          "Demo-only commit",
+		Repo:           "sachin/polestr",
+		BaseBranch:     "main",
+		Branch:         "hatchery/sac-493",
+		HeadSHA:        "abc1234",
+		CIMode:         "local",
+		VerifyCommand:  "true",
+		WorkspaceJobID: "job-apply-1",
+		ImplCycles:     1,
+	}
+
+	if err := runCodeReviewAndReviseLoop(&fakeDurableContext{}, rt, in, state); err != nil {
+		t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+	}
+	if codeReviewCalls != 1 {
+		t.Fatalf("codeReviewCalls = %d, want 1 (demo-only commit must skip already-approved code-review)", codeReviewCalls)
+	}
+	if len(demoRunCmds) != 2 || strings.Contains(demoRunCmds[1], "rm -rf") {
+		t.Fatalf("expected cycle 2 incremental demo-run without rm -rf, got %v", demoRunCmds)
+	}
+	if !slices.Contains(state.Trace, "code-review:2:skip-approved") {
+		t.Errorf("expected code-review:2:skip-approved trace marker, got %v", state.Trace)
+	}
+}
