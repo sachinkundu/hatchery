@@ -41,3 +41,4 @@ Hard guardrails (enforced automatically after your run):
 - Do **NOT** modify any `.go` source files or application business logic, and do **NOT** push or merge to `{{ .BaseBranch }}`.
 - Keep edits concise, evidence-backed, and token-frugal (Harbor eval gate rejects median token inflation > +15%).
 - Leave all changes ready on `{{ .CompoundBranch }}` and return a JSON object matching the required schema (`summary`, `target_layer`, `changed_files`, optional `regression_task_id`, and `rationale`).
+- Keep `summary` to one crisp PR-title sentence (<= 90 chars) and `rationale` to 2–4 short, scannable bullets explaining the recurring problem and why this fix prevents it (do not list changed file paths or repeat the summary).

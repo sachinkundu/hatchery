@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -1295,51 +1296,102 @@ func buildCompoundPushCommand(branch string) string {
 
 func renderCompoundPRBody(target compoundTargetState, runDate string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Daily Compounding Summary (`%s`)\n\n", runDate)
-	if target.Proposal.Summary != "" {
-		fmt.Fprintf(&b, "%s\n\n", target.Proposal.Summary)
-	}
-	if target.Proposal.Rationale != "" {
-		fmt.Fprintf(&b, "**Rationale:** %s\n\n", target.Proposal.Rationale)
+	summary := strings.TrimSpace(target.Proposal.Summary)
+	rationale := strings.TrimSpace(target.Proposal.Rationale)
+
+	b.WriteString("## Why\n\n")
+	if rationale != "" {
+		fmt.Fprintf(&b, "%s\n\n", rationale)
+	} else if summary != "" {
+		fmt.Fprintf(&b, "%s\n\n", summary)
 	}
 
-	b.WriteString("### 1. Evidence Table (Mined Langfuse Friction)\n\n")
-	b.WriteString("| Cluster | Kind | Occurrences | Stages | Issues | Sessions |\n")
-	b.WriteString("| :--- | :--- | :---: | :--- | :--- | :--- |\n")
-	for _, c := range target.Digest.Clusters {
-		stages := cmp.Or(strings.Join(c.Stages, ", "), "-")
-		issues := cmp.Or(strings.Join(c.IssueIDs, ", "), "-")
-		sessions := cmp.Or(strings.Join(c.SessionIDs, ", "), "-")
-		fmt.Fprintf(&b, "| %s | `%s` | %d | %s | %s | %s |\n",
-			escapeMarkdownCell(c.Title), c.Kind, c.Occurrences,
-			escapeMarkdownCell(stages), escapeMarkdownCell(issues), escapeMarkdownCell(sessions))
+	if signal := formatCompoundSignalLine(target.Digest, runDate); signal != "" {
+		fmt.Fprintf(&b, "%s\n\n", signal)
 	}
 
-	b.WriteString("\n### 2. Compounded Artifacts\n\n")
-	fmt.Fprintf(&b, "- **Target Layer:** `%s`\n", cmp.Or(target.Proposal.TargetLayer, "unspecified"))
-	fmt.Fprintf(&b, "- **`AGENTS.md` Net Line Delta:** `%+d`\n", target.AgentsMDNetDelta)
-	if len(target.NewCompoundTasks) > 0 {
-		fmt.Fprintf(&b, "- **New Regression Eval Tasks:** `%s`\n", strings.Join(target.NewCompoundTasks, "`, `"))
+	verdict := "FAIL"
+	if target.EvalPassed {
+		verdict = "PASS"
 	}
-	b.WriteString("- **Changed Files:**\n")
-	for _, f := range target.ChangedFiles {
-		fmt.Fprintf(&b, "  - `%s`\n", f)
+	fmt.Fprintf(&b, "## Eval Gate: **%s**\n\n", verdict)
+	sc := target.Scorecard
+	baseTotal, basePassed, _, _, excCount := summarizeScorecardRows(sc)
+	candTotal := max(sc.Summary.CandidateTotal, len(sc.Tasks))
+	candPassed := sc.Summary.CandidatePassed
+	if candPassed == 0 {
+		for _, row := range sc.Tasks {
+			if row.CandidatePassed {
+				candPassed++
+			}
+		}
 	}
-
-	b.WriteString("\n### 3. Harbor + Langfuse Experiment Scorecard\n\n")
-	if target.Scorecard.LangfuseCompareURL != "" {
-		fmt.Fprintf(&b, "- **Langfuse Dataset Comparison:** %s\n\n", target.Scorecard.LangfuseCompareURL)
+	totalExc := max(len(sc.TrialExceptions), sc.Summary.BaselineExceptions+sc.Summary.CandidateExceptions, excCount)
+	fmt.Fprintf(&b, "- **Pass Rate:** `%d/%d` -> `%d/%d` (`%d` regressions, `%d` exceptions)\n",
+		basePassed, baseTotal, candPassed, candTotal, len(sc.Regressions), totalExc)
+	maxDelta := sc.MaxTokenDeltaPct
+	if maxDelta <= 0 {
+		maxDelta = defaultMaxTokenDeltaPct
 	}
-	if strings.TrimSpace(target.ScorecardMD) != "" {
-		b.WriteString(strings.TrimSpace(target.ScorecardMD))
-		b.WriteByte('\n')
+	fmt.Fprintf(&b, "- **Median Token Delta:** `%+.2f%%` (limit `<= +%.2f%%`)\n", sc.MedianTokenDelta, maxDelta)
+	fmt.Fprintf(&b, "- **`AGENTS.md` Net Delta:** `%+d` lines\n", target.AgentsMDNetDelta)
+	if compareURL := resolvePublicLangfuseURL(sc.LangfuseCompareURL); compareURL != "" {
+		fmt.Fprintf(&b, "- **Langfuse Experiment:** [View per-task comparison](%s)\n", compareURL)
+	}
+	if !target.EvalPassed && len(sc.GateReasons) > 0 {
+		b.WriteString("\n### Gate Failures\n\n")
+		for _, reason := range sc.GateReasons {
+			fmt.Fprintf(&b, "- %s\n", strings.TrimSpace(reason))
+		}
 	}
 	return strings.TrimSpace(b.String())
 }
 
-func escapeMarkdownCell(s string) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	return strings.ReplaceAll(s, "|", `\|`)
+func formatCompoundSignalLine(d langfuse.FrictionDigest, runDate string) string {
+	issueSet := make(map[string]bool)
+	for _, c := range d.Clusters {
+		for _, id := range c.IssueIDs {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				issueSet[trimmed] = true
+			}
+		}
+	}
+	issues := slices.Sorted(maps.Keys(issueSet))
+	if d.TotalSessions == 0 && d.TotalObservations == 0 && len(issues) == 0 {
+		return ""
+	}
+	line := fmt.Sprintf("_Mined `%s`: %d observations across %d sessions", runDate, d.TotalObservations, d.TotalSessions)
+	if len(issues) > 0 {
+		line += " (" + strings.Join(issues, ", ") + ")"
+	}
+	return line + "._"
+}
+
+func resolvePublicLangfuseURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(parsed.Hostname())
+	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	if !isLoopback {
+		return trimmed
+	}
+	uiBase := strings.TrimRight(strings.TrimSpace(os.Getenv("HATCHERY_LANGFUSE_UI_URL")), "/")
+	if uiBase == "" {
+		return ""
+	}
+	uiParsed, err := url.Parse(uiBase)
+	if err != nil || uiParsed.Scheme == "" || uiParsed.Host == "" {
+		return ""
+	}
+	parsed.Scheme = uiParsed.Scheme
+	parsed.Host = uiParsed.Host
+	return parsed.String()
 }
 
 func readCompoundParentState(ctx hatchet.Context, parent *hatchet.Task) (compoundFlowState, error) {

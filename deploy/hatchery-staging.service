@@ -28,6 +28,7 @@ Environment=HATCHET_CLIENT_TLS_STRATEGY=none
 Environment=HATCHERY_ENV=staging
 Environment=HATCHERY_COMPOUND_CRON=off
 Environment=HATCHERY_LANGFUSE_BASE_URL=http://127.0.0.1:8094
+Environment=HATCHERY_LANGFUSE_UI_URL=https://homedesktop.tailde98db.ts.net:8455
 Environment=HATCHERY_TRAJECTORY_DIR=/var/lib/hatchery-staging-trajectories
 Environment=HATCHERY_MODELS_FILE=/var/lib/hatchery-config/models.json
 Environment=HATCHERY_PROMPTS_DIR=/opt/hatchery-staging/prompts

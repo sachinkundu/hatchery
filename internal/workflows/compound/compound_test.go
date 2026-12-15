@@ -375,6 +375,7 @@ func TestCompoundEndToEndPassAndPRRendering(t *testing.T) {
 		},
 	}
 
+	t.Setenv("HATCHERY_LANGFUSE_UI_URL", "https://homedesktop.tailde98db.ts.net:8455")
 	state, err := runTestCompoundDAG(&flowtest.FakeDurableContext{}, compoundFlowInput{}, rt)
 	if err != nil {
 		t.Fatalf("runTestCompoundDAG: %v", err)
@@ -397,16 +398,28 @@ func TestCompoundEndToEndPassAndPRRendering(t *testing.T) {
 		t.Fatalf("expected repo-owner fallback reviewer [sachin], got %+v", fp.RequestedReviewers)
 	}
 	for _, want := range []string{
-		"### 1. Evidence Table (Mined Langfuse Friction)",
-		"Failing command pattern: go test",
-		"### 2. Compounded Artifacts",
-		"**`AGENTS.md` Net Line Delta:** `+8`",
-		"### 3. Harbor + Langfuse Experiment Scorecard",
-		"## Harbor Evaluation Scorecard: **PASS**",
-		"http://127.0.0.1:8094/project/p1/datasets/d1/compare",
+		"## Why",
+		"Prevents recurring go test failures",
+		"SAC-326",
+		"## Eval Gate: **PASS**",
+		"**Pass Rate:** `1/1` -> `2/2` (`0` regressions, `0` exceptions)",
+		"**Median Token Delta:** `+5.00%`",
+		"**`AGENTS.md` Net Delta:** `+8` lines",
+		"https://homedesktop.tailde98db.ts.net:8455/project/p1/datasets/d1/compare",
 	} {
 		if !strings.Contains(pr.Body, want) {
 			t.Errorf("PR body missing %q:\n%s", want, pr.Body)
+		}
+	}
+	for _, unwanted := range []string{
+		"Evidence Table",
+		"Compounded Artifacts",
+		"Changed Files",
+		"Per-Task Results",
+		"127.0.0.1:8094",
+	} {
+		if strings.Contains(pr.Body, unwanted) {
+			t.Errorf("PR body must not contain dense/loopback %q:\n%s", unwanted, pr.Body)
 		}
 	}
 	if !slices.ContainsFunc(scores.scores, func(s langfuse.ScoreInput) bool {
