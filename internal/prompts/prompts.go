@@ -238,6 +238,9 @@ type DemoPlannerData struct {
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
+	FastTrack                bool
+	DemoMode                 string
+	DemoModeReason           string
 }
 
 // ImplementerData holds variables for implementer.tmpl (apply-change over tasks.md + demo-plan.md).
@@ -259,6 +262,10 @@ type ImplementerData struct {
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
+	FastTrack                bool
+	DemoMode                 string
+	DemoModeReason           string
+	FastTrackDemoPlan        string
 }
 
 // CodeReviewerData holds variables for code_reviewer.tmpl (multi-agent review subsystem over PR patch).
@@ -277,6 +284,7 @@ type CodeReviewerData struct {
 	Branch           string
 	BaseBranch       string
 	Cycle            int
+	FastTrack        bool
 }
 
 // DemoVerifierData holds variables for demo_verifier.tmpl (multimodal clean-slate demo verifier).
@@ -297,6 +305,9 @@ type DemoVerifierData struct {
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
+	FastTrack                bool
+	DemoMode                 string
+	FastTrackDemoPlan        string
 }
 
 // ArchiverData holds variables for archiver.tmpl (post-PR-approval openspec archive-change on BaseBranch).
@@ -347,6 +358,9 @@ type PRFeedbackData struct {
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
+	FastTrack                bool
+	DemoMode                 string
+	FastTrackDemoPlan        string
 }
 
 // BugReproducerData holds variables for bug_reproducer.tmpl (OpenSpec-aware TDD red phase).

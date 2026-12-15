@@ -258,8 +258,13 @@ func initDevFlowStateFromInput(rt workflowrt.Runtime, in workflowrt.DevFlowInput
 		Dockerfile:     rt.ResolveProjectDockerfile(in.Repo, in.Dockerfile),
 		StagingCD:      in.StagingCD || rt.ResolveProjectStagingCD(in.Repo),
 		UIDesign:       rt.ResolveProjectUIDesign(in.Repo, in.UIDesign),
+		FastTrack:      in.FastTrack,
+		DemoMode:       workflowrt.NormalizeDemoMode(in.DemoMode),
 		SkipLinear:     in.SkipLinear,
 		ResolvedModels: in.Models,
+	}
+	if state.DemoMode != "" {
+		state.DemoModeReason = "explicit demo_mode override"
 	}
 	if key := strings.TrimSpace(in.ApprovedDesignBundleKey); key != "" {
 		state.ApprovedDesignBundleKey = key
@@ -344,13 +349,26 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 		return state, fmt.Errorf("intake: %w", err)
 	}
 
-	if !shouldSkipDevFlowStage(in, "propose-and-review") {
+	applyIntakeFeedbackDemoMode(&state)
+
+	if !state.FastTrack && !shouldSkipDevFlowStage(in, "propose-and-review") {
 		if err := rt.MoveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
 			return state, fmt.Errorf("intake: move linear issue to Planning: %w", err)
 		}
 		state.Trace = append(state.Trace, "linear:Planning")
 	}
 	return state, nil
+}
+
+func applyIntakeFeedbackDemoMode(state *workflowrt.DevFlowState) {
+	if state == nil || !state.FastTrack || state.DemoMode != "" {
+		return
+	}
+	if markerMode := parseFeedbackDemoModeMarker(state.IssueDescription); markerMode != "" {
+		state.DemoMode = markerMode
+		state.DemoModeReason = "recommended by feedback triage"
+		state.Trace = append(state.Trace, "demo-mode:triage:"+markerMode)
+	}
 }
 
 func formatOpenWIPPRComment(state workflowrt.DevFlowState) string {
@@ -379,6 +397,9 @@ func handleOpenWIPPR(ctx hatchet.Context, raw workflowrt.DevFlowInput, parent *h
 	rt = rt.WithLinearFor(state.SkipLinear).WithProjectImage(state.EffectiveRootfsImage())
 
 	pushCmd := workflowrt.BuildOpenPRPushCommand(state.BaseBranch, state.Branch, state.IssueID, state.Title, state.ChangeID)
+	if state.FastTrack {
+		pushCmd = workflowrt.BuildFastTrackOpenWIPPRPushCommand(state.BaseBranch, state.Branch, state.IssueID, state.Title)
+	}
 	pushRes, err := rt.Sandbox.RunStep(ctx, workflowrt.DevFlowOpenWIPPRNode, 1, microvm.Request{
 		Command:     pushCmd,
 		ResumeFrom:  state.WorkspaceJobID,
@@ -449,14 +470,22 @@ const wipDraftPRPlaceholder = "Implementation and visual demo verification are i
 
 func buildDraftPRBody(state workflowrt.DevFlowState) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Automated OpenSpec draft PR for **%s**", state.IssueID)
+	if state.FastTrack {
+		fmt.Fprintf(&b, "Automated fast-track improvement draft PR for **%s**", state.IssueID)
+	} else {
+		fmt.Fprintf(&b, "Automated OpenSpec draft PR for **%s**", state.IssueID)
+	}
 	if state.IssueURL != "" {
 		fmt.Fprintf(&b, " ([Linear](%s))", state.IssueURL)
 	}
-	if state.ChangeID != "" {
+	if !state.FastTrack && state.ChangeID != "" {
 		fmt.Fprintf(&b, " — OpenSpec change `%s`", state.ChangeID)
 	}
-	b.WriteString(". " + wipDraftPRPlaceholder + " — this description will be replaced with the verified visual demo when ready for review.\n")
+	if state.SkipsDemo() {
+		b.WriteString(". " + wipDraftPRPlaceholder + " — this description will be replaced with the implementation summary when ready for review.\n")
+	} else {
+		b.WriteString(". " + wipDraftPRPlaceholder + " — this description will be replaced with the verified visual demo when ready for review.\n")
+	}
 	if state.ProposalPRURL != "" {
 		fmt.Fprintf(&b, "\n- **Proposal PR:** %s\n", state.ProposalPRURL)
 	}
@@ -868,8 +897,15 @@ func prepareCodePRForReview(ctx hatchet.DurableContext, codeRT workflowrt.Runtim
 	}
 	codeRT.EmitPhaseTransition(ctx, state.IssueID, "final_pr", "running", "Preparing PR for review", "pr-review", "")
 
-	if _, err := publishDemoToPR(ctx, codeRT, provider, state); err != nil {
-		return fmt.Errorf("pr-review: %w", err)
+	if state.SkipsDemo() {
+		if _, err := provider.UpdatePRBody(ctx, state.Repo, state.PRNumber, formatFastTrackNoDemoPRBody(*state)); err != nil {
+			return fmt.Errorf("pr-review: update PR #%d body: %w", state.PRNumber, err)
+		}
+		state.Trace = append(state.Trace, "pr:body-updated:no-demo")
+	} else {
+		if _, err := publishDemoToPR(ctx, codeRT, provider, state); err != nil {
+			return fmt.Errorf("pr-review: %w", err)
+		}
 	}
 	pr, err := provider.MarkPRReady(ctx, state.Repo, state.PRNumber)
 	if err != nil {
@@ -1029,12 +1065,17 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput
 	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "archive-change"); err != nil || skipped {
 		return state, err
 	}
-	if rt.Sandbox == nil {
-		return workflowrt.DevFlowState{}, errors.New("archive-change: sandbox runner is not configured")
-	}
 	state, err := workflowrt.ReadParentState(ctx, parent)
 	if err != nil {
 		return workflowrt.DevFlowState{}, err
+	}
+	if state.FastTrack {
+		ctx.Log("[skip:archive-change] fast-track improvement; skipping OpenSpec archive")
+		state.Trace = append(state.Trace, "skip:archive-change:fast-track")
+		return state, nil
+	}
+	if rt.Sandbox == nil {
+		return workflowrt.DevFlowState{}, errors.New("archive-change: sandbox runner is not configured")
 	}
 	in, err := rt.ResolveDevFlowInputForState(raw, state)
 	if err != nil {
@@ -1088,6 +1129,11 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput
 	if err != nil {
 		return state, fmt.Errorf("archive-change: push archived OpenSpec change to %s: %w", state.BaseBranch, err)
 	}
+	recordArchivePushOutput(&state, pushRes)
+	return state, nil
+}
+
+func recordArchivePushOutput(state *workflowrt.DevFlowState, pushRes microvm.Result) {
 	state.WorkspaceJobID = pushRes.ID
 	if sha := workflowrt.ParseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
@@ -1099,7 +1145,6 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput
 		state.ArchivedChangeDir = archivedDir
 	}
 	state.Trace = append(state.Trace, "openspec:archive")
-	return state, nil
 }
 
 func HandleConclude(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
@@ -1164,7 +1209,9 @@ func formatDevFlowCompletionReport(state workflowrt.DevFlowState) string {
 
 	writeCompletionPRLines(&b, state)
 
-	if archivedDir := strings.TrimSpace(state.ArchivedChangeDir); archivedDir != "" {
+	if state.FastTrack {
+		fmt.Fprintf(&b, "- **Workflow:** Fast-Track Improvement (`demo_mode=%s`)\n", state.EffectiveDemoMode())
+	} else if archivedDir := strings.TrimSpace(state.ArchivedChangeDir); archivedDir != "" {
 		fmt.Fprintf(&b, "- **OpenSpec Archive:** `%s` archived at `%s`\n", changeID, archivedDir)
 	} else if changeID != "" {
 		fmt.Fprintf(&b, "- **OpenSpec Change:** `%s`\n", changeID)

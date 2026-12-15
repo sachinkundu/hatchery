@@ -1077,6 +1077,23 @@ func BuildOpenPRPushCommand(baseBranch, branch, issueID, title, changeID string)
 	return strings.Join(lines, "\n")
 }
 
+// BuildFastTrackOpenWIPPRPushCommand pushes the fast-track improvement branch without
+// staging any OpenSpec files, creating an empty anchor commit when no commits exist yet.
+func BuildFastTrackOpenWIPPRPushCommand(baseBranch, branch, issueID, title string) string {
+	msg := fmt.Sprintf("chore(%s): start fast-track improvement for %s", issueID, title)
+	lines := []string{
+		"set -eu",
+		fmt.Sprintf("git fetch origin %s", ShellQuote(baseBranch)),
+		fmt.Sprintf("git checkout -B %s %s", ShellQuote(branch), ShellQuote("origin/"+baseBranch)),
+		ExcludeHatcheryDirLine(),
+		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then git commit --allow-empty -m %s; fi`,
+			ShellQuote("origin/"+baseBranch), ShellQuote(msg)),
+		fmt.Sprintf("git push -u origin %s", ShellQuote(branch)),
+		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+	}
+	return strings.Join(lines, "\n")
+}
+
 func BuildPushPRCommand(branch, issueID, title string) string {
 	msg := fmt.Sprintf("feat(%s): %s", issueID, title)
 	lines := []string{
@@ -2203,6 +2220,9 @@ func (s DevFlowState) DemoPlannerPromptData(feedback string) prompts.DemoPlanner
 		DesignSystemPath:         s.UIDesign.DesignSystemPath,
 		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
 		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
+		FastTrack:                s.FastTrack,
+		DemoMode:                 NormalizeDemoMode(s.DemoMode),
+		DemoModeReason:           strings.TrimSpace(s.DemoModeReason),
 	}
 }
 
@@ -2225,13 +2245,16 @@ func (s DevFlowState) DemoVerifierPromptData(cycle int) prompts.DemoVerifierData
 		DesignSystemPath:         s.UIDesign.DesignSystemPath,
 		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
 		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
+		FastTrack:                s.FastTrack,
+		DemoMode:                 s.EffectiveDemoMode(),
+		FastTrackDemoPlan:        strings.TrimSpace(s.FastTrackDemoPlan),
 	}
 }
 
 func (s DevFlowState) ImplementerPromptData(feedback string) prompts.ImplementerData {
 	s.EnsureOpenSpecDefaults()
 	var demoPlanFile string
-	if s.ChangeDir != "" {
+	if !s.FastTrack && !s.SkipsDemo() && s.ChangeDir != "" {
 		demoPlanFile = s.ChangeDir + "/demo-plan.md"
 	}
 	return prompts.ImplementerData{
@@ -2252,6 +2275,10 @@ func (s DevFlowState) ImplementerPromptData(feedback string) prompts.Implementer
 		DesignSystemPath:         s.UIDesign.DesignSystemPath,
 		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
 		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
+		FastTrack:                s.FastTrack,
+		DemoMode:                 s.EffectiveDemoMode(),
+		DemoModeReason:           strings.TrimSpace(s.DemoModeReason),
+		FastTrackDemoPlan:        strings.TrimSpace(s.FastTrackDemoPlan),
 	}
 }
 
@@ -2272,6 +2299,7 @@ func (s DevFlowState) CodeReviewerPromptData(cycle int) prompts.CodeReviewerData
 		Branch:           s.Branch,
 		BaseBranch:       s.BaseBranch,
 		Cycle:            cycle,
+		FastTrack:        s.FastTrack,
 	}
 }
 
@@ -2308,7 +2336,7 @@ func (s DevFlowState) CIFixerPromptData(summary, failingLogs, humanGuidance stri
 func (s DevFlowState) PRFeedbackPromptData(prFeedback, reviewFeedback, demoFeedback string) prompts.PRFeedbackData {
 	s.EnsureOpenSpecDefaults()
 	var demoPlanFile string
-	if s.ChangeDir != "" {
+	if !s.FastTrack && !s.SkipsDemo() && s.ChangeDir != "" {
 		demoPlanFile = s.ChangeDir + "/demo-plan.md"
 	}
 	return prompts.PRFeedbackData{
@@ -2332,6 +2360,9 @@ func (s DevFlowState) PRFeedbackPromptData(prFeedback, reviewFeedback, demoFeedb
 		DesignSystemPath:         s.UIDesign.DesignSystemPath,
 		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
 		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
+		FastTrack:                s.FastTrack,
+		DemoMode:                 s.EffectiveDemoMode(),
+		FastTrackDemoPlan:        strings.TrimSpace(s.FastTrackDemoPlan),
 	}
 }
 

@@ -44,12 +44,17 @@ func handlePlanDemo(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, par
 	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "plan-demo"); err != nil || skipped {
 		return state, err
 	}
-	if rt.Sandbox == nil {
-		return workflowrt.DevFlowState{}, errors.New("plan-demo: sandbox runner is not configured")
-	}
 	state, err := workflowrt.ReadParentState(ctx, parent)
 	if err != nil {
 		return workflowrt.DevFlowState{}, err
+	}
+	if workflowrt.NormalizeDemoMode(state.DemoMode) == workflowrt.DemoModeNone {
+		ctx.Log(fmt.Sprintf("[skip:plan-demo] demo_mode=none (%s); skipping demo planning", state.DemoModeReason))
+		state.Trace = append(state.Trace, "skip:plan-demo:no-demo")
+		return state, nil
+	}
+	if rt.Sandbox == nil {
+		return workflowrt.DevFlowState{}, errors.New("plan-demo: sandbox runner is not configured")
 	}
 	in, err := rt.ResolveDevFlowInputForState(raw, state)
 	if err != nil {
@@ -59,6 +64,14 @@ func handlePlanDemo(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, par
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
 	rt = rt.WithLinearFor(state.SkipLinear).WithProjectImage(state.PlanningRootfsImage())
 	rt.EmitPhaseTransition(ctx, state.IssueID, "specs", "running", "Planning visual demo", "plan-demo", "")
+
+	if state.FastTrack {
+		if err := runFastTrackPlanDemo(ctx, rt, in, &state); err != nil {
+			return state, err
+		}
+		rt.EmitPhaseTransition(ctx, state.IssueID, "specs", "done", "Visual demo evaluated", "plan-demo", state.EffectiveDemoMode())
+		return state, nil
+	}
 
 	if err := runPlanDemoLoop(ctx, rt, in, &state); err != nil {
 		return state, err
@@ -289,6 +302,9 @@ func collectDemoNonBlockingNotes(verdict workflowrt.ReviewVerdict) []string {
 }
 
 func refreshDemoAfterCIFix(ctx hatchet.Context, rt workflowrt.Runtime, state *workflowrt.DevFlowState) {
+	if state == nil || state.SkipsDemo() {
+		return
+	}
 	codeRT, err := rt.WithCodeRunner(*state)
 	if err != nil {
 		ctx.Log(fmt.Sprintf("[ci-and-fix] skip post-CI demo refresh: %v", err))

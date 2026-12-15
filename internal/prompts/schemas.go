@@ -197,9 +197,34 @@ const (
     },
     "fixed_in_ref": {
       "type": "string"
+    },
+    "recommended_demo_mode": {
+      "type": "string",
+      "enum": ["none", "snapshot", "motion"]
+    },
+    "recommended_demo_reason": {
+      "type": "string"
     }
   },
   "required": ["disposition", "severity", "summary"]
+}`
+
+	// FastTrackDemoPlanSchema defines the structured JSON output schema for fast-track plan-demo.
+	FastTrackDemoPlanSchema = `{
+  "type": "object",
+  "properties": {
+    "demo_mode": {
+      "type": "string",
+      "enum": ["none", "snapshot", "motion"]
+    },
+    "reason": {
+      "type": "string"
+    },
+    "demo_plan": {
+      "type": "string"
+    }
+  },
+  "required": ["demo_mode", "reason"]
 }`
 
 	// EpicPlanSchema defines the structured JSON output schema for epic_planner.tmpl.

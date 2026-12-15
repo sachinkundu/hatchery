@@ -1201,18 +1201,42 @@ func TestJSONSchemas(t *testing.T) {
 			"user_problem",
 			"evidence",
 			"fixed_in_ref",
+			"recommended_demo_mode",
+			"recommended_demo_reason",
 		} {
 			p, ok := s.Properties[prop]
 			if !ok || p.Type != "string" {
 				t.Errorf("property %q = %+v (ok=%v), want string property", prop, p, ok)
 			}
 		}
+		if wantModes := []string{"none", "snapshot", "motion"}; !slices.Equal(s.Properties["recommended_demo_mode"].Enum, wantModes) {
+			t.Fatalf("recommended_demo_mode enum = %v, want %v", s.Properties["recommended_demo_mode"].Enum, wantModes)
+		}
 		suspected := s.Properties["suspected_files"]
 		if suspected.Type != "array" || suspected.Items == nil || suspected.Items.Type != "string" {
 			t.Fatalf("suspected_files = %+v, want array of strings", suspected)
 		}
-		if gotProps := len(s.Properties); gotProps != 15 {
-			t.Fatalf("len(properties) = %d, want 15", gotProps)
+		if gotProps := len(s.Properties); gotProps != 17 {
+			t.Fatalf("len(properties) = %d, want 17", gotProps)
+		}
+	})
+
+	t.Run("FastTrackDemoPlanSchema", func(t *testing.T) {
+		var s jsonSchemaNode
+		if err := json.Unmarshal([]byte(FastTrackDemoPlanSchema), &s); err != nil {
+			t.Fatalf("unmarshal FastTrackDemoPlanSchema: %v", err)
+		}
+		if s.Type != "object" {
+			t.Fatalf("type = %q, want object", s.Type)
+		}
+		if wantReq := []string{"demo_mode", "reason"}; !slices.Equal(s.Required, wantReq) {
+			t.Fatalf("required = %v, want %v", s.Required, wantReq)
+		}
+		if wantModes := []string{"none", "snapshot", "motion"}; !slices.Equal(s.Properties["demo_mode"].Enum, wantModes) {
+			t.Fatalf("demo_mode enum = %v, want %v", s.Properties["demo_mode"].Enum, wantModes)
+		}
+		if s.Properties["reason"].Type != "string" || s.Properties["demo_plan"].Type != "string" {
+			t.Fatalf("unexpected properties: %+v", s.Properties)
 		}
 	})
 

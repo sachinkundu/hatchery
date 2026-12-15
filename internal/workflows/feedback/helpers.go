@@ -899,6 +899,8 @@ func normalizeFeedbackTriageVerdict(v feedbackTriageVerdict) feedbackTriageVerdi
 	v.UserProblem = strings.TrimSpace(v.UserProblem)
 	v.Evidence = strings.TrimSpace(v.Evidence)
 	v.FixedInRef = strings.TrimSpace(v.FixedInRef)
+	v.RecommendedDemoMode = normalizeFeedbackDemoMode(v.RecommendedDemoMode)
+	v.RecommendedDemoReason = strings.TrimSpace(v.RecommendedDemoReason)
 
 	var files []string
 	for _, f := range v.SuspectedFiles {
@@ -941,6 +943,19 @@ func normalizeFeedbackCategory(raw string) string {
 		return "feature"
 	case "improvement":
 		return "improvement"
+	default:
+		return ""
+	}
+}
+
+func normalizeFeedbackDemoMode(raw string) string {
+	switch workflowrt.NormalizeDemoMode(raw) {
+	case workflowrt.DemoModeNone:
+		return workflowrt.DemoModeNone
+	case workflowrt.DemoModeSnapshot:
+		return workflowrt.DemoModeSnapshot
+	case workflowrt.DemoModeMotion:
+		return workflowrt.DemoModeMotion
 	default:
 		return ""
 	}
@@ -1233,18 +1248,46 @@ func postFeedbackAlreadyFixedComment(
 	return nil
 }
 
+func formatFeedbackTargetFlow(disposition string) string {
+	switch disposition {
+	case feedbackDispositionNewBug:
+		return "bug-flow"
+	case feedbackDispositionNewImprovement:
+		return "fast-track dev-flow"
+	default:
+		return "dev-flow"
+	}
+}
+
+func writeFeedbackDemoModeBullet(b *strings.Builder, v feedbackTriageVerdict) {
+	if v.RecommendedDemoMode == "" {
+		return
+	}
+	if v.RecommendedDemoReason != "" {
+		fmt.Fprintf(b, "- **Recommended Demo Mode:** `%s` — %s\n", v.RecommendedDemoMode, v.RecommendedDemoReason)
+		return
+	}
+	fmt.Fprintf(b, "- **Recommended Demo Mode:** `%s`\n", v.RecommendedDemoMode)
+}
+
+func writeFeedbackDemoModeMarker(b *strings.Builder, v feedbackTriageVerdict) {
+	if v.RecommendedDemoMode == "" {
+		return
+	}
+	fmt.Fprintf(b, "\n<!-- hatchery:demo-mode:%s -->", v.RecommendedDemoMode)
+}
+
 func formatFeedbackIssueBody(state feedbackFlowState, intakeState, marker string) string {
 	var b strings.Builder
-	targetFlow := "dev-flow"
-	if state.Disposition == feedbackDispositionNewBug {
-		targetFlow = "bug-flow"
-	}
+	targetFlow := formatFeedbackTargetFlow(state.Disposition)
 	fmt.Fprintf(&b, "> [!NOTE]\n> **Triaged User Feedback (`%s`):** Review below and move to **Todo** to trigger **%s**.\n\n",
 		intakeState, targetFlow)
 
 	writeFeedbackTesterQuote(&b, state.Submission.Comment)
-	fmt.Fprintf(&b, "### Agent Triage Summary\n\n- **Disposition:** `%s`\n- **Severity:** `%s`\n\n%s\n\n",
-		state.Disposition, cmp.Or(state.Verdict.Severity, "medium"), state.Verdict.Summary)
+	fmt.Fprintf(&b, "### Agent Triage Summary\n\n- **Disposition:** `%s`\n- **Severity:** `%s`\n",
+		state.Disposition, cmp.Or(state.Verdict.Severity, "medium"))
+	writeFeedbackDemoModeBullet(&b, state.Verdict)
+	fmt.Fprintf(&b, "\n%s\n\n", state.Verdict.Summary)
 
 	writeFeedbackAnalysisSections(&b, state.Disposition, state.Verdict)
 	writeFeedbackSuspectedFiles(&b, state.Verdict.SuspectedFiles)
@@ -1253,6 +1296,7 @@ func formatFeedbackIssueBody(state feedbackFlowState, intakeState, marker string
 	writeFeedbackTraceabilityTable(&b, state)
 	b.WriteString("\n")
 	b.WriteString(marker)
+	writeFeedbackDemoModeMarker(&b, state.Verdict)
 	return strings.TrimSpace(b.String())
 }
 
@@ -1263,10 +1307,7 @@ func formatLinkedFeedbackIssueBody(
 	effectiveDisp, marker string,
 ) string {
 	var b strings.Builder
-	targetFlow := "dev-flow"
-	if effectiveDisp == feedbackDispositionNewBug {
-		targetFlow = "bug-flow"
-	}
+	targetFlow := formatFeedbackTargetFlow(effectiveDisp)
 	matchedIdent := cmp.Or(strings.TrimSpace(matched.Identifier), strings.TrimSpace(matched.ID))
 	matchedRef := formatMatchedIssueMarkdownRef(matched)
 
@@ -1274,8 +1315,10 @@ func formatLinkedFeedbackIssueBody(
 		intakeState, matchedRef, matchedIdent, targetFlow)
 
 	writeFeedbackTesterQuote(&b, state.Submission.Comment)
-	fmt.Fprintf(&b, "### Agent Triage Summary\n\n- **Disposition:** `%s` (related to %s)\n- **Severity:** `%s`\n\n%s\n\n",
-		state.Disposition, matchedRef, cmp.Or(state.Verdict.Severity, "medium"), state.Verdict.Summary)
+	fmt.Fprintf(&b, "### Agent Triage Summary\n\n- **Disposition:** `%s` (related to %s)\n- **Severity:** `%s`\n",
+		state.Disposition, matchedRef, cmp.Or(state.Verdict.Severity, "medium"))
+	writeFeedbackDemoModeBullet(&b, state.Verdict)
+	fmt.Fprintf(&b, "\n%s\n\n", state.Verdict.Summary)
 
 	writeFeedbackAnalysisSections(&b, effectiveDisp, state.Verdict)
 	writeFeedbackSuspectedFiles(&b, state.Verdict.SuspectedFiles)
@@ -1284,6 +1327,7 @@ func formatLinkedFeedbackIssueBody(
 	writeFeedbackTraceabilityTable(&b, state)
 	b.WriteString("\n")
 	b.WriteString(marker)
+	writeFeedbackDemoModeMarker(&b, state.Verdict)
 	return strings.TrimSpace(b.String())
 }
 

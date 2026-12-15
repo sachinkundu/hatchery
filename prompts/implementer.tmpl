@@ -16,9 +16,18 @@ Related Linear issues:
 {{- end }}
 
 Branch: `{{ .Branch }}` (base: `{{ .BaseBranch }}`{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}).
+{{- if .FastTrack }}
+Mode: **Fast-Track Improvement** (OpenSpec `openspec/changes/` ceremony skipped; demo mode: `{{ .DemoMode }}`{{- if .DemoModeReason }} — {{ .DemoModeReason }}{{- end }}).
+{{- if .FastTrackDemoPlan }}
+
+Fast-track demo plan:
+{{ .FastTrackDemoPlan }}
+{{- end }}
+{{- else }}
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
 {{- if .DemoPlanFile }}
 Demo plan: `{{ .DemoPlanFile }}`.
+{{- end }}
 {{- end }}
 {{- if .Feedback }}
 
@@ -30,6 +39,28 @@ Review / demo verification feedback to address:
 Project verification command: `{{ .VerifyCommand }}`
 {{- end }}
 
+{{- if .FastTrack }}
+Execute this **Fast-Track Improvement** directly without OpenSpec `openspec/changes/` ceremony:
+1. Read `AGENTS.md`, `architecture.md` (if present), relevant existing `openspec/specs/` or design docs, and the relevant source files to implement the improvement described in the Linear issue (and any comments / linked issues / review feedback).
+2. Implement the minimal, clean, well-tested improvement. Do **NOT** create `openspec/changes/` files; update existing `openspec/specs/` or `docs/` in-place ONLY when documented behavior or UI specs changed.
+3. Verify your changes in strict **topo-sorted verification order**:
+   - **Stage 1 — Static & Schema (Parallel):** Run codegen/formatters first if needed (`make generate` / `make format`), then run independent read-only static checks (`format-check`, `lint`, `ddd-check`, `posa-validate`, `go vet`, etc.) **in parallel** (`&` + `wait`) so any violation surfaces immediately.
+   - **Stage 2 — Fast Targeted Unit Tests:** Iterate using fast unit/domain tests only (skipping heavy `UITests` / XCUITests during code iteration).
+   - **Stage 3 — Deadcode / Secondary Checks:** Run deadcode checks (`periphery scan` / `make deadcode`) only after Stages 1–2 pass.
+{{- if ne .DemoMode "none" }}
+   - **Stage 4 — Demo Harness Pre-flight (No Simulator, No Demo Execution):** Syntax-check `sh -n .hatchery/demo/run.sh`, compile any standalone harness scripts up front, and ensure all paths in `.hatchery/demo/run.sh` are double-quoted and honor `HATCHERY_IOS_SIM_LOCK`, `HATCHERY_IOS_DERIVED_DATA_DIR`, and `HATCHERY_IOS_SIM_UDID` when set. Do **NOT** execute `sh .hatchery/demo/run.sh` here.
+{{- end }}
+   - **Final Check (Once):** Run the project's full deterministic check ({{ if .VerifyCommand }}`{{ .VerifyCommand }}`{{ else }}`make check`{{ end }}) **once** after prior stages pass.
+{{- if eq .DemoMode "none" }}
+4. **Visual Demo Skipped (`demo_mode=none`):** Do **NOT** create `.hatchery/demo/run.sh`, `.hatchery/demo/demo.md`, or `.hatchery/demo/assets/`, and do **NOT** boot iOS Simulator or capture screenshots/videos. Prove the improvement cleanly via deterministic automated tests.
+{{- else }}
+4. Satisfy the fast-track demo plan above (`demo_mode={{ .DemoMode }}`) by creating a deterministic, self-contained executable `.hatchery/demo/run.sh` (`chmod +x .hatchery/demo/run.sh`) that generates BOTH `.hatchery/demo/assets/` AND `.hatchery/demo/demo.md` when executed (`sh .hatchery/demo/run.sh`):
+   - **Strict asset cap:** {{- if eq .DemoMode "snapshot" }} produce **1–2 targeted `.png` captures ONLY** (`termshot` for CLI/backend, or `xcrun simctl io "$UDID" screenshot` + `sips -Z 1280` for iOS) — **do NOT run `recordVideo`, `ffmpeg`, or animated `.webp` transcoding**.{{- else }} produce **1 short deterministic animated `.webp` clip (2–4s, `<= 8 MiB`) + at most 2 keyframe `.png` captures (hard cap 3 assets total)**.{{- end }}
+   - Keep `.hatchery/` untracked and never commit `.hatchery/demo/` to Git. Keep `.hatchery/demo/demo.md` human-first (no unit test counts, `make check` logs, or file-by-file code changelogs). Follow this style:
+{{ humanWritingStyle }}
+{{- end }}
+5. Commit your repository changes on `{{ .Branch }}` (excluding `.hatchery/`) or leave clean changes ready to commit, and return a concise plain-English summary of what changed and how it was verified.
+{{- else }}
 Execute the OpenSpec `apply-change` workflow (`openspec-apply-change` skill / `openspec instructions apply --change {{ .ChangeID }} --json`) and satisfy the Demo Plan:
 1. Read `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, `{{ .ChangeDir }}/specs/`, `{{ .ChangeDir }}/tasks.md`, and `{{ .ChangeDir }}/demo-plan.md` (if present).
 2. Work systematically through every unchecked `- [ ]` task in `{{ .ChangeDir }}/tasks.md` (and every item flagged in review/demo feedback), writing clean implementation code, unit tests, and docs, and verifying each task's completion check before marking it `- [x]` in `{{ .ChangeDir }}/tasks.md`.
@@ -39,12 +70,17 @@ Execute the OpenSpec `apply-change` workflow (`openspec-apply-change` skill / `o
    - **Stage 3 — Deadcode / Secondary Checks:** Run deadcode checks (`periphery scan` / `make deadcode`) only after Stages 1–2 pass.
    - **Stage 4 — Demo Harness Pre-flight (No Simulator, No Demo Execution):** Syntax-check `sh -n .hatchery/demo/run.sh`, compile any standalone harness scripts (`swiftc` / `go build`) up front, and ensure all paths in `.hatchery/demo/run.sh` are double-quoted and honor `HATCHERY_IOS_SIM_LOCK`, `HATCHERY_IOS_DERIVED_DATA_DIR`, and `HATCHERY_IOS_SIM_UDID` when set. Do **NOT** execute `sh .hatchery/demo/run.sh` here.
    - **Stage 5 — Final Check (Once, No `demo/run.sh` Execution):** Run the project's full deterministic check ({{ if .VerifyCommand }}`{{ .VerifyCommand }}`{{ else }}`make check`{{ end }}) **once** after Stages 1–4 pass (reusing `DerivedData` / `test-without-building` when possible). Do **NOT** execute `sh .hatchery/demo/run.sh` or boot Simulator UI walkthroughs inside `apply-change` — Hatchery runs `demo-run` **once** after `code-review` approves.
+{{- if eq .DemoMode "none" }}
+4. **Visual Demo Skipped (`demo_mode=none`):** Do **NOT** create `.hatchery/demo/run.sh`, `.hatchery/demo/demo.md`, or `.hatchery/demo/assets/`.
+{{- else }}
 4. Satisfy `{{ .ChangeDir }}/demo-plan.md` by creating a deterministic, self-contained executable `.hatchery/demo/run.sh` (`chmod +x .hatchery/demo/run.sh`) that generates BOTH `.hatchery/demo/assets/` AND `.hatchery/demo/demo.md` when executed (`sh .hatchery/demo/run.sh`):
    - Visual proof assets in `.hatchery/demo/assets/` matching `{{ .ChangeDir }}/demo-plan.md` (**keep total visual assets focused — target 6–12 high-signal captures, hard cap 20**; use `termshot --title "<Scenario>" --out .hatchery/demo/assets/<slug>.png -- <cmd>` for terminal/CLI/API/consumer-program screenshots; for `macos` iOS Simulator UI targets, honor `"$HATCHERY_IOS_SIM_UDID"` when set or select a booted iPhone UDID / boot an available iPhone UDID with `xcrun simctl boot "$UDID" 2>/dev/null || true && xcrun simctl bootstatus "$UDID" -b`, build with `xcodebuild ... -sdk iphonesimulator -destination "id=$UDID" -derivedDataPath "${HATCHERY_IOS_DERIVED_DATA_DIR:-${HATCHERY_CACHE_DIR:-$TMPDIR}/DerivedData}" CODE_SIGNING_ALLOWED=NO` while keeping `xcuserdata/` gitignored so `git status --porcelain` stays clean across replay, install/launch deterministic states with `xcrun simctl install` and `xcrun simctl terminate`/`xcrun simctl launch`, capture via `xcrun simctl io "$UDID" screenshot .hatchery/demo/assets/<slug>.png`, and resize Retina 3x screenshots via `sips -Z 1280 .hatchery/demo/assets/<slug>.png >/dev/null`). Compile any temporary consumer/demo driver binary under `.hatchery/demo/bin/` so the repository working tree stays completely clean.
    - Clean, human-first PR walkthrough in `.hatchery/demo/demo.md` **written by `.hatchery/demo/run.sh` itself** (clean-slate verification wipes `.hatchery/demo/assets/` and `.hatchery/demo/demo.md` before running `sh .hatchery/demo/run.sh`), referencing visual assets via relative `![Caption](assets/<slug>.png)` links. Focus strictly on visually showing what was achieved for the end user — do NOT include unit test counts, `go test`/`swift test`/`make check` output, or file-by-file code implementation summaries in `.hatchery/demo/demo.md`. Follow this style:
 {{ humanWritingStyle }}
    - Note: `.hatchery/` is git-excluded and MUST NOT be staged or committed to git; Hatchery replays `.hatchery/demo/run.sh` independently during verification and uploads `.hatchery/demo/assets/` as PR attachments. When addressing **demo-only feedback** without changing repository code, existing valid assets in `.hatchery/demo/assets/` are preserved — update `.hatchery/demo/run.sh` and regenerate only the missing/failing asset or `.hatchery/demo/demo.md` instead of re-recording every passing screenshot from scratch.
+{{- end }}
 5. Commit your repository changes on `{{ .Branch }}` (excluding `.hatchery/`) or leave clean changes ready to commit, and summarize what was delivered.
+{{- end }}
 {{- if .HasApprovedDesignMockups }}
 
 iOS Approved Design Mockups, Design-System Tokens & SwiftUI Motion Craft:

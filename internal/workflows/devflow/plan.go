@@ -21,11 +21,16 @@ func handleProposeAndReview(ctx hatchet.DurableContext, raw workflowrt.DevFlowIn
 	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "propose-and-review"); err != nil || skipped {
 		return state, err
 	}
-	if err := validatePlanningRuntime(rt, "propose-and-review"); err != nil {
-		return workflowrt.DevFlowState{}, err
-	}
 	state, err := workflowrt.ReadParentState(ctx, parent)
 	if err != nil {
+		return workflowrt.DevFlowState{}, err
+	}
+	if state.FastTrack {
+		ctx.Log("[skip:propose-and-review] fast-track improvement; skipping OpenSpec proposal")
+		state.Trace = append(state.Trace, "skip:propose-and-review:fast-track")
+		return state, nil
+	}
+	if err := validatePlanningRuntime(rt, "propose-and-review"); err != nil {
 		return workflowrt.DevFlowState{}, err
 	}
 	return runProposeAndReview(ctx, rt, raw, state)
@@ -35,11 +40,16 @@ func handleDesignAndReview(ctx hatchet.DurableContext, raw workflowrt.DevFlowInp
 	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "design-and-review"); err != nil || skipped {
 		return state, err
 	}
-	if err := validatePlanningRuntime(rt, "design-and-review"); err != nil {
-		return workflowrt.DevFlowState{}, err
-	}
 	state, err := workflowrt.ReadParentState(ctx, parent)
 	if err != nil {
+		return workflowrt.DevFlowState{}, err
+	}
+	if state.FastTrack {
+		ctx.Log("[skip:design-and-review] fast-track improvement; skipping OpenSpec design")
+		state.Trace = append(state.Trace, "skip:design-and-review:fast-track")
+		return state, nil
+	}
+	if err := validatePlanningRuntime(rt, "design-and-review"); err != nil {
 		return workflowrt.DevFlowState{}, err
 	}
 	return runDesignAndReview(ctx, rt, raw, state)
@@ -49,12 +59,17 @@ func handleSpecsAndTasks(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput
 	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "specs-and-tasks"); err != nil || skipped {
 		return state, err
 	}
-	if rt.Sandbox == nil {
-		return workflowrt.DevFlowState{}, errors.New("specs-and-tasks: sandbox runner is not configured")
-	}
 	state, err := workflowrt.ReadParentState(ctx, parent)
 	if err != nil {
 		return workflowrt.DevFlowState{}, err
+	}
+	if state.FastTrack {
+		ctx.Log("[skip:specs-and-tasks] fast-track improvement; skipping OpenSpec specs and tasks")
+		state.Trace = append(state.Trace, "skip:specs-and-tasks:fast-track")
+		return state, nil
+	}
+	if rt.Sandbox == nil {
+		return workflowrt.DevFlowState{}, errors.New("specs-and-tasks: sandbox runner is not configured")
 	}
 	return runSpecsAndTasks(ctx, rt, raw, state)
 }

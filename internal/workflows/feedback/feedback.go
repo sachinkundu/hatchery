@@ -32,21 +32,23 @@ const (
 )
 
 type feedbackTriageVerdict struct {
-	Disposition    string   `json:"disposition,omitempty"`
-	Category       string   `json:"category,omitempty"`
-	MatchedIssueID string   `json:"matched_issue_id,omitempty"`
-	Title          string   `json:"title,omitempty"`
-	Severity       string   `json:"severity,omitempty"`
-	Summary        string   `json:"summary,omitempty"`
-	VisualFindings string   `json:"visual_findings,omitempty"`
-	CrashAnalysis  string   `json:"crash_analysis,omitempty"`
-	ReproSteps     string   `json:"repro_steps,omitempty"`
-	Expected       string   `json:"expected,omitempty"`
-	Actual         string   `json:"actual,omitempty"`
-	UserProblem    string   `json:"user_problem,omitempty"`
-	Evidence       string   `json:"evidence,omitempty"`
-	SuspectedFiles []string `json:"suspected_files,omitempty"`
-	FixedInRef     string   `json:"fixed_in_ref,omitempty"`
+	Disposition           string   `json:"disposition,omitempty"`
+	Category              string   `json:"category,omitempty"`
+	MatchedIssueID        string   `json:"matched_issue_id,omitempty"`
+	Title                 string   `json:"title,omitempty"`
+	Severity              string   `json:"severity,omitempty"`
+	Summary               string   `json:"summary,omitempty"`
+	VisualFindings        string   `json:"visual_findings,omitempty"`
+	CrashAnalysis         string   `json:"crash_analysis,omitempty"`
+	ReproSteps            string   `json:"repro_steps,omitempty"`
+	Expected              string   `json:"expected,omitempty"`
+	Actual                string   `json:"actual,omitempty"`
+	UserProblem           string   `json:"user_problem,omitempty"`
+	Evidence              string   `json:"evidence,omitempty"`
+	SuspectedFiles        []string `json:"suspected_files,omitempty"`
+	FixedInRef            string   `json:"fixed_in_ref,omitempty"`
+	RecommendedDemoMode   string   `json:"recommended_demo_mode,omitempty"`
+	RecommendedDemoReason string   `json:"recommended_demo_reason,omitempty"`
 }
 
 type feedbackFlowState struct {

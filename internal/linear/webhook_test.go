@@ -1019,3 +1019,83 @@ func TestClassifyIssueEventWithContext_EpicOrchestrationRouting(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyIssueEvent_ImprovementFastTrackAndDemoModeLabels(t *testing.T) {
+	cfg := RouterConfig{
+		Projects: map[string]ProjectConfig{
+			"polestr": {
+				Repo:          "sachin/polestr",
+				BaseBranch:    "main",
+				TriggerStates: []string{"Todo"},
+			},
+		},
+	}
+	updateEv := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       &WebhookActor{ID: "u-human", Type: "user"},
+		UpdatedFrom: map[string]any{"stateId": "st-backlog"},
+	}
+	baseIssue := func(labels ...string) WebhookIssueData {
+		var lbls []IssueLabel
+		for _, name := range labels {
+			lbls = append(lbls, IssueLabel{Name: name})
+		}
+		return WebhookIssueData{
+			ID:         "uuid-523",
+			Identifier: "SAC-523",
+			Title:      "Require long-press hold on drag handle",
+			StateID:    "st-todo",
+			State:      &WorkflowState{ID: "st-todo", Name: "Todo", Type: "unstarted"},
+			Project:    &Project{Name: "polestr"},
+			Labels:     lbls,
+		}
+	}
+
+	t.Run("Improvement label triggers fast-track dev-flow", func(t *testing.T) {
+		res := ClassifyIssueEventWithContext(updateEv, baseIssue("User Feedback", "Improvement"), cfg, "Backlog", "")
+		if res.Kind != ActionTriggerFlow || res.Trigger == nil {
+			t.Fatalf("got kind=%s trigger=%v, want ActionTriggerFlow", res.Kind, res.Trigger)
+		}
+		if !res.Trigger.FastTrack || res.Trigger.DemoMode != "" {
+			t.Fatalf("Trigger = (fast_track=%v, demo_mode=%q), want (true, \"\")", res.Trigger.FastTrack, res.Trigger.DemoMode)
+		}
+	})
+
+	t.Run("Improvement plus Feature stays full OpenSpec dev-flow", func(t *testing.T) {
+		res := ClassifyIssueEventWithContext(updateEv, baseIssue("Improvement", "Feature"), cfg, "Backlog", "")
+		if res.Kind != ActionTriggerFlow || res.Trigger == nil {
+			t.Fatalf("got kind=%s, want ActionTriggerFlow", res.Kind)
+		}
+		if res.Trigger.FastTrack {
+			t.Fatalf("expected FastTrack=false when Feature label is also present")
+		}
+	})
+
+	t.Run("Improvement plus Bug still routes to bug-flow", func(t *testing.T) {
+		res := ClassifyIssueEventWithContext(updateEv, baseIssue("Improvement", "Bug"), cfg, "Backlog", "")
+		if res.Kind != ActionTriggerBugFlow {
+			t.Fatalf("got kind=%s, want ActionTriggerBugFlow", res.Kind)
+		}
+	})
+
+	t.Run("Demo mode label overrides", func(t *testing.T) {
+		for _, tc := range []struct {
+			labels   []string
+			wantMode string
+		}{
+			{labels: []string{"Improvement", "No Demo"}, wantMode: "none"},
+			{labels: []string{"Improvement", "Snapshot Demo"}, wantMode: "snapshot"},
+			{labels: []string{"Improvement", "Visual Demo"}, wantMode: "motion"},
+			{labels: []string{"Feature", "No Demo"}, wantMode: "none"},
+		} {
+			res := ClassifyIssueEventWithContext(updateEv, baseIssue(tc.labels...), cfg, "Backlog", "")
+			if res.Kind != ActionTriggerFlow || res.Trigger == nil {
+				t.Fatalf("labels=%v: got kind=%s, want ActionTriggerFlow", tc.labels, res.Kind)
+			}
+			if res.Trigger.DemoMode != tc.wantMode {
+				t.Fatalf("labels=%v: DemoMode=%q, want %q", tc.labels, res.Trigger.DemoMode, tc.wantMode)
+			}
+		}
+	})
+}

@@ -16,12 +16,21 @@ Related Linear issues:
 {{- end }}
 
 Repository: {{ .Repo }} (branch `{{ .Branch }}` → base `{{ .BaseBranch }}`{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}).
+{{- if .FastTrack }}
+Mode: **Fast-Track Improvement** (demo mode: `{{ .DemoMode }}`, OpenSpec `openspec/changes/` skipped).
+{{- if .FastTrackDemoPlan }}
+
+Fast-track demo plan:
+{{ .FastTrackDemoPlan }}
+{{- end }}
+{{- else }}
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
+{{- end }}
 
 Before launching you, Hatchery wiped `.hatchery/demo/assets` and `.hatchery/demo/demo.md` and re-executed `sh .hatchery/demo/run.sh` from scratch so every artifact currently in `.hatchery/demo/` was freshly produced by the script.
 
 Verify the generated demo strictly in read-only mode (do NOT edit any files):
-1. Read `{{ .ChangeDir }}/demo-plan.md`, `.hatchery/demo/run.sh`, and `.hatchery/demo/demo.md`{{- if .HasApprovedDesignMockups }}, plus `{{ .ChangeDir }}/design.md` and `.hatchery/design/approved/walkthrough.md`{{- if .DesignSystemPath }} (and `{{ .DesignSystemPath }}`){{- end }}{{- end }}.
+1. Read {{ if .FastTrack }}`.hatchery/demo/run.sh` and `.hatchery/demo/demo.md` (evaluating against the fast-track demo plan above — do NOT expect `openspec/changes/` or a full 6–12 asset feature suite){{ else }}`{{ .ChangeDir }}/demo-plan.md`, `.hatchery/demo/run.sh`, and `.hatchery/demo/demo.md`{{ end }}{{- if .HasApprovedDesignMockups }}, plus `{{ .ChangeDir }}/design.md` and `.hatchery/design/approved/walkthrough.md`{{- if .DesignSystemPath }} (and `{{ .DesignSystemPath }}`){{- end }}{{- end }}.
 2. Inspect EVERY generated visual file in `.hatchery/demo/assets/` using `read_file` (multimodal visual inspection for `.png`/`.jpg`/`.webp`/`.gif` screenshots; content inspection for `.svg`){{- if .HasApprovedDesignMockups }}. Act as a **Multimodal iOS Design & Motion QA Critic**: also inspect EVERY approved design artifact in `.hatchery/design/approved/assets/*` using `read_file` and compare them **side-by-side** against the freshly replayed `.hatchery/demo/assets/*` captures (iPhone Simulator `.png` states + animated `.webp` transition clips){{- end }}.
 3. Audit all {{ if .HasApprovedDesignMockups }}five{{ else }}four{{ end }} verification criteria using strict **Blocking vs. Non-Blocking Triage**:
    - **Blocking failures (`"revise"`)** — return `"revise"` ONLY when there is a real blocker that invalidates the feature or demo evidence:

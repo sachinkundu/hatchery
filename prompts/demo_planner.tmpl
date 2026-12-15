@@ -16,7 +16,14 @@ Related Linear issues:
 {{- end }}
 
 Repository: {{ .Repo }} (base: `{{ .BaseBranch }}`{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}).
+{{- if .FastTrack }}
+Mode: **Fast-Track Improvement** (OpenSpec ceremony skipped).
+{{- if .DemoMode }}
+Requested demo mode: `{{ .DemoMode }}`{{- if .DemoModeReason }} ({{ .DemoModeReason }}){{- end }}.
+{{- end }}
+{{- else }}
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
+{{- end }}
 {{- if eq .CodeRunner "macos" }}
 
 Execution environment note: `plan-demo` runs inside a Linux planning container, while `.hatchery/demo/run.sh` and `demo-verify` execute natively on the macOS iOS worker with Xcode (`xcodebuild`, `xcodegen`), Swift (`swift`), iOS Simulator (`xcrun simctl`), `sips`, and `termshot`.
@@ -26,6 +33,24 @@ Execution environment note: `plan-demo` runs inside a Linux planning container, 
 Validation feedback to address:
 {{ .Feedback }}
 {{- end }}
+{{- if .FastTrack }}
+
+Evaluate what level of visual proof (if any) is genuinely worth running for this fast-track improvement in **read-only mode** (do NOT edit or create any repository files — return ONLY the JSON object matching the required schema):
+
+1. Inspect the relevant repository files mentioned in the issue (and `AGENTS.md` / `architecture.md` if present) to understand the change.
+2. Apply the **3-Question Proof Rubric**{{- if .DemoMode }} (note: `demo_mode` is pre-selected as `{{ .DemoMode }}` — honor `{{ .DemoMode }}`){{- end }}:
+   - **Q1 — Does static screen/terminal appearance visibly change?** (layout, spacing, copy, color, new control/badge/state). If **No**, `"snapshot"` is disqualified (never waste time screenshotting an unchanged screen).
+   - **Q2 — If static appearance is unchanged, is visual *motion/feel* something automated tests cannot verify and a human must eyeball?**
+     - If **Yes** → `"motion"` (1 short 2–4s animated `.webp` clip + at most 2 keyframe `.png`s; hard cap 3 assets).
+     - If **No** (behavioral rule, gesture threshold/guard, validation, state machine, haptic, backend/logic/perf/config) → `"none"` (automated unit/UI tests prove it faster and more reliably than video).
+   - **Q3 — If static appearance *does* change:**
+     - Single screen/component visual polish or CLI output → `"snapshot"` (**1–2 targeted `.png` captures ONLY** — NO `recordVideo`, NO `ffmpeg` transcode, NO animated `.webp`).
+     - Multi-step interactive transition → `"motion"` (1 short 2–4s animated `.webp` clip + ≤2 `.png` keyframes).
+3. Return JSON `{ "demo_mode": "none" | "snapshot" | "motion", "reason": "<1 crisp sentence>", "demo_plan": "<concise Markdown plan when demo_mode != none, empty string when demo_mode == none>" }`:
+   - When `demo_mode == "none"`: set `demo_plan` to `""`.
+   - When `demo_mode == "snapshot"`: write a short, focused `demo_plan` specifying **1–2 exact `.png` captures** (`termshot` for CLI/backend, or `xcrun simctl io "$UDID" screenshot` + `sips -Z 1280` for iOS) and a brief human-first `.hatchery/demo/demo.md` contract (explicitly forbid `recordVideo`/video transcoding, test counts, or code changelogs).
+   - When `demo_mode == "motion"`: write a short, focused `demo_plan` specifying **1 deterministic 2–4s animated `.webp` clip** (`<= 8 MiB`) + at most 2 keyframe `.png` captures (hard cap 3 assets total) and a brief human-first `.hatchery/demo/demo.md` contract.
+{{- else }}
 
 Design a crisp, end-user **Demo Plan** so a human reviewing the Code PR can visually verify that this slice of work delivers its user-facing outcome WITHOUT reading code diffs or unit test logs.
 
@@ -49,5 +74,6 @@ iOS UI/UX Simulator Animated `.webp` Demo & State Coverage Plan:
    - Record deterministic SwiftUI transitions via `xcrun simctl io "$UDID" recordVideo` driven by an XCUITest interaction harness or deterministic launch-argument/deep-link state transitions, and transcode into `.hatchery/demo/assets/<slug>-motion.webp` (`<= 8 MiB`, embedded inline via `![Caption](assets/<slug>-motion.webp)` in `.hatchery/demo/demo.md`): if `ffmpeg -hide_banner -encoders 2>/dev/null | grep -q '\blibwebp\b'`, run `ffmpeg -y -i <clip.mov> -vcodec libwebp -loop 0 -r 24 -q:v 75 -an .hatchery/demo/assets/<slug>-motion.webp` (scaling width if needed); otherwise (e.g., Homebrew `ffmpeg 9+` which omits `libwebp`) extract scaled frames via `ffmpeg -y -i <clip.mov> -vf "fps=24,scale=590:-2" "$FRAMES_DIR/frame-%04d.png"` and assemble with `img2webp -loop 0 -d 42 -lossy -q 75 "$FRAMES_DIR"/frame-*.png -o .hatchery/demo/assets/<slug>-motion.webp`.
 {{- if .HasApprovedDesignMockups }}
    - Because approved `[Design]` mockups exist in `.hatchery/design/approved/`{{- if .DesignSystemPath }} (grounded in `{{ .DesignSystemPath }}`){{- end }}, require visual captures covering every designed state (Default, Active/Expanded, Empty, Loading/Skeleton, Error/Offline, Dark/Light) plus the specified SwiftUI motion/transitions so `demo-verify` can audit them side-by-side against `.hatchery/design/approved/assets/*`.
+{{- end }}
 {{- end }}
 {{- end }}

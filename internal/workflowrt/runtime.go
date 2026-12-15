@@ -37,7 +37,29 @@ const (
 	DefaultIOSPlanningImage      = "ios-planning.ext4"
 	EpicReconcileWorkflowName    = "epic-reconcile"
 	BugFlowRepoConcurrencyExpr   = "has(input.repo) && input.repo != '' ? input.repo : 'default-repo'"
+
+	DemoModeFull     = "full"
+	DemoModeNone     = "none"
+	DemoModeSnapshot = "snapshot"
+	DemoModeMotion   = "motion"
 )
+
+// NormalizeDemoMode canonicalizes a requested demo proof tier ("full", "none", "snapshot", "motion").
+// Unknown or empty values return "".
+func NormalizeDemoMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case DemoModeFull:
+		return DemoModeFull
+	case DemoModeNone:
+		return DemoModeNone
+	case DemoModeSnapshot:
+		return DemoModeSnapshot
+	case DemoModeMotion:
+		return DemoModeMotion
+	default:
+		return ""
+	}
+}
 
 type LinearClient interface {
 	GetIssue(ctx context.Context, idOrIdentifier string) (linear.Issue, error)
@@ -577,6 +599,8 @@ type DevFlowInput struct {
 	Dockerfile              string                `json:"dockerfile,omitempty"`
 	StagingCD               bool                  `json:"staging_cd,omitempty"`
 	UIDesign                linear.UIDesignConfig `json:"ui_design,omitzero"`
+	FastTrack               bool                  `json:"fast_track,omitempty"`
+	DemoMode                string                `json:"demo_mode,omitempty"`
 }
 
 type DevFlowState struct {
@@ -604,6 +628,10 @@ type DevFlowState struct {
 	Dockerfile                 string                `json:"dockerfile,omitempty"`
 	StagingCD                  bool                  `json:"staging_cd,omitempty"`
 	UIDesign                   linear.UIDesignConfig `json:"ui_design,omitzero"`
+	FastTrack                  bool                  `json:"fast_track,omitempty"`
+	DemoMode                   string                `json:"demo_mode,omitempty"`
+	DemoModeReason             string                `json:"demo_mode_reason,omitempty"`
+	FastTrackDemoPlan          string                `json:"fast_track_demo_plan,omitempty"`
 	SkipLinear                 bool                  `json:"skip_linear,omitempty"`
 	StagingVersion             string                `json:"staging_version,omitempty"`
 	RootfsImage                string                `json:"rootfs_image,omitempty"`
@@ -699,6 +727,23 @@ func (s DevFlowState) UsesMacOSCodeRunner() bool {
 
 func (s DevFlowState) HasIOSMobbinUIDesign() bool {
 	return s.UIDesign.HasIOSMobbinUIDesign()
+}
+
+// EffectiveDemoMode returns the active proof tier for this run.
+// Regular dev-flow runs default to "full"; fast-track runs default to "none" if unset.
+func (s DevFlowState) EffectiveDemoMode() string {
+	if mode := NormalizeDemoMode(s.DemoMode); mode != "" {
+		return mode
+	}
+	if s.FastTrack {
+		return DemoModeNone
+	}
+	return DemoModeFull
+}
+
+// SkipsDemo reports whether visual demo planning, execution, and verification are bypassed.
+func (s DevFlowState) SkipsDemo() bool {
+	return s.EffectiveDemoMode() == DemoModeNone
 }
 
 func (s DevFlowState) EffectiveRootfsImage() string {

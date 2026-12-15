@@ -566,12 +566,14 @@ func TestFeedbackFlowNewFeatureAndImprovement(t *testing.T) {
 						return microvm.Result{ID: "ws-2", State: "completed"}, nil
 					}
 					verdict := feedbackTriageVerdict{
-						Disposition: tc.disposition,
-						Title:       tc.title,
-						Severity:    "medium",
-						Summary:     "Allow exporting interval splits as FIT/CSV files after finishing a session.",
-						UserProblem: "Athletes want to analyze interval splits in external coaching tools.",
-						Evidence:    "No export action exists in SessionSummaryView.",
+						Disposition:           tc.disposition,
+						Title:                 tc.title,
+						Severity:              "medium",
+						Summary:               "Allow exporting interval splits as FIT/CSV files after finishing a session.",
+						UserProblem:           "Athletes want to analyze interval splits in external coaching tools.",
+						Evidence:              "No export action exists in SessionSummaryView.",
+						RecommendedDemoMode:   "snapshot",
+						RecommendedDemoReason: "Adds an export action button to the session summary screen.",
 					}
 					return microvm.Result{
 						ID:     "ws-3",
@@ -619,8 +621,14 @@ func TestFeedbackFlowNewFeatureAndImprovement(t *testing.T) {
 			if !slices.Equal(iss.LabelNames, []string{"User Feedback", tc.wantLabel}) {
 				t.Fatalf("LabelNames = %v, want [User Feedback %s]", iss.LabelNames, tc.wantLabel)
 			}
-			if !strings.Contains(iss.Description, "move to **Todo** to trigger **dev-flow**") ||
-				!strings.Contains(iss.Description, "### User Problem & Evidence") {
+			wantFlowPhrase := "move to **Todo** to trigger **dev-flow**"
+			if tc.disposition == feedbackDispositionNewImprovement {
+				wantFlowPhrase = "move to **Todo** to trigger **fast-track dev-flow**"
+			}
+			if !strings.Contains(iss.Description, wantFlowPhrase) ||
+				!strings.Contains(iss.Description, "### User Problem & Evidence") ||
+				!strings.Contains(iss.Description, "**Recommended Demo Mode:** `snapshot`") ||
+				!strings.Contains(iss.Description, "<!-- hatchery:demo-mode:snapshot -->") {
 				t.Fatalf("unexpected feature/improvement description:\n%s", iss.Description)
 			}
 		})

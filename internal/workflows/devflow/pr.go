@@ -439,18 +439,14 @@ func handlePRFeedbackRound(
 		if err := ensureCIGreen(ctx, rt, in, provider, state, "PR Review"); err != nil {
 			return err
 		}
-		if strings.TrimSpace(state.ChangeID) != "" && state.HeadSHA != "" && state.HeadSHA != preCISHA {
+		if !state.SkipsDemo() && (state.FastTrack || strings.TrimSpace(state.ChangeID) != "") && state.HeadSHA != "" && state.HeadSHA != preCISHA {
 			refreshDemoAfterCIFix(ctx, rt, state)
 		}
 	}
 
-	demoRefreshed := false
-	if strings.TrimSpace(state.ChangeID) != "" {
-		var demoErr error
-		demoRefreshed, demoErr = publishDemoToPR(ctx, rt, provider, state)
-		if demoErr != nil {
-			return fmt.Errorf("pr-review: refresh PR #%d demo: %w", state.PRNumber, demoErr)
-		}
+	demoRefreshed, err := refreshPRBodyAfterFeedback(ctx, rt, provider, state)
+	if err != nil {
+		return err
 	}
 
 	prReply := formatPRFeedbackReply(round, decision.Summary, replySummary, state.HeadSHA, pushedNewCommit, demoRefreshed)
@@ -459,6 +455,26 @@ func handlePRFeedbackRound(
 	}
 	rt.EmitPRGateWaiting(ctx, state.IssueID, "final_pr", "PR", "pr-review", state.PRNumber, state.PRURL)
 	return nil
+}
+
+func refreshPRBodyAfterFeedback(
+	ctx hatchet.Context,
+	rt workflowrt.Runtime,
+	provider forge.Provider,
+	state *workflowrt.DevFlowState,
+) (bool, error) {
+	if state.SkipsDemo() {
+		_, _ = provider.UpdatePRBody(ctx, state.Repo, state.PRNumber, formatFastTrackNoDemoPRBody(*state))
+		return false, nil
+	}
+	if !state.FastTrack && strings.TrimSpace(state.ChangeID) == "" {
+		return false, nil
+	}
+	demoRefreshed, err := publishDemoToPR(ctx, rt, provider, state)
+	if err != nil {
+		return false, fmt.Errorf("pr-review: refresh PR #%d demo: %w", state.PRNumber, err)
+	}
+	return demoRefreshed, nil
 }
 
 func runPRFeedbackLoop(
@@ -472,7 +488,7 @@ func runPRFeedbackLoop(
 	var reviewFeedback string
 	var demoFeedback string
 	var summary string
-	verifyDemo := strings.TrimSpace(state.ChangeID) != ""
+	verifyDemo := !state.SkipsDemo() && (state.FastTrack || strings.TrimSpace(state.ChangeID) != "")
 
 	for cycle := 1; cycle <= in.MaxImplCycles; cycle++ {
 		stepCycle := (round-1)*in.MaxImplCycles + cycle

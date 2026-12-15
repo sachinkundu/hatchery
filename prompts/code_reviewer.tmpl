@@ -16,11 +16,19 @@ Related Linear issues:
 {{- end }}
 
 Repository: {{ .Repo }} (PR{{- if .PRNumber }} #{{ .PRNumber }}{{- end }}{{- if .PRURL }}: {{ .PRURL }}{{- end }}, branch `{{ .Branch }}` → base `{{ .BaseBranch }}`{{- if .HeadSHA }}, HEAD `{{ .HeadSHA }}`{{- end }}).
+{{- if .FastTrack }}
+Mode: **Fast-Track Improvement** (OpenSpec `openspec/changes/` ceremony skipped).
+
+Review the PR patch (`git diff {{ .BaseBranch }}...HEAD` and `git status`) as a coordinated multi-agent review subsystem:
+1. Fan out specialized sub-agents (when sub-agent delegation is available in your runtime, otherwise execute each pass systematically) across three review dimensions over the patch:
+   - **Requirement & spec alignment (`requirements`)**: Confirm every requirement in the Linear issue description and comments is accurately implemented and covered by deterministic tests, existing `openspec/specs/` or design docs remain coherent (updated in-place only if behavior changed), and no stray `openspec/changes/` files were created.
+{{- else }}
 OpenSpec change ID: `{{ .ChangeID }}` (active change directory: `{{ .ChangeDir }}`).
 
 Review the PR patch (`git diff {{ .BaseBranch }}...HEAD` and `git status`) and active OpenSpec artifacts in `{{ .ChangeDir }}/` as a coordinated multi-agent review subsystem:
 1. Fan out specialized sub-agents (when sub-agent delegation is available in your runtime, otherwise execute each pass systematically) across three review dimensions over the patch:
    - **OpenSpec compliance (`openspec`, `openspec-verify-change` skill)**: Confirm every tracked checkbox in `{{ .ChangeDir }}/tasks.md` is marked `- [x]` and implemented, every requirement and Given/When/Then scenario in `{{ .ChangeDir }}/specs/` is satisfied and tested, `{{ .ChangeDir }}/design.md` decisions were followed, `{{ .ChangeDir }}/` remains active (not prematurely archived), and `openspec validate {{ .ChangeID }} --strict` passes.
+{{- end }}
    - **Code quality & tests (`quality`)**: Verify logic correctness, edge cases, DDD/architectural intent, error handling, concurrency/resource cleanup, repository conventions (`AGENTS.md`, `architecture.md`), and deterministic unit/integration test coverage.
    - **Semantic security (`security`)**: Audit all changed code for OWASP/CWE vulnerabilities and trust-boundary issues (injection, path traversal, SSRF, auth/permission bypass, insecure permissions, secret/token exposure, unbounded reads, race conditions) by reading the diff and code paths directly—do NOT re-run CLI static/security scanners (`go vet`, `gosec`, `govulncheck`, linters) that `ci-and-fix` already enforces.
 2. Collect, deduplicate, and synthesize all sub-agent results so overlapping findings on the same file/line are merged into a single clear, actionable item with accurate `path` (repo-relative) and `line` (1-based line number on the new/HEAD side of the diff).

@@ -32,7 +32,11 @@ func handleCodeReview(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, p
 	if err != nil {
 		return state, fmt.Errorf("code-review: %w", err)
 	}
-	codeRT.EmitPhaseTransition(ctx, state.IssueID, "build", "running", "Reviewing implementation & demo", "code-review", "")
+	reviewMsg := "Reviewing implementation & demo"
+	if state.SkipsDemo() {
+		reviewMsg = "Reviewing implementation"
+	}
+	codeRT.EmitPhaseTransition(ctx, state.IssueID, "build", "running", reviewMsg, "code-review", "")
 	if _, err := codeRT.Forge(state.GitProvider, state.GitRemote); err != nil {
 		return state, fmt.Errorf("code-review: init forge provider: %w", err)
 	}
@@ -184,21 +188,12 @@ func runCodeReviewAndReviseLoop(
 
 		var demoVerdict workflowrt.ReviewVerdict
 		if codeVerdict.Verdict == "approve" {
-			// Demo is the LAST step: run clean-slate demo replay only after code review
-			// is clean (or whenever tracked repository code changed); preserve existing
-			// .hatchery/demo/assets on demo-only fix cycles so fixing demo.md or a
-			// single failed capture does not wipe and re-record every passing screenshot.
-			demoVerdict, err = tracker.evaluateDemoVerify(ctx, codeRT, in, state, cycle)
+			approved, dv, err := evaluatePostCodeReviewDemo(ctx, &tracker, codeRT, in, state, cycle)
 			if err != nil {
 				return err
 			}
-			state.DemoVerdict = demoVerdict.Verdict
-			state.DemoFeedback = demoVerdict.Feedback
-			state.DemoNotes = collectDemoNonBlockingNotes(demoVerdict)
-
-			if demoVerdict.Verdict == "approve" {
-				codeRT.RecordStageFirstPass(ctx, "code-review", cycle, true)
-				codeRT.RecordStageFirstPass(ctx, "demo-verify", cycle, true)
+			demoVerdict = dv
+			if approved {
 				return nil
 			}
 		}
@@ -218,6 +213,42 @@ func runCodeReviewAndReviseLoop(
 		}
 		tracker.recordRevision(prevSHA, state.HeadSHA, state.LastChangedFiles)
 	}
+}
+
+func evaluatePostCodeReviewDemo(
+	ctx hatchet.DurableContext,
+	tracker *codeReviewCycleTracker,
+	codeRT workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	state *workflowrt.DevFlowState,
+	cycle int,
+) (bool, workflowrt.ReviewVerdict, error) {
+	if state.SkipsDemo() {
+		ctx.Log(fmt.Sprintf("[demo-verify] cycle %d: skipping demo-run & demo-verify (demo_mode=none)", cycle))
+		state.DemoVerdict = "skipped"
+		state.DemoFeedback = ""
+		state.Trace = append(state.Trace, fmt.Sprintf("demo-verify:%d:skip-no-demo", cycle))
+		codeRT.RecordStageFirstPass(ctx, "code-review", cycle, true)
+		return true, workflowrt.ReviewVerdict{}, nil
+	}
+	// Demo is the LAST step: run clean-slate demo replay only after code review
+	// is clean (or whenever tracked repository code changed); preserve existing
+	// .hatchery/demo/assets on demo-only fix cycles so fixing demo.md or a
+	// single failed capture does not wipe and re-record every passing screenshot.
+	demoVerdict, err := tracker.evaluateDemoVerify(ctx, codeRT, in, state, cycle)
+	if err != nil {
+		return false, workflowrt.ReviewVerdict{}, err
+	}
+	state.DemoVerdict = demoVerdict.Verdict
+	state.DemoFeedback = demoVerdict.Feedback
+	state.DemoNotes = collectDemoNonBlockingNotes(demoVerdict)
+
+	if demoVerdict.Verdict == "approve" {
+		codeRT.RecordStageFirstPass(ctx, "code-review", cycle, true)
+		codeRT.RecordStageFirstPass(ctx, "demo-verify", cycle, true)
+		return true, demoVerdict, nil
+	}
+	return false, demoVerdict, nil
 }
 
 func runCodeReviewRevisionStep(

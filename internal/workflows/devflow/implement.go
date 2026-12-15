@@ -61,6 +61,7 @@ func handleApplyChange(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, 
 	if err := pushImplementationPatch(ctx, codeRT, &state); err != nil {
 		return state, err
 	}
+	maybeAutoDowngradeFastTrackDemoMode(ctx, in, &state)
 	if err := workflowrt.RefreshProjectRootfsImage(ctx, codeRT, &state); err != nil {
 		return state, fmt.Errorf("apply-change: %w", err)
 	}

@@ -127,6 +127,8 @@ type TriggerPayload struct {
 	Dockerfile     string            `json:"dockerfile,omitempty"`
 	StagingCD      bool              `json:"staging_cd,omitempty"`
 	UIDesign       UIDesignConfig    `json:"ui_design,omitzero"`
+	FastTrack      bool              `json:"fast_track,omitempty"`
+	DemoMode       string            `json:"demo_mode,omitempty"`
 }
 
 // HumanResponsePayload is the payload pushed to Hatchet on linear:human:response.
@@ -298,7 +300,16 @@ func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, c
 		}
 	}
 
-	trigger := buildTriggerPayload(issueID, issue.Title, cfg.DefaultRepo, projCfg, hasProjCfg)
+	return classifyLeafTriggerAction(issue, issueID, stateName, env, cfg.DefaultRepo, projCfg, hasProjCfg)
+}
+
+func classifyLeafTriggerAction(
+	issue WebhookIssueData,
+	issueID, stateName, env, defaultRepo string,
+	projCfg ProjectConfig,
+	hasProjCfg bool,
+) ClassifiedAction {
+	trigger := buildTriggerPayload(issueID, issue.Title, defaultRepo, projCfg, hasProjCfg)
 	if issue.HasLabel("bug") {
 		autoMerge := true
 		trigger.AutoMerge = &autoMerge
@@ -309,11 +320,33 @@ func ClassifyIssueEventWithContext(event WebhookEvent, issue WebhookIssueData, c
 			Trigger: trigger,
 		}
 	}
+	applyDevFlowLabelHints(issue, trigger)
+	reason := fmt.Sprintf("issue %s entered trigger state %q", issueID, stateName)
+	if trigger.FastTrack {
+		reason = fmt.Sprintf("improvement issue %s entered trigger state %q (fast-track)", issueID, stateName)
+	}
 	return ClassifiedAction{
 		Kind:    ActionTriggerFlow,
 		Env:     env,
-		Reason:  fmt.Sprintf("issue %s entered trigger state %q", issueID, stateName),
+		Reason:  reason,
 		Trigger: trigger,
+	}
+}
+
+func applyDevFlowLabelHints(issue WebhookIssueData, trigger *TriggerPayload) {
+	if trigger == nil {
+		return
+	}
+	if issue.HasLabel("improvement") && !issue.HasLabel("feature") {
+		trigger.FastTrack = true
+	}
+	switch {
+	case issue.HasLabel("no demo"):
+		trigger.DemoMode = "none"
+	case issue.HasLabel("snapshot demo"):
+		trigger.DemoMode = "snapshot"
+	case issue.HasLabel("visual demo") || issue.HasLabel("motion demo"):
+		trigger.DemoMode = "motion"
 	}
 }
 
