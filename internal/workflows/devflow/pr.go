@@ -26,10 +26,11 @@ const (
 )
 
 type prSurfaceDecision struct {
-	Action   prAction
-	Summary  string
-	Feedback string
-	Kinds    []string
+	Action         prAction
+	Summary        string
+	Feedback       string
+	Kinds          []string
+	InlineComments []forge.PRReviewComment
 }
 
 type forgeEventWaiter interface {
@@ -196,10 +197,11 @@ func evaluatePRActivity(activity forge.PRActivity, botUsername string, seenRevie
 
 	feedback, kinds := formatPRFeedback(feedbackReviews, comments)
 	return prSurfaceDecision{
-		Action:   prActionFeedback,
-		Summary:  strings.Join(kinds, ", "),
-		Feedback: feedback,
-		Kinds:    kinds,
+		Action:         prActionFeedback,
+		Summary:        strings.Join(kinds, ", "),
+		Feedback:       feedback,
+		Kinds:          kinds,
+		InlineComments: collectInlineCommentsFromReviews(feedbackReviews),
 	}
 }
 
@@ -359,7 +361,11 @@ func appendReviewSection(b *strings.Builder, r forge.PRReview) {
 		if line > 0 {
 			loc = fmt.Sprintf("%s:%d", ic.Path, line)
 		}
-		fmt.Fprintf(b, "- Inline comment on `%s` by @%s: %s\n", loc, fallbackAuthor(ic.Author), strings.TrimSpace(ic.Body))
+		if ic.ID > 0 {
+			fmt.Fprintf(b, "- Inline comment [#%d] on `%s` by @%s: %s\n", ic.ID, loc, fallbackAuthor(ic.Author), strings.TrimSpace(ic.Body))
+		} else {
+			fmt.Fprintf(b, "- Inline comment on `%s` by @%s: %s\n", loc, fallbackAuthor(ic.Author), strings.TrimSpace(ic.Body))
+		}
 		if hunk := strings.TrimSpace(ic.DiffHunk); hunk != "" {
 			fmt.Fprintf(b, "  ```diff\n  %s\n  ```\n", workflowrt.TruncateText(hunk, 400))
 		}
@@ -414,6 +420,8 @@ func handlePRFeedbackRound(
 	if err != nil {
 		return err
 	}
+	cleanedSummary, parsedInlineReplies := forge.ExtractCommentRepliesBlock(replySummary)
+	replySummary = cleanedSummary
 	rt = rt.WithProjectImage(state.EffectiveRootfsImage())
 
 	prevSHA := state.HeadSHA
@@ -449,12 +457,61 @@ func handlePRFeedbackRound(
 		return err
 	}
 
+	postInlineReviewCommentReplies(ctx, provider, state.Repo, state.PRNumber, decision.InlineComments, parsedInlineReplies, state.HeadSHA, pushedNewCommit)
 	prReply := formatPRFeedbackReply(round, decision.Summary, replySummary, state.HeadSHA, pushedNewCommit, demoRefreshed)
 	if _, err := provider.CreatePRComment(ctx, state.Repo, state.PRNumber, prReply); err != nil {
 		return fmt.Errorf("pr-review: post reply comment on PR #%d: %w", state.PRNumber, err)
 	}
 	rt.EmitPRGateWaiting(ctx, state.IssueID, "final_pr", "PR", "pr-review", state.PRNumber, state.PRURL)
 	return nil
+}
+
+func collectInlineCommentsFromReviews(reviews []forge.PRReview) []forge.PRReviewComment {
+	var out []forge.PRReviewComment
+	for _, r := range reviews {
+		for _, ic := range r.Comments {
+			if ic.CommitID == "" {
+				ic.CommitID = r.CommitID
+			}
+			out = append(out, ic)
+		}
+	}
+	return out
+}
+
+func postInlineReviewCommentReplies(
+	ctx hatchet.Context,
+	provider forge.Provider,
+	repo string,
+	prNumber int,
+	inlineComments []forge.PRReviewComment,
+	parsed []forge.ParsedInlineReply,
+	headSHA string,
+	pushedNewCommit bool,
+) {
+	replier, ok := provider.(forge.ReviewCommentReplier)
+	if !ok || len(inlineComments) == 0 {
+		return
+	}
+	fallback := "**Acknowledged:** Reviewed and addressed in this update — see the PR summary comment."
+	if pushedNewCommit && strings.TrimSpace(headSHA) != "" {
+		fallback = fmt.Sprintf("**Acknowledged:** Updated in `%s` — see the PR summary comment.", shortPRCommit(headSHA))
+	}
+	replies := forge.BuildReviewCommentReplies(inlineComments, parsed, fallback)
+	if len(replies) == 0 {
+		return
+	}
+	if err := replier.ReplyToReviewComments(ctx, repo, prNumber, replies); err != nil {
+		workflowrt.SafeLog(ctx, fmt.Sprintf("[pr-review] warning: inline comment replies on %s#%d failed: %v", repo, prNumber, err))
+	}
+}
+
+func shortPRCommit(sha string) string {
+	s := strings.TrimSpace(sha)
+	if len(s) > 8 {
+		return s[:8]
+	}
+	return s
 }
 
 func refreshPRBodyAfterFeedback(

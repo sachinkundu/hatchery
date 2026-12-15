@@ -15,8 +15,8 @@ Current diff on `{{ .CompoundBranch }}` vs `origin/{{ .BaseBranch }}`:
 
 Revision rules for PR feedback:
 - Address every actionable comment directly by updating the files on `{{ .CompoundBranch }}` (including keeping co-generated regression tasks in `evals/tasks/` consistent with your updated rules/scripts).
-- If a reviewer asks a question or raises a tradeoff without requesting a file edit, answer it directly and concretely in the `reply` field.
-- Always populate the `reply` field with a concise, scannable Markdown bullet list explaining what you changed (or answered) for each reviewer comment.
+- If a reviewer asks a question or raises a tradeoff without requesting a file edit, answer it directly and concretely.
+- Always populate `reply` with a brief overall summary, AND when inline diff comments include `[#<ID>]`, populate `comment_replies` with one short entry per inline comment ID (`status`: `"fixed"` stating what changed, `"wont_fix"` explaining why it was not changed, or `"acknowledged"` answering/acknowledging it). Never assume threads are resolved — the reviewer resolves them.
 {{- end }}
 {{- if .DigestPath }}
 
@@ -59,5 +59,5 @@ Hard guardrails (enforced automatically after your run):
 - **Allowed paths ONLY:** `AGENTS.md`, `openspec/config.yaml`, `.agents/**`, `prompts/*.tmpl`, `evals/tasks/**`, `Makefile`, `scripts/check-*.sh`, `.golangci.yml`, `.forgejo/workflows/**`{{- if .IOSUIDesignEnabled }}{{- if .DesignSystemPath }}, `{{ .DesignSystemPath }}`{{- end }}{{- end }}.
 - Do **NOT** modify any `.go` or `.swift` application source files or business logic, and do **NOT** push or merge to `{{ .BaseBranch }}`.
 - Keep edits concise, evidence-backed, and token-frugal (Harbor eval gate rejects median token inflation > +15%).
-- Leave all changes ready on `{{ .CompoundBranch }}` and return a JSON object matching the required schema (`summary`, `target_layer`, `changed_files`, optional `regression_task_id`, `rationale`, and optional `reply`).
+- Leave all changes ready on `{{ .CompoundBranch }}` and return a JSON object matching the required schema (`summary`, `target_layer`, `changed_files`, optional `regression_task_id`, `rationale`, optional `reply`, and optional `comment_replies`).
 - Keep `summary` to one crisp PR-title sentence (<= 90 chars) and `rationale` to 2–4 short, scannable bullets explaining the recurring problem and why this fix prevents it (do not list changed file paths or repeat the summary).

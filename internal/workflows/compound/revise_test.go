@@ -159,9 +159,10 @@ func TestCompoundReviseFullFeedbackEvalAndUpdatePR(t *testing.T) {
 						ID:          96,
 						Author:      "sachin",
 						State:       forge.ReviewStateRequestChanges,
+						CommitID:    "aaaa1111",
 						SubmittedAt: now,
 						Comments: []forge.PRReviewComment{
-							{ID: 994, Author: "sachin", Path: "Makefile", Line: 42, Body: "Extract inline bash into scripts/check-demo.sh"},
+							{ID: 994, CommitID: "aaaa1111", Author: "sachin", Path: "Makefile", Line: 42, Body: "Extract inline bash into scripts/check-demo.sh"},
 						},
 					},
 				},
@@ -175,6 +176,9 @@ func TestCompoundReviseFullFeedbackEvalAndUpdatePR(t *testing.T) {
 		ChangedFiles: []string{"Makefile", "scripts/check-demo.sh"},
 		Rationale:    "- Replaced inline Makefile bash with reusable `scripts/check-demo.sh`.",
 		Reply:        "- Extracted inline `Makefile` script into `scripts/check-demo.sh`.",
+		CommentReplies: []forge.ParsedInlineReply{
+			{CommentID: 994, Status: "fixed", Body: "Moved to scripts/check-demo.sh."},
+		},
 	})
 	agyResp := flowtest.MustJSON(t, workflowrt.AgyJSONOutput{
 		Status:           "SUCCESS",
@@ -274,6 +278,12 @@ func TestCompoundReviseFullFeedbackEvalAndUpdatePR(t *testing.T) {
 	}
 	if len(fp.RequestedReviewers) != 1 || len(fp.RequestedReviewers[0]) != 1 || fp.RequestedReviewers[0][0] != "sachin" {
 		t.Fatalf("RequestedReviewers = %v, want [[sachin]]", fp.RequestedReviewers)
+	}
+	if len(fp.RepliedReviewComments) != 1 || len(fp.RepliedReviewComments[0]) != 1 {
+		t.Fatalf("RepliedReviewComments = %+v, want 1 inline reply", fp.RepliedReviewComments)
+	}
+	if got := fp.RepliedReviewComments[0][0]; got.CommentID != 994 || got.CommitID != "aaaa1111" || got.Body != "**Fixed:** Moved to scripts/check-demo.sh." {
+		t.Fatalf("inline reply = %+v", got)
 	}
 }
 

@@ -79,12 +79,13 @@ func (in compoundFlowInput) withDefaults() compoundFlowInput {
 }
 
 type compoundProposal struct {
-	Summary          string   `json:"summary"`
-	TargetLayer      string   `json:"target_layer"`
-	ChangedFiles     []string `json:"changed_files"`
-	RegressionTaskID string   `json:"regression_task_id,omitempty"`
-	Rationale        string   `json:"rationale"`
-	Reply            string   `json:"reply,omitempty"`
+	Summary          string                    `json:"summary"`
+	TargetLayer      string                    `json:"target_layer"`
+	ChangedFiles     []string                  `json:"changed_files"`
+	RegressionTaskID string                    `json:"regression_task_id,omitempty"`
+	Rationale        string                    `json:"rationale"`
+	Reply            string                    `json:"reply,omitempty"`
+	CommentReplies   []forge.ParsedInlineReply `json:"comment_replies,omitempty"`
 }
 
 type compoundTargetState struct {

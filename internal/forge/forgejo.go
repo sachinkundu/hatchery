@@ -366,6 +366,7 @@ type forgejoPRReview struct {
 type forgejoPRReviewComment struct {
 	ID               int64        `json:"id"`
 	ReviewID         int64        `json:"pull_request_review_id"`
+	CommitID         string       `json:"commit_id"`
 	User             *forgejoUser `json:"user,omitempty"`
 	Path             string       `json:"path"`
 	Position         uint64       `json:"position"`
@@ -441,7 +442,7 @@ func (c *ForgejoClient) ListPRReviews(ctx context.Context, repo string, number i
 			HTMLURL:     rr.HTMLURL,
 		}
 		if rr.CommentsCount > 0 && !rr.Dismissed && state != ReviewStatePending {
-			inline, err := c.listReviewComments(ctx, owner, name, number, rr.ID)
+			inline, err := c.listReviewComments(ctx, owner, name, number, rr.ID, rr.CommitID)
 			if err != nil {
 				return nil, err
 			}
@@ -452,7 +453,7 @@ func (c *ForgejoClient) ListPRReviews(ctx context.Context, repo string, number i
 	return reviews, nil
 }
 
-func (c *ForgejoClient) listReviewComments(ctx context.Context, owner, name string, number int, reviewID int64) ([]PRReviewComment, error) {
+func (c *ForgejoClient) listReviewComments(ctx context.Context, owner, name string, number int, reviewID int64, fallbackCommitID string) ([]PRReviewComment, error) {
 	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d/reviews/%s/comments",
 		c.baseURL, url.PathEscape(owner), url.PathEscape(name), number, strconv.FormatInt(reviewID, 10))
 	var raw []forgejoPRReviewComment
@@ -461,9 +462,14 @@ func (c *ForgejoClient) listReviewComments(ctx context.Context, owner, name stri
 	}
 	out := make([]PRReviewComment, 0, len(raw))
 	for _, rc := range raw {
+		commitID := strings.TrimSpace(rc.CommitID)
+		if commitID == "" {
+			commitID = strings.TrimSpace(fallbackCommitID)
+		}
 		out = append(out, PRReviewComment{
 			ID:           rc.ID,
 			ReviewID:     rc.ReviewID,
+			CommitID:     commitID,
 			Author:       forgejoLogin(rc.User),
 			Path:         rc.Path,
 			Line:         rc.Position,
@@ -476,6 +482,106 @@ func (c *ForgejoClient) listReviewComments(ctx context.Context, owner, name stri
 		})
 	}
 	return out, nil
+}
+
+// ReplyToReviewComments posts threaded replies directly on existing Forgejo inline review comment
+// threads (grouped by commit_id) without resolving any thread.
+func (c *ForgejoClient) ReplyToReviewComments(ctx context.Context, repo string, number int, replies []ReviewCommentReply) error {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return err
+	}
+	if number <= 0 {
+		return errors.New("forge: pull request number must be positive")
+	}
+	groups := groupReviewRepliesByCommit(replies)
+	if len(groups) == 0 {
+		return nil
+	}
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d/reviews",
+		c.baseURL, url.PathEscape(owner), url.PathEscape(name), number)
+	var errs []error
+	for _, g := range groups {
+		if err := c.postForgejoReplyBatch(ctx, endpoint, g.commitID, g.comments); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+type forgejoReplyGroup struct {
+	commitID string
+	comments []map[string]any
+}
+
+func groupReviewRepliesByCommit(replies []ReviewCommentReply) []forgejoReplyGroup {
+	var groups []forgejoReplyGroup
+	idxByCommit := make(map[string]int)
+	for _, r := range replies {
+		item, ok := buildForgejoInlineReplyItem(r)
+		if !ok {
+			continue
+		}
+		cid := strings.TrimSpace(r.CommitID)
+		if idx, exists := idxByCommit[cid]; exists {
+			groups[idx].comments = append(groups[idx].comments, item)
+			continue
+		}
+		idxByCommit[cid] = len(groups)
+		groups = append(groups, forgejoReplyGroup{commitID: cid, comments: []map[string]any{item}})
+	}
+	return groups
+}
+
+func buildForgejoInlineReplyItem(r ReviewCommentReply) (map[string]any, bool) {
+	p := strings.TrimSpace(r.Path)
+	body := strings.TrimSpace(r.Body)
+	if p == "" || body == "" || (r.Line == 0 && r.OldLine == 0) {
+		return nil, false
+	}
+	item := map[string]any{
+		"path": p,
+		"body": body,
+	}
+	if r.Line > 0 {
+		item["new_position"] = r.Line
+	} else {
+		item["old_position"] = r.OldLine
+	}
+	return item, true
+}
+
+func (c *ForgejoClient) postForgejoReplyBatch(ctx context.Context, endpoint, commitID string, comments []map[string]any) error {
+	payload := map[string]any{
+		"event":    string(ReviewStateComment),
+		"body":     "",
+		"comments": comments,
+	}
+	if commitID != "" {
+		payload["commit_id"] = commitID
+	}
+	var rr forgejoPRReview
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, payload, &rr); err == nil {
+		return nil
+	} else if len(comments) == 1 {
+		return fmt.Errorf("forge: reply inline comment: %w", err)
+	}
+	var errs []error
+	for _, cm := range comments {
+		single := map[string]any{
+			"event":    string(ReviewStateComment),
+			"body":     "",
+			"comments": []map[string]any{cm},
+		}
+		if commitID != "" {
+			single["commit_id"] = commitID
+		}
+		var singleResp forgejoPRReview
+		if err := c.doJSON(ctx, http.MethodPost, endpoint, single, &singleResp); err != nil {
+			errs = append(errs, fmt.Errorf("forge: reply inline comment on %v: %w", cm["path"], err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // SubmitPRReview posts a formal review (with optional inline file/line diff comments) on a Forgejo pull request.

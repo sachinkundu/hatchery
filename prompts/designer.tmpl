@@ -25,6 +25,8 @@ Execution environment note: OpenSpec planning runs inside a Linux planning conta
 
 Feedback to address:
 {{ .Feedback }}
+
+When feedback includes inline PR comments (`[#<ID>]`), end your response with a fenced ```` ```comment-replies ```` JSON array (`[{"comment_id": 123, "status": "fixed"|"wont_fix"|"acknowledged", "body": "..."}]`) replying concisely to each comment ID (state what changed, explain why if won't fix, or acknowledge; never resolve threads).
 {{- end }}
 
 Generate or revise the technical design artifact `{{ .ChangeDir }}/design.md`:

@@ -268,19 +268,21 @@ type FakeForgeProvider struct {
 	CiCall      int
 	FailingLogs string
 
-	ActivitySteps       []forge.PRActivity
-	ActivityIdx         int
-	PRComments          []string
-	SubmittedReviews    []forge.SubmitPRReviewInput
-	SubmitReviewErrs    []error
-	UpdatedPRTitles     []string
-	UpdatedPRBodies     []string
-	UpdateBodyErr       error
-	UploadedAttachments [][]forge.AttachmentInput
-	ReplaceAttachErr    error
-	OpenPR              *forge.PullRequest
-	RequestedReviewers  [][]string
-	RequestReviewersErr error
+	ActivitySteps          []forge.PRActivity
+	ActivityIdx            int
+	PRComments             []string
+	SubmittedReviews       []forge.SubmitPRReviewInput
+	SubmitReviewErrs       []error
+	UpdatedPRTitles        []string
+	UpdatedPRBodies        []string
+	UpdateBodyErr          error
+	UploadedAttachments    [][]forge.AttachmentInput
+	ReplaceAttachErr       error
+	OpenPR                 *forge.PullRequest
+	RequestedReviewers     [][]string
+	RequestReviewersErr    error
+	RepliedReviewComments  [][]forge.ReviewCommentReply
+	ReplyReviewCommentsErr error
 }
 
 func (f *FakeForgeProvider) CreateDraftPR(_ context.Context, input forge.CreatePRInput) (forge.PullRequest, error) {
@@ -448,6 +450,16 @@ func (f *FakeForgeProvider) ListPRComments(_ context.Context, _ string, _ int) (
 func (f *FakeForgeProvider) CreatePRComment(_ context.Context, _ string, _ int, body string) (forge.PRComment, error) {
 	f.PRComments = append(f.PRComments, body)
 	return forge.PRComment{ID: int64(900 + len(f.PRComments)), Author: "hatchery-bot", Body: body}, nil
+}
+
+func (f *FakeForgeProvider) ReplyToReviewComments(_ context.Context, _ string, _ int, replies []forge.ReviewCommentReply) error {
+	if f.ReplyReviewCommentsErr != nil {
+		return f.ReplyReviewCommentsErr
+	}
+	copied := make([]forge.ReviewCommentReply, len(replies))
+	copy(copied, replies)
+	f.RepliedReviewComments = append(f.RepliedReviewComments, copied)
+	return nil
 }
 
 func (f *FakeForgeProvider) GetCIStatus(_ context.Context, _, sha string) (forge.CIStatus, error) {

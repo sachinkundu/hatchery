@@ -369,6 +369,7 @@ func (c *GitHubClient) listPRInlineComments(ctx context.Context, owner, name str
 	var rawComments []struct {
 		ID                  int64     `json:"id"`
 		PullRequestReviewID int64     `json:"pull_request_review_id"`
+		CommitID            string    `json:"commit_id"`
 		Path                string    `json:"path"`
 		Line                uint64    `json:"line"`
 		OriginalLine        uint64    `json:"original_line"`
@@ -393,6 +394,7 @@ func (c *GitHubClient) listPRInlineComments(ctx context.Context, owner, name str
 		grouped[cm.PullRequestReviewID] = append(grouped[cm.PullRequestReviewID], PRReviewComment{
 			ID:           cm.ID,
 			ReviewID:     cm.PullRequestReviewID,
+			CommitID:     strings.TrimSpace(cm.CommitID),
 			Author:       author,
 			Path:         cm.Path,
 			Line:         cm.Line,
@@ -405,6 +407,31 @@ func (c *GitHubClient) listPRInlineComments(ctx context.Context, owner, name str
 		})
 	}
 	return grouped, nil
+}
+
+// ReplyToReviewComments posts threaded replies directly on GitHub inline PR review
+// comment threads via /pulls/{number}/comments/{comment_id}/replies without resolving them.
+func (c *GitHubClient) ReplyToReviewComments(ctx context.Context, repo string, number int, replies []ReviewCommentReply) error {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return err
+	}
+	if number <= 0 {
+		return errors.New("forge: pull request number must be positive")
+	}
+	var errs []error
+	for _, r := range replies {
+		body := strings.TrimSpace(r.Body)
+		if r.CommentID <= 0 || body == "" {
+			continue
+		}
+		endpoint := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments/%d/replies",
+			url.PathEscape(owner), url.PathEscape(name), number, r.CommentID)
+		if err := c.doJSON(ctx, http.MethodPost, endpoint, map[string]string{"body": body}, nil); err != nil {
+			errs = append(errs, fmt.Errorf("forge: github reply to comment %d: %w", r.CommentID, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func normalizeGitHubReviewState(raw string) ReviewState {

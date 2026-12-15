@@ -50,6 +50,7 @@ const (
 type PRReviewComment struct {
 	ID           int64     `json:"id"`
 	ReviewID     int64     `json:"review_id,omitempty"`
+	CommitID     string    `json:"commit_id,omitempty"`
 	Author       string    `json:"author,omitempty"`
 	Path         string    `json:"path,omitempty"`
 	Line         uint64    `json:"line,omitempty"`
@@ -217,4 +218,20 @@ type BranchCommit struct {
 // without cloning the repository or booting a sandbox VM.
 type BranchCommitLister interface {
 	ListBranchCommits(ctx context.Context, repo, branch string, limit int) ([]BranchCommit, error)
+}
+
+// ReviewCommentReply describes a direct reply to an existing inline PR review comment thread.
+type ReviewCommentReply struct {
+	CommentID int64  `json:"comment_id"`
+	CommitID  string `json:"commit_id,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Line      uint64 `json:"line,omitempty"`
+	OldLine   uint64 `json:"old_line,omitempty"`
+	Body      string `json:"body"`
+}
+
+// ReviewCommentReplier is an optional Provider extension for posting threaded replies
+// directly on existing inline PR review comments without resolving the threads.
+type ReviewCommentReplier interface {
+	ReplyToReviewComments(ctx context.Context, repo string, number int, replies []ReviewCommentReply) error
 }

@@ -1051,6 +1051,8 @@ func handleArtifactPRFeedbackRound(
 	if err != nil {
 		return err
 	}
+	cleanedPlan, parsedInlineReplies := forge.ExtractCommentRepliesBlock(state.Plan)
+	state.Plan = cleanedPlan
 
 	pushRes, err := pushArtifactFiles(ctx, rt, state, cfg, round)
 	if err != nil {
@@ -1069,6 +1071,7 @@ func handleArtifactPRFeedbackRound(
 		}
 	}
 
+	postInlineReviewCommentReplies(ctx, provider, state.Repo, prNumber, decision.InlineComments, parsedInlineReplies, pushRes.headSHA, pushRes.pushedNewCommit)
 	reply := formatArtifactPRFeedbackReply(cfg.label, round, decision.Summary, lastVerdict, cfg.artifactFile, pushRes.headSHA, pushRes.pushedNewCommit)
 	if visualsRefreshed {
 		reply += "\n\nThe visual mockups in the PR description have been refreshed."

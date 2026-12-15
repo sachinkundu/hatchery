@@ -141,6 +141,21 @@ const (
     },
     "reply": {
       "type": "string"
+    },
+    "comment_replies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "comment_id": { "type": "integer" },
+          "status": {
+            "type": "string",
+            "enum": ["fixed", "wont_fix", "acknowledged"]
+          },
+          "body": { "type": "string" }
+        },
+        "required": ["comment_id", "status", "body"]
+      }
     }
   },
   "required": ["summary", "target_layer", "changed_files", "rationale"]

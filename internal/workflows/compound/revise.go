@@ -64,19 +64,20 @@ func (in ReviseInput) asCompoundFlowInput() compoundFlowInput {
 }
 
 type compoundReviseState struct {
-	RunDate       string              `json:"run_date"`
-	Repo          string              `json:"repo"`
-	PRNumber      int                 `json:"pr_number"`
-	Decision      string              `json:"decision"`
-	Round         int                 `json:"round,omitempty"`
-	Feedback      string              `json:"feedback,omitempty"`
-	BeforeHeadSHA string              `json:"before_head_sha,omitempty"`
-	CurrentDiff   string              `json:"current_diff,omitempty"`
-	ReplyOnly     bool                `json:"reply_only,omitempty"`
-	Merged        bool                `json:"merged,omitempty"`
-	DryRun        bool                `json:"dry_run,omitempty"`
-	Target        compoundTargetState `json:"target,omitzero"`
-	Trace         []string            `json:"trace,omitempty"`
+	RunDate        string                  `json:"run_date"`
+	Repo           string                  `json:"repo"`
+	PRNumber       int                     `json:"pr_number"`
+	Decision       string                  `json:"decision"`
+	Round          int                     `json:"round,omitempty"`
+	Feedback       string                  `json:"feedback,omitempty"`
+	InlineComments []forge.PRReviewComment `json:"inline_comments,omitempty"`
+	BeforeHeadSHA  string                  `json:"before_head_sha,omitempty"`
+	CurrentDiff    string                  `json:"current_diff,omitempty"`
+	ReplyOnly      bool                    `json:"reply_only,omitempty"`
+	Merged         bool                    `json:"merged,omitempty"`
+	DryRun         bool                    `json:"dry_run,omitempty"`
+	Target         compoundTargetState     `json:"target,omitzero"`
+	Trace          []string                `json:"trace,omitempty"`
 }
 
 func compoundReviseConcurrency() hatchet.Concurrency {
@@ -169,6 +170,7 @@ func handleTriageCompoundPR(ctx hatchet.DurableContext, raw ReviseInput, rt work
 	state.Decision = compoundReviseActionRevise
 	state.Round = handledRounds + 1
 	state.Feedback = feedback
+	state.InlineComments = collectCompoundInlineComments(reviews)
 	state.Target = compoundTargetState{
 		Project:        binding.Name,
 		Repo:           binding.Config.Repo,
@@ -382,7 +384,7 @@ func formatCompoundPRFeedback(reviews []forge.PRReview, comments []forge.PRComme
 			if line > 0 {
 				loc = fmt.Sprintf("%s:%d", ic.Path, line)
 			}
-			fmt.Fprintf(&b, "- Inline comment on `%s` by @%s: %s\n", loc, cmp.Or(strings.TrimSpace(ic.Author), author), strings.TrimSpace(ic.Body))
+			fmt.Fprintf(&b, "- Inline comment [#%d] on `%s` by @%s: %s\n", ic.ID, loc, cmp.Or(strings.TrimSpace(ic.Author), author), strings.TrimSpace(ic.Body))
 			if hunk := strings.TrimSpace(ic.DiffHunk); hunk != "" {
 				fmt.Fprintf(&b, "  ```diff\n  %s\n  ```\n", workflowrt.TruncateText(hunk, 400))
 			}
@@ -396,6 +398,36 @@ func formatCompoundPRFeedback(reviews []forge.PRReview, comments []forge.PRComme
 		fmt.Fprintf(&b, "### PR Conversation Comment by @%s\n\n%s\n\n", author, strings.TrimSpace(c.Body))
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func collectCompoundInlineComments(reviews []forge.PRReview) []forge.PRReviewComment {
+	var out []forge.PRReviewComment
+	for _, r := range reviews {
+		if r.State == forge.ReviewStateApproved {
+			continue
+		}
+		for _, ic := range r.Comments {
+			if ic.CommitID == "" {
+				ic.CommitID = r.CommitID
+			}
+			out = append(out, ic)
+		}
+	}
+	return out
+}
+
+func postCompoundInlineReplies(ctx hatchet.Context, provider forge.Provider, state compoundReviseState, fallbackBody string) {
+	replier, ok := provider.(forge.ReviewCommentReplier)
+	if !ok || len(state.InlineComments) == 0 {
+		return
+	}
+	replies := forge.BuildReviewCommentReplies(state.InlineComments, state.Target.Proposal.CommentReplies, fallbackBody)
+	if len(replies) == 0 {
+		return
+	}
+	if err := replier.ReplyToReviewComments(ctx, state.Repo, state.PRNumber, replies); err != nil {
+		workflowrt.SafeLog(ctx, fmt.Sprintf("[compound-revise] warning: inline comment replies on %s#%d failed: %v", state.Repo, state.PRNumber, err))
+	}
 }
 
 func handleReviseCompound(ctx hatchet.DurableContext, raw ReviseInput, parent *hatchet.Task, rt workflowrt.Runtime) (compoundReviseState, error) {
@@ -778,6 +810,7 @@ func finishCompoundReplyOnly(ctx hatchet.Context, provider forge.Provider, in Re
 		state.Trace = append(state.Trace, "eval-and-update-pr:reply-only-dry-run")
 		return state, nil
 	}
+	postCompoundInlineReplies(ctx, provider, state, "**Acknowledged:** "+strings.TrimSpace(state.Target.Proposal.Reply))
 	comment := fmt.Sprintf("%s%d):\n\n%s", compoundReplyPrefixReplied, state.Round, strings.TrimSpace(state.Target.Proposal.Reply))
 	if _, err := provider.CreatePRComment(ctx, state.Repo, state.PRNumber, comment); err != nil {
 		return state, fmt.Errorf("eval-and-update-pr: post reply comment on %s#%d: %w", state.Repo, state.PRNumber, err)
@@ -821,6 +854,7 @@ func finishCompoundRevisePublished(
 	if _, err := maybeMarkCompoundPRReady(ctx, provider, state.Repo, pr, true); err != nil {
 		return state, err
 	}
+	postCompoundInlineReplies(ctx, provider, state, "**Acknowledged:** Addressed in this revision — see summary comment.")
 	replyBody := cmp.Or(strings.TrimSpace(state.Target.Proposal.Reply), strings.TrimSpace(state.Target.Proposal.Summary), "Updated branch to address review feedback.")
 	comment := fmt.Sprintf("%s%d):\n\n%s", compoundReplyPrefixAddressed, state.Round, replyBody)
 	if _, err := provider.CreatePRComment(ctx, state.Repo, state.PRNumber, comment); err != nil {
