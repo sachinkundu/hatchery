@@ -27,7 +27,7 @@ Inspect `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, `{{ .Chang
    Human proposal approval notes to verify against `specs/` and `tasks.md`:
    {{ .ProposalHumanNotes }}
 {{- end }}
-   Return `"revise"` if any designed iOS screen state (Default, Active/Focused/Expanded, Empty State, Loading/Skeleton, Error/Offline recovery, Dark/Light parity), design-token invariant, SwiftUI spring/transition or motion detail, `sensoryFeedback` haptic trigger, `@Environment(\.accessibilityReduceMotion)` fallback, or approved human proposal preference in `design.md` was dropped from `{{ .ChangeDir }}/specs/` (missing testable scenarios) or `{{ .ChangeDir }}/tasks.md` (missing explicit `- [ ] X.Y` tasks).
+   Return `"revise"` if any designed iOS screen state (Default, Active/Focused/Expanded, Empty State, Loading/Skeleton, Error/Offline recovery, and Dark/Light parity unless the project's design system or `openspec/config.yaml` declares a light-only or single-appearance palette), design-token invariant, SwiftUI spring/transition or motion detail, `sensoryFeedback` haptic trigger, `@Environment(\.accessibilityReduceMotion)` fallback, or approved human proposal preference in `design.md` was dropped from `{{ .ChangeDir }}/specs/` (missing testable scenarios) or `{{ .ChangeDir }}/tasks.md` (missing explicit `- [ ] X.Y` tasks).
 {{- end }}
 
 Return a JSON object matching the required schema with verdict "approve" or "revise", a concise summary, and concrete feedback/issues if revisions are needed.

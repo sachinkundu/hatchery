@@ -31,7 +31,18 @@ const (
 	PREventKey = "forge:pr:event"
 	// CIStatusEventKey is the Hatchet event key emitted when CI status changes for a commit.
 	CIStatusEventKey = "forge:ci:status"
+	// CompoundReviseWorkflowName is the Hatchet workflow that revises or auto-merges
+	// open rolling [Compound] PRs in response to human PR reviews and comments.
+	CompoundReviseWorkflowName = "compound-revise"
 )
+
+// CompoundRevisePayload triggers the compound-revise workflow from a Forge PR webhook.
+type CompoundRevisePayload struct {
+	Repo        string `json:"repo"`
+	PRNumber    int    `json:"pr_number"`
+	EventAction string `json:"event_action,omitempty"`
+	Author      string `json:"author,omitempty"`
+}
 
 // WebhookActionKind describes what Hatchet action a classified Git-host webhook should trigger.
 type WebhookActionKind string
@@ -44,11 +55,13 @@ const (
 
 // PRWebhookEvent is pushed to Hatchet on forge:pr:event.
 type PRWebhookEvent struct {
-	Repo      string `json:"repo"`
-	PRNumber  int    `json:"pr_number"`
-	EventType string `json:"event_type"`
-	Action    string `json:"action"`
-	Author    string `json:"author,omitempty"`
+	Repo       string `json:"repo"`
+	PRNumber   int    `json:"pr_number"`
+	EventType  string `json:"event_type"`
+	Action     string `json:"action"`
+	Author     string `json:"author,omitempty"`
+	HeadBranch string `json:"head_branch,omitempty"`
+	PRTitle    string `json:"pr_title,omitempty"`
 }
 
 // CIWebhookEvent is pushed to Hatchet on forge:ci:status.
@@ -99,11 +112,16 @@ type forgejoWebhookEnvelope struct {
 		Login string `json:"login"`
 	} `json:"sender"`
 	PullRequest *struct {
-		Number int  `json:"number"`
-		Merged bool `json:"merged"`
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Merged bool   `json:"merged"`
+		Head   *struct {
+			Ref string `json:"ref"`
+		} `json:"head"`
 	} `json:"pull_request"`
 	Issue *struct {
 		Number      int             `json:"number"`
+		Title       string          `json:"title"`
 		PullRequest json.RawMessage `json:"pull_request"`
 	} `json:"issue"`
 	Review *struct {
@@ -279,11 +297,13 @@ func classifyPRReviewWebhook(repo string, env forgejoWebhookEnvelope, sender str
 		Kind:   WebhookActionPREvent,
 		Reason: fmt.Sprintf("PR #%d %s by %s on %s", prNum, action, sender, repo),
 		PREvent: &PRWebhookEvent{
-			Repo:      repo,
-			PRNumber:  prNum,
-			EventType: "review",
-			Action:    action,
-			Author:    sender,
+			Repo:       repo,
+			PRNumber:   prNum,
+			EventType:  "review",
+			Action:     action,
+			Author:     sender,
+			HeadBranch: extractForgejoPRHead(env),
+			PRTitle:    extractForgejoPRTitle(env),
 		},
 	}
 }
@@ -307,11 +327,13 @@ func classifyIssueCommentWebhook(repo string, env forgejoWebhookEnvelope, sender
 		Kind:   WebhookActionPREvent,
 		Reason: fmt.Sprintf("PR #%d comment by %s on %s", prNum, sender, repo),
 		PREvent: &PRWebhookEvent{
-			Repo:      repo,
-			PRNumber:  prNum,
-			EventType: "comment",
-			Action:    "comment",
-			Author:    sender,
+			Repo:       repo,
+			PRNumber:   prNum,
+			EventType:  "comment",
+			Action:     "comment",
+			Author:     sender,
+			HeadBranch: extractForgejoPRHead(env),
+			PRTitle:    extractForgejoPRTitle(env),
 		},
 	}
 }
@@ -332,11 +354,13 @@ func classifyPullRequestWebhook(repo string, env forgejoWebhookEnvelope, sender 
 		Kind:   WebhookActionPREvent,
 		Reason: fmt.Sprintf("PR #%d %s by %s on %s", prNum, action, sender, repo),
 		PREvent: &PRWebhookEvent{
-			Repo:      repo,
-			PRNumber:  prNum,
-			EventType: action,
-			Action:    action,
-			Author:    sender,
+			Repo:       repo,
+			PRNumber:   prNum,
+			EventType:  action,
+			Action:     action,
+			Author:     sender,
+			HeadBranch: extractForgejoPRHead(env),
+			PRTitle:    extractForgejoPRTitle(env),
 		},
 	}
 }
@@ -349,6 +373,23 @@ func extractPRNumber(env forgejoWebhookEnvelope) int {
 		return env.Issue.Number
 	}
 	return env.Number
+}
+
+func extractForgejoPRHead(env forgejoWebhookEnvelope) string {
+	if env.PullRequest != nil && env.PullRequest.Head != nil {
+		return strings.TrimSpace(env.PullRequest.Head.Ref)
+	}
+	return ""
+}
+
+func extractForgejoPRTitle(env forgejoWebhookEnvelope) string {
+	if env.PullRequest != nil && strings.TrimSpace(env.PullRequest.Title) != "" {
+		return strings.TrimSpace(env.PullRequest.Title)
+	}
+	if env.Issue != nil && strings.TrimSpace(env.Issue.Title) != "" {
+		return strings.TrimSpace(env.Issue.Title)
+	}
+	return ""
 }
 
 func normalizeCIWebhookState(raw string) string {

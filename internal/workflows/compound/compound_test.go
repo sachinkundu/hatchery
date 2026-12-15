@@ -1593,3 +1593,16 @@ func TestCompoundLocalHarborPreflightAndArgs(t *testing.T) {
 		t.Fatalf("expected missing docker image preflight error, got %v", err)
 	}
 }
+
+func TestIsAllowedCompoundPathScriptsCheck(t *testing.T) {
+	for _, allowed := range []string{"scripts/check-demo.sh", "scripts/check-ddd-boundaries.sh"} {
+		if !isAllowedCompoundPath(allowed) {
+			t.Errorf("isAllowedCompoundPath(%q) = false, want true", allowed)
+		}
+	}
+	for _, disallowed := range []string{"scripts/deploy.sh", "scripts/sub/check-demo.sh", "scripts/check-demo.py", "scripts/../Makefile"} {
+		if isAllowedCompoundPath(disallowed) {
+			t.Errorf("isAllowedCompoundPath(%q) = true, want false", disallowed)
+		}
+	}
+}

@@ -445,7 +445,8 @@ type ExploratoryTesterData struct {
 	ExistingIssuesJSON   string
 }
 
-// CompounderData holds variables for compounder.tmpl (compound-flow trace-driven repository compounding).
+// CompounderData holds variables for compounder.tmpl (compound-flow trace-driven repository compounding
+// and compound-revise human PR review iterations).
 type CompounderData struct {
 	Repo                string
 	BaseBranch          string
@@ -459,6 +460,9 @@ type CompounderData struct {
 	EvalFeedback        string
 	IOSUIDesignEnabled  bool
 	DesignSystemPath    string
+	PRNumber            int
+	PRFeedback          string
+	CurrentDiff         string
 }
 
 // FeedbackTriagerData holds variables for feedback_triager.tmpl (feedback-flow multimodal user feedback triage).

@@ -49,6 +49,7 @@ func registerAllWorkflows(client *hatchet.Client, rt workflowrt.Runtime) []hatch
 		bugflow.Register(client, rt),
 		exploratory.Register(client, rt),
 		compound.Register(client, rt),
+		compound.RegisterRevise(client, rt),
 		feedback.Register(client, rt),
 		epicflow.RegisterLaunch(client, rt),
 		epicflow.RegisterReconcile(client, rt),

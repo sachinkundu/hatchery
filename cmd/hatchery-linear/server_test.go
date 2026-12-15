@@ -27,6 +27,7 @@ type fakeDispatcher struct {
 	triggeredEpicLaunches   []linear.TriggerPayload
 	triggeredEpicReconciles []linear.EpicReconcilePayload
 	triggeredFeedback       []feedback.TriggerPayload
+	triggeredCompoundRevise []forge.CompoundRevisePayload
 	pushed                  []linear.HumanResponsePayload
 	forgePREvts             []forge.PRWebhookEvent
 	forgeCIEvts             []forge.CIWebhookEvent
@@ -71,6 +72,14 @@ func (f *fakeDispatcher) TriggerFeedbackFlow(_ context.Context, payload feedback
 		return "", f.err
 	}
 	f.triggeredFeedback = append(f.triggeredFeedback, payload)
+	return f.runID, nil
+}
+
+func (f *fakeDispatcher) TriggerCompoundRevise(_ context.Context, payload forge.CompoundRevisePayload) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	f.triggeredCompoundRevise = append(f.triggeredCompoundRevise, payload)
 	return f.runID, nil
 }
 
@@ -1323,5 +1332,108 @@ func TestBridge_ForgePRMergedNudgesCDSyncOnlyForStagingCDRepos(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for newCDSyncer POST /sync-main")
+	}
+}
+
+func TestForgejoWebhookTriggersCompoundRevise(t *testing.T) {
+	const secret = "forgejo-secret"
+	disp := &fakeDispatcher{runID: "revise-run-1"}
+	prStore, err := newPRStateStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &bridge{
+		forgeWebhookSecret: []byte(secret),
+		dispatcher:         disp,
+		prStates:           prStore,
+		router: linear.RouterConfig{
+			Projects: map[string]linear.ProjectConfig{
+				"polestr": {
+					Repo:        "sachin/polestr",
+					BotUsername: "hatchery-bot",
+					Compound:    linear.CompoundConfig{Enabled: true},
+				},
+				"other": {
+					Repo:        "sachin/other",
+					BotUsername: "hatchery-bot",
+					Compound:    linear.CompoundConfig{Enabled: false},
+				},
+			},
+		},
+	}
+
+	postForgejo := func(event, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/forgejo", bytes.NewBufferString(body))
+		req.Header.Set(forge.ForgejoEventTypeHeader, event)
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write([]byte(body))
+		req.Header.Set(forge.ForgejoSignatureHeader, hex.EncodeToString(mac.Sum(nil)))
+		rec := httptest.NewRecorder()
+		b.handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Compound PR review REQUEST_CHANGES triggers compound-revise.
+	rec := postForgejo("pull_request_review_rejected", `{
+		"repository":{"full_name":"sachin/polestr"},
+		"sender":{"login":"sachin"},
+		"pull_request":{"number":44,"title":"[Compound 2026-12-15] Fix demo","state":"open","head":{"ref":"hatchery/compound"}}
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if len(disp.triggeredCompoundRevise) != 1 {
+		t.Fatalf("triggeredCompoundRevise = %+v, want 1", disp.triggeredCompoundRevise)
+	}
+	if got := disp.triggeredCompoundRevise[0]; got.Repo != "sachin/polestr" || got.PRNumber != 44 || got.EventAction != "request_changes" {
+		t.Fatalf("payload[0] = %+v", got)
+	}
+
+	// 2. Follow-up issue_comment without pull_request object still matches via prStateStore.
+	rec = postForgejo("issue_comment", `{
+		"action":"created",
+		"is_pull":true,
+		"repository":{"full_name":"sachin/polestr"},
+		"sender":{"login":"sachin"},
+		"issue":{"number":44,"pull_request":{}}
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if len(disp.triggeredCompoundRevise) != 2 || disp.triggeredCompoundRevise[1].EventAction != "comment" {
+		t.Fatalf("expected issue_comment to trigger compound-revise via stored PR meta, got %+v", disp.triggeredCompoundRevise)
+	}
+
+	// 3. Approval triggers compound-revise for auto-merge.
+	rec = postForgejo("pull_request_review_approved", `{
+		"repository":{"full_name":"sachin/polestr"},
+		"sender":{"login":"sachin"},
+		"pull_request":{"number":44,"title":"[Compound 2026-12-15] Fix demo","state":"open","head":{"ref":"hatchery/compound"}}
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if len(disp.triggeredCompoundRevise) != 3 || disp.triggeredCompoundRevise[2].EventAction != "approved" {
+		t.Fatalf("expected approval to trigger compound-revise, got %+v", disp.triggeredCompoundRevise)
+	}
+
+	// 4. Non-compound PR does NOT trigger compound-revise.
+	rec = postForgejo("pull_request_review_rejected", `{
+		"repository":{"full_name":"sachin/polestr"},
+		"sender":{"login":"sachin"},
+		"pull_request":{"number":45,"title":"feat: normal PR","state":"open","head":{"ref":"feat/sac-123"}}
+	}`)
+	if rec.Code != http.StatusOK || len(disp.triggeredCompoundRevise) != 3 {
+		t.Fatalf("non-compound PR should not trigger compound-revise, got %+v", disp.triggeredCompoundRevise)
+	}
+
+	// 5. Repo with compound.enabled=false does NOT trigger compound-revise.
+	rec = postForgejo("pull_request_review_rejected", `{
+		"repository":{"full_name":"sachin/other"},
+		"sender":{"login":"sachin"},
+		"pull_request":{"number":9,"title":"[Compound 2026-12-15] Opted out","state":"open","head":{"ref":"hatchery/compound"}}
+	}`)
+	if rec.Code != http.StatusOK || len(disp.triggeredCompoundRevise) != 3 {
+		t.Fatalf("compound.enabled=false repo should not trigger compound-revise, got %+v", disp.triggeredCompoundRevise)
 	}
 }

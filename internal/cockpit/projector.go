@@ -19,6 +19,7 @@ const (
 	workflowBugFlow         = "bug-flow"
 	workflowExploratoryFlow = "exploratory-flow"
 	workflowCompoundFlow    = "compound-flow"
+	workflowCompoundRevise  = "compound-revise"
 	workflowFeedbackFlow    = "feedback-flow"
 
 	statusQueued    = "QUEUED"
@@ -769,7 +770,7 @@ func fallbackIssueID(rc runContext) string {
 	switch rc.workflow {
 	case workflowExploratoryFlow:
 		return "QA SWEEP"
-	case workflowCompoundFlow:
+	case workflowCompoundFlow, workflowCompoundRevise:
 		return "COMPOUND"
 	case workflowFeedbackFlow:
 		return feedbackFallbackIssueID(rc)
@@ -787,6 +788,8 @@ func fallbackRunTitle(rc runContext) string {
 		return "Verify Testing queue & adversarial QA pass"
 	case workflowCompoundFlow:
 		return "Daily trace friction mining & instruction compounding"
+	case workflowCompoundRevise:
+		return "Address compound PR review feedback"
 	case workflowFeedbackFlow:
 		return feedbackFallbackTitle(rc)
 	default:
@@ -939,6 +942,8 @@ func normalizeWorkflowName(raw, displayName string) string {
 			return workflowExploratoryFlow
 		case strings.Contains(lower, workflowCompoundFlow):
 			return workflowCompoundFlow
+		case strings.Contains(lower, workflowCompoundRevise):
+			return workflowCompoundRevise
 		case strings.Contains(lower, workflowFeedbackFlow):
 			return workflowFeedbackFlow
 		}
@@ -984,6 +989,10 @@ func phaseSpecsForWorkflow(workflow string) []phaseSpec {
 	case workflowCompoundFlow:
 		return []phaseSpec{
 			{key: "compound", label: "COMPOUND", title: "Compound Phase Ledger", tasks: []string{"mine-traces", "propose-compound", "eval-gate", "open-compound-pr"}},
+		}
+	case workflowCompoundRevise:
+		return []phaseSpec{
+			{key: "compound", label: "COMPOUND", title: "Compound PR Revision Ledger", tasks: []string{"triage-compound-pr", "revise-compound", "eval-and-update-pr"}},
 		}
 	case workflowFeedbackFlow:
 		return []phaseSpec{
@@ -1593,7 +1602,7 @@ func buildArtifacts(rc runContext) []ArtifactMicro {
 			makeLinearArtifact(linearURL),
 			makePRArtifact("code", "Code", rc.codePRNumber, codeURL),
 		}
-	case workflowCompoundFlow:
+	case workflowCompoundFlow, workflowCompoundRevise:
 		return []ArtifactMicro{
 			makePRArtifact("code", "Code", rc.codePRNumber, codeURL),
 		}
@@ -1750,7 +1759,7 @@ func deriveRepoPullsURL(rc runContext) string {
 
 func effectiveExecutionSlot(rc runContext) string {
 	switch rc.workflow {
-	case "epic-launch", "epic-reconcile", workflowCompoundFlow:
+	case "epic-launch", "epic-reconcile", workflowCompoundFlow, workflowCompoundRevise:
 		return SlotLinuxVM
 	}
 	baseSlot := SlotForCodeRunner(rc.codeRunner)
@@ -2139,6 +2148,8 @@ func deriveActiveCurrentStatus(rc runContext) string {
 		return "Running exploratory QA"
 	case workflowCompoundFlow:
 		return "Mining trace friction"
+	case workflowCompoundRevise:
+		return "Revising compound PR"
 	case workflowFeedbackFlow:
 		return "Ingesting feedback"
 	default:

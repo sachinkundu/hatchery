@@ -138,6 +138,9 @@ const (
     },
     "rationale": {
       "type": "string"
+    },
+    "reply": {
+      "type": "string"
     }
   },
   "required": ["summary", "target_layer", "changed_files", "rationale"]

@@ -17,11 +17,16 @@ type githubWebhookEnvelope struct {
 		Login string `json:"login"`
 	} `json:"sender"`
 	PullRequest *struct {
-		Number int  `json:"number"`
-		Merged bool `json:"merged"`
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Merged bool   `json:"merged"`
+		Head   *struct {
+			Ref string `json:"ref"`
+		} `json:"head"`
 	} `json:"pull_request"`
 	Issue *struct {
 		Number      int             `json:"number"`
+		Title       string          `json:"title"`
 		PullRequest json.RawMessage `json:"pull_request"`
 	} `json:"issue"`
 	Review *struct {
@@ -138,12 +143,12 @@ func classifyGitHubPRWebhook(normEvent, repo, sender string, env githubWebhookEn
 		if action == "closed" && env.PullRequest.Merged {
 			action = "merged"
 		}
-		return newGitHubPREvent(repo, env.PullRequest.Number, normEvent, action, sender)
+		return newGitHubPREvent(repo, env.PullRequest.Number, normEvent, action, sender, extractGitHubPRHead(env), extractGitHubPRTitle(env))
 	case "pull_request_review":
 		if env.PullRequest == nil || env.PullRequest.Number <= 0 || !strings.EqualFold(env.Action, "submitted") {
 			return ClassifiedWebhook{Kind: WebhookActionIgnore, Reason: "pull_request_review not submitted"}
 		}
-		return newGitHubPREvent(repo, env.PullRequest.Number, normEvent, githubReviewAction(env.Review), sender)
+		return newGitHubPREvent(repo, env.PullRequest.Number, normEvent, githubReviewAction(env.Review), sender, extractGitHubPRHead(env), extractGitHubPRTitle(env))
 	case "pull_request_review_comment":
 		return classifyGitHubReviewComment(normEvent, repo, sender, env)
 	case "issue_comment":
@@ -157,28 +162,47 @@ func classifyGitHubReviewComment(normEvent, repo, sender string, env githubWebho
 	if env.PullRequest == nil || env.PullRequest.Number <= 0 || !strings.EqualFold(env.Action, "created") {
 		return ClassifiedWebhook{Kind: WebhookActionIgnore, Reason: "pull_request_review_comment not created"}
 	}
-	return newGitHubPREvent(repo, env.PullRequest.Number, normEvent, "comment", sender)
+	return newGitHubPREvent(repo, env.PullRequest.Number, normEvent, "comment", sender, extractGitHubPRHead(env), extractGitHubPRTitle(env))
 }
 
 func classifyGitHubIssueComment(normEvent, repo, sender string, env githubWebhookEnvelope) ClassifiedWebhook {
 	if env.Issue == nil || env.Issue.Number <= 0 || len(env.Issue.PullRequest) == 0 || !strings.EqualFold(env.Action, "created") {
 		return ClassifiedWebhook{Kind: WebhookActionIgnore, Reason: "issue_comment not on PR"}
 	}
-	return newGitHubPREvent(repo, env.Issue.Number, normEvent, "comment", sender)
+	return newGitHubPREvent(repo, env.Issue.Number, normEvent, "comment", sender, extractGitHubPRHead(env), extractGitHubPRTitle(env))
 }
 
-func newGitHubPREvent(repo string, number int, eventType, action, author string) ClassifiedWebhook {
+func newGitHubPREvent(repo string, number int, eventType, action, author, headBranch, prTitle string) ClassifiedWebhook {
 	return ClassifiedWebhook{
 		Kind:   WebhookActionPREvent,
 		Reason: fmt.Sprintf("github PR #%d %s (%s)", number, eventType, action),
 		PREvent: &PRWebhookEvent{
-			Repo:      repo,
-			PRNumber:  number,
-			EventType: eventType,
-			Action:    action,
-			Author:    author,
+			Repo:       repo,
+			PRNumber:   number,
+			EventType:  eventType,
+			Action:     action,
+			Author:     author,
+			HeadBranch: headBranch,
+			PRTitle:    prTitle,
 		},
 	}
+}
+
+func extractGitHubPRHead(env githubWebhookEnvelope) string {
+	if env.PullRequest != nil && env.PullRequest.Head != nil {
+		return strings.TrimSpace(env.PullRequest.Head.Ref)
+	}
+	return ""
+}
+
+func extractGitHubPRTitle(env githubWebhookEnvelope) string {
+	if env.PullRequest != nil && strings.TrimSpace(env.PullRequest.Title) != "" {
+		return strings.TrimSpace(env.PullRequest.Title)
+	}
+	if env.Issue != nil && strings.TrimSpace(env.Issue.Title) != "" {
+		return strings.TrimSpace(env.Issue.Title)
+	}
+	return ""
 }
 
 func githubReviewAction(review *struct {

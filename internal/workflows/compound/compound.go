@@ -84,6 +84,7 @@ type compoundProposal struct {
 	ChangedFiles     []string `json:"changed_files"`
 	RegressionTaskID string   `json:"regression_task_id,omitempty"`
 	Rationale        string   `json:"rationale"`
+	Reply            string   `json:"reply,omitempty"`
 }
 
 type compoundTargetState struct {
@@ -583,6 +584,7 @@ func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int,
 		"prompts",
 		"evals/tasks",
 		"Makefile",
+		"scripts",
 		".golangci.yml",
 		".forgejo/workflows",
 	}
@@ -740,26 +742,34 @@ func isAllowedCompoundPathWithExtras(rawPath, extraAllowed, evalTasksDir string)
 
 func isAllowedCompoundPath(rawPath string) bool {
 	trimmed := strings.TrimSpace(strings.ReplaceAll(rawPath, `\`, "/"))
-	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || slices.Contains(strings.Split(trimmed, "/"), "..") {
 		return false
 	}
 	cleaned := path.Clean(trimmed)
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
 		return false
 	}
+	return isAllowedExactOrDirCompoundPath(cleaned) ||
+		isAllowedSingleLevelCompoundFile(cleaned, "prompts/", "", ".tmpl") ||
+		isAllowedSingleLevelCompoundFile(cleaned, "scripts/", "check-", ".sh")
+}
+
+func isAllowedExactOrDirCompoundPath(cleaned string) bool {
 	switch cleaned {
 	case "AGENTS.md", "openspec/config.yaml", "Makefile", ".golangci.yml":
 		return true
 	}
-	if strings.HasPrefix(cleaned, ".agents/") ||
+	return strings.HasPrefix(cleaned, ".agents/") ||
 		strings.HasPrefix(cleaned, "evals/tasks/") ||
-		strings.HasPrefix(cleaned, ".forgejo/workflows/") {
-		return true
+		strings.HasPrefix(cleaned, ".forgejo/workflows/")
+}
+
+func isAllowedSingleLevelCompoundFile(cleaned, dirPrefix, filePrefix, suffix string) bool {
+	rest, ok := strings.CutPrefix(cleaned, dirPrefix)
+	if !ok || strings.Contains(rest, "/") {
+		return false
 	}
-	if strings.HasPrefix(cleaned, "prompts/") && strings.HasSuffix(cleaned, ".tmpl") && !strings.Contains(strings.TrimPrefix(cleaned, "prompts/"), "/") {
-		return true
-	}
-	return false
+	return strings.HasPrefix(rest, filePrefix) && strings.HasSuffix(rest, suffix)
 }
 
 func extractNewCompoundTaskIDsFromDir(changedFiles []string, evalTasksDir string) []string {
@@ -829,6 +839,7 @@ func parseCompoundProposal(raw string) (compoundProposal, error) {
 	prop.TargetLayer = strings.TrimSpace(prop.TargetLayer)
 	prop.Rationale = strings.TrimSpace(prop.Rationale)
 	prop.RegressionTaskID = strings.TrimSpace(prop.RegressionTaskID)
+	prop.Reply = strings.TrimSpace(prop.Reply)
 	return prop, nil
 }
 

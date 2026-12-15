@@ -208,7 +208,7 @@ func TestRuntimeTriggerConstructorsAndRegisterAllWorkflows(t *testing.T) {
 	}
 
 	all := registerAllWorkflows(client, rt)
-	if len(all) != 7 {
-		t.Fatalf("registerAllWorkflows count = %d, want 7", len(all))
+	if len(all) != 8 {
+		t.Fatalf("registerAllWorkflows count = %d, want 8", len(all))
 	}
 }

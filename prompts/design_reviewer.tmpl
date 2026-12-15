@@ -33,7 +33,7 @@ Inspect `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, repository
    - Return `"revise"` if any of the following fail:
      - `{{ .ChangeDir }}/design.md` is missing the `## iOS UI/UX, SwiftUI Motion & Tactile Delight Specification` section or omits exact design-token mapping, SwiftUI spring/transition choreography, `sensoryFeedback` haptics, Dynamic Type / safe-area rules, or a grounded named iOS product + `mobbin_url` precedent table.
      - Off-system styling, raw ad-hoc hex colors, or magic spacing numbers were invented instead of strictly using {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system{{ end }} tokens.
-     - Any core iOS screen state is missing, blank, clipped, or garbled across Default, Active/Focused/Expanded, inviting & actionable Empty State, Loading/Skeleton, Error/Offline recovery, or Dark/Light semantic appearance parity.
+     - Any core iOS screen state is missing, blank, clipped, or garbled across Default, Active/Focused/Expanded, inviting & actionable Empty State, Loading/Skeleton, Error/Offline recovery, or Dark/Light semantic appearance parity (skip Dark Mode checks when the project's design system or `openspec/config.yaml` declares a light-only or single-appearance palette).
      - No looping animated `*-motion.webp` storyboard exists under `.hatchery/design/design/assets/` (or `.hatchery/design/design/walkthrough.md` is missing or has broken asset links).
      - The approved proposal direction or human proposal approval notes (`ProposalHumanNotes`) were ignored or contradicted.
      - Specified animations are gimmicky, sterile/omitted where transitions matter, or slow/blocking (`>400ms` or blocking user input).

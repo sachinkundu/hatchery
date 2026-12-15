@@ -35,6 +35,7 @@ type hatchetDispatcher interface {
 	TriggerEpicLaunch(ctx context.Context, payload linear.TriggerPayload) (string, error)
 	TriggerEpicReconcile(ctx context.Context, payload linear.EpicReconcilePayload) (string, error)
 	TriggerFeedbackFlow(ctx context.Context, payload feedback.TriggerPayload) (string, error)
+	TriggerCompoundRevise(ctx context.Context, payload forge.CompoundRevisePayload) (string, error)
 	PushHumanResponse(ctx context.Context, payload linear.HumanResponsePayload) error
 	PushForgePREvent(ctx context.Context, payload forge.PRWebhookEvent) error
 	PushForgeCIEvent(ctx context.Context, payload forge.CIWebhookEvent) error
@@ -208,11 +209,12 @@ func (b *bridge) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 type forgeRepoMatch struct {
-	repo      string
-	botUser   string
-	env       string
-	stagingCD bool
-	tracked   bool
+	repo            string
+	botUser         string
+	env             string
+	stagingCD       bool
+	compoundEnabled bool
+	tracked         bool
 }
 
 func (b *bridge) resolveForgeRepo(body []byte) forgeRepoMatch {
@@ -232,11 +234,12 @@ func (b *bridge) resolveForgeRepo(body []byte) forgeRepoMatch {
 		cfg := b.router.Projects[name]
 		if strings.EqualFold(strings.Trim(strings.TrimSpace(cfg.Repo), "/"), repo) {
 			return forgeRepoMatch{
-				repo:      repo,
-				botUser:   cfg.BotUsername,
-				env:       cfg.EffectiveEnv(),
-				stagingCD: cfg.StagingCD,
-				tracked:   true,
+				repo:            repo,
+				botUser:         cfg.BotUsername,
+				env:             cfg.EffectiveEnv(),
+				stagingCD:       cfg.StagingCD,
+				compoundEnabled: cfg.Compound.Enabled,
+				tracked:         true,
 			}
 		}
 	}
@@ -277,6 +280,7 @@ func (b *bridge) dispatchForge(ctx context.Context, w http.ResponseWriter, match
 		}
 		log.Printf("pushed %s env=%s repo=%s pr=#%d action=%s author=%s",
 			forge.PREventKey, envLabel, classified.PREvent.Repo, classified.PREvent.PRNumber, classified.PREvent.Action, classified.PREvent.Author)
+		b.maybeTriggerCompoundRevise(ctx, disp, envLabel, match, *classified.PREvent)
 		if match.stagingCD && classified.PREvent.Action == "merged" && b.cdSyncer != nil {
 			go b.nudgeCDSync(context.WithoutCancel(ctx))
 		}
@@ -291,6 +295,38 @@ func (b *bridge) dispatchForge(ctx context.Context, w http.ResponseWriter, match
 			forge.CIStatusEventKey, envLabel, classified.CIEvent.Repo, classified.CIEvent.SHA, classified.CIEvent.State)
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ok", Action: string(classified.Kind), Reason: classified.Reason})
 	}
+}
+
+func (b *bridge) maybeTriggerCompoundRevise(ctx context.Context, disp hatchetDispatcher, envLabel string, match forgeRepoMatch, evt forge.PRWebhookEvent) {
+	if !shouldTriggerCompoundRevise(match, evt, b.prStates) {
+		return
+	}
+	payload := forge.CompoundRevisePayload{
+		Repo:        evt.Repo,
+		PRNumber:    evt.PRNumber,
+		EventAction: evt.Action,
+		Author:      evt.Author,
+	}
+	runID, err := disp.TriggerCompoundRevise(ctx, payload)
+	if err != nil {
+		log.Printf("hatchet trigger %s (env=%s repo=%s pr=#%d) failed: %v",
+			forge.CompoundReviseWorkflowName, envLabel, evt.Repo, evt.PRNumber, err)
+		return
+	}
+	log.Printf("triggered %s env=%s repo=%s pr=#%d action=%s run=%s",
+		forge.CompoundReviseWorkflowName, envLabel, evt.Repo, evt.PRNumber, evt.Action, runID)
+}
+
+func shouldTriggerCompoundRevise(match forgeRepoMatch, evt forge.PRWebhookEvent, states *prStateStore) bool {
+	if !match.compoundEnabled || evt.PRNumber <= 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(evt.Action)) {
+	case "approved", "request_changes", "comment":
+	default:
+		return false
+	}
+	return isCompoundPRIdentity(evt.HeadBranch, evt.PRTitle) || states.isCompoundPR(evt.Repo, evt.PRNumber)
 }
 
 func (b *bridge) nudgeCDSync(parentCtx context.Context) {

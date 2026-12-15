@@ -20,8 +20,10 @@ const (
 )
 
 type prStateEntry struct {
-	State     string    `json:"state"`
-	UpdatedAt time.Time `json:"updated_at"`
+	State      string    `json:"state"`
+	HeadBranch string    `json:"head_branch,omitempty"`
+	Title      string    `json:"title,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 type prStateResponse struct {
@@ -96,12 +98,17 @@ func prStateKey(repo string, number int) string {
 	return strings.ToLower(strings.Trim(strings.TrimSpace(repo), "/")) + "#" + strconv.Itoa(number)
 }
 
-func (s *prStateStore) record(repo string, number int, state string) {
+func (s *prStateStore) recordMeta(repo string, number int, state, headBranch, title string) {
 	if s == nil || strings.TrimSpace(repo) == "" || number <= 0 {
 		return
 	}
 	normState := strings.ToLower(strings.TrimSpace(state))
-	if normState != "open" && normState != "merged" && normState != "closed" {
+	if normState != "" && normState != "open" && normState != "merged" && normState != "closed" {
+		normState = ""
+	}
+	head := strings.TrimSpace(headBranch)
+	cleanTitle := strings.TrimSpace(title)
+	if normState == "" && head == "" && cleanTitle == "" {
 		return
 	}
 	key := prStateKey(repo, number)
@@ -110,9 +117,38 @@ func (s *prStateStore) record(repo string, number int, state string) {
 	if s.entries == nil {
 		s.entries = make(map[string]prStateEntry)
 	}
-	s.entries[key] = prStateEntry{State: normState, UpdatedAt: s.now()}
+	entry := s.entries[key]
+	if normState != "" {
+		entry.State = normState
+	}
+	if head != "" {
+		entry.HeadBranch = head
+	}
+	if cleanTitle != "" {
+		entry.Title = cleanTitle
+	}
+	entry.UpdatedAt = s.now()
+	s.entries[key] = entry
 	s.trimLocked()
 	_ = s.persistLocked()
+}
+
+func (s *prStateStore) isCompoundPR(repo string, number int) bool {
+	if s == nil || strings.TrimSpace(repo) == "" || number <= 0 {
+		return false
+	}
+	key := prStateKey(repo, number)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.entries[key]
+	return isCompoundPRIdentity(entry.HeadBranch, entry.Title)
+}
+
+func isCompoundPRIdentity(headBranch, title string) bool {
+	if strings.EqualFold(strings.TrimSpace(headBranch), "hatchery/compound") {
+		return true
+	}
+	return strings.HasPrefix(strings.TrimSpace(title), "[Compound")
 }
 
 func (s *prStateStore) get(repo string, number int) string {
@@ -167,34 +203,53 @@ func (b *bridge) recordPRStateFromWebhook(repo string, body []byte) {
 	if b.prStates == nil || strings.TrimSpace(repo) == "" {
 		return
 	}
-	num, state := parseWebhookPRState(body)
-	if num <= 0 || state == "" {
+	num, state, head, title := parseWebhookPRMeta(body)
+	if num <= 0 {
 		return
 	}
-	b.prStates.record(repo, num, state)
+	b.prStates.recordMeta(repo, num, state, head, title)
 }
 
-func parseWebhookPRState(body []byte) (int, string) {
+func parseWebhookPRMeta(body []byte) (int, string, string, string) {
 	var payload struct {
 		Action      string `json:"action"`
 		Number      int    `json:"number"`
 		PullRequest *struct {
 			Number int    `json:"number"`
+			Title  string `json:"title"`
 			State  string `json:"state"`
 			Merged bool   `json:"merged"`
+			Head   *struct {
+				Ref string `json:"ref"`
+			} `json:"head"`
 		} `json:"pull_request"`
+		Issue *struct {
+			Number      int             `json:"number"`
+			Title       string          `json:"title"`
+			PullRequest json.RawMessage `json:"pull_request"`
+		} `json:"issue"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil || payload.PullRequest == nil {
-		return 0, ""
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return 0, "", "", ""
 	}
-	num := payload.PullRequest.Number
-	if num <= 0 {
-		num = payload.Number
+	if payload.PullRequest != nil {
+		num := payload.PullRequest.Number
+		if num <= 0 {
+			num = payload.Number
+		}
+		if num <= 0 {
+			return 0, "", "", ""
+		}
+		head := ""
+		if payload.PullRequest.Head != nil {
+			head = strings.TrimSpace(payload.PullRequest.Head.Ref)
+		}
+		return num, classifyWebhookPRState(payload.Action, payload.PullRequest.State, payload.PullRequest.Merged), head, strings.TrimSpace(payload.PullRequest.Title)
 	}
-	if num <= 0 {
-		return 0, ""
+	if payload.Issue != nil && payload.Issue.Number > 0 && len(payload.Issue.PullRequest) > 0 && string(payload.Issue.PullRequest) != "null" {
+		return payload.Issue.Number, "", "", strings.TrimSpace(payload.Issue.Title)
 	}
-	return num, classifyWebhookPRState(payload.Action, payload.PullRequest.State, payload.PullRequest.Merged)
+	return 0, "", "", ""
 }
 
 func classifyWebhookPRState(action, rawState string, merged bool) string {

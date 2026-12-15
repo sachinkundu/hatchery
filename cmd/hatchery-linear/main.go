@@ -69,6 +69,10 @@ func (a hatchetAdapter) TriggerFeedbackFlow(ctx context.Context, payload feedbac
 	return runRefID(a.client.RunNoWait(ctx, feedback.WorkflowName, payload))
 }
 
+func (a hatchetAdapter) TriggerCompoundRevise(ctx context.Context, payload forge.CompoundRevisePayload) (string, error) {
+	return runRefID(a.client.RunNoWait(ctx, forge.CompoundReviseWorkflowName, payload))
+}
+
 func (a hatchetAdapter) PushHumanResponse(ctx context.Context, payload linear.HumanResponsePayload) error {
 	return a.client.Events().Push(ctx, humanEventKey, payload)
 }
