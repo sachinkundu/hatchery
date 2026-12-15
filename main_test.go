@@ -19,7 +19,21 @@ import (
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
 	"hatchery/internal/trajectory"
+	"hatchery/internal/workflowrt"
+	"hatchery/internal/workflowrt/flowtest"
 )
+
+type rewriteHostTransport struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (r *rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.URL.Scheme = r.target.Scheme
+	clone.URL.Host = r.target.Host
+	return r.base.RoundTrip(clone)
+}
 
 func TestNewDevFlowRuntimeModelsAndEnvWiring(t *testing.T) {
 	t.Setenv("HATCHERY_PROJECTS_FILE", "")
@@ -31,15 +45,18 @@ func TestNewDevFlowRuntimeModelsAndEnvWiring(t *testing.T) {
 		t.Setenv("HATCHERY_ENV", "")
 		t.Setenv(models.EnvModelsFile, "")
 
-		rt, err := newDevFlowRuntime(nil, &http.Client{}, nil)
+		rt, err := newWorkerRuntime(nil, &http.Client{}, nil)
 		if err != nil {
-			t.Fatalf("newDevFlowRuntime: %v", err)
+			t.Fatalf("newWorkerRuntime: %v", err)
 		}
-		if rt.workerEnv != linear.EnvProd {
-			t.Fatalf("workerEnv = %q, want %q", rt.workerEnv, linear.EnvProd)
+		if rt.WorkerEnv != linear.EnvProd {
+			t.Fatalf("WorkerEnv = %q, want %q", rt.WorkerEnv, linear.EnvProd)
 		}
-		if rt.modelsFile != models.DefaultModelsFile {
-			t.Fatalf("modelsFile = %q, want %q", rt.modelsFile, models.DefaultModelsFile)
+		if rt.ModelsFile != models.DefaultModelsFile {
+			t.Fatalf("ModelsFile = %q, want %q", rt.ModelsFile, models.DefaultModelsFile)
+		}
+		if rt.EvalGate == nil {
+			t.Fatal("expected EvalGate to be wired")
 		}
 	})
 
@@ -48,24 +65,24 @@ func TestNewDevFlowRuntimeModelsAndEnvWiring(t *testing.T) {
 		t.Setenv("HATCHERY_ENV", "staging")
 		t.Setenv(models.EnvModelsFile, "  "+customPath+"  ")
 
-		rt, err := newDevFlowRuntime(nil, &http.Client{}, nil)
+		rt, err := newWorkerRuntime(nil, &http.Client{}, nil)
 		if err != nil {
-			t.Fatalf("newDevFlowRuntime: %v", err)
+			t.Fatalf("newWorkerRuntime: %v", err)
 		}
-		if rt.workerEnv != linear.EnvStaging {
-			t.Fatalf("workerEnv = %q, want %q", rt.workerEnv, linear.EnvStaging)
+		if rt.WorkerEnv != linear.EnvStaging {
+			t.Fatalf("WorkerEnv = %q, want %q", rt.WorkerEnv, linear.EnvStaging)
 		}
-		if rt.modelsFile != customPath {
-			t.Fatalf("modelsFile = %q, want %q", rt.modelsFile, customPath)
+		if rt.ModelsFile != customPath {
+			t.Fatalf("ModelsFile = %q, want %q", rt.ModelsFile, customPath)
 		}
 	})
 
-	t.Run("zero-value devFlowRuntime stays deterministic on built-in all-ultra fallback", func(t *testing.T) {
+	t.Run("zero-value Runtime stays deterministic on built-in all-ultra fallback", func(t *testing.T) {
 		t.Setenv(models.EnvModelsFile, "")
-		var rt devFlowRuntime
-		cfg, err := rt.loadModelsConfig()
+		var rt workflowrt.Runtime
+		cfg, err := rt.LoadModelsConfig()
 		if err != nil {
-			t.Fatalf("loadModelsConfig: %v", err)
+			t.Fatalf("LoadModelsConfig: %v", err)
 		}
 		if got := cfg.Envs[models.EnvProd].ActiveProfile; got != models.ProfileAllUltra {
 			t.Fatalf("zero-value active_profile = %q, want %q", got, models.ProfileAllUltra)
@@ -111,14 +128,14 @@ func TestStandaloneSandboxJobMeliousTelemetry(t *testing.T) {
 	defer func() { _ = tp.Shutdown(context.Background()) }()
 
 	trajDir := t.TempDir()
-	rt := devFlowRuntime{
-		sandbox:       httpSandboxRunner{client: sandboxHTTP},
-		tracer:        tp.Tracer("hatchery-test"),
-		trajectoryDir: trajDir,
+	rt := workflowrt.Runtime{
+		Sandbox:       workflowrt.HTTPSandboxRunner{Client: sandboxHTTP},
+		Tracer:        tp.Tracer("hatchery-test"),
+		TrajectoryDir: trajDir,
 	}
 
-	hctx := newFakeHatchetContext(context.Background(), runID)
-	res, err := runStandaloneSandboxJob(hctx, sandboxHTTP, rt, workspaceInput{
+	hctx := flowtest.NewFakeHatchetContext(context.Background(), runID)
+	res, err := workflowrt.RunStandaloneSandboxJob(hctx, sandboxHTTP, rt, workflowrt.WorkspaceInput{
 		Command:     `opencode run --standalone --format json --auto --archived --model "$HATCHERY_MODEL" "hello"`,
 		Stage:       "mel-smoke",
 		Cycle:       1,
@@ -126,7 +143,7 @@ func TestStandaloneSandboxJobMeliousTelemetry(t *testing.T) {
 		Credentials: []string{microvm.CredentialMelious},
 	})
 	if err != nil || res.State != "completed" {
-		t.Fatalf("runStandaloneSandboxJob(melious) = (%+v, %v)", res, err)
+		t.Fatalf("RunStandaloneSandboxJob(melious) = (%+v, %v)", res, err)
 	}
 
 	rawATIF, err := os.ReadFile(filepath.Join(trajDir, runID+"-mel-smoke-1.atif.json"))
@@ -151,42 +168,47 @@ func TestStandaloneSandboxJobMeliousTelemetry(t *testing.T) {
 		t.Fatalf("missing opencode.mel-smoke span in %d spans", len(memExp.GetSpans()))
 	}
 
-	if !looksLikeAgentTrajectoryStream(`{"type":"step_start","sessionID":"ses_partial"}`) {
+	if !workflowrt.LooksLikeAgentTrajectoryStream(`{"type":"step_start","sessionID":"ses_partial"}`) {
 		t.Fatal("expected OpenCode JSONL line with sessionID+type to be detected")
 	}
-	if looksLikeAgentTrajectoryStream("plain text output without json") {
+	if workflowrt.LooksLikeAgentTrajectoryStream("plain text output without json") {
 		t.Fatal("plain text output must not be detected as trajectory stream")
 	}
 }
 
-func TestRuntimeTriggerConstructorsAndExtractWorkflowRunID(t *testing.T) {
-	if id, err := extractWorkflowRunID(nil, nil); err != nil || id != "" {
-		t.Fatalf("extractWorkflowRunID(nil, nil) = (%q, %v), want (\"\", nil)", id, err)
+func TestRuntimeTriggerConstructorsAndRegisterAllWorkflows(t *testing.T) {
+	if id, err := workflowrt.ExtractWorkflowRunID(nil, nil); err != nil || id != "" {
+		t.Fatalf("ExtractWorkflowRunID(nil, nil) = (%q, %v), want (\"\", nil)", id, err)
 	}
 
-	if newDevFlowTrigger(nil) != nil ||
-		newBugFlowTrigger(nil) != nil ||
-		newEpicReconcileTrigger(nil) != nil ||
-		newExploratoryFlowTrigger(nil) != nil {
+	if workflowrt.NewDevFlowTrigger(nil) != nil ||
+		workflowrt.NewBugFlowTrigger(nil) != nil ||
+		workflowrt.NewEpicReconcileTrigger(nil) != nil ||
+		workflowrt.NewExploratoryFlowTrigger(nil) != nil {
 		t.Fatal("expected nil triggers when Hatchet client is nil")
 	}
 
-	client := newTestHatchetClient(t)
+	client := flowtest.NewTestHatchetClient(t)
 	t.Setenv("HATCHERY_PROJECTS_FILE", "")
 	t.Setenv("LINEAR_CLIENT_ID", "")
 	t.Setenv("LINEAR_CLIENT_SECRET", "")
 	t.Setenv("FORGEJO_TOKEN", "test-token")
 	t.Setenv("HATCHERY_ENV", "staging")
 
-	rt, err := newDevFlowRuntime(client, &http.Client{}, nil)
+	rt, err := newWorkerRuntime(client, &http.Client{}, nil)
 	if err != nil {
-		t.Fatalf("newDevFlowRuntime(non-nil client): %v", err)
+		t.Fatalf("newWorkerRuntime(non-nil client): %v", err)
 	}
-	if rt.triggerDevFlow == nil || rt.triggerBugFlow == nil || rt.triggerEpicReconcile == nil || rt.triggerExploratoryFlow == nil {
+	if rt.TriggerDevFlow == nil || rt.TriggerBugFlow == nil || rt.TriggerEpicReconcile == nil || rt.TriggerExploratoryFlow == nil {
 		t.Fatal("expected all workflow triggers to be wired when Hatchet client is non-nil")
 	}
-	sr, ok := rt.sandbox.(httpSandboxRunner)
-	if !ok || sr.tenantEnv != linear.EnvStaging {
-		t.Fatalf("expected httpSandboxRunner with tenantEnv=%q, got %#v", linear.EnvStaging, rt.sandbox)
+	sr, ok := rt.Sandbox.(workflowrt.HTTPSandboxRunner)
+	if !ok || sr.TenantEnv != linear.EnvStaging {
+		t.Fatalf("expected HTTPSandboxRunner with TenantEnv=%q, got %#v", linear.EnvStaging, rt.Sandbox)
+	}
+
+	all := registerAllWorkflows(client, rt)
+	if len(all) != 7 {
+		t.Fatalf("registerAllWorkflows count = %d, want 7", len(all))
 	}
 }

@@ -1,0 +1,1033 @@
+package devflow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
+	"hatchery/internal/cockpit"
+	"hatchery/internal/forge"
+	"hatchery/internal/microvm"
+	"hatchery/internal/prompts"
+	"hatchery/internal/trajectory"
+	"hatchery/internal/workflowrt"
+)
+
+func archiveChangeConcurrency() *hatchet.Concurrency {
+	one := int32(1)
+	roundRobin := hatchet.GroupRoundRobin
+	return &hatchet.Concurrency{
+		Expression:    workflowrt.BugFlowRepoConcurrencyExpr,
+		MaxRuns:       &one,
+		LimitStrategy: &roundRobin,
+	}
+}
+
+func archiveChangeTaskOpts(parents ...*hatchet.Task) []hatchet.TaskOption {
+	return append(workflowrt.SandboxTaskOpts(parents...), hatchet.WithConcurrency(archiveChangeConcurrency()))
+}
+
+func Register(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBase {
+	wf, _ := buildDevFlow(client, rt)
+	return wf
+}
+
+func WrapResolvedDurableTask(
+	rt workflowrt.Runtime,
+	parent *hatchet.Task,
+	fn func(hatchet.DurableContext, workflowrt.DevFlowInput, *hatchet.Task, workflowrt.Runtime) (workflowrt.DevFlowState, error),
+) func(hatchet.DurableContext, workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
+	return func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
+		state, stateErr := workflowrt.ReadParentState(ctx, parent)
+		if stateErr == nil && state.ResolvedModels != (workflowrt.DevFlowModels{}) {
+			in := raw.WithBaseDefaults()
+			in.Models = state.ResolvedModels
+			return fn(ctx, in, parent, rt.WithLinearFor(in.SkipLinear))
+		}
+		in, err := rt.ResolveDevFlowInput(raw, "")
+		if err != nil {
+			return workflowrt.DevFlowState{}, err
+		}
+		return fn(ctx, in, parent, rt.WithLinearFor(in.SkipLinear))
+	}
+}
+
+func buildDevFlow(client *hatchet.Client, rt workflowrt.Runtime) (hatchet.WorkflowBase, []*hatchet.Task) {
+	wf := client.NewWorkflow("dev-flow")
+
+	intake := wf.NewTask("intake", func(ctx hatchet.Context, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
+		return handleIntake(ctx, raw, rt.WithLinearFor(raw.SkipLinear))
+	}, workflowrt.SandboxTaskOpts()...)
+
+	proposeAndReview := wf.NewDurableTask("propose-and-review", WrapResolvedDurableTask(rt, intake, handleProposeAndReview), workflowrt.SandboxTaskOpts(intake)...)
+
+	designAndReview := wf.NewDurableTask("design-and-review", WrapResolvedDurableTask(rt, proposeAndReview, handleDesignAndReview), workflowrt.SandboxTaskOpts(proposeAndReview)...)
+
+	specsAndTasks := wf.NewDurableTask("specs-and-tasks", WrapResolvedDurableTask(rt, designAndReview, handleSpecsAndTasks), workflowrt.SandboxTaskOpts(designAndReview)...)
+
+	planDemo := wf.NewDurableTask("plan-demo", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
+		return handlePlanDemo(ctx, raw, specsAndTasks, rt.WithLinearFor(raw.SkipLinear))
+	}, workflowrt.SandboxTaskOpts(specsAndTasks)...)
+
+	openWIPPR := wf.NewTask(workflowrt.DevFlowOpenWIPPRNode, func(ctx hatchet.Context, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
+		return handleOpenWIPPR(ctx, raw, planDemo, rt.WithLinearFor(raw.SkipLinear))
+	}, workflowrt.SandboxTaskOpts(planDemo)...)
+
+	applyChange := wf.NewDurableTask("apply-change", WrapResolvedDurableTask(rt, openWIPPR, handleApplyChange), workflowrt.SandboxTaskOpts(openWIPPR)...)
+
+	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
+		return handleCIAndFix(ctx, raw, applyChange, rt.WithLinearFor(raw.SkipLinear))
+	}, workflowrt.SandboxTaskOpts(applyChange)...)
+
+	codeReview := wf.NewDurableTask("code-review", WrapResolvedDurableTask(rt, ciAndFix, handleCodeReview), workflowrt.SandboxTaskOpts(ciAndFix)...)
+
+	prReview := wf.NewDurableTask("pr-review", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
+		return handlePRReview(ctx, raw, codeReview, rt.WithLinearFor(raw.SkipLinear))
+	}, workflowrt.SandboxTaskOpts(codeReview)...)
+
+	archiveChange := wf.NewDurableTask("archive-change", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
+		return handleArchiveChange(ctx, raw, prReview, rt.WithLinearFor(raw.SkipLinear))
+	}, archiveChangeTaskOpts(prReview)...)
+
+	conclude := wf.NewDurableTask("conclude", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
+		return HandleConclude(ctx, raw, archiveChange, rt.WithLinearFor(raw.SkipLinear))
+	}, workflowrt.SandboxTaskOpts(archiveChange)...)
+
+	return wf, []*hatchet.Task{
+		intake,
+		proposeAndReview,
+		designAndReview,
+		specsAndTasks,
+		planDemo,
+		openWIPPR,
+		applyChange,
+		ciAndFix,
+		codeReview,
+		prReview,
+		archiveChange,
+		conclude,
+	}
+}
+
+func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if rt.Sandbox == nil {
+		return workflowrt.DevFlowState{}, errors.New("intake: sandbox runner is not configured")
+	}
+	in, err := rt.ResolveDevFlowInput(raw, "")
+	if err != nil {
+		return workflowrt.DevFlowState{}, fmt.Errorf("intake: %w", err)
+	}
+	cloneURL := in.CloneURL()
+	if cloneURL == "" {
+		return workflowrt.DevFlowState{}, errors.New("intake: git_remote or vm_git_remote is required")
+	}
+
+	branch := "hatchery/" + strings.ToLower(in.IssueID)
+	changeID := workflowrt.OpenSpecChangeID(in.IssueID)
+	state := workflowrt.DevFlowState{
+		IssueID:        in.IssueID,
+		Title:          in.Title,
+		GitProvider:    in.GitProvider,
+		GitRemote:      in.GitRemote,
+		VMGitRemote:    in.VMGitRemote,
+		Repo:           in.Repo,
+		BaseBranch:     in.BaseBranch,
+		BotUsername:    in.BotUsername,
+		Branch:         branch,
+		ChangeID:       changeID,
+		ChangeDir:      workflowrt.OpenSpecChangeDir(changeID),
+		ProposalBranch: workflowrt.ProposalBranchName(in.IssueID),
+		DesignBranch:   workflowrt.DesignBranchName(in.IssueID),
+		CodeRunner:     strings.ToLower(strings.TrimSpace(in.CodeRunner)),
+		CIMode:         strings.ToLower(strings.TrimSpace(in.CIMode)),
+		SetupCommand:   strings.TrimSpace(in.SetupCommand),
+		VerifyCommand:  strings.TrimSpace(in.VerifyCommand),
+		DeveloperDir:   strings.TrimSpace(in.DeveloperDir),
+		Dockerfile:     rt.ResolveProjectDockerfile(in.Repo, in.Dockerfile),
+		StagingCD:      in.StagingCD || rt.ResolveProjectStagingCD(in.Repo),
+		UIDesign:       rt.ResolveProjectUIDesign(in.Repo, in.UIDesign),
+		SkipLinear:     in.SkipLinear,
+		ResolvedModels: in.Models,
+	}
+
+	rt = rt.WithLinearFor(state.SkipLinear)
+	if lin := rt.LinearFor(state.SkipLinear); lin != nil {
+		ic, err := workflowrt.FetchLinearIssueContext(ctx, lin, in.IssueID)
+		if err != nil {
+			return workflowrt.DevFlowState{}, fmt.Errorf("intake: fetch linear issue %s: %w", in.IssueID, err)
+		}
+		if err := workflowrt.ApplyLinearIssueContext(rt, &state, ic); err != nil {
+			return workflowrt.DevFlowState{}, fmt.Errorf("intake: prepare linear context %s: %w", in.IssueID, err)
+		}
+	} else if state.SkipLinear {
+		ctx.Log(fmt.Sprintf("[linear] skip_linear=true; skipping Linear API calls for %s", state.IssueID))
+	}
+
+	cmd := workflowrt.BuildCloneCommand(cloneURL, state.BaseBranch, state.Branch, in.GitAuthorName, in.GitAuthorEmail)
+	res, err := rt.Sandbox.RunStep(ctx, "intake", 1, microvm.Request{
+		Command:     cmd,
+		Credentials: []string{state.GitCredential()},
+	})
+	if err != nil {
+		return workflowrt.DevFlowState{}, fmt.Errorf("intake: clone repo %s: %w", state.Repo, err)
+	}
+	state.WorkspaceJobID = res.ID
+	if sha := workflowrt.ParseHeadSHA(res.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	state.Trace = append(state.Trace, "intake:clone")
+
+	if err := workflowrt.EnsureIntakeRootfsImage(ctx, rt, &state); err != nil {
+		return state, err
+	}
+	if err := workflowrt.MaterializeLinearContextBundle(ctx, rt, &state, false, workflowrt.LinearContextMaterializedTrace, state.PlanningRootfsImage()); err != nil {
+		return state, fmt.Errorf("intake: %w", err)
+	}
+
+	if err := rt.MoveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
+		return state, fmt.Errorf("intake: move linear issue to Planning: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Planning")
+	return state, nil
+}
+
+func formatOpenWIPPRComment(state workflowrt.DevFlowState) string {
+	if state.PRNumber > 0 {
+		return fmt.Sprintf("WIP Draft PR #%d opened (follow implementation commits live): %s", state.PRNumber, state.PRURL)
+	}
+	return fmt.Sprintf("WIP Draft PR opened (follow implementation commits live): %s", state.PRURL)
+}
+
+func handleOpenWIPPR(ctx hatchet.Context, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if rt.Sandbox == nil {
+		return workflowrt.DevFlowState{}, errors.New("open-wip-pr: sandbox runner is not configured")
+	}
+	if rt.Forge == nil {
+		return workflowrt.DevFlowState{}, errors.New("open-wip-pr: forge provider is not configured")
+	}
+	state, err := workflowrt.ReadParentState(ctx, parent)
+	if err != nil {
+		return workflowrt.DevFlowState{}, err
+	}
+	state.EnsureOpenSpecDefaults()
+	state.SkipLinear = state.SkipLinear || raw.SkipLinear
+	rt = rt.WithLinearFor(state.SkipLinear).WithProjectImage(state.EffectiveRootfsImage())
+
+	pushCmd := workflowrt.BuildOpenPRPushCommand(state.BaseBranch, state.Branch, state.IssueID, state.Title, state.ChangeID)
+	pushRes, err := rt.Sandbox.RunStep(ctx, workflowrt.DevFlowOpenWIPPRNode, 1, microvm.Request{
+		Command:     pushCmd,
+		ResumeFrom:  state.WorkspaceJobID,
+		Image:       state.EffectiveRootfsImage(),
+		Credentials: []string{state.GitCredential()},
+	})
+	if err != nil {
+		return state, fmt.Errorf("open-wip-pr: push branch %s: %w", state.Branch, err)
+	}
+	state.WorkspaceJobID = pushRes.ID
+	if sha := workflowrt.ParseHeadSHA(pushRes.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+
+	provider, err := rt.Forge(state.GitProvider, state.GitRemote)
+	if err != nil {
+		return state, fmt.Errorf("open-wip-pr: init forge provider: %w", err)
+	}
+	pr, err := provider.CreateDraftPR(ctx, forge.CreatePRInput{
+		Repo:  state.Repo,
+		Head:  state.Branch,
+		Base:  state.BaseBranch,
+		Title: fmt.Sprintf("%s: %s", state.IssueID, state.Title),
+		Body:  buildDraftPRBody(state),
+		Draft: true,
+	})
+	if err != nil {
+		return state, fmt.Errorf("open-wip-pr: create draft PR: %w", err)
+	}
+	state.PRNumber = pr.Number
+	state.PRURL = pr.HTMLURL
+
+	if err := rt.MoveLinear(ctx, state.IssueID, "In Progress", "Hatchery", formatOpenWIPPRComment(state)); err != nil {
+		return state, fmt.Errorf("open-wip-pr: move issue to In Progress: %w", err)
+	}
+	state.Trace = append(state.Trace, workflowrt.DevFlowOpenWIPPRNode+":"+state.PRURL, "linear:In Progress")
+	return state, nil
+}
+
+func ensureCodeWorkspace(ctx hatchet.Context, codeRT workflowrt.Runtime, in workflowrt.DevFlowInput, state *workflowrt.DevFlowState) error {
+	if !state.UsesMacOSCodeRunner() || state.CodeWorkspaceJobID != "" {
+		return nil
+	}
+	remote := strings.TrimSpace(state.GitRemote)
+	if remote == "" {
+		return errors.New("implement-and-review: git_remote is required for macos code_runner")
+	}
+	checkoutCmd := workflowrt.BuildCodeCheckoutCommand(remote, state.Branch, in.GitAuthorName, in.GitAuthorEmail, state.SetupCommand)
+	res, err := codeRT.Sandbox.RunStep(ctx, "macos-checkout", 1, microvm.Request{
+		Command:     checkoutCmd,
+		Credentials: []string{state.GitCredential()},
+	})
+	if err != nil {
+		return fmt.Errorf("implement-and-review: macos checkout %s: %w", state.Branch, err)
+	}
+	state.RecordCodeWorkspaceResult(res)
+	if sha := workflowrt.ParseHeadSHA(res.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	state.Trace = append(state.Trace, "macos:checkout")
+	return nil
+}
+
+const wipDraftPRPlaceholder = "Implementation and visual demo verification are in progress"
+
+func buildDraftPRBody(state workflowrt.DevFlowState) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Automated OpenSpec draft PR for **%s**", state.IssueID)
+	if state.IssueURL != "" {
+		fmt.Fprintf(&b, " ([Linear](%s))", state.IssueURL)
+	}
+	if state.ChangeID != "" {
+		fmt.Fprintf(&b, " — OpenSpec change `%s`", state.ChangeID)
+	}
+	b.WriteString(". " + wipDraftPRPlaceholder + " — this description will be replaced with the verified visual demo when ready for review.\n")
+	if state.ProposalPRURL != "" {
+		fmt.Fprintf(&b, "\n- **Proposal PR:** %s\n", state.ProposalPRURL)
+	}
+	if state.DesignPRURL != "" {
+		fmt.Fprintf(&b, "- **Design PR:** %s\n", state.DesignPRURL)
+	}
+	return b.String()
+}
+
+func ResolveBotUsername(in workflowrt.DevFlowInput, state workflowrt.DevFlowState) string {
+	if botUser := strings.TrimSpace(in.BotUsername); botUser != "" {
+		return botUser
+	}
+	return strings.TrimSpace(state.BotUsername)
+}
+
+func handleCIAndFix(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if rt.Forge == nil {
+		return workflowrt.DevFlowState{}, errors.New("ci-and-fix: forge provider is not configured")
+	}
+	state, err := workflowrt.ReadParentState(ctx, parent)
+	if err != nil {
+		return workflowrt.DevFlowState{}, err
+	}
+	in, err := rt.ResolveDevFlowInputForState(raw, state)
+	if err != nil {
+		return state, fmt.Errorf("ci-and-fix: %w", err)
+	}
+	return RunCIAndFix(ctx, in, state, rt)
+}
+
+func RunCIAndFix(ctx hatchet.DurableContext, in workflowrt.DevFlowInput, state workflowrt.DevFlowState, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
+	codeRT, err := rt.WithCodeRunner(state)
+	if err != nil {
+		return state, fmt.Errorf("ci-and-fix: %w", err)
+	}
+
+	var provider forge.Provider
+	if codeRT.Forge != nil {
+		provider, err = codeRT.Forge(state.GitProvider, state.GitRemote)
+		if err != nil {
+			return state, fmt.Errorf("ci-and-fix: init forge provider: %w", err)
+		}
+	}
+	if provider == nil && !state.UsesLocalCI() {
+		return state, errors.New("ci-and-fix: forge provider is not configured")
+	}
+
+	if err := codeRT.MoveLinear(ctx, state.IssueID, "CI & Fixing", "", ""); err != nil {
+		return state, fmt.Errorf("ci-and-fix: move issue to CI & Fixing: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:CI & Fixing")
+
+	ciPhase := "build"
+	if strings.TrimSpace(state.ChangeID) == "" {
+		ciPhase = "ci_and_merge"
+	}
+	codeRT.EmitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
+		Phase:  ciPhase,
+		StepID: "ci-and-fix",
+		Title:  "CI verification",
+		State:  "running",
+	})
+	if err := ensureCIGreen(ctx, codeRT, in, provider, &state, "CI & Fixing"); err != nil {
+		codeRT.EmitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
+			Phase:    ciPhase,
+			StepID:   "ci-and-fix",
+			Title:    "CI verification",
+			Subtitle: err.Error(),
+			State:    "failed",
+		})
+		return state, err
+	}
+	codeRT.EmitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
+		Phase:  ciPhase,
+		StepID: "ci-and-fix",
+		Title:  "CI verification",
+		State:  "done",
+	})
+	codeRT.RecordCIFirstPass(ctx, state)
+	return state, nil
+}
+
+func ensureCIGreen(
+	ctx hatchet.DurableContext,
+	rt workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	provider forge.Provider,
+	state *workflowrt.DevFlowState,
+	restoreState string,
+) error {
+	rt = rt.WithLinearForFlow(in, *state)
+	var humanGuidance string
+	for {
+		passed, lastSummary, lastLogs, err := runCIWindow(ctx, rt, in, provider, state, restoreState, humanGuidance)
+		if err != nil {
+			return err
+		}
+		if passed {
+			state.CIPassed = true
+			return nil
+		}
+		if !in.WaitForHuman {
+			return fmt.Errorf("ci-and-fix: CI failed after %d cycle(s) on %s (HEAD %s): %s", in.MaxCICycles, state.Branch, state.HeadSHA, lastSummary)
+		}
+		humanGuidance, err = escalateCIFailure(ctx, rt, in, provider, state, restoreState, lastSummary, lastLogs)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func escalateCIFailure(
+	ctx hatchet.DurableContext,
+	rt workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	provider forge.Provider,
+	state *workflowrt.DevFlowState,
+	restoreState, lastSummary, lastLogs string,
+) (string, error) {
+	escComment := formatCIEscalationComment(*state, in.MaxCICycles, lastSummary, lastLogs)
+	if err := rt.MoveLinear(ctx, state.IssueID, "Needs Human", "Hatchery CI", escComment); err != nil {
+		return "", fmt.Errorf("ci-and-fix: move issue to Needs Human: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Needs Human")
+	rt.EmitNeedsHumanWaiting(ctx, state.IssueID, "build", "ci-and-fix", "CI checks failed")
+
+	gate, err := workflowrt.WaitHumanGate(ctx, in, state.IssueID, "ci-escalation", &state.Trace)
+	if err != nil {
+		return "", err
+	}
+	if gate.Action == "abort" {
+		return "", fmt.Errorf("dev-flow aborted at CI escalation: %s", gate.Feedback)
+	}
+	if state.PRNumber > 0 && provider != nil {
+		if pr, prErr := provider.GetPR(ctx, state.Repo, state.PRNumber); prErr == nil && pr.HeadSHA != "" {
+			state.HeadSHA = pr.HeadSHA
+		}
+	}
+	if err := rt.MoveLinear(ctx, state.IssueID, restoreState, "", ""); err != nil {
+		return "", fmt.Errorf("ci-and-fix: restore issue state %s: %w", restoreState, err)
+	}
+	state.Trace = append(state.Trace, "linear:"+restoreState)
+	rt.EmitPhaseTransition(ctx, state.IssueID, "build", "running", "Verifying CI", "ci-and-fix", "")
+	return gate.Feedback, nil
+}
+
+func runCIWindow(
+	ctx hatchet.DurableContext,
+	rt workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	provider forge.Provider,
+	state *workflowrt.DevFlowState,
+	restoreState string,
+	humanGuidance string,
+) (bool, string, string, error) {
+	var lastSummary, lastLogs string
+	for cycle := 1; cycle <= in.MaxCICycles; cycle++ {
+		state.CICycles++
+		var (
+			passed  bool
+			summary string
+			logs    string
+			err     error
+		)
+		if state.UsesLocalCI() {
+			passed, summary, logs, err = observeLocalCIOnce(ctx, rt, state)
+		} else {
+			passed, summary, logs, err = observeCIOnce(ctx, rt, state, provider, state.Repo, state.HeadSHA)
+		}
+		if err != nil {
+			return false, lastSummary, lastLogs, err
+		}
+		if passed {
+			state.Trace = append(state.Trace, fmt.Sprintf("observe-ci:%d:passed=true", state.CICycles))
+			return true, summary, "", nil
+		}
+		lastSummary, lastLogs = summary, logs
+		state.Trace = append(state.Trace, fmt.Sprintf("observe-ci:%d:passed=false", state.CICycles))
+
+		if err := runCIFixStep(ctx, rt, in, state, restoreState, summary, logs, humanGuidance); err != nil {
+			return false, lastSummary, lastLogs, err
+		}
+		rt = rt.WithProjectImage(state.EffectiveRootfsImage())
+		humanGuidance = ""
+	}
+	return false, lastSummary, lastLogs, nil
+}
+
+func emitCIWaitHeartbeat(ctx hatchet.DurableContext, rt workflowrt.Runtime, state *workflowrt.DevFlowState) {
+	if state == nil {
+		return
+	}
+	ciPhase := "build"
+	if strings.TrimSpace(state.ChangeID) == "" {
+		ciPhase = "ci_and_merge"
+	}
+	rt.EmitActionHeartbeat(ctx, state.IssueID, ciPhase, "Waiting on CI", trajectory.ActionKindCIWait, cockpit.HeartbeatThinking)
+}
+
+func waitForPendingCI(ctx hatchet.DurableContext, rt workflowrt.Runtime, state *workflowrt.DevFlowState, provider forge.Provider, repo, sha string, status forge.CIStatus) (forge.CIStatus, error, error) {
+	var statusErr error
+	emittedWait := false
+	for statusErr == nil && status.State == forge.CIStatePending {
+		if !emittedWait {
+			emitCIWaitHeartbeat(ctx, rt, state)
+			emittedWait = true
+		}
+		evt, waitErr := waitForgeCIEvent(ctx, repo, sha)
+		if waitErr != nil {
+			return status, fmt.Errorf("wait for CI webhook on %s: %w", sha, waitErr), nil
+		}
+		status, statusErr = provider.GetCIStatus(ctx, repo, sha)
+		if statusErr == nil && status.State == forge.CIStatePending && len(status.Jobs) == 0 && evt.State != "" {
+			status.State = forge.CIState(evt.State)
+			status.Summary = "reported via webhook: " + evt.State
+		}
+	}
+	return status, nil, statusErr
+}
+
+func observeCIOnce(ctx hatchet.DurableContext, rt workflowrt.Runtime, state *workflowrt.DevFlowState, provider forge.Provider, repo, sha string) (bool, string, string, error) {
+	status, err := provider.GetCIStatus(ctx, repo, sha)
+	if err == nil && status.State == forge.CIStatePending {
+		var waitErr error
+		status, waitErr, err = waitForPendingCI(ctx, rt, state, provider, repo, sha, status)
+		if waitErr != nil {
+			return false, "", "", waitErr
+		}
+	}
+	if err == nil && status.State == forge.CIStateSuccess {
+		return true, status.Summary, "", nil
+	}
+	summary := status.Summary
+	if err != nil {
+		if summary != "" {
+			summary = fmt.Sprintf("%s (%v)", summary, err)
+		} else {
+			summary = err.Error()
+		}
+	}
+	logs, logErr := provider.GetFailingJobLogs(ctx, repo, sha)
+	if logErr != nil && logs == "" {
+		logs = fmt.Sprintf("unable to fetch CI logs: %v", logErr)
+	}
+	if logs == "" {
+		logs = summary
+	}
+	return false, summary, logs, nil
+}
+
+func observeLocalCIOnce(ctx hatchet.Context, rt workflowrt.Runtime, state *workflowrt.DevFlowState) (bool, string, string, error) {
+	verifyCmd := strings.TrimSpace(state.VerifyCommand)
+	if verifyCmd == "" {
+		return false, "", "", errors.New("ci_mode=local requires verify_command to be configured")
+	}
+	headSHA := strings.TrimSpace(state.HeadSHA)
+	if headSHA != "" && strings.TrimSpace(state.VerifiedLocalCISHA) == headSHA {
+		ctx.Log(fmt.Sprintf("[ci-and-fix] skipping local verify_command (already passed on HEAD %s)", headSHA))
+		return true, "local verification already passed on " + headSHA, "", nil
+	}
+	res, runErr := rt.Sandbox.RunStep(ctx, "verify-ci", state.CICycles, microvm.Request{
+		Command:    verifyCmd,
+		ResumeFrom: state.CodeWorkspaceID(),
+		Image:      state.EffectiveRootfsImage(),
+	})
+	if runErr == nil {
+		if headSHA != "" {
+			state.VerifiedLocalCISHA = headSHA
+		}
+		return true, "local verification passed: " + verifyCmd, "", nil
+	}
+	stdout, stderr := workflowrt.ReadFullStepLogs(ctx, rt.Sandbox, res)
+	var logParts []string
+	if strings.TrimSpace(stdout) != "" {
+		logParts = append(logParts, stdout)
+	}
+	if strings.TrimSpace(stderr) != "" {
+		logParts = append(logParts, stderr)
+	}
+	logs := strings.Join(logParts, "\n")
+	if logs == "" {
+		logs = runErr.Error()
+	}
+	return false, fmt.Sprintf("local verification failed (%s): %v", verifyCmd, runErr), logs, nil
+}
+
+func runCIFixStep(
+	ctx hatchet.DurableContext,
+	rt workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	state *workflowrt.DevFlowState,
+	restoreState, summary, logs, humanGuidance string,
+) error {
+	fixPrompt, err := rt.RenderPrompt(prompts.CIFixer, state.CIFixerPromptData(summary, logs, humanGuidance))
+	if err != nil {
+		return err
+	}
+	fixRes, _, err := workflowrt.RunAgyStepWithAuthEscalation(ctx, rt, in, state, workflowrt.AgyStepSpec{
+		Stage:        "fix-ci",
+		Cycle:        state.CICycles,
+		Model:        in.Models.CIFixer,
+		Mode:         workflowrt.AgyModeAuto,
+		PromptName:   prompts.CIFixer,
+		Prompt:       fixPrompt,
+		ResumeFrom:   state.CodeWorkspaceID(),
+		RestoreState: restoreState,
+	})
+	if err != nil {
+		return err
+	}
+	state.RecordCodeWorkspaceResult(fixRes)
+
+	pushCmd := workflowrt.BuildPushCIFixCommand(state.Branch, state.IssueID, state.CICycles)
+	pushRes, err := rt.Sandbox.RunStep(ctx, "push-ci-fix", state.CICycles, microvm.Request{
+		Command:     pushCmd,
+		ResumeFrom:  state.CodeWorkspaceID(),
+		Image:       state.EffectiveRootfsImage(),
+		Credentials: []string{state.GitCredential()},
+	})
+	if err != nil {
+		return fmt.Errorf("ci-and-fix: push fix cycle %d to %s: %w", state.CICycles, state.Branch, err)
+	}
+	state.RecordCodeWorkspaceResult(pushRes)
+	if sha := workflowrt.ParseHeadSHA(pushRes.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	if err := workflowrt.RefreshProjectRootfsImage(ctx, rt, state); err != nil {
+		return fmt.Errorf("ci-and-fix: %w", err)
+	}
+	state.Trace = append(state.Trace, fmt.Sprintf("fix-ci:%d", state.CICycles))
+	return nil
+}
+
+func formatCIEscalationComment(state workflowrt.DevFlowState, maxCycles int, summary, logs string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "CI failed %d consecutive cycle(s) on `%s` (HEAD `%s`).\n\n", maxCycles, state.Branch, state.HeadSHA)
+	if summary != "" {
+		fmt.Fprintf(&b, "**Summary:** %s\n\n", summary)
+	}
+	if logs != "" {
+		fmt.Fprintf(&b, "**Last failing logs (excerpt):**\n```\n%s\n```\n\n", workflowrt.TruncateText(logs, 2500))
+	}
+	b.WriteString("Reply `/resume ci <guidance>` to retry the CI fix loop (or `/abort ci` to stop).")
+	return b.String()
+}
+
+func handlePRReview(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if rt.Forge == nil {
+		return workflowrt.DevFlowState{}, errors.New("pr-review: forge provider is not configured")
+	}
+	state, err := workflowrt.ReadParentState(ctx, parent)
+	if err != nil {
+		return workflowrt.DevFlowState{}, err
+	}
+	in, err := rt.ResolveDevFlowInputForState(raw, state)
+	if err != nil {
+		return state, fmt.Errorf("pr-review: %w", err)
+	}
+	state.EnsureOpenSpecDefaults()
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
+	codeRT, err := rt.WithCodeRunner(state)
+	if err != nil {
+		return state, fmt.Errorf("pr-review: %w", err)
+	}
+
+	provider, err := codeRT.Forge(state.GitProvider, state.GitRemote)
+	if err != nil {
+		return state, fmt.Errorf("pr-review: init forge provider: %w", err)
+	}
+	if err := prepareCodePRForReview(ctx, codeRT, provider, &state); err != nil {
+		return state, err
+	}
+
+	if !in.WaitForHuman {
+		ctx.Log("[gate:pr] wait_for_human=false; auto-approving and merging PR")
+		if err := mergeApprovedCodePRWithAutoRebase(ctx, codeRT, in, provider, &state); err != nil {
+			return state, fmt.Errorf("pr-review: auto-merge PR #%d: %w", state.PRNumber, err)
+		}
+		state.PRApproved = true
+		state.Trace = append(state.Trace, "gate:pr:auto-approve", "pr:merged")
+		codeRT.RecordHumanPRRevisions(ctx, state)
+		codeRT.EmitPhaseTransitionWithPR(ctx, state.IssueID, "final_pr", "done", "PR merged", "pr-review", "", state.PRNumber, state.PRURL)
+		return state, nil
+	}
+
+	codeRT.EmitPRGateWaiting(ctx, state.IssueID, "final_pr", "PR", "pr-review", state.PRNumber, state.PRURL)
+	outState, err := ObservePRSurface(ctx, codeRT, in, provider, state, ResolveBotUsername(in, state))
+	if err == nil {
+		codeRT.RecordHumanPRRevisions(ctx, outState)
+		codeRT.EmitPhaseTransitionWithPR(ctx, outState.IssueID, "final_pr", "done", "PR merged", "pr-review", "", outState.PRNumber, outState.PRURL)
+	}
+	return outState, err
+}
+
+func prepareCodePRForReview(ctx hatchet.DurableContext, codeRT workflowrt.Runtime, provider forge.Provider, state *workflowrt.DevFlowState) error {
+	if reuseReadyCodePR(ctx, codeRT.Sandbox, provider, state) {
+		return nil
+	}
+	codeRT.EmitPhaseTransition(ctx, state.IssueID, "final_pr", "running", "Preparing PR for review", "pr-review", "")
+
+	if _, err := publishDemoToPR(ctx, codeRT, provider, state); err != nil {
+		return fmt.Errorf("pr-review: %w", err)
+	}
+	pr, err := provider.MarkPRReady(ctx, state.Repo, state.PRNumber)
+	if err != nil {
+		return fmt.Errorf("pr-review: mark PR #%d ready: %w", state.PRNumber, err)
+	}
+	applyPRRefUpdates(state, pr)
+	state.Trace = append(state.Trace, "pr:ready")
+
+	reviewBody := fmt.Sprintf("PR #%d ready for review: %s", state.PRNumber, state.PRURL)
+	if err := codeRT.MoveLinear(ctx, state.IssueID, "PR Review", "Hatchery", reviewBody); err != nil {
+		return fmt.Errorf("pr-review: move issue to PR Review: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:PR Review")
+	return nil
+}
+
+func reuseReadyCodePR(ctx hatchet.Context, runner workflowrt.SandboxRunner, provider forge.Provider, state *workflowrt.DevFlowState) bool {
+	if state.PRNumber <= 0 {
+		return false
+	}
+	existing, err := provider.GetPR(ctx, state.Repo, state.PRNumber)
+	if err != nil || existing.Number != state.PRNumber {
+		return false
+	}
+	stateLower := strings.ToLower(strings.TrimSpace(existing.State))
+	if existing.Merged || stateLower == "closed" {
+		advanceProbedStepWorkspace(ctx, runner, state, "demo-bundle", 1)
+		applyPRRefUpdates(state, existing)
+		state.Trace = append(state.Trace, "pr:ready", "linear:PR Review")
+		return true
+	}
+	if existing.Draft || stateLower != "open" || strings.TrimSpace(existing.Title) == "" {
+		return false
+	}
+	if strings.Contains(existing.Body, wipDraftPRPlaceholder) {
+		return false
+	}
+	advanceProbedStepWorkspace(ctx, runner, state, "demo-bundle", 1)
+	applyPRRefUpdates(state, existing)
+	state.Trace = append(state.Trace, "pr:ready", "linear:PR Review")
+	return true
+}
+
+func applyPRRefUpdates(state *workflowrt.DevFlowState, pr forge.PullRequest) {
+	if pr.HTMLURL != "" {
+		state.PRURL = pr.HTMLURL
+	}
+	if pr.HeadSHA != "" {
+		state.HeadSHA = pr.HeadSHA
+	}
+}
+
+func ObservePRSurface(
+	ctx hatchet.DurableContext,
+	rt workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	provider forge.Provider,
+	state workflowrt.DevFlowState,
+	botUser string,
+) (workflowrt.DevFlowState, error) {
+	rt = rt.WithLinearFor(in.SkipLinear || state.SkipLinear)
+	seenReviews := make(map[int64]bool)
+	seenComments := make(map[int64]bool)
+	seededReplay := false
+
+	for {
+		activity, err := fetchPRActivity(ctx, provider, state.Repo, state.PRNumber)
+		if err != nil {
+			return state, fmt.Errorf("pr-review: %w", err)
+		}
+		if !seededReplay {
+			seededReplay = true
+			seedCodePRReplayCycles(activity, botUser, seenReviews, seenComments, &state)
+		}
+		decision := evaluatePRActivity(activity, botUser, seenReviews, seenComments)
+		switch decision.Action {
+		case prActionWait:
+			if err := waitForgePREvent(ctx, state.Repo, state.PRNumber); err != nil {
+				return state, fmt.Errorf("pr-review: wait for PR event: %w", err)
+			}
+		case prActionClosed:
+			state.Trace = append(state.Trace, "pr:closed")
+			_ = rt.MoveLinear(ctx, state.IssueID, "Canceled", "", "")
+			return state, errors.New("dev-flow aborted: PR closed without merging")
+		case prActionApproved:
+			if err := completeApprovedCodePR(ctx, rt, in, provider, &state, activity.PR, decision.Summary); err != nil {
+				return state, err
+			}
+			return state, nil
+		case prActionFeedback:
+			if err := handlePRFeedbackRound(ctx, rt, in, provider, &state, decision); err != nil {
+				return state, err
+			}
+		}
+	}
+}
+
+func seedCodePRReplayCycles(activity forge.PRActivity, botUser string, seenReviews, seenComments map[int64]bool, state *workflowrt.DevFlowState) {
+	if handled := seedHandledFeedbackFromBotReplies(activity, botUser, seenReviews, seenComments); handled > state.PRFeedbackCycles {
+		state.PRFeedbackCycles = handled
+	}
+}
+
+func completeApprovedCodePR(
+	ctx hatchet.DurableContext,
+	rt workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	provider forge.Provider,
+	state *workflowrt.DevFlowState,
+	pr forge.PullRequest,
+	summary string,
+) error {
+	state.PRApproved = true
+	state.Trace = append(state.Trace, "pr:approved")
+	if !pr.Merged {
+		if err := mergeApprovedCodePRWithAutoRebase(ctx, rt, in, provider, state); err != nil {
+			return fmt.Errorf("pr-review: merge approved PR #%d: %w", state.PRNumber, err)
+		}
+		state.Trace = append(state.Trace, "pr:merged")
+		RefreshMergedPRHeadSHA(ctx, provider, forge.PullRequest{}, state)
+	} else {
+		RefreshMergedPRHeadSHA(ctx, provider, pr, state)
+	}
+	ctx.Log(fmt.Sprintf("[pr-review] %s; proceeding to archive-change", summary))
+	return nil
+}
+
+func RefreshMergedPRHeadSHA(ctx context.Context, provider forge.Provider, pr forge.PullRequest, state *workflowrt.DevFlowState) {
+	if sha := strings.TrimSpace(pr.MergeCommitSHA); sha != "" {
+		state.HeadSHA = sha
+		return
+	}
+	if sha := fetchMergedPRSHA(ctx, provider, state.Repo, state.PRNumber); sha != "" {
+		state.HeadSHA = sha
+		return
+	}
+	if sha := strings.TrimSpace(pr.HeadSHA); sha != "" {
+		state.HeadSHA = sha
+	}
+}
+
+func fetchMergedPRSHA(ctx context.Context, provider forge.Provider, repo string, prNumber int) string {
+	if provider == nil || prNumber <= 0 {
+		return ""
+	}
+	refreshed, err := provider.GetPR(ctx, repo, prNumber)
+	if err != nil {
+		return ""
+	}
+	if sha := strings.TrimSpace(refreshed.MergeCommitSHA); sha != "" {
+		return sha
+	}
+	return strings.TrimSpace(refreshed.HeadSHA)
+}
+
+func handleArchiveChange(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if rt.Sandbox == nil {
+		return workflowrt.DevFlowState{}, errors.New("archive-change: sandbox runner is not configured")
+	}
+	state, err := workflowrt.ReadParentState(ctx, parent)
+	if err != nil {
+		return workflowrt.DevFlowState{}, err
+	}
+	in, err := rt.ResolveDevFlowInputForState(raw, state)
+	if err != nil {
+		return state, fmt.Errorf("archive-change: %w", err)
+	}
+	state.EnsureOpenSpecDefaults()
+	state.SkipLinear = state.SkipLinear || in.SkipLinear
+	rt = rt.WithLinearFor(state.SkipLinear).WithProjectImage(state.EffectiveRootfsImage())
+
+	if err := rt.MoveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {
+		return state, fmt.Errorf("archive-change: move issue to Concluding: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Concluding")
+
+	checkoutRes, err := rt.Sandbox.RunStep(ctx, "archive-checkout", 1, microvm.Request{
+		Command:     workflowrt.BuildArchiveCheckoutCommand(state.BaseBranch),
+		ResumeFrom:  state.WorkspaceJobID,
+		Image:       state.EffectiveRootfsImage(),
+		Credentials: []string{state.GitCredential()},
+	})
+	if err != nil {
+		return state, fmt.Errorf("archive-change: checkout %s: %w", state.BaseBranch, err)
+	}
+	state.WorkspaceJobID = checkoutRes.ID
+
+	archivePrompt, err := rt.RenderPrompt(prompts.Archiver, state.ArchiverPromptData())
+	if err != nil {
+		return state, err
+	}
+	archRes, _, err := workflowrt.RunAgyStepWithAuthEscalation(ctx, rt, in, &state, workflowrt.AgyStepSpec{
+		Stage:        "openspec-archive",
+		Cycle:        1,
+		Model:        in.Models.Archiver,
+		Mode:         workflowrt.AgyModeAuto,
+		PromptName:   prompts.Archiver,
+		Prompt:       archivePrompt,
+		ResumeFrom:   state.WorkspaceJobID,
+		RestoreState: "Concluding",
+	})
+	if err != nil {
+		return state, err
+	}
+	state.WorkspaceJobID = archRes.ID
+
+	pushRes, err := rt.Sandbox.RunStep(ctx, "archive-push", 1, microvm.Request{
+		Command:     workflowrt.BuildArchivePushCommand(state.BaseBranch, state.IssueID, state.ChangeID),
+		ResumeFrom:  state.WorkspaceJobID,
+		Image:       state.EffectiveRootfsImage(),
+		Credentials: []string{state.GitCredential()},
+	})
+	if err != nil {
+		return state, fmt.Errorf("archive-change: push archived OpenSpec change to %s: %w", state.BaseBranch, err)
+	}
+	state.WorkspaceJobID = pushRes.ID
+	if sha := workflowrt.ParseHeadSHA(pushRes.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	if archivedDir := workflowrt.ParseArchivedDir(pushRes.Stdout); archivedDir != "" {
+		state.ArchivedChangeDir = archivedDir
+	}
+	state.Trace = append(state.Trace, "openspec:archive")
+	return state, nil
+}
+
+func HandleConclude(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	state, err := workflowrt.ReadParentState(ctx, parent)
+	if err != nil {
+		return workflowrt.DevFlowState{}, err
+	}
+	state.SkipLinear = state.SkipLinear || raw.SkipLinear
+	rt = rt.WithLinearFor(state.SkipLinear)
+
+	if !slices.Contains(state.Trace, "linear:Concluding") {
+		if err := rt.MoveLinear(ctx, state.IssueID, "Concluding", "", ""); err != nil {
+			return state, fmt.Errorf("conclude: move issue to Concluding: %w", err)
+		}
+		state.Trace = append(state.Trace, "linear:Concluding")
+	}
+
+	if err := rt.DeployToStagingIfEnabled(ctx, &state); err != nil {
+		return state, err
+	}
+
+	state.CompoundLog = "Deferred to daily compound-flow"
+	state.Report = formatDevFlowCompletionReport(state)
+	state.FinalState = "Done"
+	state.Trace = append(state.Trace, "conclude", "linear:Done")
+
+	if err := rt.MoveLinear(ctx, state.IssueID, "Done", "Hatchery Concluder", state.Report); err != nil {
+		return state, fmt.Errorf("conclude: move issue to Done: %w", err)
+	}
+	if !state.SkipLinear {
+		workflowrt.MaybeTriggerEpicReconcileAfterDone(ctx, rt, state.IssueID, state.Repo, "conclude:"+state.IssueID)
+	}
+	rt.EmitPhaseTransition(ctx, state.IssueID, "final_pr", "done", "Done", "conclude", "")
+	return state, nil
+}
+
+func formatDevFlowCompletionReport(state workflowrt.DevFlowState) string {
+	baseBranch := strings.TrimSpace(state.BaseBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	changeID := strings.TrimSpace(state.ChangeID)
+	if changeID == "" && strings.TrimSpace(state.IssueID) != "" {
+		changeID = workflowrt.OpenSpecChangeID(state.IssueID)
+	}
+
+	var b strings.Builder
+	b.WriteString("## Completion Report\n\n")
+	if title := strings.TrimSpace(state.Title); title != "" {
+		fmt.Fprintf(&b, "- **Delivered:** `%s` — %s\n", state.IssueID, title)
+	} else {
+		fmt.Fprintf(&b, "- **Delivered:** `%s`\n", state.IssueID)
+	}
+	if sha := strings.TrimSpace(state.HeadSHA); sha != "" {
+		fmt.Fprintf(&b, "- **Repository:** `%s` (`%s`, HEAD `%s`)\n", state.Repo, baseBranch, sha)
+	} else {
+		fmt.Fprintf(&b, "- **Repository:** `%s` (`%s`)\n", state.Repo, baseBranch)
+	}
+
+	writeCompletionPRLines(&b, state)
+
+	if archivedDir := strings.TrimSpace(state.ArchivedChangeDir); archivedDir != "" {
+		fmt.Fprintf(&b, "- **OpenSpec Archive:** `%s` archived at `%s`\n", changeID, archivedDir)
+	} else if changeID != "" {
+		fmt.Fprintf(&b, "- **OpenSpec Change:** `%s`\n", changeID)
+	}
+
+	if stagingVer := strings.TrimSpace(state.StagingVersion); stagingVer != "" {
+		fmt.Fprintf(&b, "- **Staging Deployment:** `%s` live on `hatchery-staging.service`\n", stagingVer)
+	}
+
+	fmt.Fprintf(
+		&b,
+		"- **Execution Summary:** `proposal_cycles=%d`, `design_cycles=%d`, `spec_tasks_cycles=%d`, `impl_cycles=%d`, `ci_cycles=%d`, `pr_feedback_cycles=%d`",
+		state.ProposalCycles,
+		state.DesignCycles,
+		state.SpecTasksCycles,
+		state.ImplCycles,
+		state.CICycles,
+		state.PRFeedbackCycles,
+	)
+	if state.DemoPlanCycles > 0 {
+		fmt.Fprintf(&b, ", `demo_plan_cycles=%d`", state.DemoPlanCycles)
+	}
+	return b.String()
+}
+
+func writeCompletionPRLines(b *strings.Builder, state workflowrt.DevFlowState) {
+	type prLink struct {
+		label string
+		url   string
+	}
+	var links []prLink
+	for _, candidate := range []prLink{
+		{label: "`[Proposal]`", url: strings.TrimSpace(state.ProposalPRURL)},
+		{label: "`[Design]`", url: strings.TrimSpace(state.DesignPRURL)},
+		{label: "Code PR", url: strings.TrimSpace(state.PRURL)},
+	} {
+		if candidate.url != "" {
+			links = append(links, candidate)
+		}
+	}
+	if len(links) == 0 {
+		return
+	}
+	b.WriteString("- **Pull Requests:**\n")
+	for _, link := range links {
+		fmt.Fprintf(b, "  - %s: %s\n", link.label, link.url)
+	}
+}

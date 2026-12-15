@@ -1,0 +1,149 @@
+package bugflow
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	"hatchery/internal/linear"
+	"hatchery/internal/prompts"
+	"hatchery/internal/workflowrt"
+	"hatchery/internal/workflowrt/flowtest"
+)
+
+func sampleLinearIssueContext() linear.IssueContext {
+	return linear.IssueContext{
+		Issue: linear.Issue{
+			ID:          "iss-500",
+			Identifier:  "SAC-500",
+			Title:       "Implement offline sync queue",
+			Description: "Build durable offline queue for mutations.",
+			URL:         "https://linear.app/team/issue/SAC-500",
+		},
+		Comments: []linear.Comment{
+			{
+				ID:        "c-1",
+				Body:      "Make sure retries use exponential backoff.\nCap at 5 attempts.",
+				CreatedAt: "2026-12-11T10:30:00Z",
+				User:      &linear.Actor{ID: "u-1", Name: "Sachin"},
+			},
+			{
+				ID:        "c-2",
+				Body:      "   ",
+				CreatedAt: "2026-12-11T11:00:00Z",
+				User:      &linear.Actor{ID: "u-1", Name: "Sachin"},
+			},
+			{
+				ID:        "c-3",
+				Body:      "Confirmed schema migration landed.",
+				CreatedAt: "2026-12-12T07:15:00Z",
+				BotActor:  &linear.Actor{ID: "b-1", Name: "Hatchery"},
+			},
+		},
+		Epic: &linear.RelatedIssue{
+			ID:           "iss-400",
+			Identifier:   "SAC-400",
+			Title:        "Offline-First Sync Engine",
+			Description:  "Top-level architecture for offline sync across iOS and backend.",
+			URL:          "https://linear.app/team/issue/SAC-400",
+			State:        linear.WorkflowState{Name: "In Progress"},
+			Labels:       []linear.IssueLabel{{Name: "Epic"}, {Name: "Sync"}},
+			RelationKind: linear.RelationEpic,
+			Comments: []linear.Comment{
+				{ID: "ec-1", Body: "Prefer SQLite WAL journal mode.", CreatedAt: "2026-12-10T09:00:00Z", User: &linear.Actor{Name: "Sachin"}},
+			},
+		},
+		Parent: &linear.RelatedIssue{
+			ID:           "iss-490",
+			Identifier:   "SAC-490",
+			Title:        "Mutation Queue Feature",
+			Description:  "Parent feature covering queue persistence and replay.",
+			URL:          "https://linear.app/team/issue/SAC-490",
+			State:        linear.WorkflowState{Name: "In Progress"},
+			RelationKind: linear.RelationParent,
+		},
+		Related: []linear.RelatedIssue{
+			{
+				ID:           "iss-498",
+				Identifier:   "SAC-498",
+				Title:        "Define mutation schema",
+				Description:  "Schema tables and indices.",
+				URL:          "https://linear.app/team/issue/SAC-498",
+				State:        linear.WorkflowState{Name: "Done"},
+				RelationKind: linear.RelationBlockedBy,
+			},
+			{
+				ID:           "iss-502",
+				Identifier:   "SAC-502",
+				Title:        "Sync status indicator UI",
+				Description:  "Display pending count in toolbar once queue exists.",
+				URL:          "https://linear.app/team/issue/SAC-502",
+				State:        linear.WorkflowState{Name: "Todo"},
+				RelationKind: linear.RelationBlocks,
+			},
+			{
+				ID:           "iss-505",
+				Identifier:   "SAC-505",
+				Title:        "Sync telemetry counters",
+				Description:  "",
+				URL:          "https://linear.app/team/issue/SAC-505",
+				State:        linear.WorkflowState{Name: "Backlog"},
+				RelationKind: linear.RelationRelated,
+			},
+		},
+	}
+}
+
+func TestHandleBugIntake_HydratesAndMaterializesLinearContext(t *testing.T) {
+	ic := sampleLinearIssueContext()
+	lin := &flowtest.FakeLinearClient{IssueContext: &ic}
+	sandbox := &flowtest.FakeSandboxRunner{}
+	trajDir := t.TempDir()
+	rt := workflowrt.Runtime{
+		Sandbox:       sandbox,
+		Linear:        lin,
+		Prompts:       flowtest.MustTestPrompts(t),
+		TrajectoryDir: trajDir,
+	}
+
+	in := workflowrt.DevFlowInput{
+		IssueID:    "SAC-500",
+		Repo:       "sachin/demo",
+		GitRemote:  "https://git.local/sachin/demo.git",
+		BaseBranch: "main",
+	}
+	state, err := handleBugIntake(flowtest.NewFakeHatchetContext(context.Background(), "run-linear-context"), in, rt)
+	if err != nil {
+		t.Fatalf("handleBugIntake: %v", err)
+	}
+	if !strings.Contains(state.IssueComments, "exponential backoff") {
+		t.Fatalf("expected bug state to carry issue comments, got %q", state.IssueComments)
+	}
+	if !strings.Contains(state.IssueLinks, ".hatchery/linear/SAC-498.md") {
+		t.Fatalf("expected bug state to carry related links, got %q", state.IssueLinks)
+	}
+	if !slices.Contains(state.Trace, workflowrt.LinearContextMaterializedTrace) {
+		t.Fatalf("expected %q in bug trace, got %v", workflowrt.LinearContextMaterializedTrace, state.Trace)
+	}
+
+	// Verify bug clone & push commands exclude .hatchery
+	if !strings.Contains(sandbox.Calls[0].Req.Command, ".hatchery/") {
+		t.Fatalf("expected bug clone command to exclude .hatchery/, got: %s", sandbox.Calls[0].Req.Command)
+	}
+	if pushCmd := buildBugOpenPRPushCommand("hatchery/fix-sac-500", "main", "SAC-500", "Fix"); !strings.Contains(pushCmd, ":!.hatchery") {
+		t.Fatalf("expected bug open PR push command to exclude .hatchery, got: %s", pushCmd)
+	}
+	if revPushCmd := buildBugReviewFixPushCommand("hatchery/fix-sac-500", "SAC-500", 1); !strings.Contains(revPushCmd, ":!.hatchery") {
+		t.Fatalf("expected bug review fix push command to exclude .hatchery, got: %s", revPushCmd)
+	}
+
+	// Verify bug reproducer prompt includes comments and links
+	reproPrompt, err := rt.RenderPrompt(prompts.BugReproducer, bugReproducerPromptData(state, ""))
+	if err != nil {
+		t.Fatalf("render bug_reproducer prompt: %v", err)
+	}
+	if !strings.Contains(reproPrompt, "Issue comments:") || !strings.Contains(reproPrompt, "Related Linear issues:") {
+		t.Fatalf("bug_reproducer prompt missing enriched linear context:\n%s", reproPrompt)
+	}
+}
