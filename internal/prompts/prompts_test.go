@@ -347,14 +347,15 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			"HATCHERY_IOS_DERIVED_DATA_DIR",
 			"HATCHERY_IOS_SIM_UDID",
 			"Do **NOT** execute `sh .hatchery/demo/run.sh` here",
-			"Stage 5 — Final Check (Once, No `demo/run.sh` Execution)",
+			"Stage 5 — Final Local Check (Fast + Selective UI Only, No Full CI / No `demo/run.sh`)",
+			"Do **NOT** run the full repo-wide `make check` or the whole UI test suite locally",
 			"test-without-building",
 		})
 		s1 := strings.Index(impl, "Stage 1 — Static & Schema")
 		s2 := strings.Index(impl, "Stage 2 — Fast Targeted Unit Tests")
 		s3 := strings.Index(impl, "Stage 3 — Deadcode / Secondary Checks")
 		s4 := strings.Index(impl, "Stage 4 — Demo Harness Pre-flight")
-		s5 := strings.Index(impl, "Stage 5 — Final Check")
+		s5 := strings.Index(impl, "Stage 5 — Final Local Check")
 		if s1 < 0 || s1 >= s2 || s2 >= s3 || s3 >= s4 || s4 >= s5 {
 			t.Fatalf("Implementer verification stages out of order: s1=%d s2=%d s3=%d s4=%d s5=%d", s1, s2, s3, s4, s5)
 		}
@@ -2713,4 +2714,147 @@ func TestConciseSTEStyleGuidesRendered(t *testing.T) {
 			t.Errorf("Render(%s) missing STE reviewSummaryStyle guide", tc.name)
 		}
 	}
+}
+
+func TestForgeCIModeSkipsFullRepoCheckAndWholeUISuite(t *testing.T) {
+	r, err := NewDirRenderer(filepath.Join("..", "..", "prompts"))
+	if err != nil {
+		t.Fatalf("NewDirRenderer failed: %v", err)
+	}
+
+	t.Run("implementer forge vs local (full and fast-track)", func(t *testing.T) {
+		for _, fastTrack := range []bool{false, true} {
+			forgeOut, err := r.Render(Implementer, ImplementerData{
+				IssueID:           "SAC-522",
+				Title:             "Unify add flow",
+				ChangeID:          "sac-522",
+				ChangeDir:         "openspec/changes/sac-522",
+				CodeRunner:        "macos",
+				CIMode:            "forge",
+				VerifyCommand:     "make check",
+				FastVerifyCommand: "make check-fast",
+				Branch:            "hatchery/sac-522",
+				BaseBranch:        "main",
+				FastTrack:         fastTrack,
+				DemoMode:          "snapshot",
+			})
+			if err != nil {
+				t.Fatalf("Render(Implementer forge fastTrack=%v): %v", fastTrack, err)
+			}
+			assertContainsAll(t, "Implementer forge", forgeOut, []string{
+				"Fast local verification command (static + unit tests, no full UI suite): `make check-fast`",
+				"Do **NOT** run the full repo-wide `make check` or the whole UI test suite locally",
+				"testing pyramid & selective UI test discipline",
+				"Stage 5 — Final Local Check (Fast + Selective UI Only, No Full CI / No `demo/run.sh`)",
+			})
+			assertContainsNone(t, "Implementer forge must not ask for full final check", forgeOut, []string{
+				"Run the project's full deterministic check (`make check`) **once**",
+			})
+
+			localOut, err := r.Render(Implementer, ImplementerData{
+				IssueID:       "SAC-522",
+				Title:         "Unify add flow",
+				ChangeID:      "sac-522",
+				ChangeDir:     "openspec/changes/sac-522",
+				CodeRunner:    "macos",
+				CIMode:        "local",
+				VerifyCommand: "make check",
+				Branch:        "hatchery/sac-522",
+				BaseBranch:    "main",
+				FastTrack:     fastTrack,
+				DemoMode:      "snapshot",
+			})
+			if err != nil {
+				t.Fatalf("Render(Implementer local fastTrack=%v): %v", fastTrack, err)
+			}
+			assertContainsAll(t, "Implementer local", localOut, []string{
+				"Stage 5 — Final Check (Once, No `demo/run.sh` Execution)",
+				"Run the project's full deterministic check (`make check`) **once**",
+			})
+			assertContainsNone(t, "Implementer local must not forbid full verify_command", localOut, []string{
+				"Do **NOT** run the full repo-wide",
+			})
+		}
+	})
+
+	t.Run("bug_fixer, ci_fixer, and pr_feedback forge vs local", func(t *testing.T) {
+		bugForge, err := r.Render(BugFixer, BugFixerData{
+			IssueID:           "SAC-525",
+			Title:             "Fix eligible filter",
+			Repo:              "sachin/polestr",
+			Branch:            "hatchery/fix-sac-525",
+			BaseBranch:        "main",
+			ReproCommand:      "make test-unit",
+			CIMode:            "forge",
+			VerifyCommand:     "make check",
+			FastVerifyCommand: "make check-fast",
+		})
+		if err != nil {
+			t.Fatalf("Render(BugFixer forge): %v", err)
+		}
+		assertContainsAll(t, "BugFixer forge", bugForge, []string{
+			"`make check-fast`",
+			"Do **NOT** run the full repo-wide `make check` or the whole UI test suite locally",
+		})
+
+		bugLocal, err := r.Render(BugFixer, BugFixerData{
+			IssueID:       "SAC-525",
+			Title:         "Fix eligible filter",
+			Repo:          "sachin/polestr",
+			Branch:        "hatchery/fix-sac-525",
+			BaseBranch:    "main",
+			CIMode:        "local",
+			VerifyCommand: "make check",
+		})
+		if err != nil {
+			t.Fatalf("Render(BugFixer local): %v", err)
+		}
+		assertContainsAll(t, "BugFixer local", bugLocal, []string{
+			"Full verification:",
+			"the full repository verification suite (`make check`)",
+		})
+
+		ciForge, err := r.Render(CIFixer, CIFixerData{
+			IssueID:           "SAC-522",
+			Title:             "Fix CI",
+			ChangeID:          "sac-522",
+			ChangeDir:         "openspec/changes/sac-522",
+			Branch:            "hatchery/sac-522",
+			BaseBranch:        "main",
+			HeadSHA:           "deadbeef",
+			CIMode:            "forge",
+			VerifyCommand:     "make check",
+			FastVerifyCommand: "make check-fast",
+		})
+		if err != nil {
+			t.Fatalf("Render(CIFixer forge): %v", err)
+		}
+		assertContainsAll(t, "CIFixer forge", ciForge, []string{
+			"`make check-fast`",
+			"Do **NOT** re-run the full repo-wide `make check` or the whole UI test suite locally",
+		})
+
+		fbForge, err := r.Render(PRFeedback, PRFeedbackData{
+			IssueID:           "SAC-522",
+			Title:             "PR feedback",
+			ChangeID:          "sac-522",
+			ChangeDir:         "openspec/changes/sac-522",
+			Branch:            "hatchery/sac-522",
+			BaseBranch:        "main",
+			PRURL:             "https://forge.local/pr/45",
+			PRFeedback:        "Polish label",
+			CIMode:            "forge",
+			VerifyCommand:     "make check",
+			FastVerifyCommand: "make check-fast",
+			FastTrack:         true,
+			DemoMode:          "snapshot",
+		})
+		if err != nil {
+			t.Fatalf("Render(PRFeedback forge): %v", err)
+		}
+		assertContainsAll(t, "PRFeedback forge", fbForge, []string{
+			"`make check-fast`",
+			"do **NOT** run the full repo-wide `make check` or the whole UI test suite locally",
+		})
+	})
 }

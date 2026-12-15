@@ -595,6 +595,7 @@ type DevFlowInput struct {
 	CIMode                  string                `json:"ci_mode,omitempty"`
 	SetupCommand            string                `json:"setup_command,omitempty"`
 	VerifyCommand           string                `json:"verify_command,omitempty"`
+	FastVerifyCommand       string                `json:"fast_verify_command,omitempty"`
 	DeveloperDir            string                `json:"developer_dir,omitempty"`
 	Dockerfile              string                `json:"dockerfile,omitempty"`
 	StagingCD               bool                  `json:"staging_cd,omitempty"`
@@ -624,6 +625,7 @@ type DevFlowState struct {
 	CIMode                     string                `json:"ci_mode,omitempty"`
 	SetupCommand               string                `json:"setup_command,omitempty"`
 	VerifyCommand              string                `json:"verify_command,omitempty"`
+	FastVerifyCommand          string                `json:"fast_verify_command,omitempty"`
 	DeveloperDir               string                `json:"developer_dir,omitempty"`
 	Dockerfile                 string                `json:"dockerfile,omitempty"`
 	StagingCD                  bool                  `json:"staging_cd,omitempty"`
@@ -827,6 +829,13 @@ func BuildProjectSetupCommand(setupCmd string) string {
 
 func (s DevFlowState) UsesLocalCI() bool {
 	return strings.EqualFold(strings.TrimSpace(s.CIMode), "local")
+}
+
+func (s DevFlowState) EffectiveCIMode() string {
+	if s.UsesLocalCI() {
+		return "local"
+	}
+	return "forge"
 }
 
 func (s DevFlowState) CodeWorkspaceID() string {
@@ -1077,18 +1086,19 @@ func LookupExploratoryProject(
 
 func ProjectDevFlowState(cfg linear.ProjectConfig) DevFlowState {
 	return DevFlowState{
-		GitProvider:   cfg.GitProvider,
-		GitRemote:     cfg.GitRemote,
-		VMGitRemote:   cfg.VMGitRemote,
-		Repo:          cfg.Repo,
-		BaseBranch:    cmp.Or(strings.TrimSpace(cfg.BaseBranch), "main"),
-		BotUsername:   cfg.BotUsername,
-		CodeRunner:    strings.ToLower(strings.TrimSpace(cfg.CodeRunner)),
-		CIMode:        strings.ToLower(strings.TrimSpace(cfg.CIMode)),
-		SetupCommand:  strings.TrimSpace(cfg.SetupCommand),
-		VerifyCommand: strings.TrimSpace(cfg.VerifyCommand),
-		DeveloperDir:  strings.TrimSpace(cfg.DeveloperDir),
-		Dockerfile:    strings.TrimSpace(cfg.Dockerfile),
+		GitProvider:       cfg.GitProvider,
+		GitRemote:         cfg.GitRemote,
+		VMGitRemote:       cfg.VMGitRemote,
+		Repo:              cfg.Repo,
+		BaseBranch:        cmp.Or(strings.TrimSpace(cfg.BaseBranch), "main"),
+		BotUsername:       cfg.BotUsername,
+		CodeRunner:        strings.ToLower(strings.TrimSpace(cfg.CodeRunner)),
+		CIMode:            strings.ToLower(strings.TrimSpace(cfg.CIMode)),
+		SetupCommand:      strings.TrimSpace(cfg.SetupCommand),
+		VerifyCommand:     strings.TrimSpace(cfg.VerifyCommand),
+		FastVerifyCommand: strings.TrimSpace(cfg.FastVerifyCommand),
+		DeveloperDir:      strings.TrimSpace(cfg.DeveloperDir),
+		Dockerfile:        strings.TrimSpace(cfg.Dockerfile),
 	}
 }
 

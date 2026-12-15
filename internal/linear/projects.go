@@ -262,28 +262,29 @@ func (e ExploratoryConfig) EffectiveMaxFixAttempts() int {
 
 // ProjectConfig maps a Linear project to a Git-host-agnostic repository target and workflow settings.
 type ProjectConfig struct {
-	Host          string            `json:"host,omitempty"`
-	GitProvider   string            `json:"git_provider,omitempty"`
-	GitRemote     string            `json:"git_remote,omitempty"`
-	VMGitRemote   string            `json:"vm_git_remote,omitempty"`
-	Repo          string            `json:"repo"`
-	BaseBranch    string            `json:"base_branch,omitempty"`
-	TriggerStates []string          `json:"trigger_states,omitempty"`
-	Models        map[string]string `json:"models,omitempty"`
-	BotUsername   string            `json:"bot_username,omitempty"`
-	GitAuthor     GitAuthorConfig   `json:"git_author,omitzero"`
-	CodeRunner    string            `json:"code_runner,omitempty"`    // "firecracker" (default) or "macos"
-	CIMode        string            `json:"ci_mode,omitempty"`        // "forge" (default) or "local"
-	Env           string            `json:"env,omitempty"`            // "prod" (default) or "staging"
-	StagingCD     bool              `json:"staging_cd,omitempty"`     // deploy origin/main to Staging before Done/Testing
-	SetupCommand  string            `json:"setup_command,omitempty"`  // optional command run once after checkout on code_runner
-	VerifyCommand string            `json:"verify_command,omitempty"` // verification command used by ci_mode=local and agent prompts
-	DeveloperDir  string            `json:"developer_dir,omitempty"`  // optional Xcode DEVELOPER_DIR for code_runner=macos
-	Dockerfile    string            `json:"dockerfile,omitempty"`     // optional relative Dockerfile path for Firecracker rootfs
-	Exploratory   ExploratoryConfig `json:"exploratory,omitzero"`
-	Compound      CompoundConfig    `json:"compound,omitzero"`
-	UIDesign      UIDesignConfig    `json:"ui_design,omitzero"`
-	Feedback      FeedbackConfig    `json:"feedback,omitzero"`
+	Host              string            `json:"host,omitempty"`
+	GitProvider       string            `json:"git_provider,omitempty"`
+	GitRemote         string            `json:"git_remote,omitempty"`
+	VMGitRemote       string            `json:"vm_git_remote,omitempty"`
+	Repo              string            `json:"repo"`
+	BaseBranch        string            `json:"base_branch,omitempty"`
+	TriggerStates     []string          `json:"trigger_states,omitempty"`
+	Models            map[string]string `json:"models,omitempty"`
+	BotUsername       string            `json:"bot_username,omitempty"`
+	GitAuthor         GitAuthorConfig   `json:"git_author,omitzero"`
+	CodeRunner        string            `json:"code_runner,omitempty"`         // "firecracker" (default) or "macos"
+	CIMode            string            `json:"ci_mode,omitempty"`             // "forge" (default) or "local"
+	Env               string            `json:"env,omitempty"`                 // "prod" (default) or "staging"
+	StagingCD         bool              `json:"staging_cd,omitempty"`          // deploy origin/main to Staging before Done/Testing
+	SetupCommand      string            `json:"setup_command,omitempty"`       // optional command run once after checkout on code_runner
+	VerifyCommand     string            `json:"verify_command,omitempty"`      // full verification command used by ci_mode=local and CI
+	FastVerifyCommand string            `json:"fast_verify_command,omitempty"` // optional fast local check (static + unit tests, no full UI suite) used by agents in ci_mode=forge
+	DeveloperDir      string            `json:"developer_dir,omitempty"`       // optional Xcode DEVELOPER_DIR for code_runner=macos
+	Dockerfile        string            `json:"dockerfile,omitempty"`          // optional relative Dockerfile path for Firecracker rootfs
+	Exploratory       ExploratoryConfig `json:"exploratory,omitzero"`
+	Compound          CompoundConfig    `json:"compound,omitzero"`
+	UIDesign          UIDesignConfig    `json:"ui_design,omitzero"`
+	Feedback          FeedbackConfig    `json:"feedback,omitzero"`
 }
 
 // EffectiveEnv returns the normalized target environment for a project ("staging" or default "prod").
@@ -401,6 +402,7 @@ func resolveProjectRunnerFields(name string, cfg *ProjectConfig) error {
 	cfg.Env = env
 	cfg.SetupCommand = strings.TrimSpace(cfg.SetupCommand)
 	cfg.VerifyCommand = strings.TrimSpace(cfg.VerifyCommand)
+	cfg.FastVerifyCommand = strings.TrimSpace(cfg.FastVerifyCommand)
 	cfg.DeveloperDir = strings.TrimSpace(cfg.DeveloperDir)
 	dockerfile, err := resolveProjectDockerfile(name, cfg.Dockerfile)
 	if err != nil {

@@ -34,23 +34,31 @@ Demo plan: `{{ .DemoPlanFile }}`.
 Review / demo verification feedback to address:
 {{ .Feedback }}
 {{- end }}
+{{- if .FastVerifyCommand }}
+
+Fast local verification command (static + unit tests, no full UI suite): `{{ .FastVerifyCommand }}`
+{{- end }}
 {{- if .VerifyCommand }}
 
-Project verification command: `{{ .VerifyCommand }}`
+Project verification command{{- if ne .CIMode "local" }} (runs automatically in Forge CI during `ci-and-fix` — do NOT run the whole UI suite locally){{- end }}: `{{ .VerifyCommand }}`
 {{- end }}
 
 {{- if .FastTrack }}
 Execute this **Fast-Track Improvement** directly without OpenSpec `openspec/changes/` ceremony:
 1. Read `AGENTS.md`, `architecture.md` (if present), relevant existing `openspec/specs/` or design docs, and the relevant source files to implement the improvement described in the Linear issue (and any comments / linked issues / review feedback).
-2. Implement the minimal, clean, well-tested improvement. Do **NOT** create `openspec/changes/` files; update existing `openspec/specs/` or `docs/` in-place ONLY when documented behavior or UI specs changed.
+2. Implement the minimal, clean, well-tested improvement. Follow the **testing pyramid & selective UI test discipline**: cover domain rules, validation, state, and view-model behavior with fast deterministic unit tests; write or update UI/E2E tests **selectively** (small, focused tests only for critical user-facing UI wiring or layout flows that unit tests cannot prove). Do **NOT** create `openspec/changes/` files; update existing `openspec/specs/` or `docs/` in-place ONLY when documented behavior or UI specs changed.
 3. Verify your changes in strict **topo-sorted verification order**:
    - **Stage 1 — Static & Schema (Parallel):** Run codegen/formatters first if needed (`make generate` / `make format`), then run independent read-only static checks (`format-check`, `lint`, `ddd-check`, `posa-validate`, `go vet`, etc.) **in parallel** (`&` + `wait`) so any violation surfaces immediately.
-   - **Stage 2 — Fast Targeted Unit Tests:** Iterate using fast unit/domain tests only (skipping heavy `UITests` / XCUITests during code iteration).
-   - **Stage 3 — Deadcode / Secondary Checks:** Run deadcode checks (`periphery scan` / `make deadcode`) only after Stages 1–2 pass.
+   - **Stage 2 — Fast Targeted Unit Tests & Selective UI Subset:** Iterate using fast unit/domain tests first (`-only-testing:` unit targets or modified-package unit tests). If you added or modified UI code or a UI test, run **ONLY** the specific affected UI test class/method (`-only-testing:Target/TestClass`), never the whole UI test suite.
+   - **Stage 3 — Deadcode / Secondary Checks:** Run deadcode/security checks (`periphery scan` / `make deadcode`) only after Stages 1–2 pass (skip if already covered by your fast verification command).
 {{- if ne .DemoMode "none" }}
    - **Stage 4 — Demo Harness Pre-flight (No Simulator, No Demo Execution):** Syntax-check `sh -n .hatchery/demo/run.sh`, compile any standalone harness scripts up front, and ensure all paths in `.hatchery/demo/run.sh` are double-quoted and honor `HATCHERY_IOS_SIM_LOCK`, `HATCHERY_IOS_DERIVED_DATA_DIR`, and `HATCHERY_IOS_SIM_UDID` when set. Do **NOT** execute `sh .hatchery/demo/run.sh` here.
 {{- end }}
-   - **Final Check (Once):** Run the project's full deterministic check ({{ if .VerifyCommand }}`{{ .VerifyCommand }}`{{ else }}`make check`{{ end }}) **once** after prior stages pass.
+{{- if eq .CIMode "local" }}
+   - **Stage 5 — Final Check (Once, No `demo/run.sh` Execution):** Run the project's full deterministic check ({{ if .VerifyCommand }}`{{ .VerifyCommand }}`{{ else }}`make check`{{ end }}) **once** after prior stages pass (reusing `DerivedData` / `test-without-building` when possible).
+{{- else }}
+   - **Stage 5 — Final Local Check (Fast + Selective UI Only, No Full CI / No `demo/run.sh`):** Run {{ if .FastVerifyCommand }}`{{ .FastVerifyCommand }}`{{ else }}the fast static + unit test checks{{ end }} plus **only** the specific UI test class(es) you added or modified (reusing `DerivedData` / `test-without-building` when possible). Do **NOT** run the full repo-wide {{ if .VerifyCommand }}`{{ .VerifyCommand }}`{{ else }}`make check`{{ end }} or the whole UI test suite locally (even if the repository's `AGENTS.md` advises human developers to run it pre-push) — Hatchery runs the full authoritative CI suite (including the whole UI suite) **once** in `ci-and-fix` immediately after push.
+{{- end }}
 {{- if eq .DemoMode "none" }}
 4. **Visual Demo Skipped (`demo_mode=none`):** Do **NOT** create `.hatchery/demo/run.sh`, `.hatchery/demo/demo.md`, or `.hatchery/demo/assets/`, and do **NOT** boot iOS Simulator or capture screenshots/videos. Prove the improvement cleanly via deterministic automated tests.
 {{- else }}
@@ -63,13 +71,17 @@ Execute this **Fast-Track Improvement** directly without OpenSpec `openspec/chan
 {{- else }}
 Execute the OpenSpec `apply-change` workflow (`openspec-apply-change` skill / `openspec instructions apply --change {{ .ChangeID }} --json`) and satisfy the Demo Plan:
 1. Read `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, `{{ .ChangeDir }}/specs/`, `{{ .ChangeDir }}/tasks.md`, and `{{ .ChangeDir }}/demo-plan.md` (if present).
-2. Work systematically through every unchecked `- [ ]` task in `{{ .ChangeDir }}/tasks.md` (and every item flagged in review/demo feedback), writing clean implementation code, unit tests, and docs, and verifying each task's completion check before marking it `- [x]` in `{{ .ChangeDir }}/tasks.md`.
+2. Work systematically through every unchecked `- [ ]` task in `{{ .ChangeDir }}/tasks.md` (and every item flagged in review/demo feedback), writing clean implementation code, unit tests, and docs, and verifying each task's completion check before marking it `- [x]` in `{{ .ChangeDir }}/tasks.md`. Follow the **testing pyramid & selective UI test discipline**: cover domain rules, validation, state, and view-model logic in fast deterministic unit tests; write or update UI/E2E tests **selectively** (small, focused tests only for critical user-facing UI wiring or layout flows that unit tests cannot prove).
 3. Verify your changes in strict **topo-sorted verification order** (do NOT run `openspec archive`; keep `{{ .ChangeDir }}/` active on `{{ .Branch }}`, as archiving runs internally on `{{ .BaseBranch }}` after PR approval):
    - **Stage 1 — Static & Schema (Parallel):** Run codegen/formatters first if needed (`make generate` / `make format`), then run independent read-only static checks (`format-check`, `lint`, `ddd-check`, `posa-validate`, `go vet`, etc.) **in parallel** (`&` + `wait`) so any violation surfaces immediately.
-   - **Stage 2 — Fast Targeted Unit Tests:** Iterate using fast unit/domain tests only (e.g., `-only-testing:` unit targets or modified-package unit tests, skipping heavy `UITests` / XCUITests during code iteration).
-   - **Stage 3 — Deadcode / Secondary Checks:** Run deadcode checks (`periphery scan` / `make deadcode`) only after Stages 1–2 pass.
+   - **Stage 2 — Fast Targeted Unit Tests & Selective UI Subset:** Iterate using fast unit/domain tests only (e.g., `-only-testing:` unit targets or modified-package unit tests, skipping heavy `UITests` / XCUITests during code iteration). Once unit tests pass, if you added or modified UI code or a UI test, run **ONLY** the specific affected UI test class/method (`-only-testing:Target/TestClass`), never the whole UI test suite.
+   - **Stage 3 — Deadcode / Secondary Checks:** Run deadcode checks (`periphery scan` / `make deadcode`) only after Stages 1–2 pass (skip if already covered by your fast verification command).
    - **Stage 4 — Demo Harness Pre-flight (No Simulator, No Demo Execution):** Syntax-check `sh -n .hatchery/demo/run.sh`, compile any standalone harness scripts (`swiftc` / `go build`) up front, and ensure all paths in `.hatchery/demo/run.sh` are double-quoted and honor `HATCHERY_IOS_SIM_LOCK`, `HATCHERY_IOS_DERIVED_DATA_DIR`, and `HATCHERY_IOS_SIM_UDID` when set. Do **NOT** execute `sh .hatchery/demo/run.sh` here.
+{{- if eq .CIMode "local" }}
    - **Stage 5 — Final Check (Once, No `demo/run.sh` Execution):** Run the project's full deterministic check ({{ if .VerifyCommand }}`{{ .VerifyCommand }}`{{ else }}`make check`{{ end }}) **once** after Stages 1–4 pass (reusing `DerivedData` / `test-without-building` when possible). Do **NOT** execute `sh .hatchery/demo/run.sh` or boot Simulator UI walkthroughs inside `apply-change` — Hatchery runs `demo-run` **once** after `code-review` approves.
+{{- else }}
+   - **Stage 5 — Final Local Check (Fast + Selective UI Only, No Full CI / No `demo/run.sh`):** Run {{ if .FastVerifyCommand }}`{{ .FastVerifyCommand }}`{{ else }}the fast static + unit test checks{{ end }} plus **only** the specific UI test class(es) you added or modified (reusing `DerivedData` / `test-without-building` when possible). Do **NOT** run the full repo-wide {{ if .VerifyCommand }}`{{ .VerifyCommand }}`{{ else }}`make check`{{ end }} or the whole UI test suite locally (even if the repository's `AGENTS.md` advises human developers to run it pre-push) — Hatchery runs the full authoritative CI suite (including the whole UI suite) **once** in `ci-and-fix` immediately after push. Do **NOT** execute `sh .hatchery/demo/run.sh` or boot Simulator UI walkthroughs inside `apply-change` — Hatchery runs `demo-run` **once** after `code-review` approves.
+{{- end }}
 {{- if eq .DemoMode "none" }}
 4. **Visual Demo Skipped (`demo_mode=none`):** Do **NOT** create `.hatchery/demo/run.sh`, `.hatchery/demo/demo.md`, or `.hatchery/demo/assets/`.
 {{- else }}

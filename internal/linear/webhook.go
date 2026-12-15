@@ -106,29 +106,30 @@ const (
 
 // TriggerPayload is the input sent to Hatchet when triggering dev-flow or bug-flow.
 type TriggerPayload struct {
-	IssueID        string            `json:"issue_id"`
-	Title          string            `json:"title"`
-	GitProvider    string            `json:"git_provider,omitempty"`
-	GitRemote      string            `json:"git_remote,omitempty"`
-	VMGitRemote    string            `json:"vm_git_remote,omitempty"`
-	Repo           string            `json:"repo,omitempty"`
-	BaseBranch     string            `json:"base_branch,omitempty"`
-	BotUsername    string            `json:"bot_username,omitempty"`
-	GitAuthorName  string            `json:"git_author_name,omitempty"`
-	GitAuthorEmail string            `json:"git_author_email,omitempty"`
-	WaitForHuman   bool              `json:"wait_for_human"`
-	AutoMerge      *bool             `json:"auto_merge,omitempty"`
-	Models         map[string]string `json:"models,omitempty"`
-	CodeRunner     string            `json:"code_runner,omitempty"`
-	CIMode         string            `json:"ci_mode,omitempty"`
-	SetupCommand   string            `json:"setup_command,omitempty"`
-	VerifyCommand  string            `json:"verify_command,omitempty"`
-	DeveloperDir   string            `json:"developer_dir,omitempty"`
-	Dockerfile     string            `json:"dockerfile,omitempty"`
-	StagingCD      bool              `json:"staging_cd,omitempty"`
-	UIDesign       UIDesignConfig    `json:"ui_design,omitzero"`
-	FastTrack      bool              `json:"fast_track,omitempty"`
-	DemoMode       string            `json:"demo_mode,omitempty"`
+	IssueID           string            `json:"issue_id"`
+	Title             string            `json:"title"`
+	GitProvider       string            `json:"git_provider,omitempty"`
+	GitRemote         string            `json:"git_remote,omitempty"`
+	VMGitRemote       string            `json:"vm_git_remote,omitempty"`
+	Repo              string            `json:"repo,omitempty"`
+	BaseBranch        string            `json:"base_branch,omitempty"`
+	BotUsername       string            `json:"bot_username,omitempty"`
+	GitAuthorName     string            `json:"git_author_name,omitempty"`
+	GitAuthorEmail    string            `json:"git_author_email,omitempty"`
+	WaitForHuman      bool              `json:"wait_for_human"`
+	AutoMerge         *bool             `json:"auto_merge,omitempty"`
+	Models            map[string]string `json:"models,omitempty"`
+	CodeRunner        string            `json:"code_runner,omitempty"`
+	CIMode            string            `json:"ci_mode,omitempty"`
+	SetupCommand      string            `json:"setup_command,omitempty"`
+	VerifyCommand     string            `json:"verify_command,omitempty"`
+	FastVerifyCommand string            `json:"fast_verify_command,omitempty"`
+	DeveloperDir      string            `json:"developer_dir,omitempty"`
+	Dockerfile        string            `json:"dockerfile,omitempty"`
+	StagingCD         bool              `json:"staging_cd,omitempty"`
+	UIDesign          UIDesignConfig    `json:"ui_design,omitzero"`
+	FastTrack         bool              `json:"fast_track,omitempty"`
+	DemoMode          string            `json:"demo_mode,omitempty"`
 }
 
 // HumanResponsePayload is the payload pushed to Hatchet on linear:human:response.
@@ -540,6 +541,7 @@ func buildTriggerPayload(issueID, title, defaultRepo string, projCfg ProjectConf
 		trigger.CIMode = projCfg.CIMode
 		trigger.SetupCommand = projCfg.SetupCommand
 		trigger.VerifyCommand = projCfg.VerifyCommand
+		trigger.FastVerifyCommand = projCfg.FastVerifyCommand
 		trigger.DeveloperDir = projCfg.DeveloperDir
 		trigger.Dockerfile = projCfg.Dockerfile
 		trigger.StagingCD = projCfg.StagingCD

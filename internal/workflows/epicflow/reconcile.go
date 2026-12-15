@@ -719,24 +719,25 @@ func buildProjectTriggerTemplate(
 	ui := projCfg.UIDesign
 	ui.MobbinCollections = slices.Clone(projCfg.UIDesign.MobbinCollections)
 	return linear.TriggerPayload{
-		GitProvider:    projCfg.GitProvider,
-		GitRemote:      projCfg.GitRemote,
-		VMGitRemote:    projCfg.VMGitRemote,
-		Repo:           cmp.Or(strings.TrimSpace(projCfg.Repo), strings.TrimSpace(repoFallback)),
-		BaseBranch:     cmp.Or(strings.TrimSpace(projCfg.BaseBranch), "main"),
-		BotUsername:    projCfg.BotUsername,
-		GitAuthorName:  projCfg.GitAuthor.Name,
-		GitAuthorEmail: projCfg.GitAuthor.Email,
-		WaitForHuman:   true,
-		Models:         maps.Clone(projCfg.Models),
-		CodeRunner:     projCfg.CodeRunner,
-		CIMode:         projCfg.CIMode,
-		SetupCommand:   projCfg.SetupCommand,
-		VerifyCommand:  projCfg.VerifyCommand,
-		DeveloperDir:   projCfg.DeveloperDir,
-		Dockerfile:     projCfg.Dockerfile,
-		StagingCD:      projCfg.StagingCD,
-		UIDesign:       ui,
+		GitProvider:       projCfg.GitProvider,
+		GitRemote:         projCfg.GitRemote,
+		VMGitRemote:       projCfg.VMGitRemote,
+		Repo:              cmp.Or(strings.TrimSpace(projCfg.Repo), strings.TrimSpace(repoFallback)),
+		BaseBranch:        cmp.Or(strings.TrimSpace(projCfg.BaseBranch), "main"),
+		BotUsername:       projCfg.BotUsername,
+		GitAuthorName:     projCfg.GitAuthor.Name,
+		GitAuthorEmail:    projCfg.GitAuthor.Email,
+		WaitForHuman:      true,
+		Models:            maps.Clone(projCfg.Models),
+		CodeRunner:        projCfg.CodeRunner,
+		CIMode:            projCfg.CIMode,
+		SetupCommand:      projCfg.SetupCommand,
+		VerifyCommand:     projCfg.VerifyCommand,
+		FastVerifyCommand: projCfg.FastVerifyCommand,
+		DeveloperDir:      projCfg.DeveloperDir,
+		Dockerfile:        projCfg.Dockerfile,
+		StagingCD:         projCfg.StagingCD,
+		UIDesign:          ui,
 	}
 }
 
@@ -759,6 +760,7 @@ func mergeEpicTriggerTemplate(
 	out.CIMode = cmp.Or(strings.TrimSpace(in.CIMode), base.CIMode)
 	out.SetupCommand = cmp.Or(strings.TrimSpace(in.SetupCommand), base.SetupCommand)
 	out.VerifyCommand = cmp.Or(strings.TrimSpace(in.VerifyCommand), base.VerifyCommand)
+	out.FastVerifyCommand = cmp.Or(strings.TrimSpace(in.FastVerifyCommand), base.FastVerifyCommand)
 	out.DeveloperDir = cmp.Or(strings.TrimSpace(in.DeveloperDir), base.DeveloperDir)
 	out.Dockerfile = cmp.Or(strings.TrimSpace(in.Dockerfile), base.Dockerfile)
 	out.StagingCD = in.StagingCD || base.StagingCD

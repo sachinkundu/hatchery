@@ -254,8 +254,10 @@ type ImplementerData struct {
 	ChangeDir                string
 	DemoPlanFile             string
 	CodeRunner               string
+	CIMode                   string
 	Feedback                 string
 	VerifyCommand            string
+	FastVerifyCommand        string
 	Branch                   string
 	BaseBranch               string
 	IOSUIDesignEnabled       bool
@@ -323,17 +325,19 @@ type ArchiverData struct {
 
 // CIFixerData holds variables for ci_fixer.tmpl.
 type CIFixerData struct {
-	IssueID       string
-	Title         string
-	ChangeID      string
-	ChangeDir     string
-	Branch        string
-	BaseBranch    string
-	HeadSHA       string
-	Summary       string
-	FailingLogs   string
-	HumanGuidance string
-	VerifyCommand string
+	IssueID           string
+	Title             string
+	ChangeID          string
+	ChangeDir         string
+	Branch            string
+	BaseBranch        string
+	HeadSHA           string
+	Summary           string
+	FailingLogs       string
+	HumanGuidance     string
+	CIMode            string
+	VerifyCommand     string
+	FastVerifyCommand string
 }
 
 // PRFeedbackData holds variables for pr_feedback.tmpl.
@@ -353,7 +357,9 @@ type PRFeedbackData struct {
 	PRFeedback               string
 	ReviewFeedback           string
 	DemoFeedback             string
+	CIMode                   string
 	VerifyCommand            string
+	FastVerifyCommand        string
 	IOSUIDesignEnabled       bool
 	DesignSystemPath         string
 	MobbinCollections        []string
@@ -379,20 +385,22 @@ type BugReproducerData struct {
 
 // BugFixerData holds variables for bug_fixer.tmpl (minimal root-cause green phase).
 type BugFixerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	IssueComments    string
-	IssueLinks       string
-	Repo             string
-	Branch           string
-	BaseBranch       string
-	RootCause        string
-	ReproTestPath    string
-	ReproCommand     string
-	FailureExcerpt   string
-	Feedback         string
-	VerifyCommand    string
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	IssueComments     string
+	IssueLinks        string
+	Repo              string
+	Branch            string
+	BaseBranch        string
+	RootCause         string
+	ReproTestPath     string
+	ReproCommand      string
+	FailureExcerpt    string
+	Feedback          string
+	CIMode            string
+	VerifyCommand     string
+	FastVerifyCommand string
 }
 
 // BugReviewerData holds variables for bug_reviewer.tmpl (multi-agent bug PR review orchestrator).
