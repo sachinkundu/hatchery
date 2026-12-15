@@ -1,6 +1,7 @@
 package workflowrt
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
@@ -613,6 +616,47 @@ func TestHatchetMacSandboxRunnerDesiredLabelsAndGitFallback(t *testing.T) {
 			mac.Workers != reg {
 			t.Fatalf("wired mac runner = %+v, want remote=%q branch=%q base=%q cred=%q shared registry",
 				mac, state.GitRemote, state.Branch, state.BaseBranch, microvm.CredentialForgejo)
+		}
+	})
+
+	t.Run("RunStep strips DurableContext so ios-sandbox-job stays outside parent replay log", func(t *testing.T) {
+		var (
+			gotHatchetCtx bool
+			gotDurableCtx bool
+			gotName       string
+			gotInput      microvm.StepInput
+		)
+		runner := HatchetMacSandboxRunner{
+			Workers:  NewMacJobWorkerRegistry(),
+			cacheKey: "sachin/polestr",
+			issueID:  "SAC-522",
+			runStepFunc: func(ctx context.Context, workflowName string, input microvm.StepInput, _ ...hatchet.RunOptFunc) (microvm.Result, error) {
+				_, gotHatchetCtx = ctx.(hatchet.Context)
+				_, gotDurableCtx = ctx.(hatchet.DurableContext)
+				gotName = workflowName
+				gotInput = input
+				return microvm.Result{ID: "job-rebase-1", WorkerID: "mac-local", State: "completed"}, nil
+			},
+		}
+		dctx := &flowtest.FakeDurableContext{RunID: "fcac02a8-d622-41ce-b453-7055bf2ddcdc"}
+		res, err := runner.RunStep(dctx, "merge-sync-pr", 1, microvm.Request{
+			Command:    "git merge origin/main",
+			ResumeFrom: "job-prev",
+		})
+		if err != nil {
+			t.Fatalf("RunStep error = %v", err)
+		}
+		if res.ID != "job-rebase-1" || gotName != "ios-sandbox-job" {
+			t.Fatalf("got res=%+v name=%q, want job-rebase-1 / ios-sandbox-job", res, gotName)
+		}
+		if gotHatchetCtx {
+			t.Fatal("RunStep passed hatchet.Context to ios-sandbox-job; must strip durable wrapper to prevent replay non-determinism")
+		}
+		if gotDurableCtx {
+			t.Fatal("RunStep passed hatchet.DurableContext to ios-sandbox-job; must strip durable wrapper")
+		}
+		if gotInput.ParentRunID != "fcac02a8-d622-41ce-b453-7055bf2ddcdc" || gotInput.Stage != "merge-sync-pr" {
+			t.Fatalf("got input=%+v, want ParentRunID=fcac02a8... Stage=merge-sync-pr", gotInput)
 		}
 	})
 }

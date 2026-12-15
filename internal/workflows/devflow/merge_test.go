@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
 	"hatchery/internal/forge"
 	"hatchery/internal/microvm"
 	"hatchery/internal/workflowrt"
@@ -1018,4 +1020,43 @@ func TestMergeApprovedPR_AllErrorBranchesAndEdgeCases(t *testing.T) {
 			t.Fatalf("expected demo-refresh:ci in trace after post-rebase CI fix: %v", ciFixSt.Trace)
 		}
 	})
+}
+
+type forbidWaitForDurableContext struct {
+	hatchet.DurableContext
+	baseCtx context.Context
+	waitErr error
+}
+
+func (c *forbidWaitForDurableContext) Done() <-chan struct{} { return c.baseCtx.Done() }
+func (c *forbidWaitForDurableContext) Err() error            { return c.baseCtx.Err() }
+func (c *forbidWaitForDurableContext) Log(_ string)          {}
+func (c *forbidWaitForDurableContext) WaitFor(_ hatchet.Condition) (*hatchet.WaitResult, error) {
+	return nil, c.waitErr
+}
+
+func TestWaitForPendingCI_PRReviewUsesNonDurablePolling(t *testing.T) {
+	orig := ciNonDurablePollInterval
+	ciNonDurablePollInterval = 5 * time.Millisecond
+	t.Cleanup(func() { ciNonDurablePollInterval = orig })
+
+	fg := &flowtest.FakeForgeProvider{
+		CiResponses: []forge.CIStatus{
+			{State: forge.CIStatePending, Summary: "still running"},
+			{State: forge.CIStateSuccess, Summary: "all checks green"},
+		},
+	}
+	dctx := &forbidWaitForDurableContext{
+		baseCtx: t.Context(),
+		waitErr: errors.New("forbidden durable WaitFor called during PR Review CI poll"),
+	}
+	st := &workflowrt.DevFlowState{IssueID: "SAC-522", Repo: "sachin/polestr"}
+
+	status, waitErr, statusErr := waitForPendingCI(dctx, workflowrt.Runtime{}, st, fg, "sachin/polestr", "sha123", "PR Review", forge.CIStatus{State: forge.CIStatePending})
+	if waitErr != nil || statusErr != nil {
+		t.Fatalf("waitForPendingCI(PR Review) = (%+v, waitErr=%v, statusErr=%v), want clean non-durable poll success", status, waitErr, statusErr)
+	}
+	if status.State != forge.CIStateSuccess {
+		t.Fatalf("status.State = %q, want %q", status.State, forge.CIStateSuccess)
+	}
 }

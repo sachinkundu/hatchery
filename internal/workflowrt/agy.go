@@ -320,6 +320,7 @@ func (reg *MacJobWorkerRegistry) SupportsStreamTransfer(jobID string) bool {
 
 type HatchetMacSandboxRunner struct {
 	client                *hatchet.Client
+	runStepFunc           func(ctx context.Context, workflowName string, input microvm.StepInput, opts ...hatchet.RunOptFunc) (microvm.Result, error)
 	Streams               microvm.StreamTransport
 	Workers               *MacJobWorkerRegistry
 	cacheKey              string
@@ -497,18 +498,32 @@ func (r HatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycl
 		GitCredential: r.GitCredential,
 		StreamBundles: req.StreamBundles,
 	}
-	wr, err := r.client.Run(
-		ctx,
-		"ios-sandbox-job",
-		input,
+	// Strip hatchet.DurableContext so ios-sandbox-job executes outside the parent task's
+	// positional durable replay log (matching HTTPSandboxRunner on Firecracker and ios-read-log).
+	// External-state-driven replays in pr-review/ci-and-fix/code-review skip completed steps on
+	// wakeup after DURABLE_EVICTED; recording durable child nodes causes Hatchet non-determinism
+	// errors whenever post-eviction auto-rebase or PR feedback spawns a new ios-sandbox-job.
+	runCtx := NonDurableContext(ctx)
+	opts := []hatchet.RunOptFunc{
 		hatchet.WithDesiredWorkerLabels(r.DesiredSandboxLabels(req.ResumeFrom)),
+	}
+	var (
+		res microvm.Result
+		err error
 	)
+	if r.runStepFunc != nil {
+		res, err = r.runStepFunc(runCtx, "ios-sandbox-job", input, opts...)
+	} else {
+		var wr *hatchet.WorkflowResult
+		wr, err = r.client.Run(runCtx, "ios-sandbox-job", input, opts...)
+		if err == nil {
+			if decErr := wr.TaskOutput("ios-sandbox-job").Into(&res); decErr != nil {
+				return microvm.Result{}, fmt.Errorf("decode ios-sandbox-job result: %w", decErr)
+			}
+		}
+	}
 	if err != nil {
 		return microvm.Result{}, err
-	}
-	var res microvm.Result
-	if err := wr.TaskOutput("ios-sandbox-job").Into(&res); err != nil {
-		return microvm.Result{}, fmt.Errorf("decode ios-sandbox-job result: %w", err)
 	}
 	if res.ID != "" {
 		if res.WorkerID != "" {

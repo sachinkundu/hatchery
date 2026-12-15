@@ -62,16 +62,34 @@ func waitForgePREvent(ctx hatchet.DurableContext, repo string, prNumber int) err
 
 const ciWebhookSafetyInterval = 20 * time.Second
 
-func waitForgeCIEvent(ctx hatchet.DurableContext, repo, sha string) (forge.CIWebhookEvent, error) {
+var ciNonDurablePollInterval = ciWebhookSafetyInterval
+
+func waitForgeCIEvent(ctx hatchet.DurableContext, repo, sha string, nonDurable bool) (forge.CIWebhookEvent, error) {
 	expr := fmt.Sprintf("input.repo == '%s' && input.sha == '%s' && input.state != 'pending'", repo, sha)
-	ctx.Log(fmt.Sprintf("[wait:%s] waiting for Hatchet event (%s) with %s safety recheck", forge.CIStatusEventKey, expr, ciWebhookSafetyInterval))
 	if waiter, ok := ctx.(forgeEventWaiter); ok {
+		ctx.Log(fmt.Sprintf("[wait:%s] waiting for Hatchet event (%s) with %s safety recheck", forge.CIStatusEventKey, expr, ciWebhookSafetyInterval))
 		var evt forge.CIWebhookEvent
 		if err := waiter.WaitForForgeEvent(forge.CIStatusEventKey, expr, &evt); err != nil {
 			return forge.CIWebhookEvent{}, err
 		}
 		return evt, nil
 	}
+	if nonDurable {
+		// Inside pr-review (post-approval auto-rebase or PR feedback rounds), the parent durable
+		// task has already recorded forge:pr-event WaitFor nodes prior to DURABLE_EVICTED. Polling
+		// with a plain context-aware timer avoids recording a mismatched durable WaitFor node.
+		interval := ciNonDurablePollInterval
+		ctx.Log(fmt.Sprintf("[wait:%s] polling Forge CI on %s every %s (non-durable PR review mode)", forge.CIStatusEventKey, sha, interval))
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return forge.CIWebhookEvent{}, ctx.Err()
+		case <-timer.C:
+			return forge.CIWebhookEvent{}, nil
+		}
+	}
+	ctx.Log(fmt.Sprintf("[wait:%s] waiting for Hatchet event (%s) with %s safety recheck", forge.CIStatusEventKey, expr, ciWebhookSafetyInterval))
 	res, err := ctx.WaitFor(hatchet.OrCondition(
 		hatchet.UserEventCondition(forge.CIStatusEventKey, expr),
 		hatchet.SleepCondition(ciWebhookSafetyInterval),

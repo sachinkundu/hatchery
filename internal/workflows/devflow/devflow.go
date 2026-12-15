@@ -659,7 +659,7 @@ func runCIWindow(
 		if state.UsesLocalCI() {
 			passed, summary, logs, err = observeLocalCIOnce(ctx, rt, state)
 		} else {
-			passed, summary, logs, err = observeCIOnce(ctx, rt, state, provider, state.Repo, state.HeadSHA)
+			passed, summary, logs, err = observeCIOnce(ctx, rt, state, provider, state.Repo, state.HeadSHA, restoreState)
 		}
 		if err != nil {
 			return false, lastSummary, lastLogs, err
@@ -691,15 +691,16 @@ func emitCIWaitHeartbeat(ctx hatchet.DurableContext, rt workflowrt.Runtime, stat
 	rt.EmitActionHeartbeat(ctx, state.IssueID, ciPhase, "Waiting on CI", trajectory.ActionKindCIWait, cockpit.HeartbeatThinking)
 }
 
-func waitForPendingCI(ctx hatchet.DurableContext, rt workflowrt.Runtime, state *workflowrt.DevFlowState, provider forge.Provider, repo, sha string, status forge.CIStatus) (forge.CIStatus, error, error) {
+func waitForPendingCI(ctx hatchet.DurableContext, rt workflowrt.Runtime, state *workflowrt.DevFlowState, provider forge.Provider, repo, sha, restoreState string, status forge.CIStatus) (forge.CIStatus, error, error) {
 	var statusErr error
 	emittedWait := false
+	nonDurable := strings.EqualFold(strings.TrimSpace(restoreState), "PR Review")
 	for statusErr == nil && status.State == forge.CIStatePending {
 		if !emittedWait {
 			emitCIWaitHeartbeat(ctx, rt, state)
 			emittedWait = true
 		}
-		evt, waitErr := waitForgeCIEvent(ctx, repo, sha)
+		evt, waitErr := waitForgeCIEvent(ctx, repo, sha, nonDurable)
 		if waitErr != nil {
 			return status, fmt.Errorf("wait for CI webhook on %s: %w", sha, waitErr), nil
 		}
@@ -712,11 +713,11 @@ func waitForPendingCI(ctx hatchet.DurableContext, rt workflowrt.Runtime, state *
 	return status, nil, statusErr
 }
 
-func observeCIOnce(ctx hatchet.DurableContext, rt workflowrt.Runtime, state *workflowrt.DevFlowState, provider forge.Provider, repo, sha string) (bool, string, string, error) {
+func observeCIOnce(ctx hatchet.DurableContext, rt workflowrt.Runtime, state *workflowrt.DevFlowState, provider forge.Provider, repo, sha, restoreState string) (bool, string, string, error) {
 	status, err := provider.GetCIStatus(ctx, repo, sha)
 	if err == nil && status.State == forge.CIStatePending {
 		var waitErr error
-		status, waitErr, err = waitForPendingCI(ctx, rt, state, provider, repo, sha, status)
+		status, waitErr, err = waitForPendingCI(ctx, rt, state, provider, repo, sha, restoreState, status)
 		if waitErr != nil {
 			return false, "", "", waitErr
 		}
