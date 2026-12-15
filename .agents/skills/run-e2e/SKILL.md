@@ -41,6 +41,19 @@ Executes live end-to-end verification across Linear, Hatchet (`homedesktop`), Fi
   - **Feature / defect steering** (e.g., `/run-e2e add a Clamp helper to calc`, `/run-e2e bug test negative overflow in average`): Use as the Linear issue spec (`dev`) or planted defect scenario (`bug`). If omitted, inspect target repo `main` first and select a small self-contained feature (`dev`) or plant a subtle spec-violating edge-case defect where existing tests still pass (`bug`).
   - **Review gate steering** (e.g., `/run-e2e request changes on the proposal PR once before approving` or `/run-e2e pause at PR review so I can click approve myself`): Exercise `REQUEST_CHANGES` / `@hatchery-bot` rounds or stop at a specified PR gate. By default in `dev`, inspect each PR and submit `APPROVED` as `sachin`.
 - **Autonomous Staging canary (zero Linear touch):** For an unattended Staging canary on `hatchery-test` (`wait_for_human: false`, `skip_linear: true`), run `ssh homedesktop 'sudo /opt/hatchery/src/deploy/verify-staging-e2e.sh --timeout 3600'` (`--timeout 3600` is recommended for high-thinking models).
+- **Partial-flow / stage-targeted testing (`start_from` + `stop_after`):** When testing changes made to `hatchery` itself (already pushed to Staging) without needing to re-run proposal/Mobbin/design/specs, inspect what changed in `hatchery` (`git diff` of the staging commits) and map it to the earliest affected `dev-flow` stage:
+  - `prompts/proposal*.tmpl` or proposal logic (`devflow_plan.go`) → `start_from: "propose-and-review"`
+  - `prompts/designer*.tmpl`, Mobbin, or design PR logic (`devflow_plan.go`) → `start_from: "design-and-review"`
+  - `prompts/specs_tasks*.tmpl` (`devflow_plan.go`) → `start_from: "specs-and-tasks"`
+  - `prompts/demo_planner.tmpl` or `handlePlanDemo` (`devflow_demo.go`) → `start_from: "plan-demo"`
+  - `handleOpenWIPPR` (`devflow.go`) → `start_from: "open-wip-pr"`
+  - `devflow_implement.go` or `prompts/implementer.tmpl` → `start_from: "apply-change"`
+  - `devflow_merge.go` / `handleCIAndFix` (`devflow.go`) → `start_from: "ci-and-fix"`
+  - `devflow_demo.go` (`demo-run` / `demo-verify`), `devflow_review.go`, or `prompts/demo_verifier.tmpl` → `start_from: "code-review"`
+  - `devflow_pr.go` or `handlePRReview` (`devflow.go`) → `start_from: "pr-review"`
+  - `handleArchiveChange` (`devflow.go`) → `start_from: "archive-change"`
+  - `handleConclude` (`devflow.go`) → `start_from: "conclude"`
+  Trigger `dev-flow` on the Staging tenant (`ce03329f-4576-4d68-bdef-60f5befa97f0`) with `"branch": "<existing-fixture-branch>"`, `"start_from": "<stage>"`, optionally `"stop_after": "<stage>"` (so a reusable fixture branch/PR is not merged or archived), `"skip_linear": true`, and `"wait_for_human": false`. `intake` clones the existing branch and auto-discovers its open PR; skipped nodes pass `devFlowState` straight through with zero VM/LLM/Mobbin cost.
 
 ---
 

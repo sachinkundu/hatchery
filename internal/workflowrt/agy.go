@@ -1084,9 +1084,12 @@ func BuildPushPRCommand(branch, issueID, title string) string {
 		fmt.Sprintf("git checkout %s", ShellQuote(branch)),
 		ExcludeHatcheryDirLine(),
 		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
+		`prev_sha=$(git rev-parse HEAD)`,
 		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, ShellQuote(msg)),
 		fmt.Sprintf("git push origin %s", ShellQuote(branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+		`new_sha=$(git rev-parse HEAD)`,
+		`printf 'HEAD_SHA=%s\n' "$new_sha"`,
+		`if [ "$prev_sha" != "$new_sha" ]; then printf 'CHANGED_FILES=%s\n' "$(git diff --name-only "$prev_sha" "$new_sha" | tr '\n' ',')"; fi`,
 	}
 	return strings.Join(lines, "\n")
 }
@@ -1098,9 +1101,12 @@ func BuildPushCIFixCommand(branch, issueID string, cycle int) string {
 		fmt.Sprintf("git checkout %s", ShellQuote(branch)),
 		ExcludeHatcheryDirLine(),
 		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
+		`prev_sha=$(git rev-parse HEAD)`,
 		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, ShellQuote(msg)),
 		fmt.Sprintf("git push origin %s", ShellQuote(branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
+		`new_sha=$(git rev-parse HEAD)`,
+		`printf 'HEAD_SHA=%s\n' "$new_sha"`,
+		`if [ "$prev_sha" != "$new_sha" ]; then printf 'CHANGED_FILES=%s\n' "$(git diff --name-only "$prev_sha" "$new_sha" | tr '\n' ',')"; fi`,
 	}
 	return strings.Join(lines, "\n")
 }
@@ -1163,6 +1169,22 @@ func ParseHeadSHA(stdout string) string {
 		}
 	}
 	return ""
+}
+
+func ParseChangedFiles(stdout string) []string {
+	var files []string
+	for line := range strings.SplitSeq(stdout, "\n") {
+		raw, ok := strings.CutPrefix(strings.TrimSpace(line), "CHANGED_FILES=")
+		if !ok {
+			continue
+		}
+		for item := range strings.SplitSeq(raw, ",") {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				files = append(files, trimmed)
+			}
+		}
+	}
+	return files
 }
 
 func ParseArchivedDir(stdout string) string {

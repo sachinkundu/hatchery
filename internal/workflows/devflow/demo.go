@@ -41,6 +41,9 @@ var (
 )
 
 func handlePlanDemo(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "plan-demo"); err != nil || skipped {
+		return state, err
+	}
 	if rt.Sandbox == nil {
 		return workflowrt.DevFlowState{}, errors.New("plan-demo: sandbox runner is not configured")
 	}

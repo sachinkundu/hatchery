@@ -1129,7 +1129,7 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 	lin := &flowtest.FakeLinearClient{}
 	sb := &flowtest.FakeSandboxRunner{
 		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
-			t.Fatalf("handleConclude must not invoke workflowrt.SandboxRunner.RunStep, got stage %q", call.Stage)
+			t.Fatalf("HandleConclude must not invoke workflowrt.SandboxRunner.RunStep, got stage %q", call.Stage)
 			return microvm.Result{}, nil
 		},
 	}
@@ -1160,10 +1160,10 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 
 	state, err := HandleConclude(ctx, workflowrt.DevFlowInput{IssueID: "SAC-300"}, nil, rt)
 	if err != nil {
-		t.Fatalf("handleConclude: %v", err)
+		t.Fatalf("HandleConclude: %v", err)
 	}
 	if len(sb.Calls) != 0 {
-		t.Fatalf("expected zero sandbox calls in handleConclude, got %d", len(sb.Calls))
+		t.Fatalf("expected zero sandbox calls in HandleConclude, got %d", len(sb.Calls))
 	}
 	if state.FinalState != "Done" || state.CompoundLog != "Deferred to daily compound-flow" {
 		t.Fatalf("unexpected conclude state: %+v", state)
@@ -1201,12 +1201,12 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 		ParentState: workflowrt.DevFlowState{
 			IssueID: "SAC-301",
 			Repo:    "sachin/hatchery-test",
-			Trace:   []string{"linear:Concluding"},
+			Trace:   []string{"Linear:Concluding"},
 		},
 	}
 	minState, err := HandleConclude(minCtx, workflowrt.DevFlowInput{}, nil, workflowrt.Runtime{})
 	if err != nil {
-		t.Fatalf("handleConclude minimal: %v", err)
+		t.Fatalf("HandleConclude minimal: %v", err)
 	}
 	if !strings.Contains(minState.Report, "- **Delivered:** `SAC-301`\n") ||
 		!strings.Contains(minState.Report, "- **Repository:** `sachin/hatchery-test` (`main`)\n") ||
@@ -1227,15 +1227,15 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 		nil,
 		workflowrt.Runtime{Linear: &flowtest.FakeLinearClient{MoveErr: linErr}},
 	); !errors.Is(err, linErr) {
-		t.Fatalf("handleConclude Concluding move err = %v, want %v", err, linErr)
+		t.Fatalf("HandleConclude Concluding move err = %v, want %v", err, linErr)
 	}
 	if _, err := HandleConclude(
-		&flowtest.FakeDurableContext{ParentState: workflowrt.DevFlowState{IssueID: "SAC-302", Trace: []string{"linear:Concluding"}}},
+		&flowtest.FakeDurableContext{ParentState: workflowrt.DevFlowState{IssueID: "SAC-302", Trace: []string{"Linear:Concluding"}}},
 		workflowrt.DevFlowInput{},
 		nil,
 		workflowrt.Runtime{Linear: &flowtest.FakeLinearClient{MoveErr: linErr}},
 	); !errors.Is(err, linErr) {
-		t.Fatalf("handleConclude Done move err = %v, want %v", err, linErr)
+		t.Fatalf("HandleConclude Done move err = %v, want %v", err, linErr)
 	}
 
 	baseURL, err := workflowrt.ForgeBaseURLFromRemote("https://homedesktop.tailde98db.ts.net:8460/sachin/hatchery-test.git")
@@ -1253,7 +1253,7 @@ func TestDevFlowConcludeWiredAndErrors(t *testing.T) {
 		t.Fatalf("handleOpenWIPPR parent err = %v, want %v", err, wantErr)
 	}
 	if _, err := HandleConclude(errCtx, workflowrt.DevFlowInput{}, &hatchet.Task{}, workflowrt.Runtime{}); !errors.Is(err, wantErr) {
-		t.Fatalf("handleConclude parent err = %v, want %v", err, wantErr)
+		t.Fatalf("HandleConclude parent err = %v, want %v", err, wantErr)
 	}
 }
 
@@ -1341,10 +1341,10 @@ func TestDevFlowArchiveChangePostPRApproval(t *testing.T) {
 	callsBeforeConclude := len(sb.Calls)
 	state, err = HandleConclude(ctx, in, nil, rt)
 	if err != nil {
-		t.Fatalf("handleConclude after handleArchiveChange: %v", err)
+		t.Fatalf("HandleConclude after handleArchiveChange: %v", err)
 	}
 	if len(sb.Calls) != callsBeforeConclude {
-		t.Fatalf("expected zero sandbox calls during handleConclude, got %d new calls", len(sb.Calls)-callsBeforeConclude)
+		t.Fatalf("expected zero sandbox calls during HandleConclude, got %d new calls", len(sb.Calls)-callsBeforeConclude)
 	}
 	if state.HeadSHA != "arch0001" || state.CompoundLog != "Deferred to daily compound-flow" || !strings.Contains(state.Report, "openspec/changes/archive/2026-12-07-sac-300") {
 		t.Fatalf("unexpected state after archive+conclude: %+v", state)
@@ -2300,7 +2300,7 @@ func TestDevFlowConclude_StagingCDGate(t *testing.T) {
 
 		state, err := HandleConclude(ctx, workflowrt.DevFlowInput{IssueID: "SAC-447"}, nil, rt)
 		if err != nil {
-			t.Fatalf("handleConclude: %v", err)
+			t.Fatalf("HandleConclude: %v", err)
 		}
 		if len(cd.calls) != 1 || cd.calls[0] != sha {
 			t.Fatalf("cd calls = %v, want [%s]", cd.calls, sha)
@@ -2343,7 +2343,7 @@ func TestDevFlowConclude_StagingCDGate(t *testing.T) {
 		}
 		state, err := HandleConclude(ctx, workflowrt.DevFlowInput{}, nil, rt)
 		if err != nil {
-			t.Fatalf("handleConclude fallback: %v", err)
+			t.Fatalf("HandleConclude fallback: %v", err)
 		}
 		if len(cd.calls) != 1 || state.StagingVersion != deployedVersion {
 			t.Fatalf("expected fallback staging deploy, calls=%v version=%q", cd.calls, state.StagingVersion)
@@ -4153,5 +4153,193 @@ func TestHandleCIAndFix_DoesNotRedundantlyRefreshDemo(t *testing.T) {
 	}
 	if slices.Contains(stages, "demo-run") {
 		t.Fatalf("expected no demo-run inside handleCIAndFix, got stages=%v", stages)
+	}
+}
+
+type fakeOpenPRFinderForge struct {
+	*flowtest.FakeForgeProvider
+	findOpenPR func(ctx context.Context, repo, head, base string) (forge.PullRequest, bool, error)
+}
+
+func (f *fakeOpenPRFinderForge) FindOpenPR(ctx context.Context, repo, head, base string) (forge.PullRequest, bool, error) {
+	if f.findOpenPR != nil {
+		return f.findOpenPR(ctx, repo, head, base)
+	}
+	return forge.PullRequest{}, false, nil
+}
+
+func TestDevFlowStartFromValidationAndOrdering(t *testing.T) {
+	if err := validateDevFlowStageRange("", ""); err != nil {
+		t.Fatalf("empty start_from/stop_after should be valid: %v", err)
+	}
+	if err := validateDevFlowStageRange("code-review", "pr-review"); err != nil {
+		t.Fatalf("code-review..pr-review should be valid: %v", err)
+	}
+	if err := validateDevFlowStageRange("nonexistent-stage", ""); err == nil {
+		t.Fatal("expected error for invalid start_from stage")
+	}
+	if err := validateDevFlowStageRange("", "nonexistent-stage"); err == nil {
+		t.Fatal("expected error for invalid stop_after stage")
+	}
+	if err := validateDevFlowStageRange("pr-review", "code-review"); err == nil {
+		t.Fatal("expected error when stop_after precedes start_from")
+	}
+
+	in := workflowrt.DevFlowInput{StartFrom: "code-review", StopAfter: "code-review"}
+	if !shouldSkipDevFlowStage(in, "propose-and-review") {
+		t.Fatal("expected propose-and-review to be skipped when start_from=code-review")
+	}
+	if !shouldSkipDevFlowStage(in, "ci-and-fix") {
+		t.Fatal("expected ci-and-fix to be skipped when start_from=code-review")
+	}
+	if shouldSkipDevFlowStage(in, "code-review") {
+		t.Fatal("expected code-review NOT to be skipped when start_from=code-review, stop_after=code-review")
+	}
+	if !shouldSkipDevFlowStage(in, "pr-review") {
+		t.Fatal("expected pr-review to be skipped when stop_after=code-review")
+	}
+	if !shouldSkipDevFlowStage(in, "conclude") {
+		t.Fatal("expected conclude to be skipped when stop_after=code-review")
+	}
+	if shouldSkipDevFlowStage(workflowrt.DevFlowInput{}, "propose-and-review") {
+		t.Fatal("expected nothing skipped when start_from and stop_after are empty")
+	}
+}
+
+func TestDevFlowIntakeStartFromSeedsBranchAndOpenPR(t *testing.T) {
+	var cloneCmd string
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			if call.Stage == "intake" {
+				cloneCmd = call.Req.Command
+				return microvm.Result{ID: "ws-intake-existing", State: "completed", Stdout: "HEAD_SHA=deadbeef\n"}, nil
+			}
+			return microvm.Result{}, fmt.Errorf("unexpected sandbox call %s", call.Stage)
+		},
+	}
+	fg := &fakeOpenPRFinderForge{
+		FakeForgeProvider: &flowtest.FakeForgeProvider{},
+		findOpenPR: func(_ context.Context, repo, head, base string) (forge.PullRequest, bool, error) {
+			if repo != "sachin/hatchery-test" || head != "hatchery/sac-demo-fixture" || base != "main" {
+				return forge.PullRequest{}, false, nil
+			}
+			return forge.PullRequest{
+				Number:  77,
+				HTMLURL: "https://forge.example/sachin/hatchery-test/pulls/77",
+				HeadSHA: "feedface",
+			}, true, nil
+		},
+	}
+	lin := &flowtest.FakeLinearClient{}
+	rt := workflowrt.Runtime{
+		Sandbox: sb,
+		Linear:  lin,
+		Forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+	}
+	in := workflowrt.DevFlowInput{
+		IssueID:                 "SAC-900",
+		Title:                   "Test demo verifier only",
+		Repo:                    "sachin/hatchery-test",
+		GitProvider:             "forgejo",
+		GitRemote:               "https://forge.example/sachin/hatchery-test.git",
+		BaseBranch:              "main",
+		Branch:                  "hatchery/sac-demo-fixture",
+		ChangeID:                "sac-demo-fixture",
+		StartFrom:               "code-review",
+		ApprovedDesignBundleKey: "design/sac-demo-fixture/bundle.tar.gz",
+	}
+
+	st, err := handleIntake(&flowtest.FakeDurableContext{}, in, rt)
+	if err != nil {
+		t.Fatalf("handleIntake: %v", err)
+	}
+	if !strings.Contains(cloneCmd, "git clone --branch 'hatchery/sac-demo-fixture'") {
+		t.Fatalf("expected existing-branch clone, got %q", cloneCmd)
+	}
+	if strings.Contains(cloneCmd, "git checkout -B") {
+		t.Fatalf("expected no git checkout -B reset when resuming existing branch, got %q", cloneCmd)
+	}
+	if st.Branch != "hatchery/sac-demo-fixture" || st.ChangeID != "sac-demo-fixture" || st.ChangeDir != "openspec/changes/sac-demo-fixture" {
+		t.Fatalf("unexpected branch/change seeding: %+v", st)
+	}
+	if st.PRNumber != 77 || st.PRURL != "https://forge.example/sachin/hatchery-test/pulls/77" || st.HeadSHA != "feedface" {
+		t.Fatalf("expected auto-discovered open PR metadata, got PR=%d URL=%q SHA=%q", st.PRNumber, st.PRURL, st.HeadSHA)
+	}
+	if st.ApprovedDesignBundleKey != "design/sac-demo-fixture/bundle.tar.gz" || !st.HasApprovedDesignMockups {
+		t.Fatalf("expected ApprovedDesignBundleKey preserved, got %+v", st)
+	}
+	if len(lin.Moves) != 0 {
+		t.Fatalf("expected intake not to move Linear to Planning when start_from=code-review, got moves=%+v", lin.Moves)
+	}
+}
+
+func TestDevFlowStartFromPassesStateThroughSkippedNodes(t *testing.T) {
+	// Zero sandbox, forge, or linear dependencies configured: skipped nodes must
+	// pass parent state through without touching external services or VMs.
+	rt := workflowrt.Runtime{}
+	in := workflowrt.DevFlowInput{
+		IssueID:   "SAC-901",
+		StartFrom: "code-review",
+		StopAfter: "code-review",
+	}
+	seed := workflowrt.DevFlowState{
+		IssueID:  "SAC-901",
+		Repo:     "sachin/hatchery-test",
+		Branch:   "hatchery/sac-demo-fixture",
+		ChangeID: "sac-demo-fixture",
+		PRNumber: 77,
+		HeadSHA:  "feedface",
+	}
+
+	type stageFn func(hatchet.DurableContext, workflowrt.DevFlowInput, *hatchet.Task, workflowrt.Runtime) (workflowrt.DevFlowState, error)
+	stages := []struct {
+		name string
+		fn   stageFn
+	}{
+		{"propose-and-review", handleProposeAndReview},
+		{"design-and-review", handleDesignAndReview},
+		{"specs-and-tasks", handleSpecsAndTasks},
+		{"plan-demo", handlePlanDemo},
+		{workflowrt.DevFlowOpenWIPPRNode, func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+			return handleOpenWIPPR(ctx, raw, parent, rt)
+		}},
+		{"apply-change", handleApplyChange},
+		{"ci-and-fix", handleCIAndFix},
+	}
+
+	cur := seed
+	for _, s := range stages {
+		ctx := &flowtest.FakeDurableContext{ParentState: cur}
+		next, err := s.fn(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("%s failed during skip: %v", s.name, err)
+		}
+		if next.PRNumber != 77 || next.HeadSHA != "feedface" || next.Branch != "hatchery/sac-demo-fixture" {
+			t.Fatalf("%s mutated state unexpectedly: %+v", s.name, next)
+		}
+		if !slices.Contains(next.Trace, "skip:"+s.name) {
+			t.Fatalf("%s missing skip trace: %v", s.name, next.Trace)
+		}
+		cur = next
+	}
+
+	tailStages := []struct {
+		name string
+		fn   stageFn
+	}{
+		{"pr-review", handlePRReview},
+		{"archive-change", handleArchiveChange},
+		{"conclude", HandleConclude},
+	}
+	for _, s := range tailStages {
+		ctx := &flowtest.FakeDurableContext{ParentState: cur}
+		next, err := s.fn(ctx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("%s failed during stop_after skip: %v", s.name, err)
+		}
+		if !slices.Contains(next.Trace, "skip:"+s.name) {
+			t.Fatalf("%s missing skip trace: %v", s.name, next.Trace)
+		}
+		cur = next
 	}
 }

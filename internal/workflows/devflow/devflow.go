@@ -113,21 +113,129 @@ func buildDevFlow(client *hatchet.Client, rt workflowrt.Runtime) (hatchet.Workfl
 	}
 }
 
-func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
-	if rt.Sandbox == nil {
-		return workflowrt.DevFlowState{}, errors.New("intake: sandbox runner is not configured")
-	}
-	in, err := rt.ResolveDevFlowInput(raw, "")
-	if err != nil {
-		return workflowrt.DevFlowState{}, fmt.Errorf("intake: %w", err)
-	}
-	cloneURL := in.CloneURL()
-	if cloneURL == "" {
-		return workflowrt.DevFlowState{}, errors.New("intake: git_remote or vm_git_remote is required")
-	}
+var devFlowStageOrder = []string{
+	"intake",
+	"propose-and-review",
+	"design-and-review",
+	"specs-and-tasks",
+	"plan-demo",
+	workflowrt.DevFlowOpenWIPPRNode,
+	"apply-change",
+	"ci-and-fix",
+	"code-review",
+	"pr-review",
+	"archive-change",
+	"conclude",
+}
 
-	branch := "hatchery/" + strings.ToLower(in.IssueID)
-	changeID := workflowrt.OpenSpecChangeID(in.IssueID)
+func devFlowStageIndex(stage string) (int, bool) {
+	norm := strings.ToLower(strings.TrimSpace(stage))
+	if norm == "" {
+		return -1, false
+	}
+	idx := slices.Index(devFlowStageOrder, norm)
+	return idx, idx >= 0
+}
+
+func validateDevFlowStageRange(startFrom, stopAfter string) error {
+	var startIdx, stopIdx int
+	var hasStart, hasStop bool
+	if strings.TrimSpace(startFrom) != "" {
+		idx, ok := devFlowStageIndex(startFrom)
+		if !ok {
+			return fmt.Errorf("invalid start_from stage %q (valid: %s)", startFrom, strings.Join(devFlowStageOrder, ", "))
+		}
+		startIdx, hasStart = idx, true
+	}
+	if strings.TrimSpace(stopAfter) != "" {
+		idx, ok := devFlowStageIndex(stopAfter)
+		if !ok {
+			return fmt.Errorf("invalid stop_after stage %q (valid: %s)", stopAfter, strings.Join(devFlowStageOrder, ", "))
+		}
+		stopIdx, hasStop = idx, true
+	}
+	if hasStart && hasStop && startIdx > stopIdx {
+		return fmt.Errorf("stop_after %q cannot precede start_from %q", stopAfter, startFrom)
+	}
+	return nil
+}
+
+func shouldSkipDevFlowStage(raw workflowrt.DevFlowInput, currentStage string) bool {
+	currIdx, okCurr := devFlowStageIndex(currentStage)
+	if !okCurr {
+		return false
+	}
+	if strings.TrimSpace(raw.StartFrom) != "" {
+		if startIdx, okStart := devFlowStageIndex(raw.StartFrom); okStart && currIdx < startIdx {
+			return true
+		}
+	}
+	if strings.TrimSpace(raw.StopAfter) != "" {
+		if stopIdx, okStop := devFlowStageIndex(raw.StopAfter); okStop && currIdx > stopIdx {
+			return true
+		}
+	}
+	return false
+}
+
+func skipDevFlowStageIfNeeded(ctx hatchet.Context, raw workflowrt.DevFlowInput, parent *hatchet.Task, stage string) (workflowrt.DevFlowState, bool, error) {
+	if !shouldSkipDevFlowStage(raw, stage) {
+		return workflowrt.DevFlowState{}, false, nil
+	}
+	state, err := workflowrt.ReadParentState(ctx, parent)
+	if err != nil {
+		return workflowrt.DevFlowState{}, false, err
+	}
+	ctx.Log(fmt.Sprintf("[skip:%s] start_from=%q stop_after=%q; passing parent state through", stage, strings.TrimSpace(raw.StartFrom), strings.TrimSpace(raw.StopAfter)))
+	state.Trace = append(state.Trace, "skip:"+stage)
+	return state, true, nil
+}
+
+func seedIntakeOpenPR(ctx context.Context, rt workflowrt.Runtime, in workflowrt.DevFlowInput, state *workflowrt.DevFlowState) {
+	if state == nil {
+		return
+	}
+	if in.PRNumber > 0 {
+		state.PRNumber = in.PRNumber
+	}
+	if rt.Forge == nil {
+		return
+	}
+	provider, err := rt.Forge(state.GitProvider, state.GitRemote)
+	if err != nil {
+		return
+	}
+	if state.PRNumber > 0 {
+		if pr, err := provider.GetPR(ctx, state.Repo, state.PRNumber); err == nil {
+			state.PRURL = pr.HTMLURL
+			if strings.TrimSpace(pr.HeadSHA) != "" {
+				state.HeadSHA = strings.TrimSpace(pr.HeadSHA)
+			}
+		}
+		return
+	}
+	if finder, ok := provider.(forge.OpenPRFinder); ok {
+		if pr, found, err := finder.FindOpenPR(ctx, state.Repo, state.Branch, state.BaseBranch); err == nil && found {
+			state.PRNumber = pr.Number
+			state.PRURL = pr.HTMLURL
+			if strings.TrimSpace(pr.HeadSHA) != "" {
+				state.HeadSHA = strings.TrimSpace(pr.HeadSHA)
+			}
+		}
+	}
+}
+
+func initDevFlowStateFromInput(rt workflowrt.Runtime, in workflowrt.DevFlowInput) (workflowrt.DevFlowState, bool) {
+	branch := strings.TrimSpace(in.Branch)
+	if branch == "" {
+		branch = "hatchery/" + strings.ToLower(in.IssueID)
+	}
+	changeID := strings.TrimSpace(in.ChangeID)
+	if changeID == "" {
+		changeID = workflowrt.OpenSpecChangeID(in.IssueID)
+	}
+	startIdx, hasStartFrom := devFlowStageIndex(in.StartFrom)
+	resumeExistingBranch := hasStartFrom && startIdx > 0
 	state := workflowrt.DevFlowState{
 		IssueID:        in.IssueID,
 		Title:          in.Title,
@@ -153,6 +261,64 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 		SkipLinear:     in.SkipLinear,
 		ResolvedModels: in.Models,
 	}
+	if key := strings.TrimSpace(in.ApprovedDesignBundleKey); key != "" {
+		state.ApprovedDesignBundleKey = key
+		state.HasApprovedDesignMockups = true
+	}
+	return state, resumeExistingBranch
+}
+
+func cloneIntakeWorkspace(
+	ctx hatchet.Context,
+	rt workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	state *workflowrt.DevFlowState,
+	cloneURL string,
+	resumeExistingBranch bool,
+) error {
+	cmd := workflowrt.BuildCloneCommand(cloneURL, state.BaseBranch, state.Branch, in.GitAuthorName, in.GitAuthorEmail)
+	if resumeExistingBranch {
+		cmd = workflowrt.BuildCodeCheckoutCommand(cloneURL, state.Branch, in.GitAuthorName, in.GitAuthorEmail, "")
+	}
+	res, err := rt.Sandbox.RunStep(ctx, "intake", 1, microvm.Request{
+		Command:     cmd,
+		Credentials: []string{state.GitCredential()},
+	})
+	if err != nil {
+		return fmt.Errorf("intake: clone repo %s: %w", state.Repo, err)
+	}
+	state.WorkspaceJobID = res.ID
+	if sha := workflowrt.ParseHeadSHA(res.Stdout); sha != "" {
+		state.HeadSHA = sha
+	}
+	if !resumeExistingBranch {
+		state.Trace = append(state.Trace, "intake:clone")
+		return nil
+	}
+	state.Trace = append(state.Trace, "intake:checkout-existing")
+	if shouldSkipDevFlowStage(in, "apply-change") || in.PRNumber > 0 {
+		seedIntakeOpenPR(ctx, rt, in, state)
+	}
+	return nil
+}
+
+func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if rt.Sandbox == nil {
+		return workflowrt.DevFlowState{}, errors.New("intake: sandbox runner is not configured")
+	}
+	if err := validateDevFlowStageRange(raw.StartFrom, raw.StopAfter); err != nil {
+		return workflowrt.DevFlowState{}, fmt.Errorf("intake: %w", err)
+	}
+	in, err := rt.ResolveDevFlowInput(raw, "")
+	if err != nil {
+		return workflowrt.DevFlowState{}, fmt.Errorf("intake: %w", err)
+	}
+	cloneURL := in.CloneURL()
+	if cloneURL == "" {
+		return workflowrt.DevFlowState{}, errors.New("intake: git_remote or vm_git_remote is required")
+	}
+
+	state, resumeExistingBranch := initDevFlowStateFromInput(rt, in)
 
 	rt = rt.WithLinearFor(state.SkipLinear)
 	if lin := rt.LinearFor(state.SkipLinear); lin != nil {
@@ -167,19 +333,9 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 		ctx.Log(fmt.Sprintf("[linear] skip_linear=true; skipping Linear API calls for %s", state.IssueID))
 	}
 
-	cmd := workflowrt.BuildCloneCommand(cloneURL, state.BaseBranch, state.Branch, in.GitAuthorName, in.GitAuthorEmail)
-	res, err := rt.Sandbox.RunStep(ctx, "intake", 1, microvm.Request{
-		Command:     cmd,
-		Credentials: []string{state.GitCredential()},
-	})
-	if err != nil {
-		return workflowrt.DevFlowState{}, fmt.Errorf("intake: clone repo %s: %w", state.Repo, err)
+	if err := cloneIntakeWorkspace(ctx, rt, in, &state, cloneURL, resumeExistingBranch); err != nil {
+		return workflowrt.DevFlowState{}, err
 	}
-	state.WorkspaceJobID = res.ID
-	if sha := workflowrt.ParseHeadSHA(res.Stdout); sha != "" {
-		state.HeadSHA = sha
-	}
-	state.Trace = append(state.Trace, "intake:clone")
 
 	if err := workflowrt.EnsureIntakeRootfsImage(ctx, rt, &state); err != nil {
 		return state, err
@@ -188,10 +344,12 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 		return state, fmt.Errorf("intake: %w", err)
 	}
 
-	if err := rt.MoveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
-		return state, fmt.Errorf("intake: move linear issue to Planning: %w", err)
+	if !shouldSkipDevFlowStage(in, "propose-and-review") {
+		if err := rt.MoveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
+			return state, fmt.Errorf("intake: move linear issue to Planning: %w", err)
+		}
+		state.Trace = append(state.Trace, "linear:Planning")
 	}
-	state.Trace = append(state.Trace, "linear:Planning")
 	return state, nil
 }
 
@@ -203,6 +361,9 @@ func formatOpenWIPPRComment(state workflowrt.DevFlowState) string {
 }
 
 func handleOpenWIPPR(ctx hatchet.Context, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, workflowrt.DevFlowOpenWIPPRNode); err != nil || skipped {
+		return state, err
+	}
 	if rt.Sandbox == nil {
 		return workflowrt.DevFlowState{}, errors.New("open-wip-pr: sandbox runner is not configured")
 	}
@@ -230,6 +391,9 @@ func handleOpenWIPPR(ctx hatchet.Context, raw workflowrt.DevFlowInput, parent *h
 	state.WorkspaceJobID = pushRes.ID
 	if sha := workflowrt.ParseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
+	}
+	if files := workflowrt.ParseChangedFiles(pushRes.Stdout); len(files) > 0 {
+		state.LastChangedFiles = append(state.LastChangedFiles, files...)
 	}
 
 	provider, err := rt.Forge(state.GitProvider, state.GitRemote)
@@ -310,6 +474,9 @@ func ResolveBotUsername(in workflowrt.DevFlowInput, state workflowrt.DevFlowStat
 }
 
 func handleCIAndFix(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "ci-and-fix"); err != nil || skipped {
+		return state, err
+	}
 	if rt.Forge == nil {
 		return workflowrt.DevFlowState{}, errors.New("ci-and-fix: forge provider is not configured")
 	}
@@ -621,6 +788,9 @@ func runCIFixStep(
 	if sha := workflowrt.ParseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
+	if files := workflowrt.ParseChangedFiles(pushRes.Stdout); len(files) > 0 {
+		state.LastChangedFiles = append(state.LastChangedFiles, files...)
+	}
 	if err := workflowrt.RefreshProjectRootfsImage(ctx, rt, state); err != nil {
 		return fmt.Errorf("ci-and-fix: %w", err)
 	}
@@ -642,6 +812,9 @@ func formatCIEscalationComment(state workflowrt.DevFlowState, maxCycles int, sum
 }
 
 func handlePRReview(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "pr-review"); err != nil || skipped {
+		return state, err
+	}
 	if rt.Forge == nil {
 		return workflowrt.DevFlowState{}, errors.New("pr-review: forge provider is not configured")
 	}
@@ -853,6 +1026,9 @@ func fetchMergedPRSHA(ctx context.Context, provider forge.Provider, repo string,
 }
 
 func handleArchiveChange(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "archive-change"); err != nil || skipped {
+		return state, err
+	}
 	if rt.Sandbox == nil {
 		return workflowrt.DevFlowState{}, errors.New("archive-change: sandbox runner is not configured")
 	}
@@ -916,6 +1092,9 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput
 	if sha := workflowrt.ParseHeadSHA(pushRes.Stdout); sha != "" {
 		state.HeadSHA = sha
 	}
+	if files := workflowrt.ParseChangedFiles(pushRes.Stdout); len(files) > 0 {
+		state.LastChangedFiles = append(state.LastChangedFiles, files...)
+	}
 	if archivedDir := workflowrt.ParseArchivedDir(pushRes.Stdout); archivedDir != "" {
 		state.ArchivedChangeDir = archivedDir
 	}
@@ -924,6 +1103,9 @@ func handleArchiveChange(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput
 }
 
 func HandleConclude(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "conclude"); err != nil || skipped {
+		return state, err
+	}
 	state, err := workflowrt.ReadParentState(ctx, parent)
 	if err != nil {
 		return workflowrt.DevFlowState{}, err

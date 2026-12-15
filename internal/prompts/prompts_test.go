@@ -340,13 +340,14 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			"-only-testing:",
 			"Stage 3 — Deadcode / Secondary Checks",
 			"periphery scan",
-			"Stage 4 — Demo Harness Pre-flight (No Simulator)",
+			"Stage 4 — Demo Harness Pre-flight (No Simulator, No Demo Execution)",
 			"sh -n .hatchery/demo/run.sh",
 			"double-quoted",
 			"HATCHERY_IOS_SIM_LOCK",
 			"HATCHERY_IOS_DERIVED_DATA_DIR",
 			"HATCHERY_IOS_SIM_UDID",
-			"Stage 5 — Final Check (Once, No Simulator Demo Loop)",
+			"Do **NOT** execute `sh .hatchery/demo/run.sh` here",
+			"Stage 5 — Final Check (Once, No `demo/run.sh` Execution)",
 			"test-without-building",
 		})
 		s1 := strings.Index(impl, "Stage 1 — Static & Schema")

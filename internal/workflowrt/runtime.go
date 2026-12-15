@@ -543,35 +543,40 @@ type DevFlowModels struct {
 }
 
 type DevFlowInput struct {
-	IssueID               string                `json:"issue_id,omitempty"`
-	Title                 string                `json:"title,omitempty"`
-	GitProvider           string                `json:"git_provider,omitempty"`
-	GitRemote             string                `json:"git_remote,omitempty"`
-	VMGitRemote           string                `json:"vm_git_remote,omitempty"`
-	Repo                  string                `json:"repo,omitempty"`
-	BaseBranch            string                `json:"base_branch,omitempty"`
-	Branch                string                `json:"branch,omitempty"`
-	BotUsername           string                `json:"bot_username,omitempty"`
-	GitAuthorName         string                `json:"git_author_name,omitempty"`
-	GitAuthorEmail        string                `json:"git_author_email,omitempty"`
-	MaxPlanCycles         int                   `json:"max_plan_cycles,omitempty"`
-	MaxImplCycles         int                   `json:"max_impl_cycles,omitempty"`
-	MaxCICycles           int                   `json:"max_ci_cycles,omitempty"`
-	WaitForHuman          bool                  `json:"wait_for_human,omitempty"`
-	SkipLinear            bool                  `json:"skip_linear,omitempty"`
-	AutoMerge             *bool                 `json:"auto_merge,omitempty"`
-	SimulatePlanRevisions int                   `json:"simulate_plan_revisions,omitempty"`
-	SimulateImplRevisions int                   `json:"simulate_impl_revisions,omitempty"`
-	SimulateCIFailures    int                   `json:"simulate_ci_failures,omitempty"`
-	Models                DevFlowModels         `json:"models,omitzero"`
-	CodeRunner            string                `json:"code_runner,omitempty"`
-	CIMode                string                `json:"ci_mode,omitempty"`
-	SetupCommand          string                `json:"setup_command,omitempty"`
-	VerifyCommand         string                `json:"verify_command,omitempty"`
-	DeveloperDir          string                `json:"developer_dir,omitempty"`
-	Dockerfile            string                `json:"dockerfile,omitempty"`
-	StagingCD             bool                  `json:"staging_cd,omitempty"`
-	UIDesign              linear.UIDesignConfig `json:"ui_design,omitzero"`
+	IssueID                 string                `json:"issue_id,omitempty"`
+	Title                   string                `json:"title,omitempty"`
+	GitProvider             string                `json:"git_provider,omitempty"`
+	GitRemote               string                `json:"git_remote,omitempty"`
+	VMGitRemote             string                `json:"vm_git_remote,omitempty"`
+	Repo                    string                `json:"repo,omitempty"`
+	BaseBranch              string                `json:"base_branch,omitempty"`
+	Branch                  string                `json:"branch,omitempty"`
+	StartFrom               string                `json:"start_from,omitempty"`
+	StopAfter               string                `json:"stop_after,omitempty"`
+	ChangeID                string                `json:"change_id,omitempty"`
+	PRNumber                int                   `json:"pr_number,omitempty"`
+	ApprovedDesignBundleKey string                `json:"approved_design_bundle_key,omitempty"`
+	BotUsername             string                `json:"bot_username,omitempty"`
+	GitAuthorName           string                `json:"git_author_name,omitempty"`
+	GitAuthorEmail          string                `json:"git_author_email,omitempty"`
+	MaxPlanCycles           int                   `json:"max_plan_cycles,omitempty"`
+	MaxImplCycles           int                   `json:"max_impl_cycles,omitempty"`
+	MaxCICycles             int                   `json:"max_ci_cycles,omitempty"`
+	WaitForHuman            bool                  `json:"wait_for_human,omitempty"`
+	SkipLinear              bool                  `json:"skip_linear,omitempty"`
+	AutoMerge               *bool                 `json:"auto_merge,omitempty"`
+	SimulatePlanRevisions   int                   `json:"simulate_plan_revisions,omitempty"`
+	SimulateImplRevisions   int                   `json:"simulate_impl_revisions,omitempty"`
+	SimulateCIFailures      int                   `json:"simulate_ci_failures,omitempty"`
+	Models                  DevFlowModels         `json:"models,omitzero"`
+	CodeRunner              string                `json:"code_runner,omitempty"`
+	CIMode                  string                `json:"ci_mode,omitempty"`
+	SetupCommand            string                `json:"setup_command,omitempty"`
+	VerifyCommand           string                `json:"verify_command,omitempty"`
+	DeveloperDir            string                `json:"developer_dir,omitempty"`
+	Dockerfile              string                `json:"dockerfile,omitempty"`
+	StagingCD               bool                  `json:"staging_cd,omitempty"`
+	UIDesign                linear.UIDesignConfig `json:"ui_design,omitzero"`
 }
 
 type DevFlowState struct {
@@ -634,6 +639,7 @@ type DevFlowState struct {
 	PRNumber                   int                   `json:"pr_number,omitempty"`
 	PRURL                      string                `json:"pr_url,omitempty"`
 	HeadSHA                    string                `json:"head_sha,omitempty"`
+	LastChangedFiles           []string              `json:"last_changed_files,omitempty"`
 	Diff                       string                `json:"diff,omitempty"`
 	ImplCycles                 int                   `json:"impl_cycles,omitempty"`
 	ReviewVerdict              string                `json:"review_verdict,omitempty"`
