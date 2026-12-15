@@ -827,3 +827,85 @@ func TestHatchetTenantClient_ReconcilesBranchedRunningTaskOnFailedParentRun(t *t
 		t.Fatalf("SAC-350 final_pr PhaseTrail = %+v, want pending", finalTrail)
 	}
 }
+
+func TestStore_EnrichesCompoundPRStateWithCache(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
+	finished := now.Add(-1 * time.Hour)
+	client := &fakeTenantClient{
+		runs: []RawRun{
+			{
+				RunID:      "run-comp-1",
+				Workflow:   workflowCompoundFlow,
+				Status:     statusCompleted,
+				CreatedAt:  finished.Add(-5 * time.Minute),
+				FinishedAt: &finished,
+				Output: map[string]any{
+					"targets": []any{
+						map[string]any{
+							"project":   "polestr",
+							"repo":      "sachin/polestr",
+							"pr_number": 31,
+							"pr_url":    "https://forgejo.local/sachin/polestr/pulls/31",
+							"proposal":  map[string]any{"summary": "Improve Polestr rules"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	curTime := now
+	checks := 0
+	prState := "open"
+	store := NewStore(StoreConfig{
+		ProdClient: client,
+		ProdProjects: map[string]linear.ProjectConfig{
+			"polestr": {
+				Repo:        "sachin/polestr",
+				GitProvider: "forgejo",
+				GitRemote:   "https://forgejo.local/sachin/polestr.git",
+				CodeRunner:  "macos",
+				Env:         EnvProd,
+			},
+		},
+		PRStateChecker: func(_ context.Context, project ProjectMeta, repo string, number int) (string, error) {
+			checks++
+			if project.Name != "polestr" || repo != "sachin/polestr" || number != 31 {
+				t.Errorf("unexpected checker args: project=%+v repo=%q number=%d", project, repo, number)
+			}
+			return prState, nil
+		},
+		Now: func() time.Time { return curTime },
+	})
+
+	floor1, err := store.Floor(context.Background(), FloorFilter{Env: EnvProd})
+	if err != nil {
+		t.Fatalf("Floor #1: %v", err)
+	}
+	if len(floor1.NeedsYou) != 1 || floor1.NeedsYou[0].CTALabel != "Review PR #31" || checks != 1 {
+		t.Fatalf("Floor #1 NeedsYou=%+v checks=%d", floor1.NeedsYou, checks)
+	}
+
+	// Within cache TTL -> served from cache without extra forge call.
+	curTime = now.Add(10 * time.Second)
+	floor2, err := store.Floor(context.Background(), FloorFilter{Env: EnvProd})
+	if err != nil {
+		t.Fatalf("Floor #2: %v", err)
+	}
+	if len(floor2.NeedsYou) != 1 || checks != 1 {
+		t.Fatalf("Floor #2 expected cached check (checks=%d) NeedsYou=%+v", checks, floor2.NeedsYou)
+	}
+
+	// After cache expires and PR is merged -> leaves NeedsYou and moves to RecentlyMoved.
+	prState = "merged"
+	curTime = now.Add(45 * time.Second)
+	floor3, err := store.Floor(context.Background(), FloorFilter{Env: EnvProd})
+	if err != nil {
+		t.Fatalf("Floor #3: %v", err)
+	}
+	if len(floor3.NeedsYou) != 0 || len(floor3.RecentlyMoved) != 1 || checks != 2 {
+		t.Fatalf("Floor #3 NeedsYou=%+v RecentlyMoved=%+v checks=%d", floor3.NeedsYou, floor3.RecentlyMoved, checks)
+	}
+}

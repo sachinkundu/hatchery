@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from hatchery_evals.atif_converter import convert_stream_to_atif, write_atif_file
 from hatchery_evals.langfuse_reporter import (
@@ -528,13 +529,14 @@ def test_langfuse_config_from_env_child_otel_spans_and_run_subcommands(
     (fake_repo / ".agents" / "skills" / "demo-skill" / "SKILL.md").write_text("# Skill", encoding="utf-8")
 
     def fake_subprocess_run(cmd: list[str], **kwargs: Any) -> Any:
-        j_dir = Path(cmd[cmd.index("--jobs-dir") + 1])
-        j_name = cmd[cmd.index("--job-name") + 1]
-        _create_fake_job_dir(j_dir, j_name, [{"task_id": "smoke-hello", "reward": 1.0}])
-
         class _Proc:
             returncode = 0
 
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _Proc()
+        j_dir = Path(cmd[cmd.index("--jobs-dir") + 1])
+        j_name = cmd[cmd.index("--job-name") + 1]
+        _create_fake_job_dir(j_dir, j_name, [{"task_id": "smoke-hello", "reward": 1.0}])
         return _Proc()
 
     monkeypatch.setattr("hatchery_evals.suite.subprocess.run", fake_subprocess_run)
@@ -548,3 +550,213 @@ def test_langfuse_config_from_env_child_otel_spans_and_run_subcommands(
             target=cand_target,
         )
     assert job_dir.is_dir() and len(exec_records) == 1
+
+
+def test_ab_scorecard_rejects_vacuous_zero_pass_exceptions_and_zero_tokens() -> None:
+    # 1. Exact 0/8 -> 0/8 Docker RuntimeError crash scenario from Dec 10-11 audit
+    crashed_base = [
+        TrialEvalRecord(
+            task_id=f"task-{i}",
+            trial_name=f"task-{i}__1",
+            tier="B",
+            reward=0.0,
+            passed=False,
+            total_tokens=0,
+            exception_type="RuntimeError",
+        )
+        for i in range(1, 5)
+    ]
+    crashed_cand = [
+        TrialEvalRecord(
+            task_id=f"task-{i}",
+            trial_name=f"task-{i}__1",
+            tier="B",
+            reward=0.0,
+            passed=False,
+            total_tokens=0,
+            exception_type="RuntimeError",
+        )
+        for i in range(1, 5)
+    ]
+    crashed_card = evaluate_ab_scorecard(
+        baseline_records=crashed_base,
+        candidate_records=crashed_cand,
+        baseline_ref="baseline",
+        candidate_ref="candidate",
+        baseline_run_name="b-crash",
+        candidate_run_name="c-crash",
+    )
+    assert crashed_card["passed"] is False
+    assert len(crashed_card["trial_exceptions"]) == 8
+    assert crashed_card["summary"]["baseline_exceptions"] == 4
+    assert crashed_card["summary"]["candidate_exceptions"] == 4
+    joined = " | ".join(crashed_card["gate_reasons"])
+    assert "trial exception" in joined
+    assert "Baseline passed 0/4" in joined
+    assert "Zero total tokens" in joined
+    md = render_scorecard_markdown(crashed_card)
+    assert "**FAIL**" in md
+    assert "Trial Exceptions" in md
+
+    # 2. Candidate-only exception on a non-passing baseline task still fails closed
+    base_one_pass = [
+        TrialEvalRecord(task_id="t1", trial_name="t1__1", tier="A", reward=1.0, passed=True, total_tokens=500),
+        TrialEvalRecord(task_id="t2", trial_name="t2__1", tier="A", reward=0.0, passed=False, total_tokens=400),
+    ]
+    cand_exc = [
+        TrialEvalRecord(task_id="t1", trial_name="t1__1", tier="A", reward=1.0, passed=True, total_tokens=500),
+        TrialEvalRecord(
+            task_id="t2",
+            trial_name="t2__1",
+            tier="A",
+            reward=0.0,
+            passed=False,
+            total_tokens=400,
+            exception_type="AgentTimeoutError",
+        ),
+    ]
+    exc_card = evaluate_ab_scorecard(
+        baseline_records=base_one_pass,
+        candidate_records=cand_exc,
+        baseline_ref="b",
+        candidate_ref="c",
+        baseline_run_name="b",
+        candidate_run_name="c",
+    )
+    assert exc_card["passed"] is False
+    assert any("AgentTimeoutError" in r for r in exc_card["gate_reasons"])
+
+    # 3. Zero-token vacuous pass rejected even when rewards == 1.0
+    zero_tok_base = [
+        TrialEvalRecord(task_id="t1", trial_name="t1__1", tier="A", reward=1.0, passed=True, total_tokens=0),
+    ]
+    zero_tok_cand = [
+        TrialEvalRecord(task_id="t1", trial_name="t1__1", tier="A", reward=1.0, passed=True, total_tokens=0),
+    ]
+    zero_card = evaluate_ab_scorecard(
+        baseline_records=zero_tok_base,
+        candidate_records=zero_tok_cand,
+        baseline_ref="b",
+        candidate_ref="c",
+        baseline_run_name="b",
+        candidate_run_name="c",
+    )
+    assert zero_card["passed"] is False
+    assert any("Zero total tokens" in r for r in zero_card["gate_reasons"])
+
+
+def test_project_eval_tasks_require_target_design_system_path_and_preflight(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from hatchery_evals.suite import (
+        EVAL_MODE_PROJECT_PLUS_TIER_A,
+        build_harbor_run_command,
+        collect_required_local_docker_images,
+        execute_harbor_suite,
+        materialize_target_ref,
+        preflight_harbor_docker_images,
+    )
+
+    hatchery_tasks = Path(__file__).resolve().parents[1] / "tasks"
+
+    # 1. Repo without evals/tasks fails closed when require_target_tasks=True
+    empty_repo = tmp_path / "external_no_evals"
+    (empty_repo / "docs" / "design").mkdir(parents=True)
+    (empty_repo / "AGENTS.md").write_text("# Polestr\n", encoding="utf-8")
+    (empty_repo / "docs" / "design" / "design-system.md").write_text("# Studio Chalk\n", encoding="utf-8")
+
+    with materialize_target_ref(
+        str(empty_repo),
+        design_system_rel_path="docs/design/design-system.md",
+    ) as target:
+        assert target.design_system_path == (empty_repo / "docs" / "design" / "design-system.md").resolve()
+        assert target.design_system_rel_path == "docs/design/design-system.md"
+        assert target.tasks_dir is None
+        with pytest.raises(ValueError, match="refusing cross-stack fallback"):
+            execute_harbor_suite(
+                tasks_dir=hatchery_tasks,
+                jobs_dir=tmp_path / "jobs",
+                run_name="fail-closed",
+                target=target,
+                require_target_tasks=True,
+            )
+
+    # 2. Repo with project-owned evals/tasks runs only project tasks (or project + stack-agnostic Tier A)
+    proj_repo = tmp_path / "polestr_repo"
+    task_dir = proj_repo / "evals" / "tasks" / "tier-b-polestr-ddd"
+    (task_dir / "environment").mkdir(parents=True)
+    (task_dir / "tests").mkdir(parents=True)
+    (proj_repo / "docs" / "design").mkdir(parents=True)
+    (proj_repo / "AGENTS.md").write_text("# Polestr\n", encoding="utf-8")
+    (proj_repo / "docs" / "design" / "design-system.md").write_text("# Studio Chalk\n", encoding="utf-8")
+    (task_dir / "task.toml").write_text(
+        'schema_version = "1.4"\n[metadata]\ntier = "B"\ncategory = "polestr-ddd"\n',
+        encoding="utf-8",
+    )
+    (task_dir / "instruction.md").write_text("Verify Polestr DDD rules.\n", encoding="utf-8")
+    (task_dir / "environment" / "Dockerfile").write_text("FROM hatchery-eval-base:go1.26\n", encoding="utf-8")
+    (task_dir / "tests" / "test.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+    discovered = discover_tasks(proj_repo / "evals" / "tasks")
+    assert collect_required_local_docker_images(discovered) == ["hatchery-eval-base:go1.26"]
+
+    # Preflight fails fast when docker image inspect returns non-zero
+    class _FailProc:
+        returncode = 1
+
+    monkeypatch.setattr("hatchery_evals.suite.subprocess.run", lambda *a, **kw: _FailProc())
+    with pytest.raises(RuntimeError, match="Missing required local Docker eval base image"):
+        preflight_harbor_docker_images(discovered, "docker")
+
+    # build_harbor_run_command passes both design_system_path and design_system_rel_path
+    cmd = build_harbor_run_command(
+        tasks=discovered,
+        tasks_root=proj_repo / "evals" / "tasks",
+        jobs_dir=tmp_path / "jobs",
+        job_name="polestr-base",
+        design_system_path=proj_repo / "docs" / "design" / "design-system.md",
+        design_system_rel_path="docs/design/design-system.md",
+    )
+    assert f"design_system_path={(proj_repo / 'docs' / 'design' / 'design-system.md').resolve()}" in cmd
+    assert "design_system_rel_path=docs/design/design-system.md" in cmd
+
+    # project_plus_tier_a includes project task + stack-agnostic Tier A, never Go Tier B
+    captured_cmds: list[list[str]] = []
+
+    def ok_subprocess_run(cmd_args: list[str], **kwargs: Any) -> Any:
+        class _OkProc:
+            returncode = 0
+
+        if cmd_args[:3] == ["docker", "image", "inspect"]:
+            return _OkProc()
+        captured_cmds.append(list(cmd_args))
+        j_dir = Path(cmd_args[cmd_args.index("--jobs-dir") + 1])
+        j_name = cmd_args[cmd_args.index("--job-name") + 1]
+        _create_fake_job_dir(
+            j_dir,
+            j_name,
+            [{"task_id": "tier-b-polestr-ddd", "reward": 1.0, "input_tokens": 200, "output_tokens": 50}],
+        )
+        return _OkProc()
+
+    monkeypatch.setattr("hatchery_evals.suite.subprocess.run", ok_subprocess_run)
+    with materialize_target_ref(
+        str(proj_repo),
+        design_system_rel_path="docs/design/design-system.md",
+    ) as target:
+        _, merged_tasks, _ = execute_harbor_suite(
+            tasks_dir=hatchery_tasks,
+            tiers=["A", "B"],
+            jobs_dir=tmp_path / "jobs2",
+            run_name="polestr-plus-a",
+            target=target,
+            require_target_tasks=True,
+            eval_mode=EVAL_MODE_PROJECT_PLUS_TIER_A,
+        )
+    merged_ids = {t.task_id for t in merged_tasks}
+    assert "tier-b-polestr-ddd" in merged_ids
+    assert "tier-a-openspec-propose-routing" in merged_ids
+    assert "tier-b-go-quality-gate-adherence" not in merged_ids
+    assert "tier-a-negative-non-ios-and-non-ui-fastpath" not in merged_ids
+    assert any("design_system_rel_path=docs/design/design-system.md" in c for c in captured_cmds)

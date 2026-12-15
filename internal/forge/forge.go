@@ -194,6 +194,18 @@ type BranchPRFinder interface {
 	FindPRsForBranch(ctx context.Context, repo, head, base string) ([]PullRequest, error)
 }
 
+// PRMetadataUpdater is an optional Provider extension for updating both title and
+// Markdown body of an existing pull request (used when updating rolling Compound PRs).
+type PRMetadataUpdater interface {
+	UpdatePR(ctx context.Context, repo string, number int, title, body string) (PullRequest, error)
+}
+
+// ReviewerRequester is an optional Provider extension for requesting human reviewers
+// on a pull request.
+type ReviewerRequester interface {
+	RequestPRReviewers(ctx context.Context, repo string, number int, reviewers []string) error
+}
+
 // BranchCommit describes a single commit on a repository branch in reverse chronological order.
 type BranchCommit struct {
 	SHA     string `json:"sha"`

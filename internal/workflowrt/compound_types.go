@@ -11,18 +11,22 @@ type LangfuseFrictionMiner interface {
 }
 
 type HarborEvalGateRequest struct {
-	RunDate          string
-	Attempt          int
-	Repo             string
-	BaseBranch       string
-	CompoundBranch   string
-	Model            string
-	Tiers            []string
-	Tasks            []string
-	MaxTokenDeltaPct float64
-	BaselineTarB64   string
-	CandidateTarB64  string
-	NewCompoundTasks []string
+	RunDate            string
+	Attempt            int
+	Repo               string
+	BaseBranch         string
+	CompoundBranch     string
+	Model              string
+	Tiers              []string
+	Tasks              []string
+	MaxTokenDeltaPct   float64
+	BaselineTarB64     string
+	CandidateTarB64    string
+	NewCompoundTasks   []string
+	DesignSystemPath   string
+	EvalTasksDir       string
+	EvalMode           string
+	RequireTargetTasks bool
 }
 
 type HarborEvalGateResponse struct {
@@ -38,25 +42,29 @@ type HarborScorecardSummary struct {
 	TotalTasks          int `json:"total_tasks"`
 	BaselinePassed      int `json:"baseline_passed"`
 	BaselineTotal       int `json:"baseline_total"`
+	BaselineExceptions  int `json:"baseline_exceptions,omitempty"`
 	CandidatePassed     int `json:"candidate_passed"`
 	CandidateTotal      int `json:"candidate_total"`
+	CandidateExceptions int `json:"candidate_exceptions,omitempty"`
 	BaselineTotalTokens int `json:"baseline_total_tokens"`
 	CandidateTotalToken int `json:"candidate_total_tokens"`
 }
 
 type HarborScorecardTaskRow struct {
-	TaskID            string   `json:"task_id"`
-	Tier              string   `json:"tier"`
-	Status            string   `json:"status"`
-	BaselineReward    *float64 `json:"baseline_reward"`
-	CandidateReward   *float64 `json:"candidate_reward"`
-	BaselinePassed    *bool    `json:"baseline_passed"`
-	CandidatePassed   bool     `json:"candidate_passed"`
-	BaselineTokens    *int     `json:"baseline_tokens"`
-	CandidateTokens   *int     `json:"candidate_tokens"`
-	TokenDeltaPct     *float64 `json:"token_delta_pct"`
-	BaselineDuration  float64  `json:"baseline_duration_s,omitempty"`
-	CandidateDuration float64  `json:"candidate_duration_s,omitempty"`
+	TaskID                 string   `json:"task_id"`
+	Tier                   string   `json:"tier"`
+	Status                 string   `json:"status"`
+	BaselineReward         *float64 `json:"baseline_reward"`
+	CandidateReward        *float64 `json:"candidate_reward"`
+	BaselinePassed         *bool    `json:"baseline_passed"`
+	CandidatePassed        bool     `json:"candidate_passed"`
+	BaselineTokens         *int     `json:"baseline_tokens"`
+	CandidateTokens        *int     `json:"candidate_tokens"`
+	TokenDeltaPct          *float64 `json:"token_delta_pct"`
+	BaselineDuration       float64  `json:"baseline_duration_s,omitempty"`
+	CandidateDuration      float64  `json:"candidate_duration_s,omitempty"`
+	BaselineExceptionType  string   `json:"baseline_exception_type,omitempty"`
+	CandidateExceptionType string   `json:"candidate_exception_type,omitempty"`
 }
 
 type HarborScorecard struct {
@@ -68,6 +76,7 @@ type HarborScorecard struct {
 	CandidateRunName   string                   `json:"candidate_run_name,omitempty"`
 	Regressions        []map[string]any         `json:"regressions,omitempty"`
 	NewTaskFailures    []map[string]any         `json:"new_task_failures,omitempty"`
+	TrialExceptions    []map[string]any         `json:"trial_exceptions,omitempty"`
 	Improvements       []map[string]any         `json:"improvements,omitempty"`
 	MedianTokenDelta   float64                  `json:"median_token_delta_pct"`
 	MaxTokenDeltaPct   float64                  `json:"max_token_delta_pct"`

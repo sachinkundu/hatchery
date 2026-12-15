@@ -96,7 +96,11 @@ class AgyAgentOptions(InstalledAgentOptions):
     )
     design_system_path: str | None = Field(
         default=None,
-        description="Optional candidate docs/design-system.md uploaded over /workspace/docs/design-system.md.",
+        description="Optional candidate design-system Markdown file uploaded into the workspace.",
+    )
+    design_system_rel_path: str = Field(
+        default="docs/design-system.md",
+        description="Workspace-relative destination path for design_system_path (e.g. docs/design/design-system.md).",
     )
     prompts_dir: str | None = Field(
         default=None,
@@ -130,6 +134,18 @@ class AgyAgentOptions(InstalledAgentOptions):
         default="30m",
         description="Headless --print-timeout ceiling passed to agy.",
     )
+
+
+def _sanitize_workspace_rel_path(raw: str | None, *, default: str) -> str:
+    candidate = (raw or "").strip().replace("\\", "/")
+    if not candidate:
+        return default
+    if candidate.startswith("/") or "\x00" in candidate:
+        raise ValueError(f"design_system_rel_path must be a relative workspace path: {raw!r}")
+    parts = [p for p in candidate.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"design_system_rel_path must not contain traversal: {raw!r}")
+    return posixpath.join(*parts)
 
 
 def _go_truthy(val: Any) -> bool:
@@ -597,14 +613,16 @@ class AgyAgent(BaseInstalledAgent):
             src_ds = Path(self.options.design_system_path).expanduser().resolve()
             if not src_ds.is_file():
                 raise FileNotFoundError(f"design_system_path not found: {src_ds}")
+            rel_ds = _sanitize_workspace_rel_path(self.options.design_system_rel_path, default="docs/design-system.md")
+            dest_ds = posixpath.join(workdir, rel_ds)
             await self.exec_as_agent(
                 environment,
-                command=f"mkdir -p {shlex.quote(posixpath.join(workdir, 'docs'))}",
+                command=f"mkdir -p {shlex.quote(posixpath.dirname(dest_ds))}",
             )
             await self._upload_agent_owned_file(
                 environment,
                 src_ds,
-                posixpath.join(workdir, "docs", "design-system.md"),
+                dest_ds,
             )
 
     def _resolve_instruction_and_schema(self, raw_instruction: str) -> tuple[str, str | None]:

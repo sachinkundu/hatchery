@@ -59,6 +59,7 @@ type bridge struct {
 	dispatcher           hatchetDispatcher
 	stagingDispatcher    hatchetDispatcher
 	drain                *drainStore
+	prStates             *prStateStore
 	cdSyncer             func(ctx context.Context)
 	now                  func() time.Time
 	replayWindow         time.Duration
@@ -101,6 +102,7 @@ func (b *bridge) handler() http.Handler {
 	mux.HandleFunc("GET /internal/drain", b.handleGetDrain)
 	mux.HandleFunc("POST /internal/drain", b.handleArmDrain)
 	mux.HandleFunc("POST /internal/drain/release", b.handleReleaseDrain)
+	mux.HandleFunc("GET /internal/pr-state", b.handleGetPRState)
 	return mux
 }
 
@@ -163,6 +165,7 @@ func (b *bridge) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: fmt.Sprintf("untracked repository %q", match.repo)})
 		return
 	}
+	b.recordPRStateFromWebhook(match.repo, body)
 
 	eventType := firstHeader(r, forge.ForgejoEventTypeHeader, forge.ForgejoEventHeader, forge.GiteaEventHeader, forge.GitHubEventHeader)
 	classified, err := forge.ClassifyForgejoWebhook(eventType, body, match.botUser)
@@ -192,6 +195,7 @@ func (b *bridge) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, webhookResponse{Status: "ignored", Reason: fmt.Sprintf("untracked repository %q", match.repo)})
 		return
 	}
+	b.recordPRStateFromWebhook(match.repo, body)
 
 	eventType := r.Header.Get(forge.GitHubEventHeader)
 	classified, err := forge.ClassifyGitHubWebhook(eventType, body, match.botUser)

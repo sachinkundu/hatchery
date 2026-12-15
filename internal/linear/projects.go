@@ -204,6 +204,37 @@ type GitHostConfig struct {
 	GitAuthor GitAuthorConfig `json:"git_author,omitzero"`
 }
 
+// Compounding eval modes and defaults.
+const (
+	CompoundEvalModeProject          = "project"
+	CompoundEvalModeProjectPlusTierA = "project_plus_tier_a"
+	DefaultCompoundEvalTasksDir      = "evals/tasks"
+)
+
+// CompoundConfig configures nightly eval-gated repository compounding for a project.
+type CompoundConfig struct {
+	Enabled      bool     `json:"enabled,omitempty"`
+	Reviewers    []string `json:"reviewers,omitempty"`
+	EvalMode     string   `json:"eval_mode,omitempty"`      // "project" (default) or "project_plus_tier_a"
+	EvalTasksDir string   `json:"eval_tasks_dir,omitempty"` // default "evals/tasks"
+}
+
+// EffectiveEvalMode returns the normalized compounding eval mode ("project" by default).
+func (c CompoundConfig) EffectiveEvalMode() string {
+	if mode := strings.ToLower(strings.TrimSpace(c.EvalMode)); mode != "" {
+		return mode
+	}
+	return CompoundEvalModeProject
+}
+
+// EffectiveEvalTasksDir returns the configured project-relative eval tasks directory or "evals/tasks".
+func (c CompoundConfig) EffectiveEvalTasksDir() string {
+	if dir := strings.TrimSpace(c.EvalTasksDir); dir != "" {
+		return dir
+	}
+	return DefaultCompoundEvalTasksDir
+}
+
 // ExploratoryConfig configures daily exploratory QA & Testing verification for a project.
 type ExploratoryConfig struct {
 	Enabled        bool   `json:"enabled,omitempty"`
@@ -250,6 +281,7 @@ type ProjectConfig struct {
 	DeveloperDir  string            `json:"developer_dir,omitempty"`  // optional Xcode DEVELOPER_DIR for code_runner=macos
 	Dockerfile    string            `json:"dockerfile,omitempty"`     // optional relative Dockerfile path for Firecracker rootfs
 	Exploratory   ExploratoryConfig `json:"exploratory,omitzero"`
+	Compound      CompoundConfig    `json:"compound,omitzero"`
 	UIDesign      UIDesignConfig    `json:"ui_design,omitzero"`
 	Feedback      FeedbackConfig    `json:"feedback,omitzero"`
 }
@@ -335,6 +367,11 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 		return ProjectConfig{}, err
 	}
 	cfg.Exploratory = exploratory
+	compoundCfg, err := resolveCompoundConfig(name, cfg.Compound)
+	if err != nil {
+		return ProjectConfig{}, err
+	}
+	cfg.Compound = compoundCfg
 	uiDesign, err := resolveUIDesignConfig(name, cfg.UIDesign)
 	if err != nil {
 		return ProjectConfig{}, err
@@ -398,6 +435,27 @@ func resolveProjectDockerfile(name, raw string) (string, error) {
 		return "", fmt.Errorf("linear: project %q has invalid dockerfile: %w", name, err)
 	}
 	return clean, nil
+}
+
+func resolveCompoundConfig(name string, comp CompoundConfig) (CompoundConfig, error) {
+	comp.EvalMode = strings.ToLower(strings.TrimSpace(comp.EvalMode))
+	switch comp.EvalMode {
+	case "", CompoundEvalModeProject, CompoundEvalModeProjectPlusTierA:
+	default:
+		return CompoundConfig{}, fmt.Errorf("linear: project %q has unsupported compound.eval_mode %q", name, comp.EvalMode)
+	}
+
+	evalTasksDir, err := validateRelativeRepoPathWithPrefix(name, "compound", "eval_tasks_dir", comp.EvalTasksDir)
+	if err != nil {
+		return CompoundConfig{}, err
+	}
+	if evalTasksDir == ".git" || strings.HasPrefix(evalTasksDir, ".git/") ||
+		evalTasksDir == ".hatchery" || strings.HasPrefix(evalTasksDir, ".hatchery/") {
+		return CompoundConfig{}, fmt.Errorf("linear: project %q has protected compound.eval_tasks_dir %q", name, comp.EvalTasksDir)
+	}
+	comp.EvalTasksDir = evalTasksDir
+	comp.Reviewers = deduplicateStringSlice(comp.Reviewers)
+	return comp, nil
 }
 
 func resolveExploratoryConfig(name string, exp ExploratoryConfig) (ExploratoryConfig, error) {
@@ -471,23 +529,45 @@ func validateUIProvider(name, provider string) error {
 }
 
 func validateRelativeRepoPath(name, field, raw string) (string, error) {
+	return validateRelativeRepoPathWithPrefix(name, "ui_design", field, raw)
+}
+
+func validateRelativeRepoPathWithPrefix(name, section, field, raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", nil
 	}
 	if strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "\\\x00") {
-		return "", fmt.Errorf("linear: project %q has invalid ui_design.%s %q", name, field, raw)
+		return "", fmt.Errorf("linear: project %q has invalid %s.%s %q", name, section, field, raw)
 	}
 	for seg := range strings.SplitSeq(trimmed, "/") {
 		if seg == ".." {
-			return "", fmt.Errorf("linear: project %q ui_design.%s must not contain traversal: %q", name, field, raw)
+			return "", fmt.Errorf("linear: project %q %s.%s must not contain traversal: %q", name, section, field, raw)
 		}
 	}
 	clean := path.Clean(trimmed)
 	if clean == "." || clean == "" || !fs.ValidPath(clean) {
-		return "", fmt.Errorf("linear: project %q has invalid ui_design.%s %q", name, field, raw)
+		return "", fmt.Errorf("linear: project %q has invalid %s.%s %q", name, section, field, raw)
 	}
 	return clean, nil
+}
+
+func deduplicateStringSlice(items []string) []string {
+	normalized := normalizeStringSlice(items)
+	if len(normalized) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(normalized))
+	out := make([]string, 0, len(normalized))
+	for _, entry := range normalized {
+		key := strings.ToLower(entry)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, entry)
+	}
+	return out
 }
 
 func normalizeStringSlice(items []string) []string {

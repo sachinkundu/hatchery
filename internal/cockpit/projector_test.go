@@ -2,6 +2,7 @@ package cockpit
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1694,5 +1695,68 @@ func TestProjectFloor_InTestingRoutingAndDoneTransition(t *testing.T) {
 	}
 	if len(floorAfter.RecentlyMoved) != 2 || floorAfter.RecentlyMoved[0].RunID != "run-testing-1" || floorAfter.RecentlyMoved[0].RowState != rowStateDone {
 		t.Fatalf("RecentlyMoved after Done = %+v, want run-testing-1 first as rowStateDone", floorAfter.RecentlyMoved)
+	}
+}
+
+func TestProjectFloor_OpenCompoundPRNeedsYouDeduplicationAndMergeTransition(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
+	olderFinish := now.Add(-26 * time.Hour)
+	newerFinish := now.Add(-3 * time.Hour)
+	projects := []ProjectMeta{
+		{Name: "polestr", Repo: "sachin/polestr", CodeRunner: "macos", Env: "prod", GitProvider: "forgejo", GitRemote: "https://forgejo.local/sachin/polestr.git"},
+	}
+
+	makeCompoundRun := func(runID string, created, finished time.Time, prNum int, summary, prState string) RawRun {
+		return RawRun{
+			RunID:           runID,
+			Workflow:        workflowCompoundFlow,
+			Status:          statusCompleted,
+			CreatedAt:       created,
+			FinishedAt:      &finished,
+			CompoundPRState: prState,
+			Output: map[string]any{
+				"targets": []any{
+					map[string]any{
+						"project":   "polestr",
+						"repo":      "sachin/polestr",
+						"pr_number": prNum,
+						"pr_url":    fmt.Sprintf("https://forgejo.local/sachin/polestr/pulls/%d", prNum),
+						"proposal":  map[string]any{"summary": summary},
+					},
+				},
+			},
+		}
+	}
+
+	olderRun := makeCompoundRun("run-comp-old", olderFinish.Add(-10*time.Minute), olderFinish, 21, "Older summary", "open")
+	newerRun := makeCompoundRun("run-comp-new", newerFinish.Add(-10*time.Minute), newerFinish, 21, "Updated rolling summary", "open")
+
+	floor := ProjectFloor([]RawRun{olderRun, newerRun}, "prod", false, projects, FloorFilter{}, now)
+	if len(floor.NeedsYou) != 1 {
+		t.Fatalf("NeedsYou = %+v, want 1 deduplicated open compound PR card", floor.NeedsYou)
+	}
+	card := floor.NeedsYou[0]
+	if card.RunID != "run-comp-new" || card.Workflow != workflowCompoundFlow || card.Badge != "Awaiting Compound PR Review" || card.CTALabel != "Review PR #21" || card.Title != "Updated rolling summary" {
+		t.Fatalf("unexpected compound NeedsYou card: %+v", card)
+	}
+	if len(floor.RecentlyMoved) != 0 {
+		t.Fatalf("open compound PR runs should not appear in RecentlyMoved, got %+v", floor.RecentlyMoved)
+	}
+
+	detail := ProjectRunDetail(newerRun, "prod", projects[0], now)
+	if detail.RunState != "needs_you" {
+		t.Fatalf("detail.RunState = %q, want needs_you", detail.RunState)
+	}
+
+	// Once merged, the run moves from NeedsYou to RecentlyMoved with "Compound PR #21 merged".
+	mergedRun := makeCompoundRun("run-comp-new", newerFinish.Add(-10*time.Minute), newerFinish, 21, "Updated rolling summary", "merged")
+	floorMerged := ProjectFloor([]RawRun{mergedRun}, "prod", false, projects, FloorFilter{}, now)
+	if len(floorMerged.NeedsYou) != 0 {
+		t.Fatalf("merged compound PR must leave NeedsYou, got %+v", floorMerged.NeedsYou)
+	}
+	if len(floorMerged.RecentlyMoved) != 1 || floorMerged.RecentlyMoved[0].CurrentStatus != "Compound PR #21 merged" {
+		t.Fatalf("RecentlyMoved after merge = %+v", floorMerged.RecentlyMoved)
 	}
 }

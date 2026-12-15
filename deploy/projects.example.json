@@ -61,10 +61,16 @@
         "enabled": true,
         "platform": "ios",
         "provider": "mobbin",
-        "design_system_path": "docs/design-system.md",
-        "screens_path": "docs/screens.md",
+        "design_system_path": "docs/design/design-system.md",
+        "screens_path": "docs/design/ui-design-and-interactions.md",
         "mobbin_collections": ["Polestr UI & Motion References"],
         "mockup_viewport": "393x852"
+      },
+      "compound": {
+        "enabled": true,
+        "reviewers": ["sachin"],
+        "eval_mode": "project",
+        "eval_tasks_dir": "evals/tasks"
       },
       "feedback": {
         "enabled": true,

@@ -107,6 +107,7 @@ func testCompoundProjectRegistry() map[string]linear.ProjectConfig {
 			BotUsername: "hatchery-bot",
 			GitAuthor:   linear.GitAuthorConfig{Name: "Hatchery Bot", Email: "bot@hatchery.local"},
 			CodeRunner:  "firecracker",
+			Compound:    linear.CompoundConfig{Enabled: true},
 		},
 	}
 }
@@ -389,8 +390,11 @@ func TestCompoundEndToEndPassAndPRRendering(t *testing.T) {
 		t.Fatalf("expected 1 created + marked-ready PR, got created=%d ready=%d", len(fp.CreatedPRs), fp.MarkReadyCalls)
 	}
 	pr := fp.CreatedPRs[0]
-	if !strings.HasPrefix(pr.Title, "[Compound 2026-12-08]") || pr.Base != "main" || pr.Head != "hatchery/compound-2026-12-08" {
+	if !strings.HasPrefix(pr.Title, "[Compound 2026-12-08]") || pr.Base != "main" || pr.Head != defaultCompoundBranch {
 		t.Fatalf("unexpected PR metadata: %+v", pr)
+	}
+	if len(fp.RequestedReviewers) != 1 || !slices.Equal(fp.RequestedReviewers[0], []string{"sachin"}) {
+		t.Fatalf("expected repo-owner fallback reviewer [sachin], got %+v", fp.RequestedReviewers)
 	}
 	for _, want := range []string{
 		"### 1. Evidence Table (Mined Langfuse Friction)",
@@ -426,7 +430,7 @@ func TestCompoundEvalGateRetryAndAbortTransitions(t *testing.T) {
 			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
 				switch call.Stage {
 				case "compound-checkout", "compound-retry-prep":
-					return microvm.Result{ID: fmt.Sprintf("ws-%s-%d", call.Stage, call.Cycle), State: "completed", Stdout: "HAS_EVALS_DIR=false\nIS_HATCHERY_REPO=false\nHEAD_SHA=abc1\n"}, nil
+					return microvm.Result{ID: fmt.Sprintf("ws-%s-%d", call.Stage, call.Cycle), State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\nHEAD_SHA=abc1\n"}, nil
 				case "propose-compound":
 					prompt := flowtest.ExtractDecodedPromptFromAgyCmd(t, call.Req.Command)
 					seenEvalFeedback = append(seenEvalFeedback, prompt)
@@ -468,6 +472,8 @@ func TestCompoundEvalGateRetryAndAbortTransitions(t *testing.T) {
 				evalCalls++
 				bPass := true
 				bRew := 1.0
+				bTok := 1000
+				cTok := 1040
 				cRew := 0.0
 				cPass := false
 				tokDelta := 22.0
@@ -487,6 +493,8 @@ func TestCompoundEvalGateRetryAndAbortTransitions(t *testing.T) {
 							BaselineReward:  &bRew,
 							CandidatePassed: cPass,
 							CandidateReward: &cRew,
+							BaselineTokens:  &bTok,
+							CandidateTokens: &cTok,
 						}},
 					},
 					ScorecardMD: fmt.Sprintf("## Harbor Scorecard attempt %d", req.Attempt),
@@ -646,6 +654,7 @@ func TestCompoundFlowMacOSProjectRunsOnHomedesktopSandbox(t *testing.T) {
 			BotUsername: "hatchery-bot",
 			GitAuthor:   linear.GitAuthorConfig{Name: "Hatchery Bot", Email: "bot@hatchery.local"},
 			CodeRunner:  "macos",
+			Compound:    linear.CompoundConfig{Enabled: true},
 		},
 	}
 
@@ -656,7 +665,7 @@ func TestCompoundFlowMacOSProjectRunsOnHomedesktopSandbox(t *testing.T) {
 			switch call.Stage {
 			case "compound-checkout":
 				checkoutCmd = call.Req.Command
-				return microvm.Result{ID: "ws-ios-checkout", State: "completed", Stdout: "HAS_EVALS_DIR=false\nIS_HATCHERY_REPO=false\nHEAD_SHA=ios1\n"}, nil
+				return microvm.Result{ID: "ws-ios-checkout", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\nHEAD_SHA=ios1\n"}, nil
 			case "propose-compound":
 				prop := compoundProposal{
 					Summary:      "Clarify iOS AGENTS.md conventions",
@@ -704,6 +713,8 @@ func TestCompoundFlowMacOSProjectRunsOnHomedesktopSandbox(t *testing.T) {
 			bPass := true
 			bRew := 1.0
 			cRew := 1.0
+			bTok := 800
+			cTok := 810
 			return workflowrt.HarborEvalGateResponse{
 				Scorecard: workflowrt.HarborScorecard{
 					MedianTokenDelta: 1.0,
@@ -715,6 +726,8 @@ func TestCompoundFlowMacOSProjectRunsOnHomedesktopSandbox(t *testing.T) {
 						BaselineReward:  &bRew,
 						CandidatePassed: true,
 						CandidateReward: &cRew,
+						BaselineTokens:  &bTok,
+						CandidateTokens: &cTok,
 					}},
 				},
 				ScorecardMD: "## Harbor Scorecard PASS",
@@ -739,7 +752,7 @@ func TestCompoundFlowMacOSProjectRunsOnHomedesktopSandbox(t *testing.T) {
 		t.Fatalf("checkout command must not hardcode /work path, got:\n%s", checkoutCmd)
 	}
 
-	retryCmd = buildCompoundRetryPrepCommand([]byte(`{"repo":"sachin/hatchery-ios-test"}`))
+	retryCmd = buildCompoundRetryPrepCommand("evals/tasks", []byte(`{"repo":"sachin/hatchery-ios-test"}`))
 	if !strings.Contains(retryCmd, `${TMPDIR:-/tmp}/hatchery-friction-digest.json`) || strings.Contains(retryCmd, "/work/.hatchery") {
 		t.Fatalf("retry prep command must use portable TMPDIR digest path, got:\n%s", retryCmd)
 	}
@@ -835,6 +848,8 @@ func TestCompoundFlow_ProjectRootfsImagePropagation(t *testing.T) {
 			evalCalls++
 			bPass := true
 			bRew := 1.0
+			bTok := 500
+			cTok := 520
 			if evalCalls == 1 {
 				// Fail attempt 1 so attempt 2 exercises compound-retry-prep with target.RootfsImage.
 				cRew := 0.0
@@ -847,6 +862,8 @@ func TestCompoundFlow_ProjectRootfsImagePropagation(t *testing.T) {
 							BaselineReward:  &bRew,
 							CandidatePassed: false,
 							CandidateReward: &cRew,
+							BaselineTokens:  &bTok,
+							CandidateTokens: &cTok,
 						}},
 					},
 					ScorecardMD: "## Retry needed",
@@ -862,6 +879,8 @@ func TestCompoundFlow_ProjectRootfsImagePropagation(t *testing.T) {
 						BaselineReward:  &bRew,
 						CandidatePassed: true,
 						CandidateReward: &cRew,
+						BaselineTokens:  &bTok,
+						CandidateTokens: &cTok,
 					}},
 				},
 				ScorecardMD: "## Pass",
@@ -949,11 +968,13 @@ func TestCompoundFlowDynamicModelHotReloadPrecedenceAndFallback(t *testing.T) {
 			bPass := true
 			bRew := 1.0
 			cRew := 1.0
+			bTok := 400
+			cTok := 410
 			return workflowrt.HarborEvalGateResponse{
 				Passed: true,
 				Scorecard: workflowrt.HarborScorecard{
 					Passed: true,
-					Tasks:  []workflowrt.HarborScorecardTaskRow{{TaskID: "tier-a-1", Tier: "A", BaselinePassed: &bPass, BaselineReward: &bRew, CandidatePassed: true, CandidateReward: &cRew}},
+					Tasks:  []workflowrt.HarborScorecardTaskRow{{TaskID: "tier-a-1", Tier: "A", BaselinePassed: &bPass, BaselineReward: &bRew, CandidatePassed: true, CandidateReward: &cRew, BaselineTokens: &bTok, CandidateTokens: &cTok}},
 				},
 			}, nil
 		}
@@ -1259,7 +1280,7 @@ func TestCompoundFlowIOSDesignSystemEndToEndPromptAndInspect(t *testing.T) {
 		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
 			switch call.Stage {
 			case "compound-checkout":
-				return microvm.Result{ID: "ws-pol-1", State: "completed", Stdout: "HAS_EVALS_DIR=false\nIS_HATCHERY_REPO=false\nHEAD_SHA=pol1\n"}, nil
+				return microvm.Result{ID: "ws-pol-1", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\nHEAD_SHA=pol1\n"}, nil
 			case "propose-compound":
 				seenPrompt = flowtest.ExtractDecodedPromptFromAgyCmd(t, call.Req.Command)
 				prop := compoundProposal{
@@ -1317,5 +1338,245 @@ func TestCompoundFlowIOSDesignSystemEndToEndPromptAndInspect(t *testing.T) {
 	}
 	if !slices.Equal(target.ChangedFiles, []string{"docs/design-system.md"}) {
 		t.Fatalf("target.ChangedFiles = %v, want [docs/design-system.md]", target.ChangedFiles)
+	}
+}
+
+func TestCompoundCronStagingSuppressionAndFailClosedOptIn(t *testing.T) {
+	if expr, enabled := resolveCompoundCronForEnv(linear.EnvStaging, "0 3 * * *"); enabled || expr != "" {
+		t.Fatalf("staging must suppress compound cron, got (%q, %v)", expr, enabled)
+	}
+	if expr, enabled := resolveCompoundCronForEnv(linear.EnvStaging, ""); enabled || expr != "" {
+		t.Fatalf("staging must suppress default compound cron, got (%q, %v)", expr, enabled)
+	}
+	if expr, enabled := resolveCompoundCronForEnv(linear.EnvProd, ""); !enabled || expr != defaultCompoundCron {
+		t.Fatalf("prod default cron = (%q, %v), want (%q, true)", expr, enabled, defaultCompoundCron)
+	}
+
+	registry := map[string]linear.ProjectConfig{
+		"opted-in":  {Repo: "sachin/polestr", Compound: linear.CompoundConfig{Enabled: true}},
+		"opted-out": {Repo: "sachin/hatchery-test", Compound: linear.CompoundConfig{Enabled: false}},
+	}
+	autoBindings, err := resolveCompoundProjectBindings(registry, nil)
+	if err != nil {
+		t.Fatalf("resolveCompoundProjectBindings(auto): %v", err)
+	}
+	if len(autoBindings) != 1 || autoBindings[0].Name != "opted-in" {
+		t.Fatalf("autoBindings = %+v, want only opted-in", autoBindings)
+	}
+	if _, err := resolveCompoundProjectBindings(registry, []string{"opted-out"}); err == nil || !strings.Contains(err.Error(), "compound.enabled=true") {
+		t.Fatalf("expected fail-closed error for opted-out repo, got %v", err)
+	}
+}
+
+func TestCompoundScorecardGateVacuousPassRejection(t *testing.T) {
+	bFalse := false
+	bTrue := true
+	zeroRew := 0.0
+	oneRew := 1.0
+	zeroTok := 0
+	nonZeroTok := 600
+
+	// 1. Exact 0/8 -> 0/8 Docker RuntimeError crash must FAIL closed.
+	crashed := workflowrt.HarborScorecard{
+		Summary: workflowrt.HarborScorecardSummary{
+			TotalTasks:          2,
+			BaselinePassed:      0,
+			BaselineTotal:       2,
+			BaselineExceptions:  2,
+			CandidatePassed:     0,
+			CandidateTotal:      2,
+			CandidateExceptions: 2,
+			BaselineTotalTokens: 0,
+			CandidateTotalToken: 0,
+		},
+		Tasks: []workflowrt.HarborScorecardTaskRow{
+			{TaskID: "t1", BaselinePassed: &bFalse, BaselineReward: &zeroRew, CandidatePassed: false, CandidateReward: &zeroRew, BaselineTokens: &zeroTok, CandidateTokens: &zeroTok, BaselineExceptionType: "RuntimeError", CandidateExceptionType: "RuntimeError"},
+			{TaskID: "t2", BaselinePassed: &bFalse, BaselineReward: &zeroRew, CandidatePassed: false, CandidateReward: &zeroRew, BaselineTokens: &zeroTok, CandidateTokens: &zeroTok, BaselineExceptionType: "RuntimeError", CandidateExceptionType: "RuntimeError"},
+		},
+	}
+	passed, reasons := evaluateHarborScorecardGate(crashed, nil, 15.0)
+	if passed {
+		t.Fatal("expected 0/2 crashed scorecard to FAIL closed")
+	}
+	joined := strings.Join(reasons, " | ")
+	for _, want := range []string{"trial exception", "Baseline passed 0/2", "Zero total tokens"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("reasons missing %q: %s", want, joined)
+		}
+	}
+
+	// 2. Non-exception 0/1 baseline pass floor fails closed even with tokens.
+	zeroBasePass := workflowrt.HarborScorecard{
+		Tasks: []workflowrt.HarborScorecardTaskRow{
+			{TaskID: "t1", BaselinePassed: &bFalse, BaselineReward: &zeroRew, CandidatePassed: true, CandidateReward: &oneRew, BaselineTokens: &nonZeroTok, CandidateTokens: &nonZeroTok},
+		},
+	}
+	if ok, r := evaluateHarborScorecardGate(zeroBasePass, nil, 15.0); ok || !strings.Contains(strings.Join(r, " "), "Baseline passed 0/1") {
+		t.Fatalf("expected baseline 0/1 rejection, got ok=%v reasons=%v", ok, r)
+	}
+
+	// 3. Zero candidate tokens fails closed even when rewards == 1.0.
+	zeroCandTok := workflowrt.HarborScorecard{
+		Tasks: []workflowrt.HarborScorecardTaskRow{
+			{TaskID: "t1", BaselinePassed: &bTrue, BaselineReward: &oneRew, CandidatePassed: true, CandidateReward: &oneRew, BaselineTokens: &nonZeroTok, CandidateTokens: &zeroTok},
+		},
+	}
+	if ok, r := evaluateHarborScorecardGate(zeroCandTok, nil, 15.0); ok || !strings.Contains(strings.Join(r, " "), "Zero total tokens") {
+		t.Fatalf("expected zero-token rejection, got ok=%v reasons=%v", ok, r)
+	}
+}
+
+func TestCompoundMissingProjectEvalsFailsClosedBeforeAgent(t *testing.T) {
+	now := time.Date(2026, 12, 15, 3, 0, 0, 0, time.UTC)
+	agentCalled := false
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			switch call.Stage {
+			case "compound-checkout":
+				return microvm.Result{ID: "ws-no-evals", State: "completed", Stdout: "HAS_EVALS_DIR=false\nIS_HATCHERY_REPO=false\nHEAD_SHA=abc\n"}, nil
+			case "propose-compound":
+				agentCalled = true
+				return microvm.Result{}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.Stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+	rt := workflowrt.Runtime{
+		Sandbox:       sb,
+		Prompts:       flowtest.MustTestPrompts(t),
+		Projects:      testCompoundProjectRegistry(),
+		LangfuseMiner: &fakeLangfuseMiner{digests: []langfuse.FrictionDigest{testActionableDigest("sachin/hatchery-test", now)}},
+		NowFn:         func() time.Time { return now },
+	}
+	_, err := runTestCompoundDAG(&flowtest.FakeDurableContext{}, compoundFlowInput{}, rt)
+	if err == nil || !strings.Contains(err.Error(), "refusing cross-stack fallback") {
+		t.Fatalf("expected fail-closed missing evals error, got %v", err)
+	}
+	if agentCalled {
+		t.Fatal("compounder agent must not run when project evals/tasks is missing")
+	}
+}
+
+func TestCompoundRollingPRUpdateAndReviewers(t *testing.T) {
+	now := time.Date(2026, 12, 15, 3, 0, 0, 0, time.UTC)
+	projects := testCompoundProjectRegistry()
+	cfg := projects["hatchery-test"]
+	cfg.Compound.Reviewers = []string{"sachin", "hatchery-bot", "alice"}
+	projects["hatchery-test"] = cfg
+
+	fp := &flowtest.FakeForgeProvider{
+		OpenPR: &forge.PullRequest{
+			Number:  42,
+			Title:   "[Compound 2026-12-14] Older compound PR",
+			HTMLURL: "https://forgejo.local/sachin/hatchery-test/pulls/42",
+			Head:    defaultCompoundBranch,
+			Base:    "main",
+			Draft:   true,
+			State:   "open",
+		},
+	}
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			if call.Stage != "compound-push" {
+				t.Fatalf("unexpected stage %q", call.Stage)
+			}
+			if !strings.Contains(call.Req.Command, "git fetch origin 'hatchery/compound'") {
+				t.Fatalf("push command should fetch rolling branch first:\n%s", call.Req.Command)
+			}
+			return microvm.Result{ID: "ws-push", State: "completed", Stdout: "HEAD_SHA=newsha\n"}, nil
+		},
+	}
+	rt := workflowrt.Runtime{
+		Sandbox:  sb,
+		Projects: projects,
+		Forge:    func(_, _ string) (forge.Provider, error) { return fp, nil },
+		NowFn:    func() time.Time { return now },
+	}
+	target := compoundTargetState{
+		Project:        "hatchery-test",
+		Repo:           "sachin/hatchery-test",
+		BaseBranch:     "main",
+		CompoundBranch: defaultCompoundBranch,
+		WorkspaceJobID: "ws-1",
+		EvalPassed:     true,
+		Proposal:       compoundProposal{Summary: "Updated rolling compound fix"},
+	}
+	var trace []string
+	if err := openPRForCompoundTarget(&flowtest.FakeDurableContext{}, rt, compoundFlowInput{}.withDefaults(), "2026-12-15", &target, &trace); err != nil {
+		t.Fatalf("openPRForCompoundTarget: %v", err)
+	}
+	if len(fp.CreatedPRs) != 0 {
+		t.Fatalf("expected 0 new PRs when rolling PR #42 is open, got %d", len(fp.CreatedPRs))
+	}
+	if len(fp.UpdatedPRTitles) != 1 || !strings.HasPrefix(fp.UpdatedPRTitles[0], "[Compound 2026-12-15]") {
+		t.Fatalf("expected updated rolling PR title, got %+v", fp.UpdatedPRTitles)
+	}
+	if fp.MarkReadyCalls != 1 || !target.PRUpdated || target.PRNumber != 42 {
+		t.Fatalf("expected PR #42 marked ready and PRUpdated=true, got ready=%d target=%+v", fp.MarkReadyCalls, target)
+	}
+	if len(fp.RequestedReviewers) != 1 || !slices.Equal(fp.RequestedReviewers[0], []string{"sachin", "alice"}) {
+		t.Fatalf("RequestedReviewers = %+v, want [[sachin alice]] (bot filtered)", fp.RequestedReviewers)
+	}
+}
+
+func TestCompoundLocalHarborPreflightAndArgs(t *testing.T) {
+	args := buildRunSuiteCompareArgs("/opt/evals/runner/run_suite.py", "/tmp/b", "/tmp/c", "/opt/evals/tasks", "/var/jobs", "/tmp/out", workflowrt.HarborEvalGateRequest{
+		Model:              defaultCompoundModel,
+		MaxTokenDeltaPct:   15.0,
+		DesignSystemPath:   "docs/design/design-system.md",
+		EvalTasksDir:       "evals/tasks",
+		EvalMode:           linear.CompoundEvalModeProject,
+		RequireTargetTasks: true,
+		Tiers:              []string{"A", "B"},
+	})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--design-system-path docs/design/design-system.md",
+		"--eval-tasks-dir evals/tasks",
+		"--eval-mode project",
+		"--require-target-tasks",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("args missing %q: %s", want, joined)
+		}
+	}
+
+	// Preflight catches missing local Docker image.
+	baseDir := t.TempDir()
+	candDir := t.TempDir()
+	for _, root := range []string{baseDir, candDir} {
+		taskDir := filepath.Join(root, "evals", "tasks", "tier-b-polestr-ddd")
+		if err := os.MkdirAll(filepath.Join(taskDir, "environment"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(taskDir, "task.toml"), []byte("[metadata]\ntier = \"B\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(taskDir, "environment", "Dockerfile"), []byte("FROM hatchery-eval-base:go1.26\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	py := filepath.Join(t.TempDir(), "python")
+	runPy := filepath.Join(t.TempDir(), "run_suite.py")
+	if err := os.WriteFile(py, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runPy, []byte("# stub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origInspect := harborDockerInspectFn
+	t.Cleanup(func() { harborDockerInspectFn = origInspect })
+	harborDockerInspectFn = func(_ context.Context, image string) error {
+		return fmt.Errorf("missing %s", image)
+	}
+	err := preflightLocalHarborCompare(context.Background(), py, runPy, baseDir, candDir, "", workflowrt.HarborEvalGateRequest{
+		Repo:               "sachin/polestr",
+		EvalTasksDir:       "evals/tasks",
+		RequireTargetTasks: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "hatchery-eval-base:go1.26") {
+		t.Fatalf("expected missing docker image preflight error, got %v", err)
 	}
 }

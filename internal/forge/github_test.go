@@ -458,3 +458,49 @@ func TestGitHubClient_ListBranchCommits(t *testing.T) {
 		t.Fatalf("commits = %+v", commits)
 	}
 }
+
+func TestGitHubClient_UpdatePRAndRequestReviewers(t *testing.T) {
+	var gotPatch map[string]any
+	var gotReviewers []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/app/pulls/12":
+			if err := json.NewDecoder(r.Body).Decode(&gotPatch); err != nil {
+				t.Errorf("decode patch: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"number":12,"title":"[Compound 2026-12-15] Updated","body":"new body","html_url":"https://github.com/acme/app/pull/12","state":"open","head":{"ref":"hatchery/compound"},"base":{"ref":"main"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/app/pulls/12/requested_reviewers":
+			var body struct {
+				Reviewers []string `json:"reviewers"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode reviewers: %v", err)
+			}
+			gotReviewers = body.Reviewers
+			w.WriteHeader(http.StatusCreated)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewGitHubClient(GitHubConfig{BaseURL: srv.URL, Token: "gh-tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewGitHubClient: %v", err)
+	}
+	pr, err := client.UpdatePR(context.Background(), "acme/app", 12, "[Compound 2026-12-15] Updated", "new body")
+	if err != nil {
+		t.Fatalf("UpdatePR: %v", err)
+	}
+	if pr.Number != 12 || pr.Title != "[Compound 2026-12-15] Updated" || gotPatch["title"] != "[Compound 2026-12-15] Updated" {
+		t.Fatalf("unexpected UpdatePR result: pr=%+v patch=%+v", pr, gotPatch)
+	}
+	if err := client.RequestPRReviewers(context.Background(), "acme/app", 12, []string{"alice", "ALICE"}); err != nil {
+		t.Fatalf("RequestPRReviewers: %v", err)
+	}
+	if len(gotReviewers) != 1 || gotReviewers[0] != "alice" {
+		t.Fatalf("gotReviewers = %v, want [alice]", gotReviewers)
+	}
+}

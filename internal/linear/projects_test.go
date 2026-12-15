@@ -550,11 +550,17 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 		t.Fatalf("unexpected hatchery-ios-test ui_design: %+v", iosTestUI)
 	}
 	polestrUI := exampleProjects["polestr"].UIDesign
-	if !polestrUI.HasIOSMobbinUIDesign() || polestrUI.DesignSystemPath != "docs/design-system.md" || polestrUI.ScreensPath != "docs/screens.md" || polestrUI.EffectiveViewport() != DefaultMockupViewport {
+	if !polestrUI.HasIOSMobbinUIDesign() || polestrUI.DesignSystemPath != "docs/design/design-system.md" || polestrUI.ScreensPath != "docs/design/ui-design-and-interactions.md" || polestrUI.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("unexpected polestr ui_design: %+v", polestrUI)
 	}
 	if !slices.Equal(polestrUI.MobbinCollections, []string{"Polestr UI & Motion References"}) {
 		t.Fatalf("polestr MobbinCollections = %#v, want [Polestr UI & Motion References]", polestrUI.MobbinCollections)
+	}
+	if exampleProjects["hatchery-test"].Compound.Enabled || exampleProjects["hatchery-ios-test"].Compound.Enabled {
+		t.Fatal("staging example projects must not enable compound")
+	}
+	if !exampleProjects["polestr"].Compound.Enabled || !slices.Equal(exampleProjects["polestr"].Compound.Reviewers, []string{"sachin"}) {
+		t.Fatalf("unexpected polestr compound config: %+v", exampleProjects["polestr"].Compound)
 	}
 }
 
@@ -1004,6 +1010,93 @@ func TestProjectConfig_FeedbackFailClosedRejections(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCompoundConfig_ParseDefaultsAndValidation(t *testing.T) {
+	var zero CompoundConfig
+	if zero.Enabled {
+		t.Fatal("zero CompoundConfig.Enabled = true, want false (fail-closed)")
+	}
+	if zero.EffectiveEvalMode() != CompoundEvalModeProject {
+		t.Fatalf("EffectiveEvalMode = %q, want %q", zero.EffectiveEvalMode(), CompoundEvalModeProject)
+	}
+	if zero.EffectiveEvalTasksDir() != DefaultCompoundEvalTasksDir {
+		t.Fatalf("EffectiveEvalTasksDir = %q, want %q", zero.EffectiveEvalTasksDir(), DefaultCompoundEvalTasksDir)
+	}
+
+	raw := `{
+		"projects": {
+			"polestr": {
+				"repo": "sachin/polestr",
+				"git_remote": "https://forgejo.local/sachin/polestr.git",
+				"compound": {
+					"enabled": true,
+					"reviewers": [" sachin ", "SACHIN", "alice", ""],
+					"eval_mode": "PROJECT_PLUS_TIER_A",
+					"eval_tasks_dir": "evals/tasks/"
+				}
+			},
+			"optout": {
+				"repo": "sachin/optout",
+				"git_remote": "https://forgejo.local/sachin/optout.git"
+			}
+		}
+	}`
+	projects, err := ParseProjectRegistry([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseProjectRegistry: %v", err)
+	}
+	p := projects["polestr"]
+	if !p.Compound.Enabled {
+		t.Fatal("polestr Compound.Enabled = false, want true")
+	}
+	if !slices.Equal(p.Compound.Reviewers, []string{"sachin", "alice"}) {
+		t.Fatalf("polestr Compound.Reviewers = %v, want [sachin alice]", p.Compound.Reviewers)
+	}
+	if p.Compound.EffectiveEvalMode() != CompoundEvalModeProjectPlusTierA {
+		t.Fatalf("polestr eval_mode = %q", p.Compound.EffectiveEvalMode())
+	}
+	if p.Compound.EffectiveEvalTasksDir() != "evals/tasks" {
+		t.Fatalf("polestr eval_tasks_dir = %q", p.Compound.EffectiveEvalTasksDir())
+	}
+	if projects["optout"].Compound.Enabled {
+		t.Fatal("optout Compound.Enabled = true, want false")
+	}
+
+	errCases := []struct {
+		name        string
+		projectJSON string
+		wantErr     string
+	}{
+		{
+			name:        "unsupported eval_mode",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","compound":{"enabled":true,"eval_mode":"fallback"}}`,
+			wantErr:     "unsupported compound.eval_mode",
+		},
+		{
+			name:        "eval_tasks_dir traversal",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","compound":{"enabled":true,"eval_tasks_dir":"../evals/tasks"}}`,
+			wantErr:     "must not contain traversal",
+		},
+		{
+			name:        "eval_tasks_dir absolute",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","compound":{"enabled":true,"eval_tasks_dir":"/opt/hatchery/evals/tasks"}}`,
+			wantErr:     "invalid compound.eval_tasks_dir",
+		},
+		{
+			name:        "eval_tasks_dir protected .git",
+			projectJSON: `{"repo":"a/b","git_remote":"https://x/a/b.git","compound":{"enabled":true,"eval_tasks_dir":".git/hooks"}}`,
+			wantErr:     "protected compound.eval_tasks_dir",
+		},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseProjectRegistry([]byte(`{"projects":{"p":` + tc.projectJSON + `}}`))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
 			}
 		})
 	}

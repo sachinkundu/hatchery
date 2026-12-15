@@ -270,9 +270,9 @@ func run(ctx context.Context) error {
 		log.Printf("configured staging Hatchet tenant dispatcher")
 	}
 
-	drainStateStore, err := newDrainStore(resolveDefaultDrainStatePath(), nil)
+	drainStateStore, prStateStore, err := initBridgeStores()
 	if err != nil {
-		return fmt.Errorf("initialize production drain store: %w", err)
+		return err
 	}
 
 	b := &bridge{
@@ -292,6 +292,7 @@ func run(ctx context.Context) error {
 		dispatcher:        hatchetAdapter{client: prodClient},
 		stagingDispatcher: stagingDisp,
 		drain:             drainStateStore,
+		prStates:          prStateStore,
 		replayWindow:      linear.DefaultWebhookReplayWindow,
 	}
 	b.startPendingDrainFlush(ctx)

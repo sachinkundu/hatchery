@@ -30,8 +30,13 @@ from hatchery_evals.langfuse_reporter import (
 )
 
 DEFAULT_MAX_TOKEN_DELTA_PCT = 15.0
+DEFAULT_DESIGN_SYSTEM_REL_PATH = "docs/design-system.md"
+DEFAULT_EVAL_TASKS_REL_DIR = "evals/tasks"
+EVAL_MODE_PROJECT = "project"
+EVAL_MODE_PROJECT_PLUS_TIER_A = "project_plus_tier_a"
 AGY_AGENT_IMPORT_PATH = "hatchery_evals.agy_agent:AgyAgent"
 FIRECRACKER_ENV_IMPORT_PATH = "hatchery_evals.firecracker_env:HatcheryFirecrackerEnvironment"
+_DOCKER_FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s]+)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -44,9 +49,68 @@ class CandidateTarget:
     agents_md_path: Path | None = None
     openspec_config_path: Path | None = None
     design_system_path: Path | None = None
+    design_system_rel_path: str = DEFAULT_DESIGN_SYSTEM_REL_PATH
     prompts_dir: Path | None = None
     skills_dir: Path | None = None
     tasks_dir: Path | None = None
+
+
+def _normalize_relative_subpath(raw: str | None, *, default: str, field_name: str) -> str:
+    candidate = (raw or "").strip().replace("\\", "/")
+    if not candidate:
+        return default
+    if candidate.startswith("/") or "\x00" in candidate:
+        raise ValueError(f"{field_name} must be a relative path: {raw!r}")
+    parts = [p for p in candidate.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"{field_name} must not contain path traversal: {raw!r}")
+    return "/".join(parts)
+
+
+def collect_required_local_docker_images(tasks: Sequence[TaskDefinition]) -> list[str]:
+    """Return sorted local `hatchery-*` base Docker images referenced in task Dockerfiles."""
+    images: set[str] = set()
+    for task in tasks:
+        dockerfile = task.task_dir / "environment" / "Dockerfile"
+        if not dockerfile.is_file():
+            continue
+        for line in dockerfile.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = _DOCKER_FROM_RE.match(line)
+            if not match:
+                continue
+            image = match.group(1).strip()
+            if image.startswith("hatchery-"):
+                images.add(image)
+    return sorted(images)
+
+
+def preflight_harbor_docker_images(
+    tasks: Sequence[TaskDefinition],
+    env_backend: str,
+) -> None:
+    """Fail fast before launching Harbor if a required local `hatchery-*` Docker image is missing."""
+    if env_backend != "docker":
+        return
+    required = collect_required_local_docker_images(tasks)
+    if not required:
+        return
+    missing: list[str] = []
+    for image in required:
+        proc = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            missing.append(image)
+    if missing:
+        joined = ", ".join(missing)
+        raise RuntimeError(
+            f"Missing required local Docker eval base image(s): {joined}. "
+            "Rebuild via `./deploy/ensure-eval-base.sh` (or `docker build -f evals/docker/Dockerfile.eval-base "
+            "-t hatchery-eval-base:go1.26 evals/`)."
+        )
 
 
 def _default_repo_root() -> Path:
@@ -307,12 +371,30 @@ def evaluate_ab_scorecard(
     regressions: list[dict[str, Any]] = []
     improvements: list[dict[str, Any]] = []
     new_task_failures: list[dict[str, Any]] = []
+    trial_exceptions: list[dict[str, Any]] = []
     token_deltas_pct: list[float] = []
     task_rows: list[dict[str, Any]] = []
 
     for task_id in all_task_ids:
         base = base_by_task.get(task_id)
         cand = cand_by_task.get(task_id)
+
+        if base is not None and base.exception_type:
+            trial_exceptions.append(
+                {
+                    "task_id": task_id,
+                    "side": "baseline",
+                    "exception_type": base.exception_type,
+                }
+            )
+        if cand is not None and cand.exception_type:
+            trial_exceptions.append(
+                {
+                    "task_id": task_id,
+                    "side": "candidate",
+                    "exception_type": cand.exception_type,
+                }
+            )
 
         if base is not None and cand is None:
             regressions.append(
@@ -335,6 +417,8 @@ def evaluate_ab_scorecard(
                     "baseline_tokens": base.total_tokens,
                     "candidate_tokens": None,
                     "token_delta_pct": None,
+                    "baseline_exception_type": base.exception_type,
+                    "candidate_exception_type": "",
                 }
             )
             continue
@@ -371,6 +455,8 @@ def evaluate_ab_scorecard(
                     "baseline_tokens": None,
                     "candidate_tokens": cand.total_tokens,
                     "token_delta_pct": None,
+                    "baseline_exception_type": "",
+                    "candidate_exception_type": cand.exception_type,
                 }
             )
             continue
@@ -382,7 +468,9 @@ def evaluate_ab_scorecard(
             token_deltas_pct.append(tok_delta)
 
         row_status = "unchanged"
-        if base.passed and (not cand.passed or cand.reward < base.reward):
+        if base.exception_type or cand.exception_type:
+            row_status = "exception"
+        elif base.passed and (not cand.passed or cand.reward < base.reward):
             row_status = "regression"
             regressions.append(
                 {
@@ -419,14 +507,32 @@ def evaluate_ab_scorecard(
                 "baseline_duration_s": round(base.duration_seconds, 2),
                 "candidate_duration_s": round(cand.duration_seconds, 2),
                 "candidate_tool_errors": cand.tool_errors,
+                "baseline_exception_type": base.exception_type,
+                "candidate_exception_type": cand.exception_type,
             }
         )
 
     median_token_delta_pct = round(float(statistics.median(token_deltas_pct)), 2) if token_deltas_pct else 0.0
+    base_passed_count = sum(1 for r in base_by_task.values() if r.passed)
+    cand_passed_count = sum(1 for r in cand_by_task.values() if r.passed)
+    base_exc_count = sum(1 for r in base_by_task.values() if r.exception_type)
+    cand_exc_count = sum(1 for r in cand_by_task.values() if r.exception_type)
+    base_total_tokens = sum(r.total_tokens for r in base_by_task.values())
+    cand_total_tokens = sum(r.total_tokens for r in cand_by_task.values())
 
     gate_reasons: list[str] = []
     if not all_task_ids:
         gate_reasons.append("No evaluation tasks were executed.")
+    if trial_exceptions:
+        exc_desc = ", ".join(f"{e['side']}:{e['task_id']}({e['exception_type']})" for e in trial_exceptions[:6])
+        gate_reasons.append(f"Detected {len(trial_exceptions)} trial exception(s): {exc_desc}")
+    if base_by_task and base_passed_count == 0:
+        gate_reasons.append(f"Baseline passed 0/{len(base_by_task)} task(s); refusing vacuous comparison.")
+    if all_task_ids and (base_total_tokens == 0 or cand_total_tokens == 0):
+        gate_reasons.append(
+            f"Zero total tokens recorded (baseline={base_total_tokens}, candidate={cand_total_tokens}); "
+            "refusing vacuous comparison."
+        )
     if regressions:
         reg_ids = ", ".join(r["task_id"] for r in regressions)
         gate_reasons.append(f"Detected {len(regressions)} regression(s): {reg_ids}")
@@ -439,8 +545,6 @@ def evaluate_ab_scorecard(
         )
 
     passed = len(gate_reasons) == 0
-    base_passed_count = sum(1 for r in base_by_task.values() if r.passed)
-    cand_passed_count = sum(1 for r in cand_by_task.values() if r.passed)
 
     return {
         "passed": passed,
@@ -451,6 +555,7 @@ def evaluate_ab_scorecard(
         "candidate_run_name": candidate_run_name,
         "regressions": regressions,
         "new_task_failures": new_task_failures,
+        "trial_exceptions": trial_exceptions,
         "improvements": improvements,
         "median_token_delta_pct": median_token_delta_pct,
         "max_token_delta_pct": max_token_delta_pct,
@@ -459,10 +564,12 @@ def evaluate_ab_scorecard(
             "total_tasks": len(all_task_ids),
             "baseline_passed": base_passed_count,
             "baseline_total": len(base_by_task),
+            "baseline_exceptions": base_exc_count,
             "candidate_passed": cand_passed_count,
             "candidate_total": len(cand_by_task),
-            "baseline_total_tokens": sum(r.total_tokens for r in base_by_task.values()),
-            "candidate_total_tokens": sum(r.total_tokens for r in cand_by_task.values()),
+            "candidate_exceptions": cand_exc_count,
+            "baseline_total_tokens": base_total_tokens,
+            "candidate_total_tokens": cand_total_tokens,
         },
         "tasks": task_rows,
     }
@@ -485,6 +592,7 @@ def render_scorecard_markdown(scorecard: Mapping[str, Any]) -> str:
         f"- **Pass Rate:** `{summary.get('baseline_passed', 0)}/{summary.get('baseline_total', 0)}` "
         f"-> `{summary.get('candidate_passed', 0)}/{summary.get('candidate_total', 0)}`",
         f"- **Regressions:** `{len(scorecard.get('regressions') or [])}`",
+        f"- **Trial Exceptions:** `{len(scorecard.get('trial_exceptions') or [])}`",
         f"- **Improvements:** `{len(scorecard.get('improvements') or [])}`",
         f"- **Median Token Delta:** `{median_delta:+.2f}%` (limit `<= +{max_delta:.2f}%`)",
     ]
@@ -561,6 +669,8 @@ def materialize_target_ref(
     *,
     repo_root: Path | None = None,
     existing_job_dir: str | None = None,
+    design_system_rel_path: str | None = None,
+    eval_tasks_dir: str | None = None,
 ) -> Iterator[CandidateTarget]:
     """Resolve a job dir, local checkout directory, or git ref into a `CandidateTarget`."""
     if existing_job_dir:
@@ -574,7 +684,12 @@ def materialize_target_ref(
         if (resolved / "result.json").is_file() and not (resolved / "AGENTS.md").is_file():
             yield CandidateTarget(label=ref_or_path, existing_job_dir=resolved)
             return
-        yield _candidate_from_repo_root(ref_or_path, resolved)
+        yield _candidate_from_repo_root(
+            ref_or_path,
+            resolved,
+            design_system_rel_path=design_system_rel_path,
+            eval_tasks_dir=eval_tasks_dir,
+        )
         return
 
     git_root = (repo_root or _default_repo_root()).resolve()
@@ -588,7 +703,12 @@ def materialize_target_ref(
             capture_output=True,
             text=True,
         )
-        yield _candidate_from_repo_root(ref_or_path, worktree_dir)
+        yield _candidate_from_repo_root(
+            ref_or_path,
+            worktree_dir,
+            design_system_rel_path=design_system_rel_path,
+            eval_tasks_dir=eval_tasks_dir,
+        )
     finally:
         subprocess.run(
             ["git", "worktree", "remove", "--force", str(worktree_dir)],
@@ -600,19 +720,36 @@ def materialize_target_ref(
         shutil.rmtree(tmp_parent, ignore_errors=True)
 
 
-def _candidate_from_repo_root(label: str, root: Path) -> CandidateTarget:
+def _candidate_from_repo_root(
+    label: str,
+    root: Path,
+    *,
+    design_system_rel_path: str | None = None,
+    eval_tasks_dir: str | None = None,
+) -> CandidateTarget:
+    ds_rel = _normalize_relative_subpath(
+        design_system_rel_path,
+        default=DEFAULT_DESIGN_SYSTEM_REL_PATH,
+        field_name="design_system_path",
+    )
+    tasks_rel = _normalize_relative_subpath(
+        eval_tasks_dir,
+        default=DEFAULT_EVAL_TASKS_REL_DIR,
+        field_name="eval_tasks_dir",
+    )
     agents_md = root / "AGENTS.md"
     openspec_cfg = root / "openspec" / "config.yaml"
-    design_system = root / "docs" / "design-system.md"
+    design_system = root / Path(ds_rel)
     prompts_dir = root / "prompts"
     skills_dir = root / ".agents" / "skills"
-    tasks_dir = root / "evals" / "tasks"
+    tasks_dir = root / Path(tasks_rel)
     return CandidateTarget(
         label=label,
         root_dir=root,
         agents_md_path=agents_md if agents_md.is_file() else None,
         openspec_config_path=openspec_cfg if openspec_cfg.is_file() else None,
         design_system_path=design_system if design_system.is_file() else None,
+        design_system_rel_path=ds_rel,
         prompts_dir=prompts_dir if prompts_dir.is_dir() else None,
         skills_dir=skills_dir if skills_dir.is_dir() else None,
         tasks_dir=tasks_dir if tasks_dir.is_dir() else None,
@@ -632,6 +769,7 @@ def build_harbor_run_command(
     agents_md_path: Path | str | None = None,
     openspec_config_path: Path | str | None = None,
     design_system_path: Path | str | None = None,
+    design_system_rel_path: str | None = None,
     prompts_dir: Path | str | None = None,
     extra_skills: Sequence[str] | None = None,
     harbor_executable: str | None = None,
@@ -679,6 +817,13 @@ def build_harbor_run_command(
         cmd.extend(["--ak", f"openspec_config_path={Path(openspec_config_path).resolve()}"])
     if design_system_path:
         cmd.extend(["--ak", f"design_system_path={Path(design_system_path).resolve()}"])
+        if design_system_rel_path:
+            rel_ds = _normalize_relative_subpath(
+                design_system_rel_path,
+                default=DEFAULT_DESIGN_SYSTEM_REL_PATH,
+                field_name="design_system_rel_path",
+            )
+            cmd.extend(["--ak", f"design_system_rel_path={rel_ds}"])
     if prompts_dir:
         cmd.extend(["--ak", f"prompts_dir={Path(prompts_dir).resolve()}"])
     for skill in extra_skills or []:
@@ -694,6 +839,57 @@ def build_harbor_run_command(
     return cmd
 
 
+def _is_stack_agnostic_tier_a_task(task: TaskDefinition) -> bool:
+    if task.tier.upper() != "A":
+        return False
+    return task.task_id.startswith("tier-a-openspec-") or task.task_id == "tier-a-negative-skill-distractor"
+
+
+@contextlib.contextmanager
+def _resolve_effective_tasks_dir(
+    *,
+    default_tasks_dir: Path,
+    target: CandidateTarget | None,
+    require_target_tasks: bool,
+    eval_mode: str,
+) -> Iterator[Path]:
+    has_target_tasks = bool(target and target.tasks_dir and target.tasks_dir.is_dir())
+    if require_target_tasks and target is not None and target.existing_job_dir is None:
+        if not has_target_tasks or not discover_tasks(target.tasks_dir):  # type: ignore[arg-type]
+            raise ValueError(
+                f"Project target {target.label!r} is missing required project-owned Harbor eval tasks; "
+                f"refusing cross-stack fallback to {default_tasks_dir}"
+            )
+
+    if not has_target_tasks:
+        yield default_tasks_dir
+        return
+
+    assert target is not None and target.tasks_dir is not None
+    if eval_mode != EVAL_MODE_PROJECT_PLUS_TIER_A or not default_tasks_dir.is_dir():
+        yield target.tasks_dir
+        return
+
+    if target.tasks_dir.resolve() == default_tasks_dir.resolve():
+        yield target.tasks_dir
+        return
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="hatchery-eval-tasks-"))
+    try:
+        for child in sorted(target.tasks_dir.iterdir()):
+            if child.is_dir() and (child / "task.toml").is_file():
+                os.symlink(child.resolve(), tmp_dir / child.name)
+        for task in discover_tasks(default_tasks_dir, tiers=["A"]):
+            if not _is_stack_agnostic_tier_a_task(task):
+                continue
+            dest = tmp_dir / task.task_dir.name
+            if not dest.exists():
+                os.symlink(task.task_dir.resolve(), dest)
+        yield tmp_dir
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def execute_harbor_suite(
     *,
     tasks_dir: Path,
@@ -707,60 +903,70 @@ def execute_harbor_suite(
     mode: str = "auto",
     target: CandidateTarget | None = None,
     extra_skills: Sequence[str] | None = None,
+    require_target_tasks: bool = False,
+    eval_mode: str = EVAL_MODE_PROJECT,
 ) -> tuple[Path, list[TaskDefinition], list[TrialEvalRecord]]:
     """Run (or load) a Harbor job for the selected tasks and return parsed trial records."""
-    effective_tasks_dir = target.tasks_dir if (target and target.tasks_dir and target.tasks_dir.is_dir()) else tasks_dir
-    tasks = discover_tasks(effective_tasks_dir, tiers=tiers, task_names=task_names)
-    tasks_by_id = {t.task_id: t for t in tasks}
+    with _resolve_effective_tasks_dir(
+        default_tasks_dir=tasks_dir,
+        target=target,
+        require_target_tasks=require_target_tasks,
+        eval_mode=eval_mode,
+    ) as effective_tasks_dir:
+        tasks = discover_tasks(effective_tasks_dir, tiers=tiers, task_names=task_names)
+        tasks_by_id = {t.task_id: t for t in tasks}
 
-    if target and target.existing_job_dir is not None:
-        records = collect_job_trial_records(target.existing_job_dir, tasks_by_id=tasks_by_id)
-        return target.existing_job_dir, tasks, records
+        if target and target.existing_job_dir is not None:
+            records = collect_job_trial_records(target.existing_job_dir, tasks_by_id=tasks_by_id)
+            return target.existing_job_dir, tasks, records
 
-    if not tasks:
-        raise ValueError(f"No matching Harbor tasks found under {effective_tasks_dir}")
+        if not tasks:
+            raise ValueError(f"No matching Harbor tasks found under {effective_tasks_dir}")
 
-    jobs_dir.mkdir(parents=True, exist_ok=True)
-    skills: list[str] = list(extra_skills or [])
-    if target and target.skills_dir and target.skills_dir.is_dir():
-        has_skill_children = any(
-            (child / "SKILL.md").is_file()
-            for child in target.skills_dir.iterdir()
-            if child.is_dir() and not child.name.startswith(".")
-        )
-        if has_skill_children:
-            skills.append(str(target.skills_dir.resolve()))
+        preflight_harbor_docker_images(tasks, env_backend)
 
-    cmd = build_harbor_run_command(
-        tasks=tasks,
-        tasks_root=effective_tasks_dir,
-        jobs_dir=jobs_dir,
-        job_name=run_name,
-        env_backend=env_backend,
-        n_concurrent=n_concurrent,
-        model=model,
-        mode=mode,
-        agents_md_path=target.agents_md_path if target else None,
-        openspec_config_path=target.openspec_config_path if target else None,
-        design_system_path=target.design_system_path if target else None,
-        prompts_dir=target.prompts_dir if target else None,
-        extra_skills=skills,
-    )
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        skills: list[str] = list(extra_skills or [])
+        if target and target.skills_dir and target.skills_dir.is_dir():
+            has_skill_children = any(
+                (child / "SKILL.md").is_file()
+                for child in target.skills_dir.iterdir()
+                if child.is_dir() and not child.name.startswith(".")
+            )
+            if has_skill_children:
+                skills.append(str(target.skills_dir.resolve()))
 
-    evals_root = _default_evals_root()
-    env = dict(os.environ)
-    existing_py_path = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{evals_root}{os.pathsep}{existing_py_path}" if existing_py_path else str(evals_root)
-
-    proc = subprocess.run(cmd, cwd=str(evals_root), env=env, check=False)
-    job_dir = jobs_dir / run_name
-    if not job_dir.is_dir():
-        raise RuntimeError(
-            f"Harbor run '{run_name}' exited with code {proc.returncode} and produced no job dir at {job_dir}"
+        cmd = build_harbor_run_command(
+            tasks=tasks,
+            tasks_root=effective_tasks_dir,
+            jobs_dir=jobs_dir,
+            job_name=run_name,
+            env_backend=env_backend,
+            n_concurrent=n_concurrent,
+            model=model,
+            mode=mode,
+            agents_md_path=target.agents_md_path if target else None,
+            openspec_config_path=target.openspec_config_path if target else None,
+            design_system_path=target.design_system_path if target else None,
+            design_system_rel_path=target.design_system_rel_path if target else None,
+            prompts_dir=target.prompts_dir if target else None,
+            extra_skills=skills,
         )
 
-    records = collect_job_trial_records(job_dir, tasks_by_id=tasks_by_id)
-    return job_dir, tasks, records
+        evals_root = _default_evals_root()
+        env = dict(os.environ)
+        existing_py_path = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{evals_root}{os.pathsep}{existing_py_path}" if existing_py_path else str(evals_root)
+
+        proc = subprocess.run(cmd, cwd=str(evals_root), env=env, check=False)
+        job_dir = jobs_dir / run_name
+        if not job_dir.is_dir():
+            raise RuntimeError(
+                f"Harbor run '{run_name}' exited with code {proc.returncode} and produced no job dir at {job_dir}"
+            )
+
+        records = collect_job_trial_records(job_dir, tasks_by_id=tasks_by_id)
+        return job_dir, tasks, records
 
 
 def _maybe_report_to_langfuse(
@@ -830,6 +1036,8 @@ def build_cli_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--mode", default="auto", choices=["auto", "plan"])
     run_p.add_argument("--agents-md", default=None)
     run_p.add_argument("--openspec-config", default=None)
+    run_p.add_argument("--design-system-path", default=None)
+    run_p.add_argument("--design-system-rel-path", default=DEFAULT_DESIGN_SYSTEM_REL_PATH)
     run_p.add_argument("--prompts-dir", default=None)
     run_p.add_argument("--skill", action="append", default=[])
     run_p.add_argument("--from-job-dir", default=None)
@@ -858,6 +1066,27 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "--max-token-delta-pct",
         type=float,
         default=DEFAULT_MAX_TOKEN_DELTA_PCT,
+    )
+    cmp_p.add_argument(
+        "--design-system-path",
+        default=DEFAULT_DESIGN_SYSTEM_REL_PATH,
+        help="Relative path to the project design-system doc inside baseline/candidate checkouts.",
+    )
+    cmp_p.add_argument(
+        "--eval-tasks-dir",
+        default=DEFAULT_EVAL_TASKS_REL_DIR,
+        help="Relative path to project-owned Harbor eval tasks inside baseline/candidate checkouts.",
+    )
+    cmp_p.add_argument(
+        "--eval-mode",
+        default=EVAL_MODE_PROJECT,
+        choices=[EVAL_MODE_PROJECT, EVAL_MODE_PROJECT_PLUS_TIER_A],
+        help="Eval suite selection mode when running against project-owned tasks.",
+    )
+    cmp_p.add_argument(
+        "--require-target-tasks",
+        action="store_true",
+        help="Fail closed if baseline/candidate checkout lacks its own eval tasks directory.",
     )
     cmp_p.add_argument("--no-langfuse", action="store_true")
     cmp_p.add_argument(
@@ -905,6 +1134,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             existing_job_dir=Path(args.from_job_dir).resolve() if args.from_job_dir else None,
             agents_md_path=Path(args.agents_md).resolve() if args.agents_md else None,
             openspec_config_path=Path(args.openspec_config).resolve() if args.openspec_config else None,
+            design_system_path=Path(args.design_system_path).resolve() if args.design_system_path else None,
+            design_system_rel_path=_normalize_relative_subpath(
+                args.design_system_rel_path,
+                default=DEFAULT_DESIGN_SYSTEM_REL_PATH,
+                field_name="design_system_rel_path",
+            ),
             prompts_dir=Path(args.prompts_dir).resolve() if args.prompts_dir else None,
         )
         job_dir, tasks, records = execute_harbor_suite(
@@ -967,7 +1202,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         tasks_dir = Path(args.tasks_dir)
         jobs_dir = Path(args.jobs_dir)
 
-        with materialize_target_ref(args.baseline, existing_job_dir=args.baseline_job_dir) as base_target:
+        with materialize_target_ref(
+            args.baseline,
+            existing_job_dir=args.baseline_job_dir,
+            design_system_rel_path=args.design_system_path,
+            eval_tasks_dir=args.eval_tasks_dir,
+        ) as base_target:
             _, base_tasks, base_records = execute_harbor_suite(
                 tasks_dir=tasks_dir,
                 tiers=tiers,
@@ -979,9 +1219,16 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 model=args.model,
                 mode=args.mode,
                 target=base_target,
+                require_target_tasks=args.require_target_tasks,
+                eval_mode=args.eval_mode,
             )
 
-        with materialize_target_ref(args.candidate, existing_job_dir=args.candidate_job_dir) as cand_target:
+        with materialize_target_ref(
+            args.candidate,
+            existing_job_dir=args.candidate_job_dir,
+            design_system_rel_path=args.design_system_path,
+            eval_tasks_dir=args.eval_tasks_dir,
+        ) as cand_target:
             _, cand_tasks, cand_records = execute_harbor_suite(
                 tasks_dir=tasks_dir,
                 tiers=tiers,
@@ -993,6 +1240,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 model=args.model,
                 mode=args.mode,
                 target=cand_target,
+                require_target_tasks=args.require_target_tasks,
+                eval_mode=args.eval_mode,
             )
 
         base_lf = _maybe_report_to_langfuse(

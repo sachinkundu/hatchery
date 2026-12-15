@@ -229,6 +229,65 @@ func (c *ForgejoClient) UpdatePRBody(ctx context.Context, repo string, number in
 	return updated.toPullRequest(), nil
 }
 
+// UpdatePR updates the title and Markdown description of an existing Forgejo pull request.
+func (c *ForgejoClient) UpdatePR(ctx context.Context, repo string, number int, title, body string) (PullRequest, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	if number <= 0 {
+		return PullRequest{}, errors.New("forge: pull request number must be positive")
+	}
+	payload := map[string]any{"body": body}
+	if trimmedTitle := strings.TrimSpace(title); trimmedTitle != "" {
+		payload["title"] = trimmedTitle
+	}
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d", c.baseURL, url.PathEscape(owner), url.PathEscape(name), number)
+	var updated forgejoPR
+	if err := c.doJSON(ctx, http.MethodPatch, endpoint, payload, &updated); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: update PR #%d: %w", number, err)
+	}
+	return updated.toPullRequest(), nil
+}
+
+// RequestPRReviewers requests review from the specified Forgejo usernames on a pull request.
+func (c *ForgejoClient) RequestPRReviewers(ctx context.Context, repo string, number int, reviewers []string) error {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return err
+	}
+	if number <= 0 {
+		return errors.New("forge: pull request number must be positive")
+	}
+	cleaned := normalizeReviewers(reviewers)
+	if len(cleaned) == 0 {
+		return nil
+	}
+	endpoint := fmt.Sprintf("%s/api/v1/repos/%s/%s/pulls/%d/requested_reviewers", c.baseURL, url.PathEscape(owner), url.PathEscape(name), number)
+	if err := c.doJSON(ctx, http.MethodPost, endpoint, map[string]any{"reviewers": cleaned}, nil); err != nil {
+		return fmt.Errorf("forge: request reviewers on PR #%d: %w", number, err)
+	}
+	return nil
+}
+
+func normalizeReviewers(reviewers []string) []string {
+	seen := make(map[string]bool, len(reviewers))
+	out := make([]string, 0, len(reviewers))
+	for _, r := range reviewers {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 // MarkPRReady transitions a Forgejo draft pull request to ready for review by removing its WIP prefix.
 func (c *ForgejoClient) MarkPRReady(ctx context.Context, repo string, number int) (PullRequest, error) {
 	owner, name, err := splitRepo(repo)

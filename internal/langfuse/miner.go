@@ -648,7 +648,8 @@ func extractAgentFriction(
 	byParent map[string][]ObservationV2,
 	byTrace map[string][]ObservationV2,
 ) {
-	stage := cmp.Or(metaString(o.Metadata, "hatchery.stage"), strings.TrimPrefix(o.Name, "agy."))
+	rawStage := strings.TrimPrefix(strings.TrimPrefix(o.Name, "agy."), "opencode.")
+	stage := cmp.Or(metaString(o.Metadata, "hatchery.stage"), rawStage)
 	cycle := metaInt(o.Metadata, "hatchery.cycle")
 	issueID := metaString(o.Metadata, "hatchery.issue_id")
 	verdict := strings.ToLower(metaString(o.Metadata, "hatchery.review_verdict"))

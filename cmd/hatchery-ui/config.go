@@ -37,6 +37,7 @@ type serverConfig struct {
 	demo                bool
 	prodHatchetToken    string
 	stagingHatchetToken string
+	linearInternalURL   string
 	hasStaging          bool
 	prodProjects        map[string]linear.ProjectConfig
 	stagingProjects     map[string]linear.ProjectConfig
@@ -113,8 +114,14 @@ func loadRuntimeCredentialsAndProjects(cfg *serverConfig) error {
 		return err
 	}
 
+	linearURL := strings.TrimSpace(os.Getenv("HATCHERY_LINEAR_INTERNAL_URL"))
+	if linearURL == "" {
+		linearURL = "http://127.0.0.1:8100"
+	}
+
 	cfg.prodHatchetToken = prodToken
 	cfg.stagingHatchetToken = stagingToken
+	cfg.linearInternalURL = strings.TrimRight(linearURL, "/")
 	cfg.hasStaging = strings.TrimSpace(stagingToken) != ""
 	cfg.prodProjects = prodProjects
 	cfg.stagingProjects = stagingProjects

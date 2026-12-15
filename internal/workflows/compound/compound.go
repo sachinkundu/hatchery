@@ -36,6 +36,7 @@ const (
 	compoundFlowWorkflowName   = "compound-flow"
 	compoundCronEnv            = "HATCHERY_COMPOUND_CRON"
 	defaultCompoundCron        = "0 3 * * *"
+	defaultCompoundBranch      = "hatchery/compound"
 	defaultCompoundModel       = "gemini-4-neon-high"
 	defaultMaxNetAgentsMDLines = 25
 	defaultMaxTokenDeltaPct    = 15.0
@@ -43,6 +44,8 @@ const (
 	defaultEvalsDir            = "/opt/hatchery/evals"
 	defaultEvalsJobsDir        = "/var/lib/hatchery-evals/jobs"
 )
+
+var harborDockerInspectFn = defaultHarborDockerInspect
 
 type compoundFlowInput struct {
 	LookbackHours         int      `json:"lookback_hours,omitempty"`
@@ -104,6 +107,9 @@ type compoundTargetState struct {
 	PRNumber         int                        `json:"pr_number,omitempty"`
 	PRURL            string                     `json:"pr_url,omitempty"`
 	PRDraft          bool                       `json:"pr_draft,omitempty"`
+	PRState          string                     `json:"pr_state,omitempty"`
+	PRUpdated        bool                       `json:"pr_updated,omitempty"`
+	RequestedReview  []string                   `json:"requested_reviewers,omitempty"`
 	SkippedReason    string                     `json:"skipped_reason,omitempty"`
 }
 
@@ -141,11 +147,18 @@ func resolveCompoundCron(raw string) (string, bool) {
 	return trimmed, true
 }
 
+func resolveCompoundCronForEnv(workerEnv, raw string) (string, bool) {
+	if strings.EqualFold(strings.TrimSpace(workerEnv), linear.EnvStaging) {
+		return "", false
+	}
+	return resolveCompoundCron(raw)
+}
+
 func Register(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBase {
 	opts := []hatchet.WorkflowOption{
 		hatchet.WithWorkflowConcurrency(compoundFlowConcurrency()),
 	}
-	if cronExpr, enabled := resolveCompoundCron(os.Getenv(compoundCronEnv)); enabled {
+	if cronExpr, enabled := resolveCompoundCronForEnv(rt.EffectiveWorkerEnv(), os.Getenv(compoundCronEnv)); enabled {
 		opts = append(opts, hatchet.WithWorkflowCron(cronExpr))
 	}
 	wf := client.NewWorkflow(compoundFlowWorkflowName, opts...)
@@ -221,7 +234,7 @@ func handleMineTraces(ctx hatchet.DurableContext, raw compoundFlowInput, rt work
 			Project:        binding.Name,
 			Repo:           binding.Config.Repo,
 			BaseBranch:     baseBranch,
-			CompoundBranch: "hatchery/compound-" + runDate,
+			CompoundBranch: defaultCompoundBranch,
 			Digest:         d,
 		})
 	}
@@ -243,7 +256,7 @@ func resolveCompoundProjectBindings(registry map[string]linear.ProjectConfig, re
 		out := make([]compoundProjectBinding, 0, len(sortedKeys))
 		for _, k := range sortedKeys {
 			cfg := registry[k]
-			if strings.TrimSpace(cfg.Repo) != "" {
+			if cfg.Compound.Enabled && strings.TrimSpace(cfg.Repo) != "" {
 				out = append(out, compoundProjectBinding{Name: k, Config: cfg})
 			}
 		}
@@ -264,6 +277,9 @@ func resolveCompoundProjectBindings(registry map[string]linear.ProjectConfig, re
 		key, cfg, ok := lookupCompoundBinding(registry, sortedKeys, trimmed)
 		if !ok {
 			return nil, fmt.Errorf("mine-traces: unknown repo or project %q", trimmed)
+		}
+		if !cfg.Compound.Enabled {
+			return nil, fmt.Errorf("mine-traces: project %q does not have compound.enabled=true", key)
 		}
 		if seen[key] {
 			continue
@@ -328,6 +344,13 @@ func proposeCompoundForTarget(
 	if err != nil {
 		return err
 	}
+	if !hasEvalsDir {
+		return fmt.Errorf(
+			"propose-compound %s: compound.enabled=true requires project-owned Harbor eval tasks under %s/ (refusing cross-stack fallback)",
+			target.Repo,
+			cfg.Compound.EffectiveEvalTasksDir(),
+		)
+	}
 	stepRT := rt.WithProjectImage(target.RootfsImage)
 
 	digestBytes, err := langfuse.MarshalBoundedDigest(target.Digest, langfuse.MaxFrictionDigestBytes)
@@ -385,7 +408,7 @@ func proposeCompoundForTarget(
 	}
 	target.Proposal = proposal
 
-	return inspectAndValidateCompoundChanges(ctx, stepRT, in, cfg.UIDesign, target, attempt)
+	return inspectAndValidateCompoundChanges(ctx, stepRT, in, cfg, target, attempt)
 }
 
 func prepareCompoundSandboxWorkspace(
@@ -404,7 +427,7 @@ func prepareCompoundSandboxWorkspace(
 		return checkoutCompoundWorkspace(ctx, codeRT, cfg, target, attempt, digestBytes)
 	}
 
-	cmd := buildCompoundRetryPrepCommand(digestBytes)
+	cmd := buildCompoundRetryPrepCommand(cfg.Compound.EffectiveEvalTasksDir(), digestBytes)
 	stepRT := codeRT.WithProjectImage(target.RootfsImage)
 	res, err := stepRT.Sandbox.RunStep(ctx, "compound-retry-prep", attempt, microvm.Request{
 		Command:    cmd,
@@ -433,7 +456,7 @@ func checkoutCompoundWorkspace(
 		return false, false, err
 	}
 	pState := workflowrt.ProjectDevFlowState(cfg)
-	cmd := buildCompoundCheckoutCommand(cloneURL, target.BaseBranch, target.CompoundBranch, cfg.GitAuthor.Name, cfg.GitAuthor.Email, digestBytes)
+	cmd := buildCompoundCheckoutCommand(cloneURL, target.BaseBranch, target.CompoundBranch, cfg.GitAuthor.Name, cfg.GitAuthor.Email, cfg.Compound.EffectiveEvalTasksDir(), digestBytes)
 	res, err := codeRT.Sandbox.RunStep(ctx, "compound-checkout", attempt, microvm.Request{
 		Command:     cmd,
 		Credentials: []string{pState.GitCredential()},
@@ -459,13 +482,17 @@ func inspectAndValidateCompoundChanges(
 	ctx hatchet.Context,
 	codeRT workflowrt.Runtime,
 	in compoundFlowInput,
-	uiDesign linear.UIDesignConfig,
+	cfg linear.ProjectConfig,
 	target *compoundTargetState,
 	attempt int,
 ) error {
 	var extraPaths []string
-	if designPath, ok := allowedDesignSystemCompoundPath(uiDesign); ok {
+	if designPath, ok := allowedDesignSystemCompoundPath(cfg.UIDesign); ok {
 		extraPaths = append(extraPaths, designPath)
+	}
+	evalTasksDir := cfg.Compound.EffectiveEvalTasksDir()
+	if evalTasksDir != linear.DefaultCompoundEvalTasksDir {
+		extraPaths = append(extraPaths, evalTasksDir)
 	}
 	inspectCmd := buildCompoundInspectCommand(target.BaseBranch, target.CompoundBranch, attempt, extraPaths...)
 	res, err := codeRT.Sandbox.RunStep(ctx, "compound-inspect", attempt, microvm.Request{
@@ -482,13 +509,13 @@ func inspectAndValidateCompoundChanges(
 	stdout, _ := workflowrt.ReadFullStepLogs(ctx, codeRT.Sandbox, res)
 
 	changedFiles, netDelta, baselineTar, candidateTar := parseCompoundInspectOutput(stdout)
-	if err := validateCompoundChangesForProject(changedFiles, netDelta, in.MaxNetAgentsMDLines, uiDesign); err != nil {
+	if err := validateCompoundChangesForProjectWithEvalDir(changedFiles, netDelta, in.MaxNetAgentsMDLines, cfg.UIDesign, evalTasksDir); err != nil {
 		return fmt.Errorf("propose-compound %s: %w", target.Repo, err)
 	}
 
 	target.ChangedFiles = changedFiles
 	target.AgentsMDNetDelta = netDelta
-	target.NewCompoundTasks = extractNewCompoundTaskIDs(changedFiles)
+	target.NewCompoundTasks = extractNewCompoundTaskIDsFromDir(changedFiles, evalTasksDir)
 	target.BaselineTarB64 = baselineTar
 	target.CandidateTarB64 = candidateTar
 	if sha := workflowrt.ParseHeadSHA(stdout); sha != "" {
@@ -507,8 +534,9 @@ func resolveCompoundCloneURL(projectName string, cfg linear.ProjectConfig) (stri
 	return "", fmt.Errorf("project %q requires vm_git_remote or git_remote", projectName)
 }
 
-func buildCompoundCheckoutCommand(cloneURL, baseBranch, compoundBranch, authorName, authorEmail string, digestJSON []byte) string {
+func buildCompoundCheckoutCommand(cloneURL, baseBranch, compoundBranch, authorName, authorEmail, evalTasksDir string, digestJSON []byte) string {
 	b64Digest := base64.StdEncoding.EncodeToString(digestJSON)
+	tasksDir := cmp.Or(strings.TrimSpace(evalTasksDir), linear.DefaultCompoundEvalTasksDir)
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git clone --branch %s %s .", workflowrt.ShellQuote(baseBranch), workflowrt.ShellQuote(cloneURL)),
@@ -524,21 +552,22 @@ func buildCompoundCheckoutCommand(cloneURL, baseBranch, compoundBranch, authorNa
 		`digest_path="${TMPDIR:-/tmp}/hatchery-friction-digest.json"`,
 		`mkdir -p "$(dirname "$digest_path")"`,
 		fmt.Sprintf(`printf '%%s' %s | base64 -d > "$digest_path"`, workflowrt.ShellQuote(b64Digest)),
-		`if [ -d evals/tasks ]; then echo "HAS_EVALS_DIR=true"; else echo "HAS_EVALS_DIR=false"; fi`,
+		fmt.Sprintf(`if [ -d %s ] && find %s -maxdepth 2 -name task.toml -type f 2>/dev/null | grep -q .; then echo "HAS_EVALS_DIR=true"; else echo "HAS_EVALS_DIR=false"; fi`, workflowrt.ShellQuote(tasksDir), workflowrt.ShellQuote(tasksDir)),
 		`if [ -d prompts ] && [ -d internal/prompts ]; then echo "IS_HATCHERY_REPO=true"; else echo "IS_HATCHERY_REPO=false"; fi`,
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	)
 	return strings.Join(lines, "\n")
 }
 
-func buildCompoundRetryPrepCommand(digestJSON []byte) string {
+func buildCompoundRetryPrepCommand(evalTasksDir string, digestJSON []byte) string {
 	b64Digest := base64.StdEncoding.EncodeToString(digestJSON)
+	tasksDir := cmp.Or(strings.TrimSpace(evalTasksDir), linear.DefaultCompoundEvalTasksDir)
 	return strings.Join([]string{
 		"set -eu",
 		`digest_path="${TMPDIR:-/tmp}/hatchery-friction-digest.json"`,
 		`mkdir -p "$(dirname "$digest_path")"`,
 		fmt.Sprintf(`printf '%%s' %s | base64 -d > "$digest_path"`, workflowrt.ShellQuote(b64Digest)),
-		`if [ -d evals/tasks ]; then echo "HAS_EVALS_DIR=true"; else echo "HAS_EVALS_DIR=false"; fi`,
+		fmt.Sprintf(`if [ -d %s ] && find %s -maxdepth 2 -name task.toml -type f 2>/dev/null | grep -q .; then echo "HAS_EVALS_DIR=true"; else echo "HAS_EVALS_DIR=false"; fi`, workflowrt.ShellQuote(tasksDir), workflowrt.ShellQuote(tasksDir)),
 		`if [ -d prompts ] && [ -d internal/prompts ]; then echo "IS_HATCHERY_REPO=true"; else echo "IS_HATCHERY_REPO=false"; fi`,
 	}, "\n")
 }
@@ -632,13 +661,18 @@ func validateCompoundChanges(changedFiles []string, agentsMDNetDelta, maxNetAgen
 // validateCompoundChangesForProject enforces compound-flow's path allowlist (including
 // an iOS project's validated design_system_path when enabled) and AGENTS.md net line budget.
 func validateCompoundChangesForProject(changedFiles []string, agentsMDNetDelta, maxNetAgentsMDLines int, uiDesign linear.UIDesignConfig) error {
+	return validateCompoundChangesForProjectWithEvalDir(changedFiles, agentsMDNetDelta, maxNetAgentsMDLines, uiDesign, linear.DefaultCompoundEvalTasksDir)
+}
+
+func validateCompoundChangesForProjectWithEvalDir(changedFiles []string, agentsMDNetDelta, maxNetAgentsMDLines int, uiDesign linear.UIDesignConfig, evalTasksDir string) error {
 	if len(changedFiles) == 0 {
 		return errors.New("no files changed by compounder")
 	}
 	extraAllowed, _ := allowedDesignSystemCompoundPath(uiDesign)
+	cleanEvalDir, _ := sanitizeCompoundExtraPath(evalTasksDir)
 	var disallowed []string
 	for _, p := range changedFiles {
-		if !isAllowedCompoundPathWithExtra(p, extraAllowed) {
+		if !isAllowedCompoundPathWithExtras(p, extraAllowed, cleanEvalDir) {
 			disallowed = append(disallowed, p)
 		}
 	}
@@ -686,15 +720,21 @@ func isProtectedCompoundMetaPath(cleaned string) bool {
 		strings.HasPrefix(cleaned, ".hatchery/")
 }
 
-func isAllowedCompoundPathWithExtra(rawPath, extraAllowed string) bool {
+func isAllowedCompoundPathWithExtras(rawPath, extraAllowed, evalTasksDir string) bool {
 	if isAllowedCompoundPath(rawPath) {
 		return true
 	}
-	if extraAllowed == "" {
+	cleaned, ok := sanitizeCompoundExtraPath(rawPath)
+	if !ok {
 		return false
 	}
-	cleaned, ok := sanitizeCompoundExtraPath(rawPath)
-	return ok && cleaned == extraAllowed
+	if extraAllowed != "" && cleaned == extraAllowed {
+		return true
+	}
+	if evalTasksDir != "" && strings.HasPrefix(cleaned, evalTasksDir+"/") {
+		return true
+	}
+	return false
 }
 
 func isAllowedCompoundPath(rawPath string) bool {
@@ -721,12 +761,13 @@ func isAllowedCompoundPath(rawPath string) bool {
 	return false
 }
 
-func extractNewCompoundTaskIDs(changedFiles []string) []string {
+func extractNewCompoundTaskIDsFromDir(changedFiles []string, evalTasksDir string) []string {
+	prefix := strings.Trim(cmp.Or(strings.TrimSpace(evalTasksDir), linear.DefaultCompoundEvalTasksDir), "/") + "/"
 	seen := make(map[string]bool)
 	var out []string
 	for _, f := range changedFiles {
 		cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(f), `\`, "/"))
-		rest, ok := strings.CutPrefix(cleaned, "evals/tasks/")
+		rest, ok := strings.CutPrefix(cleaned, prefix)
 		if !ok {
 			continue
 		}
@@ -824,26 +865,32 @@ func runEvalGateWithRetry(
 	target *compoundTargetState,
 	trace *[]string,
 ) error {
+	cfg := rt.Projects[target.Project]
 	for attempt := 1; attempt <= 2; attempt++ {
 		target.EvalAttempts = attempt
 		tiers := resolveCompoundEvalTiers(in.EvalTiers, target.ChangedFiles, target.NewCompoundTasks)
-		resolvedModel, err := resolveCompoundModel(rt, in.Model, target.Project, rt.Projects[target.Project])
+		resolvedModel, err := resolveCompoundModel(rt, in.Model, target.Project, cfg)
 		if err != nil {
 			return fmt.Errorf("eval-gate %s (attempt %d): %w", target.Repo, attempt, err)
 		}
+		designSystemPath, _ := allowedDesignSystemCompoundPath(cfg.UIDesign)
 		evalResp, err := rt.EvalGate(ctx, workflowrt.HarborEvalGateRequest{
-			RunDate:          runDate,
-			Attempt:          attempt,
-			Repo:             target.Repo,
-			BaseBranch:       target.BaseBranch,
-			CompoundBranch:   target.CompoundBranch,
-			Model:            workflowrt.FormatExecutionModel(resolvedModel),
-			Tiers:            tiers,
-			Tasks:            in.EvalTasks,
-			MaxTokenDeltaPct: in.MaxTokenDeltaPct,
-			BaselineTarB64:   target.BaselineTarB64,
-			CandidateTarB64:  target.CandidateTarB64,
-			NewCompoundTasks: target.NewCompoundTasks,
+			RunDate:            runDate,
+			Attempt:            attempt,
+			Repo:               target.Repo,
+			BaseBranch:         target.BaseBranch,
+			CompoundBranch:     target.CompoundBranch,
+			Model:              workflowrt.FormatExecutionModel(resolvedModel),
+			Tiers:              tiers,
+			Tasks:              in.EvalTasks,
+			MaxTokenDeltaPct:   in.MaxTokenDeltaPct,
+			BaselineTarB64:     target.BaselineTarB64,
+			CandidateTarB64:    target.CandidateTarB64,
+			NewCompoundTasks:   target.NewCompoundTasks,
+			DesignSystemPath:   designSystemPath,
+			EvalTasksDir:       cfg.Compound.EffectiveEvalTasksDir(),
+			EvalMode:           cfg.Compound.EffectiveEvalMode(),
+			RequireTargetTasks: true,
 		})
 		if err != nil {
 			return fmt.Errorf("eval-gate %s (attempt %d): %w", target.Repo, attempt, err)
@@ -910,6 +957,7 @@ func evaluateHarborScorecardGate(sc workflowrt.HarborScorecard, newCompoundTasks
 	if len(sc.Tasks) == 0 {
 		reasons = append(reasons, "No evaluation tasks were executed.")
 	}
+	reasons = appendScorecardIntegrityFailures(reasons, sc)
 	if len(sc.Regressions) > 0 {
 		reasons = append(reasons, fmt.Sprintf("Detected %d regression(s).", len(sc.Regressions)))
 	}
@@ -934,6 +982,60 @@ func evaluateHarborScorecardGate(sc workflowrt.HarborScorecard, newCompoundTasks
 		reasons = append(reasons, fmt.Sprintf("Median token delta %+.2f%% exceeds +%.2f%% limit.", sc.MedianTokenDelta, maxTokenDeltaPct))
 	}
 	return len(reasons) == 0, reasons
+}
+
+func appendScorecardIntegrityFailures(reasons []string, sc workflowrt.HarborScorecard) []string {
+	if len(sc.Tasks) == 0 {
+		return reasons
+	}
+	baseTotal, basePassed, baseTokens, candTokens, rowExcCount := summarizeScorecardRows(sc)
+	totalExceptions := max(len(sc.TrialExceptions), sc.Summary.BaselineExceptions+sc.Summary.CandidateExceptions, rowExcCount)
+	if totalExceptions > 0 {
+		reasons = append(reasons, fmt.Sprintf("Detected %d trial exception(s); refusing unreliable comparison.", totalExceptions))
+	}
+	if baseTotal > 0 && basePassed == 0 {
+		reasons = append(reasons, fmt.Sprintf("Baseline passed 0/%d task(s); refusing vacuous comparison.", baseTotal))
+	}
+	if baseTokens == 0 || candTokens == 0 {
+		reasons = append(reasons, fmt.Sprintf("Zero total tokens recorded (baseline=%d, candidate=%d); refusing vacuous comparison.", baseTokens, candTokens))
+	}
+	return reasons
+}
+
+func summarizeScorecardRows(sc workflowrt.HarborScorecard) (baseTotal, basePassed, baseTokens, candTokens, rowExceptions int) {
+	for _, row := range sc.Tasks {
+		if row.BaselinePassed != nil {
+			baseTotal++
+			if *row.BaselinePassed {
+				basePassed++
+			}
+		}
+		if row.BaselineTokens != nil {
+			baseTokens += *row.BaselineTokens
+		}
+		if row.CandidateTokens != nil {
+			candTokens += *row.CandidateTokens
+		}
+		if strings.TrimSpace(row.BaselineExceptionType) != "" {
+			rowExceptions++
+		}
+		if strings.TrimSpace(row.CandidateExceptionType) != "" {
+			rowExceptions++
+		}
+	}
+	if sc.Summary.BaselineTotal > baseTotal {
+		baseTotal = sc.Summary.BaselineTotal
+	}
+	if sc.Summary.BaselinePassed > basePassed {
+		basePassed = sc.Summary.BaselinePassed
+	}
+	if sc.Summary.BaselineTotalTokens > baseTokens {
+		baseTokens = sc.Summary.BaselineTotalTokens
+	}
+	if sc.Summary.CandidateTotalToken > candTokens {
+		candTokens = sc.Summary.CandidateTotalToken
+	}
+	return baseTotal, basePassed, baseTokens, candTokens, rowExceptions
 }
 
 func appendScorecardRowFailures(reasons []string, row workflowrt.HarborScorecardTaskRow) []string {
@@ -1014,9 +1116,41 @@ func openPRForCompoundTarget(
 	if rt.Sandbox == nil {
 		return errors.New("open-compound-pr: sandbox runner is not configured")
 	}
+	if err := pushCompoundBranch(ctx, rt, cfg, target); err != nil {
+		return err
+	}
+
+	provider, err := rt.Forge(cfg.GitProvider, cfg.GitRemote)
+	if err != nil {
+		return fmt.Errorf("open-compound-pr: init forge provider: %w", err)
+	}
+	title := formatCompoundPRTitle(runDate, target.Proposal.Summary, target.EvalPassed)
+	body := renderCompoundPRBody(*target, runDate)
+	pr, updated, err := upsertCompoundPR(ctx, provider, *target, title, body)
+	if err != nil {
+		return err
+	}
+	reviewers, err := requestCompoundReviewers(ctx, provider, cfg, target.Repo, pr.Number)
+	if err != nil {
+		return err
+	}
+	target.RequestedReview = reviewers
+	target.PRNumber = pr.Number
+	target.PRURL = pr.HTMLURL
+	target.PRDraft = pr.Draft
+	target.PRState = "open"
+	target.PRUpdated = updated
+	action := "open"
+	if updated {
+		action = "update"
+	}
+	*trace = append(*trace, fmt.Sprintf("open-compound-pr:%s:%s:#%d", target.Repo, action, pr.Number))
+	return nil
+}
+
+func pushCompoundBranch(ctx hatchet.Context, rt workflowrt.Runtime, cfg linear.ProjectConfig, target *compoundTargetState) error {
 	pState := workflowrt.ProjectDevFlowState(cfg)
 	stepRT := rt.WithProjectImage(target.RootfsImage)
-
 	pushRes, err := stepRT.Sandbox.RunStep(ctx, "compound-push", 1, microvm.Request{
 		Command:     buildCompoundPushCommand(target.CompoundBranch),
 		ResumeFrom:  target.WorkspaceJobID,
@@ -1032,15 +1166,43 @@ func openPRForCompoundTarget(
 	if sha := workflowrt.ParseHeadSHA(pushRes.Stdout); sha != "" {
 		target.HeadSHA = sha
 	}
+	return nil
+}
 
-	provider, err := rt.Forge(cfg.GitProvider, cfg.GitRemote)
-	if err != nil {
-		return fmt.Errorf("open-compound-pr: init forge provider: %w", err)
-	}
-	summary := cmp.Or(strings.TrimSpace(target.Proposal.Summary), "Trace-driven repository compounding")
-	title := fmt.Sprintf("[Compound %s] %s", runDate, workflowrt.TruncateText(summary, 96))
-	if !target.EvalPassed {
+func formatCompoundPRTitle(runDate, summary string, evalPassed bool) string {
+	clean := cmp.Or(strings.TrimSpace(summary), "Trace-driven repository compounding")
+	title := fmt.Sprintf("[Compound %s] %s", runDate, workflowrt.TruncateText(clean, 96))
+	if !evalPassed {
 		title += " (Eval Gate Failed)"
+	}
+	return title
+}
+
+func requestCompoundReviewers(ctx context.Context, provider forge.Provider, cfg linear.ProjectConfig, repo string, prNumber int) ([]string, error) {
+	reviewers := resolveCompoundReviewers(cfg, repo)
+	if len(reviewers) == 0 {
+		return nil, nil
+	}
+	requester, ok := provider.(forge.ReviewerRequester)
+	if !ok {
+		return nil, nil
+	}
+	if err := requester.RequestPRReviewers(ctx, repo, prNumber, reviewers); err != nil {
+		return nil, fmt.Errorf("open-compound-pr: request reviewers on PR #%d: %w", prNumber, err)
+	}
+	return reviewers, nil
+}
+
+func upsertCompoundPR(ctx context.Context, provider forge.Provider, target compoundTargetState, title, body string) (forge.PullRequest, bool, error) {
+	if existing, found, err := findOpenCompoundPR(ctx, provider, target); err != nil {
+		return forge.PullRequest{}, false, err
+	} else if found {
+		pr, updErr := updateExistingCompoundPR(ctx, provider, target.Repo, existing.Number, title, body)
+		if updErr != nil {
+			return forge.PullRequest{}, false, updErr
+		}
+		pr, readyErr := maybeMarkCompoundPRReady(ctx, provider, target.Repo, pr, target.EvalPassed)
+		return pr, true, readyErr
 	}
 
 	pr, err := provider.CreateDraftPR(ctx, forge.CreatePRInput{
@@ -1048,30 +1210,84 @@ func openPRForCompoundTarget(
 		Head:  target.CompoundBranch,
 		Base:  target.BaseBranch,
 		Title: title,
-		Body:  renderCompoundPRBody(*target, runDate),
+		Body:  body,
 		Draft: true,
 	})
 	if err != nil {
-		return fmt.Errorf("open-compound-pr: create PR for %s: %w", target.Repo, err)
+		return forge.PullRequest{}, false, fmt.Errorf("open-compound-pr: create PR for %s: %w", target.Repo, err)
 	}
-	if target.EvalPassed {
-		if readyPR, readyErr := provider.MarkPRReady(ctx, target.Repo, pr.Number); readyErr == nil {
-			pr = readyPR
-		} else {
-			return fmt.Errorf("open-compound-pr: mark PR #%d ready: %w", pr.Number, readyErr)
+	pr, readyErr := maybeMarkCompoundPRReady(ctx, provider, target.Repo, pr, target.EvalPassed)
+	return pr, false, readyErr
+}
+
+func findOpenCompoundPR(ctx context.Context, provider forge.Provider, target compoundTargetState) (forge.PullRequest, bool, error) {
+	finder, ok := provider.(forge.OpenPRFinder)
+	if !ok {
+		return forge.PullRequest{}, false, nil
+	}
+	existing, found, err := finder.FindOpenPR(ctx, target.Repo, target.CompoundBranch, target.BaseBranch)
+	if err != nil {
+		return forge.PullRequest{}, false, fmt.Errorf("open-compound-pr: find open PR for %s: %w", target.Repo, err)
+	}
+	return existing, found, nil
+}
+
+func maybeMarkCompoundPRReady(ctx context.Context, provider forge.Provider, repo string, pr forge.PullRequest, evalPassed bool) (forge.PullRequest, error) {
+	if !evalPassed || !pr.Draft {
+		return pr, nil
+	}
+	readyPR, err := provider.MarkPRReady(ctx, repo, pr.Number)
+	if err != nil {
+		return forge.PullRequest{}, fmt.Errorf("open-compound-pr: mark PR #%d ready: %w", pr.Number, err)
+	}
+	return readyPR, nil
+}
+
+func updateExistingCompoundPR(ctx context.Context, provider forge.Provider, repo string, number int, title, body string) (forge.PullRequest, error) {
+	if updater, ok := provider.(forge.PRMetadataUpdater); ok {
+		pr, err := updater.UpdatePR(ctx, repo, number, title, body)
+		if err != nil {
+			return forge.PullRequest{}, fmt.Errorf("open-compound-pr: update PR #%d: %w", number, err)
+		}
+		return pr, nil
+	}
+	pr, err := provider.UpdatePRBody(ctx, repo, number, body)
+	if err != nil {
+		return forge.PullRequest{}, fmt.Errorf("open-compound-pr: update PR #%d body: %w", number, err)
+	}
+	return pr, nil
+}
+
+func resolveCompoundReviewers(cfg linear.ProjectConfig, repo string) []string {
+	candidates := cfg.Compound.Reviewers
+	if len(candidates) == 0 {
+		if owner, _, ok := strings.Cut(strings.Trim(strings.TrimSpace(repo), "/"), "/"); ok && strings.TrimSpace(owner) != "" {
+			candidates = []string{strings.TrimSpace(owner)}
 		}
 	}
-	target.PRNumber = pr.Number
-	target.PRURL = pr.HTMLURL
-	target.PRDraft = pr.Draft
-	*trace = append(*trace, fmt.Sprintf("open-compound-pr:%s:#%d", target.Repo, pr.Number))
-	return nil
+	bot := strings.TrimSpace(cfg.BotUsername)
+	seen := make(map[string]bool, len(candidates))
+	out := make([]string, 0, len(candidates))
+	for _, raw := range candidates {
+		name := strings.TrimSpace(raw)
+		if name == "" || (bot != "" && strings.EqualFold(name, bot)) {
+			continue
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 func buildCompoundPushCommand(branch string) string {
 	return strings.Join([]string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", workflowrt.ShellQuote(branch)),
+		fmt.Sprintf("git fetch origin %s >/dev/null 2>&1 || true", workflowrt.ShellQuote(branch)),
 		fmt.Sprintf("git push --force-with-lease -u origin %s", workflowrt.ShellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}, "\n")
@@ -1174,6 +1390,10 @@ func RunLocalHarborCompare(ctx context.Context, req workflowrt.HarborEvalGateReq
 	runSuitePy := filepath.Join(evalsDir, "runner", "run_suite.py")
 	tasksDir := filepath.Join(evalsDir, "tasks")
 
+	if err := preflightLocalHarborCompare(ctx, pythonBin, runSuitePy, baselineDir, candidateDir, tasksDir, req); err != nil {
+		return workflowrt.HarborEvalGateResponse{}, err
+	}
+
 	env, err := buildHarborCompareEnv(evalsDir, jobsDir)
 	if err != nil {
 		return workflowrt.HarborEvalGateResponse{}, fmt.Errorf("prepare eval env: %w", err)
@@ -1202,6 +1422,106 @@ func RunLocalHarborCompare(ctx context.Context, req workflowrt.HarborEvalGateReq
 	}, nil
 }
 
+func preflightLocalHarborCompare(ctx context.Context, pythonBin, runSuitePy, baselineDir, candidateDir, fallbackTasksDir string, req workflowrt.HarborEvalGateRequest) error {
+	info, err := os.Stat(pythonBin) //nolint:gosec // operator-configured evals venv python path
+	if err != nil || info.IsDir() {
+		return fmt.Errorf("eval-gate preflight: python venv executable missing at %s", pythonBin)
+	}
+	if _, err := os.Stat(runSuitePy); err != nil { //nolint:gosec // operator-configured evals runner script path
+		return fmt.Errorf("eval-gate preflight: run_suite.py missing at %s", runSuitePy)
+	}
+	evalRelDir, ok := sanitizeCompoundExtraPath(req.EvalTasksDir)
+	if !ok {
+		evalRelDir = linear.DefaultCompoundEvalTasksDir
+	}
+	baseTasks := filepath.Join(baselineDir, filepath.FromSlash(evalRelDir))
+	candTasks := filepath.Join(candidateDir, filepath.FromSlash(evalRelDir))
+	if req.RequireTargetTasks {
+		if !dirHasHarborTask(baseTasks) || !dirHasHarborTask(candTasks) {
+			return fmt.Errorf("eval-gate preflight: repo %s missing required Harbor tasks under %s/ (refusing cross-stack fallback)", req.Repo, evalRelDir)
+		}
+	}
+	scanDirs := []string{baseTasks, candTasks}
+	if !req.RequireTargetTasks || strings.EqualFold(strings.TrimSpace(req.EvalMode), linear.CompoundEvalModeProjectPlusTierA) {
+		scanDirs = append(scanDirs, fallbackTasksDir)
+	}
+	images := collectLocalHarborDockerImages(scanDirs...)
+	for _, img := range images {
+		if err := harborDockerInspectFn(ctx, img); err != nil {
+			return fmt.Errorf("eval-gate preflight: required local Docker image %q not found (rebuild via ./deploy/ensure-eval-base.sh): %w", img, err)
+		}
+	}
+	return nil
+}
+
+func defaultHarborDockerInspect(ctx context.Context, image string) error {
+	return exec.CommandContext(ctx, "docker", "image", "inspect", image).Run() //nolint:gosec // image validated to start with hatchery- and single token
+}
+
+func dirHasHarborTask(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, e.Name(), "task.toml")); err == nil { //nolint:gosec // task directory entry inside sanitized eval dir
+			return true
+		}
+	}
+	return false
+}
+
+func collectLocalHarborDockerImages(dirs ...string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			raw, readErr := os.ReadFile(filepath.Join(dir, e.Name(), "environment", "Dockerfile")) //nolint:gosec // fixed Dockerfile path inside eval task dir
+			if readErr != nil {
+				continue
+			}
+			for line := range strings.SplitSeq(string(raw), "\n") {
+				img := parseLocalDockerFromImage(line)
+				if img != "" && !seen[img] {
+					seen[img] = true
+					out = append(out, img)
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func parseLocalDockerFromImage(line string) string {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) < 2 || !strings.EqualFold(fields[0], "FROM") {
+		return ""
+	}
+	idx := 1
+	if strings.HasPrefix(strings.ToLower(fields[idx]), "--platform=") {
+		idx++
+	}
+	if idx >= len(fields) {
+		return ""
+	}
+	img := strings.TrimSpace(fields[idx])
+	if !strings.HasPrefix(img, "hatchery-") {
+		return ""
+	}
+	return img
+}
+
 func buildRunSuiteCompareArgs(runSuitePy, baselineDir, candidateDir, tasksDir, jobsDir, outDir string, req workflowrt.HarborEvalGateRequest) []string {
 	args := []string{
 		runSuitePy,
@@ -1213,6 +1533,18 @@ func buildRunSuiteCompareArgs(runSuitePy, baselineDir, candidateDir, tasksDir, j
 		"--output-dir", outDir,
 		"--model", cmp.Or(strings.TrimSpace(req.Model), defaultCompoundModel),
 		"--max-token-delta-pct", fmt.Sprintf("%.2f", req.MaxTokenDeltaPct),
+	}
+	if ds := strings.TrimSpace(req.DesignSystemPath); ds != "" {
+		args = append(args, "--design-system-path", ds)
+	}
+	if evalDir := strings.TrimSpace(req.EvalTasksDir); evalDir != "" {
+		args = append(args, "--eval-tasks-dir", evalDir)
+	}
+	if mode := strings.TrimSpace(req.EvalMode); mode != "" {
+		args = append(args, "--eval-mode", mode)
+	}
+	if req.RequireTargetTasks {
+		args = append(args, "--require-target-tasks")
 	}
 	for _, tier := range req.Tiers {
 		if t := strings.TrimSpace(tier); t != "" {

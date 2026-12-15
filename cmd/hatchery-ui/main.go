@@ -2,13 +2,18 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
@@ -78,6 +83,7 @@ func buildCockpitServer(cfg serverConfig) (*cockpitServer, func(), error) {
 		StagingClient:   cockpit.NewHatchetTenantClient(stagingClient),
 		ProdProjects:    cfg.prodProjects,
 		StagingProjects: cfg.stagingProjects,
+		PRStateChecker:  newLinearBridgePRStateChecker(cfg.linearInternalURL),
 	})
 	streams := newHatchetStreamSubscriber(prodClient, stagingClient)
 	srv := newCockpitServer(cockpitServerOptions{
@@ -88,6 +94,38 @@ func buildCockpitServer(cfg serverConfig) (*cockpitServer, func(), error) {
 		ModelsFile: cfg.modelsFile,
 	})
 	return srv, func() {}, nil
+}
+
+func newLinearBridgePRStateChecker(baseURL string) cockpit.PRStateChecker {
+	origin := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if origin == "" {
+		return nil
+	}
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	return func(ctx context.Context, _ cockpit.ProjectMeta, repo string, number int) (string, error) {
+		q := url.Values{}
+		q.Set("repo", strings.Trim(strings.TrimSpace(repo), "/"))
+		q.Set("number", strconv.Itoa(number))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/internal/pr-state?"+q.Encode(), http.NoBody)
+		if err != nil {
+			return "", err
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			return "", nil
+		}
+		var body struct {
+			State string `json:"state"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			return "", err
+		}
+		return strings.ToLower(strings.TrimSpace(body.State)), nil
+	}
 }
 
 func serveUntilCanceled(ctx context.Context, srv *http.Server, cfg serverConfig) error {

@@ -32,6 +32,8 @@ const (
 	defaultSandboxListLimit  int64 = 50
 	defaultWorkflowListLimit int   = 200
 	workflowIDCacheTTL             = 60 * time.Second
+	prStateCacheTTL                = 30 * time.Second
+	prStateLookupTimeout           = 2 * time.Second
 )
 
 var (
@@ -534,12 +536,22 @@ func cloneAnyMap(in map[string]any) map[string]any {
 	return maps.Clone(in)
 }
 
+// PRStateChecker resolves the current Git forge state ("open", "merged", or "closed")
+// for a pull request opened by a completed workflow run (such as compound-flow).
+type PRStateChecker func(ctx context.Context, project ProjectMeta, repo string, number int) (string, error)
+
+type prStateCacheEntry struct {
+	state     string
+	checkedAt time.Time
+}
+
 // StoreConfig configures the dual-tenant read-only Cockpit Store.
 type StoreConfig struct {
 	ProdClient      TenantClient
 	StagingClient   TenantClient
 	ProdProjects    map[string]linear.ProjectConfig
 	StagingProjects map[string]linear.ProjectConfig
+	PRStateChecker  PRStateChecker
 	Lookback        time.Duration
 	Now             func() time.Time
 }
@@ -550,8 +562,12 @@ type Store struct {
 	stagingClient   TenantClient
 	prodProjects    []ProjectMeta
 	stagingProjects []ProjectMeta
+	prStateChecker  PRStateChecker
 	lookback        time.Duration
 	nowFn           func() time.Time
+
+	prMu    sync.Mutex
+	prCache map[string]prStateCacheEntry
 }
 
 // NewStore creates a dual-tenant Cockpit Store with defensive copies of project registries.
@@ -569,8 +585,10 @@ func NewStore(cfg StoreConfig) *Store {
 		stagingClient:   cfg.StagingClient,
 		prodProjects:    projectMapToMetas(cfg.ProdProjects, EnvProd),
 		stagingProjects: projectMapToMetas(cfg.StagingProjects, EnvStaging),
+		prStateChecker:  cfg.PRStateChecker,
 		lookback:        lookback,
 		nowFn:           nowFn,
+		prCache:         make(map[string]prStateCacheEntry),
 	}
 }
 
@@ -622,9 +640,11 @@ func (s *Store) FloorWithEnricher(ctx context.Context, filter FloorFilter, enric
 	if enrich != nil && len(runs) > 0 {
 		enrich(ctx, env, runs)
 	}
+	metas := s.projectMetasForEnv(env)
+	s.enrichCompoundPRStates(ctx, metas, runs, now)
 
 	filter.Env = env
-	return ProjectFloor(runs, env, s.HasStaging(), s.projectMetasForEnv(env), filter, now), nil
+	return ProjectFloor(runs, env, s.HasStaging(), metas, filter, now), nil
 }
 
 // Run fetches a single workflow run from the requested tenant and projects its multi-phase RunDetail.
@@ -658,11 +678,68 @@ func (s *Store) RunWithEnricher(ctx context.Context, env, runID string, enrich f
 
 	now := s.nowFn().UTC()
 	metas := s.projectMetasForEnv(resolvedEnv)
+	rawSlice := []RawRun{raw}
+	s.enrichCompoundPRStates(ctx, metas, rawSlice, now)
+	raw = rawSlice[0]
 	projIndex := buildProjectIndex(metas)
 	rc := extractRunContext(raw, projIndex)
 	projectMeta, _ := projIndex.lookup(cmp.Or(rc.repo, rc.projectName))
 
 	return ProjectRunDetail(raw, resolvedEnv, projectMeta, now), nil
+}
+
+func (s *Store) enrichCompoundPRStates(ctx context.Context, metas []ProjectMeta, runs []RawRun, now time.Time) {
+	if s == nil || s.prStateChecker == nil || len(runs) == 0 {
+		return
+	}
+	projIndex := buildProjectIndex(metas)
+	for i := range runs {
+		if strings.TrimSpace(runs[i].CompoundPRState) != "" {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(runs[i].Status), statusCompleted) {
+			continue
+		}
+		if normalizeWorkflowName(runs[i].Workflow, runs[i].DisplayName) != workflowCompoundFlow {
+			continue
+		}
+		rc := extractRunContext(runs[i], projIndex)
+		if rc.codePRNumber <= 0 || strings.TrimSpace(rc.repo) == "" {
+			continue
+		}
+		projectMeta, _ := projIndex.lookup(cmp.Or(rc.repo, rc.projectName))
+		if state := s.lookupPRStateCached(ctx, projectMeta, rc.repo, rc.codePRNumber, now); state != "" {
+			runs[i].CompoundPRState = state
+		}
+	}
+}
+
+func (s *Store) lookupPRStateCached(ctx context.Context, project ProjectMeta, repo string, number int, now time.Time) string {
+	key := fmt.Sprintf("%s#%d", normalizeRepoKey(repo), number)
+	s.prMu.Lock()
+	if entry, ok := s.prCache[key]; ok && now.Sub(entry.checkedAt) < prStateCacheTTL {
+		s.prMu.Unlock()
+		return entry.state
+	}
+	s.prMu.Unlock()
+
+	lookupCtx, cancel := context.WithTimeout(ctx, prStateLookupTimeout)
+	defer cancel()
+	state, err := s.prStateChecker(lookupCtx, project, repo, number)
+	if err != nil {
+		return ""
+	}
+	normalized := strings.ToLower(strings.TrimSpace(state))
+	if normalized == "" {
+		return ""
+	}
+	s.prMu.Lock()
+	if s.prCache == nil {
+		s.prCache = make(map[string]prStateCacheEntry)
+	}
+	s.prCache[key] = prStateCacheEntry{state: normalized, checkedAt: now}
+	s.prMu.Unlock()
+	return normalized
 }
 
 func filterVisibleFloorRuns(runs []RawRun) []RawRun {

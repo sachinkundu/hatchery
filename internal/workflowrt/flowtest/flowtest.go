@@ -273,10 +273,14 @@ type FakeForgeProvider struct {
 	PRComments          []string
 	SubmittedReviews    []forge.SubmitPRReviewInput
 	SubmitReviewErrs    []error
+	UpdatedPRTitles     []string
 	UpdatedPRBodies     []string
 	UpdateBodyErr       error
 	UploadedAttachments [][]forge.AttachmentInput
 	ReplaceAttachErr    error
+	OpenPR              *forge.PullRequest
+	RequestedReviewers  [][]string
+	RequestReviewersErr error
 }
 
 func (f *FakeForgeProvider) CreateDraftPR(_ context.Context, input forge.CreatePRInput) (forge.PullRequest, error) {
@@ -315,6 +319,17 @@ func (f *FakeForgeProvider) GetPR(_ context.Context, _ string, _ int) (forge.Pul
 	return f.CurrentActivity().PR, nil
 }
 
+func (f *FakeForgeProvider) FindOpenPR(_ context.Context, _, head, base string) (forge.PullRequest, bool, error) {
+	if f.OpenPR == nil {
+		return forge.PullRequest{}, false, nil
+	}
+	if strings.EqualFold(strings.TrimSpace(f.OpenPR.Head), strings.TrimSpace(head)) &&
+		strings.EqualFold(strings.TrimSpace(f.OpenPR.Base), strings.TrimSpace(base)) {
+		return *f.OpenPR, true, nil
+	}
+	return forge.PullRequest{}, false, nil
+}
+
 func (f *FakeForgeProvider) UpdatePRBody(_ context.Context, _ string, number int, body string) (forge.PullRequest, error) {
 	f.UpdatedPRBodies = append(f.UpdatedPRBodies, body)
 	if f.UpdateBodyErr != nil {
@@ -323,6 +338,31 @@ func (f *FakeForgeProvider) UpdatePRBody(_ context.Context, _ string, number int
 	pr := f.PRResp
 	pr.Number = number
 	return pr, nil
+}
+
+func (f *FakeForgeProvider) UpdatePR(_ context.Context, _ string, number int, title, body string) (forge.PullRequest, error) {
+	f.UpdatedPRTitles = append(f.UpdatedPRTitles, title)
+	f.UpdatedPRBodies = append(f.UpdatedPRBodies, body)
+	if f.UpdateBodyErr != nil {
+		return forge.PullRequest{}, f.UpdateBodyErr
+	}
+	pr := f.PRResp
+	if f.OpenPR != nil {
+		pr = *f.OpenPR
+	}
+	pr.Number = number
+	if title != "" {
+		pr.Title = title
+	}
+	pr.Body = body
+	return pr, nil
+}
+
+func (f *FakeForgeProvider) RequestPRReviewers(_ context.Context, _ string, _ int, reviewers []string) error {
+	cp := make([]string, len(reviewers))
+	copy(cp, reviewers)
+	f.RequestedReviewers = append(f.RequestedReviewers, cp)
+	return f.RequestReviewersErr
 }
 
 func (f *FakeForgeProvider) ReplacePRAttachments(_ context.Context, _ string, _ int, assets []forge.AttachmentInput) ([]forge.Attachment, error) {

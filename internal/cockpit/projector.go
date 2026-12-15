@@ -87,6 +87,7 @@ type RawRun struct {
 	LatestCursor    string           `json:"latest_cursor,omitempty"`
 	LastHeartbeatAt *time.Time       `json:"last_heartbeat_at,omitempty"`
 	SandboxHint     *SandboxSlotHint `json:"sandbox_hint,omitempty"`
+	CompoundPRState string           `json:"compound_pr_state,omitempty"`
 }
 
 // RawTaskRun is a workflow-engine-agnostic representation of one DAG task inside a RawRun.
@@ -162,6 +163,8 @@ type runContext struct {
 	foldedHeartbeatHealthy bool
 	hasFoldedHeartbeat     bool
 	foldedHeartbeatAt      time.Time
+	compoundPRState        string
+	compoundSummary        string
 }
 
 var (
@@ -247,16 +250,12 @@ func ProjectFloor(
 		phases := buildPhaseDetails(rc, now)
 
 		if isTerminalStatus(run.Status) {
-			row, finishedAt := buildRecentFloorRow(rc, phases, now)
-			item := recentRowItem{row: row, workKeyID: floorWorkItemIdentity(rc), createdAt: run.CreatedAt, finishedAt: finishedAt}
-			switch row.RowState {
-			case rowStateFailed:
-				failedItems = append(failedItems, item)
-			case rowStateTesting:
-				testingItems = append(testingItems, item)
-			default:
-				recentItems = append(recentItems, item)
+			if isOpenCompoundPRNeedsReview(rc) {
+				needsYouCards = append(needsYouCards, needsYouItem{card: buildCompoundNeedsYouCard(rc, now), workKeyID: floorWorkItemIdentity(rc), createdAt: run.CreatedAt})
+				continue
 			}
+			row, finishedAt := buildRecentFloorRow(rc, phases, now)
+			appendTerminalFloorRow(recentRowItem{row: row, workKeyID: floorWorkItemIdentity(rc), createdAt: run.CreatedAt, finishedAt: finishedAt}, &failedItems, &testingItems, &recentItems)
 			continue
 		}
 
@@ -282,6 +281,7 @@ func ProjectFloor(
 		row := buildActiveFloorRow(item.rc, item.phases, assign, now)
 		activeRows = append(activeRows, activeRowItem{row: row, workKeyID: floorWorkItemIdentity(item.rc), createdAt: item.rc.run.CreatedAt})
 	}
+	needsYouCards = deduplicateCompoundNeedsYou(needsYouCards)
 	failedItems = filterSupersededFailedItems(failedItems, needsYouCards, activeRows, slices.Concat(recentItems, testingItems))
 
 	needsYou := sortAndFilterNeedsYou(needsYouCards, filter, projIndex)
@@ -302,6 +302,17 @@ func ProjectFloor(
 		ActiveQueued:  activeQueued,
 		InTesting:     inTesting,
 		RecentlyMoved: recentlyMoved,
+	}
+}
+
+func appendTerminalFloorRow(item recentRowItem, failedItems, testingItems, recentItems *[]recentRowItem) {
+	switch item.row.RowState {
+	case rowStateFailed:
+		*failedItems = append(*failedItems, item)
+	case rowStateTesting:
+		*testingItems = append(*testingItems, item)
+	default:
+		*recentItems = append(*recentItems, item)
 	}
 }
 
@@ -355,6 +366,9 @@ func ProjectRunDetail(run RawRun, env string, project ProjectMeta, now time.Time
 }
 
 func deriveRunDetailState(rc runContext) string {
+	if isOpenCompoundPRNeedsReview(rc) {
+		return "needs_you"
+	}
 	if isTerminalStatus(rc.run.Status) {
 		return deriveRecentRowState(rc)
 	}
@@ -454,10 +468,11 @@ func applyActiveCounts(items []ProjectItem, counts map[string]int) {
 
 func extractRunContext(run RawRun, idx projectIndex) runContext {
 	rc := runContext{
-		run:          run,
-		workflow:     normalizeWorkflowName(run.Workflow, run.DisplayName),
-		modelsByRole: make(map[string]string),
-		tasksByName:  make(map[string]RawTaskRun, len(run.Tasks)),
+		run:             run,
+		workflow:        normalizeWorkflowName(run.Workflow, run.DisplayName),
+		modelsByRole:    make(map[string]string),
+		tasksByName:     make(map[string]RawTaskRun, len(run.Tasks)),
+		compoundPRState: strings.ToLower(strings.TrimSpace(run.CompoundPRState)),
 	}
 
 	applyPayloadToContext(&rc, run.Input)
@@ -721,6 +736,14 @@ func applyCompoundTargets(rc *runContext, rawTargets []any) {
 	}
 	if v := getString(tm, "pr_url"); v != "" && rc.codePRURL == "" {
 		rc.codePRURL = v
+	}
+	if v := getString(tm, "pr_state"); v != "" && rc.compoundPRState == "" {
+		rc.compoundPRState = strings.ToLower(v)
+	}
+	if prop, ok := tm["proposal"].(map[string]any); ok {
+		if s := getString(prop, "summary"); s != "" && rc.compoundSummary == "" {
+			rc.compoundSummary = s
+		}
 	}
 }
 
@@ -1769,6 +1792,68 @@ func taskRunning(rc runContext, name string) bool {
 	return exists && isRunningStatus(task.Status)
 }
 
+func isOpenCompoundPRNeedsReview(rc runContext) bool {
+	return rc.workflow == workflowCompoundFlow &&
+		strings.EqualFold(strings.TrimSpace(rc.run.Status), statusCompleted) &&
+		rc.codePRNumber > 0 &&
+		rc.compoundPRState == "open"
+}
+
+func buildCompoundNeedsYouCard(rc runContext, now time.Time) FloorCard {
+	openedAt := rc.prOpenedAt
+	if openedAt.IsZero() && rc.run.FinishedAt != nil {
+		openedAt = *rc.run.FinishedAt
+	}
+	if openedAt.IsZero() {
+		openedAt = rc.run.CreatedAt
+	}
+	ctaURL := sanitizeProductURL(rc.codePRURL)
+	if ctaURL == "" {
+		ctaURL = deriveRepoPullsURL(rc)
+	}
+	title := cmp.Or(strings.TrimSpace(rc.compoundSummary), rc.title)
+	return FloorCard{
+		RunID:    rc.run.RunID,
+		IssueID:  rc.issueID,
+		Repo:     rc.repo,
+		Workflow: rc.workflow,
+		Title:    title,
+		Badge:    "Awaiting Compound PR Review",
+		Subtitle: formatPRGateSubtitle("Compound", rc.codePRNumber, openedAt, now),
+		CTALabel: fmt.Sprintf("Review PR #%d", rc.codePRNumber),
+		CTAURL:   ctaURL,
+		CTAKind:  ctaKindPR,
+	}
+}
+
+func deduplicateCompoundNeedsYou(items []needsYouItem) []needsYouItem {
+	if len(items) <= 1 {
+		return items
+	}
+	latestIdxByKey := make(map[string]int, len(items))
+	for i, item := range items {
+		if item.card.Workflow != workflowCompoundFlow {
+			continue
+		}
+		key := normalizeRepoKey(item.card.Repo) + "|" + strings.ToLower(strings.TrimSpace(item.card.CTALabel))
+		if prevIdx, exists := latestIdxByKey[key]; !exists || item.createdAt.After(items[prevIdx].createdAt) {
+			latestIdxByKey[key] = i
+		}
+	}
+	out := make([]needsYouItem, 0, len(items))
+	for i, item := range items {
+		if item.card.Workflow != workflowCompoundFlow {
+			out = append(out, item)
+			continue
+		}
+		key := normalizeRepoKey(item.card.Repo) + "|" + strings.ToLower(strings.TrimSpace(item.card.CTALabel))
+		if latestIdxByKey[key] == i {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 func buildNeedsYouCard(rc runContext, phases []PhaseDetail, now time.Time) (FloorCard, bool) {
 	if isNeedsHumanGate(rc) {
 		badge := "Needs Human"
@@ -2022,12 +2107,23 @@ func deriveRecentStatus(rc runContext, rowState string, phases []PhaseDetail) st
 			return deriveFeedbackCompletedStatus(rc)
 		}
 		if rc.workflow == workflowCompoundFlow && rc.codePRNumber > 0 {
-			return fmt.Sprintf("Compound PR #%d opened", rc.codePRNumber)
+			return deriveCompoundRecentStatus(rc)
 		}
 		if rc.codePRNumber > 0 {
 			return fmt.Sprintf("PR #%d merged", rc.codePRNumber)
 		}
 		return "Completed"
+	}
+}
+
+func deriveCompoundRecentStatus(rc runContext) string {
+	switch rc.compoundPRState {
+	case "merged":
+		return fmt.Sprintf("Compound PR #%d merged", rc.codePRNumber)
+	case "closed":
+		return fmt.Sprintf("Compound PR #%d closed", rc.codePRNumber)
+	default:
+		return fmt.Sprintf("Compound PR #%d opened", rc.codePRNumber)
 	}
 }
 

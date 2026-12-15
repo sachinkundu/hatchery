@@ -207,6 +207,45 @@ func (c *GitHubClient) UpdatePRBody(ctx context.Context, repo string, number int
 	return out.toPullRequest(), nil
 }
 
+// UpdatePR updates the title and Markdown description of an existing GitHub pull request.
+func (c *GitHubClient) UpdatePR(ctx context.Context, repo string, number int, title, body string) (PullRequest, error) {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	if number <= 0 {
+		return PullRequest{}, errors.New("forge: pull request number must be positive")
+	}
+	payload := map[string]any{"body": body}
+	if trimmedTitle := strings.TrimSpace(title); trimmedTitle != "" {
+		payload["title"] = trimmedTitle
+	}
+	var out githubPRPayload
+	if err := c.doJSON(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, name, number), payload, &out); err != nil {
+		return PullRequest{}, fmt.Errorf("forge: github update PR #%d: %w", number, err)
+	}
+	return out.toPullRequest(), nil
+}
+
+// RequestPRReviewers requests review from the specified GitHub usernames on a pull request.
+func (c *GitHubClient) RequestPRReviewers(ctx context.Context, repo string, number int, reviewers []string) error {
+	owner, name, err := splitRepo(repo)
+	if err != nil {
+		return err
+	}
+	if number <= 0 {
+		return errors.New("forge: pull request number must be positive")
+	}
+	cleaned := normalizeReviewers(reviewers)
+	if len(cleaned) == 0 {
+		return nil
+	}
+	if err := c.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/pulls/%d/requested_reviewers", owner, name, number), map[string]any{"reviewers": cleaned}, nil); err != nil {
+		return fmt.Errorf("forge: github request reviewers on PR #%d: %w", number, err)
+	}
+	return nil
+}
+
 // ReplacePRAttachments is not natively supported by the GitHub REST API without
 // committing binary assets to a repository branch.
 func (c *GitHubClient) ReplacePRAttachments(_ context.Context, repo string, number int, assets []AttachmentInput) ([]Attachment, error) {
