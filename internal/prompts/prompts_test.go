@@ -2857,4 +2857,50 @@ func TestForgeCIModeSkipsFullRepoCheckAndWholeUISuite(t *testing.T) {
 			"do **NOT** run the full repo-wide `make check` or the whole UI test suite locally",
 		})
 	})
+
+	t.Run("DemoVerifier and Implementer iOS animation & TEST_RUNNER guidance", func(t *testing.T) {
+		dv, err := r.Render(DemoVerifier, DemoVerifierData{
+			IssueID:                  "SAC-530",
+			Title:                    "Spring sheet polish",
+			ChangeID:                 "sac-530",
+			ChangeDir:                "openspec/changes/sac-530",
+			Repo:                     "sachin/polestr",
+			Branch:                   "hatchery/sac-530",
+			BaseBranch:               "main",
+			CodeRunner:               "macos",
+			Cycle:                    1,
+			HasApprovedDesignMockups: true,
+			DesignSystemPath:         "docs/design/design-system.md",
+		})
+		if err != nil {
+			t.Fatalf("Render(DemoVerifier): %v", err)
+		}
+		assertContainsAll(t, "DemoVerifier Criterion 5 animation clarity", dv, []string{
+			"Do **NOT** fail (`\"revise\"`) static `.png` snapshot captures",
+			"UIView.setAnimationsEnabled(false)",
+		})
+
+		implIOS, err := r.Render(Implementer, ImplementerData{
+			IssueID:                  "SAC-530",
+			Title:                    "Spring sheet polish",
+			ChangeID:                 "sac-530",
+			ChangeDir:                "openspec/changes/sac-530",
+			DemoPlanFile:             "openspec/changes/sac-530/demo-plan.md",
+			Branch:                   "hatchery/sac-530",
+			BaseBranch:               "main",
+			CodeRunner:               "macos",
+			CIMode:                   "forge",
+			FastVerifyCommand:        "make check-fast",
+			HasApprovedDesignMockups: true,
+			DesignSystemPath:         "docs/design/design-system.md",
+		})
+		if err != nil {
+			t.Fatalf("Render(Implementer iOS): %v", err)
+		}
+		assertContainsAll(t, "Implementer iOS TEST_RUNNER & motion animation opt-in", implIOS, []string{
+			"TEST_RUNNER_*",
+			"never as CLI arguments after `xcodebuild`",
+			"UIView.setAnimationsEnabled(false)",
+		})
+	})
 }
