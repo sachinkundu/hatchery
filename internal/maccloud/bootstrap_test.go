@@ -122,8 +122,9 @@ func TestBootstrapCloudWorkerKeepsSecretsOutOfArgv(t *testing.T) {
 		"homedesktop.tailde98db.ts.net",
 		"ensure-host-deps.sh",
 		"command -v axe >/dev/null 2>&1",
+		"unset TS_AUTHKEY HATCHET_CLIENT_TOKEN HATCHERY_AGY_OAUTH_TOKEN HATCHERY_FORGEJO_TOKEN HATCHERY_MELIOUS_API_KEY HATCHERY_EXA_API_KEY HATCHERY_GITHUB_APP_PRIVATE_KEY_FILE",
+		`export HOMEBREW_CACHE="$DRIVE_DIR/brew-cache"`,
 		"HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cameroncooke/axe/axe",
-		`HOMEBREW_CACHE="$DRIVE_DIR/brew-cache" HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cameroncooke/axe/axe`,
 		"axe binary not found on PATH after bootstrap",
 		"hatchery-macos",
 		"pgrep -f hatchery-macos",
@@ -384,6 +385,71 @@ func TestAxeBootstrapScriptBehavior(t *testing.T) {
 		}
 		if !strings.Contains(stderr, "axe binary not found on PATH after bootstrap") {
 			t.Fatalf("stderr = %q, want diagnostic message", stderr)
+		}
+	})
+
+	t.Run("brew_install_scrubs_bootstrap_secrets_from_env", func(t *testing.T) {
+		driveDir := t.TempDir()
+		binDir := filepath.Join(driveDir, "bin")
+		brewDir := t.TempDir()
+		envDumpPath := filepath.Join(driveDir, "brew-env.log")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		secretVars := map[string]string{
+			"TS_AUTHKEY":                           "tskey-auth-secret-sentinel",
+			"HATCHET_CLIENT_TOKEN":                 "hatchet-token-secret-sentinel",
+			"HATCHERY_AGY_OAUTH_TOKEN":             "agy-oauth-secret-sentinel",
+			"HATCHERY_FORGEJO_TOKEN":               "forgejo-token-secret-sentinel",
+			"HATCHERY_MELIOUS_API_KEY":             "melious-key-secret-sentinel",
+			"HATCHERY_EXA_API_KEY":                 "exa-key-secret-sentinel",
+			"HATCHERY_GITHUB_APP_PRIVATE_KEY_FILE": "/tmp/.hatchery-github-app.pem",
+		}
+
+		fakeBrew := "#!/bin/sh\n" +
+			"PATH=/usr/bin:/bin\n" +
+			"env > " + shellSingleQuote(envDumpPath) + "\n" +
+			"printf '#!/bin/sh\\nexit 0\\n' > " + shellSingleQuote(filepath.Join(binDir, "axe")) + "\n" +
+			"chmod 755 " + shellSingleQuote(filepath.Join(binDir, "axe")) + "\n"
+		if err := os.WriteFile(filepath.Join(brewDir, "brew"), []byte(fakeBrew), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run snippet and print parent-shell secrets afterwards to verify the parent
+		// shell keeps them for tailscale up and hatchery-macos while brew never sees them.
+		parentCheck := snippet + "\n" +
+			`printf 'PARENT_OK=%s|%s|%s|%s|%s|%s|%s\n' "$TS_AUTHKEY" "$HATCHET_CLIENT_TOKEN" "$HATCHERY_AGY_OAUTH_TOKEN" "$HATCHERY_FORGEJO_TOKEN" "$HATCHERY_MELIOUS_API_KEY" "$HATCHERY_EXA_API_KEY" "$HATCHERY_GITHUB_APP_PRIVATE_KEY_FILE"`
+		cmd := exec.Command(bashPath, "-c", parentCheck)
+		cmd.Env = []string{
+			"DRIVE_DIR=" + driveDir,
+			"PATH=" + binDir + ":" + brewDir,
+		}
+		for k, v := range secretVars {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if runErr := cmd.Run(); runErr != nil {
+			t.Fatalf("expected scrubbed brew install to succeed, got %v (stderr=%q)", runErr, stderr.String())
+		}
+
+		envBytes, err := os.ReadFile(envDumpPath)
+		if err != nil {
+			t.Fatalf("read fake brew env dump: %v", err)
+		}
+		envDump := string(envBytes)
+		for k, v := range secretVars {
+			if strings.Contains(envDump, k+"=") || strings.Contains(envDump, v) {
+				t.Fatalf("fake brew process environment leaked %s:\n%s", k, envDump)
+			}
+		}
+
+		for k, v := range secretVars {
+			if !strings.Contains(stdout.String(), v) {
+				t.Fatalf("parent shell lost %s after subshell brew install; stdout=%q", k, stdout.String())
+			}
 		}
 	})
 }
