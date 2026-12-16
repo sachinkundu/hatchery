@@ -314,6 +314,41 @@ install_mobbin_plugin() {
     find "$dst" -type f -exec chmod 0644 {} +
 }
 
+install_shellcheck() {
+    local dst="$root/usr/bin/shellcheck"
+    if [[ -n "${HATCHERY_SHELLCHECK:-}" ]]; then
+        install -m 0755 "$HATCHERY_SHELLCHECK" "$dst"
+        if [[ -n "$image" ]]; then
+            copy_elf_deps "$HATCHERY_SHELLCHECK"
+        fi
+        return
+    fi
+
+    local version="${HATCHERY_SHELLCHECK_VERSION:-v0.10.0}"
+    local url="${HATCHERY_SHELLCHECK_URL:-https://github.com/koalaman/shellcheck/releases/download/${version}/shellcheck-${version}.linux.x86_64.tar.xz}"
+    local expected_sha256="${HATCHERY_SHELLCHECK_SHA256-6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87}"
+    local archive="$stage/shellcheck.tar.xz"
+    curl -fsSL -o "$archive" "$url"
+    if [[ -n "$expected_sha256" ]]; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c - >/dev/null
+        else
+            printf '%s  %s\n' "$expected_sha256" "$archive" | shasum -a 256 -c - >/dev/null
+        fi
+    fi
+    mkdir -p "$stage/shellcheck-unpack"
+    tar -xJf "$archive" -C "$stage/shellcheck-unpack"
+    local bin="$stage/shellcheck-unpack/shellcheck-${version}/shellcheck"
+    if [[ ! -f "$bin" ]]; then
+        bin=$(find "$stage/shellcheck-unpack" -maxdepth 2 -type f -name shellcheck | head -n 1)
+    fi
+    if [[ -z "$bin" || ! -f "$bin" ]]; then
+        echo "shellcheck binary not found in downloaded archive" >&2
+        exit 1
+    fi
+    install -m 0755 "$bin" "$dst"
+}
+
 export_harness() {
     local dst_dir="$1"
     mkdir -p "$dst_dir"
@@ -336,6 +371,9 @@ export_harness() {
 
     install -m 0755 "$root/usr/bin/hatchery-mockup" "$dst_dir/hatchery-mockup.next"
     mv -f "$dst_dir/hatchery-mockup.next" "$dst_dir/hatchery-mockup"
+
+    install -m 0755 "$root/usr/bin/shellcheck" "$dst_dir/shellcheck.next"
+    mv -f "$dst_dir/shellcheck.next" "$dst_dir/shellcheck"
 
     install -m 0755 "$root/bin/busybox" "$dst_dir/busybox.next"
     mv -f "$dst_dir/busybox.next" "$dst_dir/busybox"
@@ -382,6 +420,9 @@ install_openspec
 
 # Install pinned Mobbin plugin metadata and skills bundle.
 install_mobbin_plugin
+
+# Install static Linux shellcheck binary for guest demo/script validation.
+install_shellcheck
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/usr/bin/termshot" ./cmd/hatchery-termshot
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$root/usr/bin/hatchery-mockup" ./cmd/hatchery-mockup

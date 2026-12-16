@@ -68,6 +68,15 @@ jobs:
 
           exit "${rc}"
 
+      - name: ShellCheck lint (checked-in shell scripts)
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck --version
+          make shellcheck
+
       - name: Lint, complexity & gosec (linux & darwin)
         run: |
           GOOS=linux golangci-lint run --output.text.path=stdout --output.checkstyle.path=golangci-lint-linux.xml ./...

@@ -9,7 +9,7 @@ ARG SONAR_SCANNER_VERSION=8.5.0.16571
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends jq unzip \
+    && apt-get install -y --no-install-recommends jq shellcheck unzip \
     && rm -rf /var/lib/apt/lists/*
 
 # Install golangci-lint, complexity reporting tools, and Go security scanners.
