@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -68,7 +69,7 @@ func runRepoChecks(ctx context.Context, report *Report, cfg linear.ProjectConfig
 	delta := checkProjectDelta(report, repoDir)
 	eff := packs.MergeProjectConfig(pack, cfg, delta, repoDir)
 	checkReferencedRepoPaths(report, pack, cfg, delta, eff, repoFS)
-	checkSetupCommand(ctx, report, repoDir, eff.SetupCommand, opts, deps)
+	checkSetupCommand(ctx, report, repoDir, eff.SetupCommand, cfg.DeveloperDir, opts, deps)
 	return eff
 }
 
@@ -278,7 +279,7 @@ func checkReferencedPath(
 	}
 }
 
-func checkSetupCommand(ctx context.Context, report *Report, repoDir, setupCmd string, opts Options, deps Deps) {
+func checkSetupCommand(ctx context.Context, report *Report, repoDir, setupCmd, developerDir string, opts Options, deps Deps) {
 	trimmed := strings.TrimSpace(setupCmd)
 	if trimmed == "" {
 		report.Add(CheckResult{
@@ -303,7 +304,7 @@ func checkSetupCommand(ctx context.Context, report *Report, repoDir, setupCmd st
 
 	runner := deps.SetupRunner
 	if runner == nil {
-		runner = ShellSetupRunner{}
+		runner = ShellSetupRunner{DeveloperDir: developerDir}
 	}
 	res, err := runner.RunSetup(ctx, repoDir, trimmed)
 	if err != nil {
@@ -469,12 +470,16 @@ func gitCloneCredentials(ctx context.Context, cfg linear.ProjectConfig) (user, t
 	}
 }
 
-// ShellSetupRunner executes setup_command with `/bin/sh -c` and verifies `git status --porcelain`.
+// ShellSetupRunner executes setup_command with `/bin/sh -c` under a scrubbed
+// minimal environment (allowlisted non-secret variables plus isolated temp HOME
+// and TMPDIR) and verifies `git status --porcelain`.
 type ShellSetupRunner struct {
-	Timeout time.Duration
+	Timeout      time.Duration
+	DeveloperDir string
 }
 
-// RunSetup executes command in repoDir and inspects `git status --porcelain`.
+// RunSetup executes command in repoDir under a scrubbed minimal environment
+// and inspects `git status --porcelain`.
 func (r ShellSetupRunner) RunSetup(ctx context.Context, repoDir, command string) (SetupResult, error) {
 	timeout := r.Timeout
 	if timeout <= 0 {
@@ -483,8 +488,25 @@ func (r ShellSetupRunner) RunSetup(ctx context.Context, repoDir, command string)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, "/bin/sh", "-c", command) //nolint:gosec // explicitly opt-in via --run-setup to verify operator/repo setup_command
+	scratchRoot, err := os.MkdirTemp("", "hatchery-doctor-setup-*")
+	if err != nil {
+		return SetupResult{}, fmt.Errorf("create setup scratch dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(scratchRoot) }()
+
+	homeDir := filepath.Join(scratchRoot, "home")
+	tmpDir := filepath.Join(scratchRoot, "tmp")
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return SetupResult{}, fmt.Errorf("create setup HOME dir: %w", err)
+	}
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		return SetupResult{}, fmt.Errorf("create setup TMPDIR dir: %w", err)
+	}
+	env := buildScrubbedSetupEnv(homeDir, tmpDir, r.DeveloperDir)
+
+	cmd := exec.CommandContext(runCtx, "/bin/sh", "-c", command) //nolint:gosec // explicitly opt-in via --run-setup; executed with scrubbed allowlisted env
 	cmd.Dir = repoDir
+	cmd.Env = env
 	var combined bytes.Buffer
 	cmd.Stdout = &combined
 	cmd.Stderr = &combined
@@ -494,6 +516,7 @@ func (r ShellSetupRunner) RunSetup(ctx context.Context, repoDir, command string)
 
 	statusCmd := exec.CommandContext(runCtx, "git", "status", "--porcelain")
 	statusCmd.Dir = repoDir
+	statusCmd.Env = append(slices.Clone(env), "GIT_TERMINAL_PROMPT=0")
 	statusOut, err := statusCmd.Output()
 	if err != nil {
 		return SetupResult{Output: combined.String()}, fmt.Errorf("git status --porcelain: %w", err)
@@ -508,4 +531,22 @@ func (r ShellSetupRunner) RunSetup(ctx context.Context, repoDir, command string)
 		Output:       combined.String(),
 		DirtyEntries: dirty,
 	}, nil
+}
+
+func buildScrubbedSetupEnv(homeDir, tmpDir, developerDir string) []string {
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + homeDir,
+		"TMPDIR=" + tmpDir,
+	}
+	if lang := strings.TrimSpace(os.Getenv("LANG")); lang != "" {
+		env = append(env, "LANG="+lang)
+	}
+	if lcAll := strings.TrimSpace(os.Getenv("LC_ALL")); lcAll != "" {
+		env = append(env, "LC_ALL="+lcAll)
+	}
+	if devDir := strings.TrimSpace(developerDir); devDir != "" {
+		env = append(env, "DEVELOPER_DIR="+devDir)
+	}
+	return env
 }

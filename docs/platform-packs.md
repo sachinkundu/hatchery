@@ -145,7 +145,7 @@ hatchery doctor hatchery-test --projects-file /etc/hatchery/projects-staging.jso
 | `--projects-file <path>` | Path to `projects.json` (defaults to `$HATCHERY_PROJECTS_FILE` or `/etc/hatchery/projects.json`). |
 | `--packs-dir <path>` | Optional platform packs directory on disk (defaults to `$HATCHERY_PACKS_DIR` or embedded packs). |
 | `--repo-dir <path>` | Inspect a local repository checkout instead of shallow-cloning `base_branch` into a temporary directory. |
-| `--run-setup` | Execute effective `setup_command` and fail if `git status --porcelain` is non-empty afterwards. |
+| `--run-setup` | Execute repository `setup_command` locally on the host (with a scrubbed minimal environment: `PATH`, isolated temp `HOME`/`TMPDIR`, optional `LANG`/`LC_ALL`/`DEVELOPER_DIR`, and zero secret/token env vars) and fail if `git status --porcelain` is non-empty afterwards. Only enable on repositories you trust to run locally. |
 | `--skip-control-plane` | Skip live Git host (Forgejo/GitHub) and Linear API probes. |
 | `--skip-worker` | Skip `requires_tools` worker capability probes. |
 | `--local-tools` | Force probing `requires_tools` against the local host `PATH`. |

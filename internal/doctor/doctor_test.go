@@ -806,6 +806,49 @@ func TestRunEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("ShellSetupRunner scrubs secret env vars and isolates HOME/TMPDIR", func(t *testing.T) {
+		repoDir := t.TempDir()
+		runGit(t, repoDir, "init", "-b", "main")
+		runGit(t, repoDir, "config", "user.email", "test@example.com")
+		runGit(t, repoDir, "config", "user.name", "Test")
+		writeFile(t, repoDir, "README.md", "hello\n")
+		runGit(t, repoDir, "add", "README.md")
+		runGit(t, repoDir, "commit", "-m", "init")
+
+		t.Setenv("FORGEJO_TOKEN", "secret-forgejo-tok")
+		t.Setenv("GITHUB_TOKEN", "secret-github-tok")
+		t.Setenv("GITHUB_APP_PRIVATE_KEY", "secret-pem-key")
+		t.Setenv("LINEAR_CLIENT_SECRET", "secret-linear-val")
+		t.Setenv("HATCHET_CLIENT_TOKEN", "secret-hatchet-jwt")
+		parentHome := os.Getenv("HOME")
+
+		runner := ShellSetupRunner{DeveloperDir: "/Applications/Xcode.app/Contents/Developer"}
+		res, err := runner.RunSetup(context.Background(), repoDir, "env")
+		if err != nil {
+			t.Fatalf("RunSetup(env): %v", err)
+		}
+		for _, forbidden := range []string{
+			"FORGEJO_TOKEN", "secret-forgejo-tok",
+			"GITHUB_TOKEN", "secret-github-tok",
+			"GITHUB_APP_PRIVATE_KEY", "secret-pem-key",
+			"LINEAR_CLIENT_SECRET", "secret-linear-val",
+			"HATCHET_CLIENT_TOKEN", "secret-hatchet-jwt",
+		} {
+			if strings.Contains(res.Output, forbidden) {
+				t.Fatalf("child env leaked %q:\n%s", forbidden, res.Output)
+			}
+		}
+		if !strings.Contains(res.Output, "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer") {
+			t.Fatalf("expected explicit DEVELOPER_DIR in child env:\n%s", res.Output)
+		}
+		if parentHome != "" && strings.Contains(res.Output, "HOME="+parentHome+"\n") {
+			t.Fatalf("expected isolated temp HOME, got parent HOME %q:\n%s", parentHome, res.Output)
+		}
+		if !strings.Contains(res.Output, "TMPDIR=") || !strings.Contains(res.Output, "PATH=") {
+			t.Fatalf("expected TMPDIR and PATH in child env:\n%s", res.Output)
+		}
+	})
+
 	t.Run("GitRepoCloner shallow-clones local git repository and cleans up", func(t *testing.T) {
 		originDir := t.TempDir()
 		runGit(t, originDir, "init", "-b", "main")

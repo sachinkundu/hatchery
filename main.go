@@ -78,7 +78,7 @@ func runDoctorCLI(
 	fs.StringVar(&opts.ProjectsFile, "projects-file", "", "Path to projects.json registry (default: $HATCHERY_PROJECTS_FILE or /etc/hatchery/projects.json)")
 	fs.StringVar(&opts.PacksDir, "packs-dir", "", "Optional directory of platform packs on disk (default: $HATCHERY_PACKS_DIR or embedded packs)")
 	fs.StringVar(&opts.RepoDir, "repo-dir", "", "Inspect a local repository checkout instead of shallow-cloning base_branch")
-	fs.BoolVar(&opts.RunSetup, "run-setup", false, "Execute setup_command and verify git status --porcelain stays clean")
+	fs.BoolVar(&opts.RunSetup, "run-setup", false, "Execute repository setup_command locally on this host (with a scrubbed minimal env) and verify git status --porcelain stays clean")
 	fs.BoolVar(&opts.SkipControlPlane, "skip-control-plane", false, "Skip live Git host and Linear API probes")
 	fs.BoolVar(&opts.SkipWorker, "skip-worker", false, "Skip worker capability (requires_tools) checks")
 	fs.BoolVar(&opts.LocalTools, "local-tools", false, "Force probing requires_tools against the local host PATH")

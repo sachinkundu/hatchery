@@ -36,7 +36,7 @@ Every repository managed by Hatchery should satisfy these local conventions befo
 4. **Optional `.hatchery/` Extensions & Clean-Replay `.gitignore` Invariant:**
    - Optional committed extensions: `.hatchery/config.yaml` (project overrides for commands, `focus_hints`, `ui_design`) and `.hatchery/agents/{architect,builder,reviewer,qa}.md` (additive per-hat domain guidance; see [`docs/platform-packs.md`](platform-packs.md)).
    - Exclude runtime scratch directories (`.hatchery/demo/`, `.hatchery/design/`, `.hatchery/linear/`, `.hatchery/feedback/` — or `.hatchery/` if you commit no extensions) and any generated project/build files (`*.xcodeproj/`, `build/`, `DerivedData/`, `.scannerwork/`, `.periphery/`, `xcuserdata/`).
-   - **Why:** `dev-flow`'s `demo-run` snapshots `git status --porcelain` before and after `sh .hatchery/demo/run.sh` and rejects any run that leaves untracked or dirty files outside `.hatchery/`. Verify that running `setup_command` (e.g., `make generate`) leaves `git status --porcelain` completely empty (`hatchery doctor <project> --run-setup` checks this automatically).
+   - **Why:** `dev-flow`'s `demo-run` snapshots `git status --porcelain` before and after `sh .hatchery/demo/run.sh` and rejects any run that leaves untracked or dirty files outside `.hatchery/`. Verify that running `setup_command` (e.g., `make generate`) leaves `git status --porcelain` completely empty (`hatchery doctor <project> --run-setup` executes repository `setup_command` locally on the host under a scrubbed minimal environment to verify this automatically).
 
 ### Layer 2 — CI, SonarQube & Single-Host Simulator Serialization
 
