@@ -42,8 +42,9 @@ type BootstrapConfig struct {
 }
 
 // BootstrapCloudWorker stages secrets out-of-band via Provider.WriteFile and
-// runs an idempotent bash script that starts ephemeral mem-state Tailscale,
-// updates /etc/hosts, and launches hatchery-macos in cloud tier mode.
+// runs an idempotent bash script that ensures host dependencies (including axe)
+// are available, starts ephemeral mem-state Tailscale, updates /etc/hosts, and
+// launches hatchery-macos in cloud tier mode.
 func BootstrapCloudWorker(ctx context.Context, provider MacHostProvider, session HostSession, cfg BootstrapConfig) error {
 	if provider == nil {
 		return errors.New("mac host provider is required")
@@ -176,6 +177,9 @@ func buildBootstrapScript(session HostSession, cfg BootstrapConfig) string {
 		`if [ -x "$DRIVE_DIR/bin/ensure-host-deps.sh" ]; then`,
 		`  "$DRIVE_DIR/bin/ensure-host-deps.sh"`,
 		`fi`,
+	}
+	lines = append(lines, axeBootstrapLines()...)
+	lines = append(lines,
 		`if ! pgrep -f 'tailscaled.*--socket=/tmp/tailscaled.sock' >/dev/null 2>&1; then`,
 		`  sudo nohup "$DRIVE_DIR/bin/tailscaled" --state=mem: --socket=/tmp/tailscaled.sock >/tmp/tailscaled.log 2>&1 </dev/null &`,
 		`  for _ in $(seq 1 30); do`,
@@ -196,8 +200,28 @@ func buildBootstrapScript(session HostSession, cfg BootstrapConfig) string {
 		`  sleep 1`,
 		`fi`,
 		`pgrep -f hatchery-macos >/dev/null 2>&1`,
-	}
+	)
 	return strings.Join(lines, "\n")
+}
+
+func axeBootstrapLines() []string {
+	return []string{
+		`if ! command -v axe >/dev/null 2>&1; then`,
+		`  if command -v brew >/dev/null 2>&1; then`,
+		`    (`,
+		`      unset TS_AUTHKEY HATCHET_CLIENT_TOKEN HATCHERY_AGY_OAUTH_TOKEN HATCHERY_FORGEJO_TOKEN HATCHERY_MELIOUS_API_KEY HATCHERY_EXA_API_KEY HATCHERY_GITHUB_APP_PRIVATE_KEY_FILE`,
+		`      if [ -d "$DRIVE_DIR/brew-cache" ]; then`,
+		`        export HOMEBREW_CACHE="$DRIVE_DIR/brew-cache"`,
+		`      fi`,
+		`      HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cameroncooke/axe/axe`,
+		`    )`,
+		`  fi`,
+		`fi`,
+		`if ! command -v axe >/dev/null 2>&1; then`,
+		`  echo "axe binary not found on PATH after bootstrap" >&2`,
+		`  exit 1`,
+		`fi`,
+	}
 }
 
 func cloudWorkerID(session HostSession) string {

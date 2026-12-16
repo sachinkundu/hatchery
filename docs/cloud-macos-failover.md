@@ -68,7 +68,7 @@ When a resumed step is scheduled onto a different worker (for example, `implemen
 Cloud macOS sessions attach a persistent NoMac drive (`default: hatchery-ios`) mounted at `~/drive`:
 
 - **Persistent across sessions (`~/drive`):**
-  - `~/drive/bin/`: pre-staged `darwin/arm64` binaries (`hatchery-macos`, `termshot`, `hatchery-mockup`, `tailscale`, `tailscaled`, `opencode`, `agy`, `openspec`) plus `ensure-host-deps.sh`, which `maccloud.BootstrapCloudWorker` runs on boot to restore cached Homebrew `ffmpeg` and `webp` (`img2webp` / `cwebp`) from `~/drive/brew-cache/` (since Homebrew `ffmpeg 9+` omits `libwebp`, iOS demo prompts fall back cleanly to `ffmpeg` PNG frame extraction + `img2webp`). `ensureLocalBinPath` prepends `~/drive/bin` ahead of `~/.local/bin` and `~/.opencode/bin`.
+  - `~/drive/bin/`: pre-staged `darwin/arm64` binaries (`hatchery-macos`, `termshot`, `hatchery-mockup`, `tailscale`, `tailscaled`, `opencode`, `agy`, `openspec`, and optionally `axe`) plus `ensure-host-deps.sh`, which `maccloud.BootstrapCloudWorker` runs on boot to restore cached Homebrew `ffmpeg`, `webp` (`img2webp` / `cwebp`), and `axe` (`cameroncooke/axe/axe`) from `~/drive/brew-cache/` (since Homebrew `ffmpeg 9+` omits `libwebp`, iOS demo prompts fall back cleanly to `ffmpeg` PNG frame extraction + `img2webp`). Right after `ensure-host-deps.sh`, `maccloud.BootstrapCloudWorker` checks `command -v axe`: if already present on `PATH` (pre-staged in `~/drive/bin/axe` or restored by `ensure-host-deps.sh`) it skips installation with zero latency; otherwise it falls back to `HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cameroncooke/axe/axe` (reusing `HOMEBREW_CACHE="$DRIVE_DIR/brew-cache"` when present) and fails bootstrap fast (`axe binary not found on PATH after bootstrap`) if `axe` is still unavailable before launching `hatchery-macos`. `ensureLocalBinPath` prepends `~/drive/bin` ahead of `~/.local/bin` and `~/.opencode/bin`.
   - `~/drive/hatchery-ios/`: `HATCHERY_IOS_DATA_DIR` (DerivedData, SwiftPM caches, Xcode caches, job workspaces).
 - **Ephemeral per session (RAM / `/tmp`, never persisted on `~/drive`):**
   - **Tailscale:** `tailscaled` runs with `--state=mem: --socket=/tmp/tailscaled.sock` and authenticates with a single-use/ephemeral pre-auth key tagged `tag:hatchery-cloud-ios` and `--accept-routes=false`. When the session stops, the Tailscale node automatically vanishes.
@@ -123,6 +123,7 @@ The autoscaler is **disabled by default** (`HATCHERY_MAC_CLOUD_PROVIDER` unset o
    - `hatchery-macos`, `termshot`, `hatchery-mockup`
    - `tailscale` and `tailscaled` (`darwin/arm64` static binaries)
    - `opencode`, `agy`, `openspec`
+   - `axe` (`cameroncooke/axe/axe` iOS Simulator driver) — optionally pre-staged in `~/drive/bin/axe` or cached via `~/drive/brew-cache/` and `ensure-host-deps.sh`; otherwise installed automatically via Homebrew during cloud bootstrap
 3. **Enable on Staging (`hatchery-staging.service`) via a systemd drop-in** (template in [`deploy/hatchery-staging-mac-cloud.conf.example`](../deploy/hatchery-staging-mac-cloud.conf.example)):
    ```ini
    # /etc/systemd/system/hatchery-staging.service.d/mac-cloud.conf
