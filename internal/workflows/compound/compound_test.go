@@ -1890,6 +1890,16 @@ func TestCompoundAgentsAllowlistAndContentValidation(t *testing.T) {
 
 func TestBuildCompoundInspectCommandArchivesCanonicalAgents(t *testing.T) {
 	cmd := buildCompoundInspectCommand("main", "hatchery/compound", 1)
+	if !strings.Contains(cmd, "git diff --no-renames --name-only 'origin/main'..HEAD") {
+		t.Fatalf("expected buildCompoundInspectCommand to disable rename detection on --name-only diff:\n%s", cmd)
+	}
+	if !strings.Contains(cmd, "git diff --no-renames --numstat 'origin/main'..HEAD -- AGENTS.md") {
+		t.Fatalf("expected buildCompoundInspectCommand to disable rename detection on --numstat diff:\n%s", cmd)
+	}
+	reviseCheckoutCmd := buildCompoundReviseCheckoutCommand("http://10.200.0.1:8098/sachin/repo.git", "main", "hatchery/compound", "Bot", "bot@example.com", "evals/tasks")
+	if !strings.Contains(reviseCheckoutCmd, "git diff --no-renames 'origin/main'..HEAD") {
+		t.Fatalf("expected buildCompoundReviseCheckoutCommand to disable rename detection on diff:\n%s", reviseCheckoutCmd)
+	}
 	for _, agentPath := range canonicalCompoundAgentPaths() {
 		quoted := "'" + agentPath + "'"
 		if count := strings.Count(cmd, quoted); count < 3 {
