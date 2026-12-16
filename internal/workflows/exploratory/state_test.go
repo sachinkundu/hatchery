@@ -3,6 +3,7 @@ package exploratory
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -201,12 +202,22 @@ func TestExploratoryFlow_AutoFixVsTriageDispositionRouting(t *testing.T) {
 		},
 	}
 	report := exploratoryReport{
-		Summary:     "Found 1 clear crash and 1 ambiguous UX seam",
+		Summary:     "Found 1 major crash, 1 critical ambiguous seam, 1 minor quirk, and 1 trivial triage item",
 		AreasTested: []string{"Routine tab", "Move picker"},
 		Bugs: []exploratoryCandidateBug{
 			{
+				Title:       "Unclear if deleting active routine should auto-archive or warn",
+				Severity:    "critical",
+				Disposition: "triage",
+				Area:        "Routine",
+				ReproSteps:  "Delete active routine from drawer",
+				Expected:    "Product decision needed on archive vs confirm",
+				Actual:      "Deletes immediately",
+				Evidence:    "screenshot x2",
+			},
+			{
 				Title:       "Move picker crashes when tapping custom move save twice",
-				Severity:    "high",
+				Severity:    "high", // legacy alias normalizes to major and still auto-fixes
 				Disposition: "auto_fix",
 				Area:        "Move Picker",
 				ReproSteps:  "Tap save twice quickly",
@@ -215,8 +226,18 @@ func TestExploratoryFlow_AutoFixVsTriageDispositionRouting(t *testing.T) {
 				Evidence:    "SIGABRT x2",
 			},
 			{
+				Title:       "Quick vertical swipe on drag handle pauses ScrollView momentarily",
+				Severity:    "minor",
+				Disposition: "auto_fix",
+				Area:        "Routine",
+				ReproSteps:  "Swipe vertically starting on drag handle",
+				Expected:    "Scrolls smoothly",
+				Actual:      "Requires starting swipe off the handle",
+				Evidence:    "video x2",
+			},
+			{
 				Title:       "Header date picker stays expanded after switching tabs",
-				Severity:    "low",
+				Severity:    "trivial",
 				Disposition: "triage",
 				Area:        "Quick Frame",
 				ReproSteps:  "Open date picker, switch to Catalog, switch back",
@@ -261,7 +282,7 @@ func TestExploratoryFlow_AutoFixVsTriageDispositionRouting(t *testing.T) {
 				BaseBranch:  "main",
 				GitRemote:   "http://forgejo.test/sachin/polestr.git",
 				CodeRunner:  "macos",
-				Exploratory: linear.ExploratoryConfig{Enabled: true},
+				Exploratory: linear.ExploratoryConfig{Enabled: true, MaxBugsPerRun: 5},
 			},
 		},
 	}
@@ -270,23 +291,98 @@ func TestExploratoryFlow_AutoFixVsTriageDispositionRouting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runTestExploratoryDAG: %v", err)
 	}
-	if len(lin.CreatedIssues) != 2 {
-		t.Fatalf("createdIssues len = %d, want 2: %+v", len(lin.CreatedIssues), lin.CreatedIssues)
+	if len(lin.CreatedIssues) != 4 {
+		t.Fatalf("createdIssues len = %d, want 4: %+v", len(lin.CreatedIssues), lin.CreatedIssues)
 	}
-	if lin.CreatedIssues[0].StateName != "Todo" {
-		t.Fatalf("auto_fix issue state = %q, want Todo", lin.CreatedIssues[0].StateName)
+	// Sorted by severity: critical (triage) -> major (auto_fix) -> minor (noted) -> trivial (triage)
+	if lin.CreatedIssues[0].StateName != "Backlog" || !strings.Contains(lin.CreatedIssues[0].Description, "`triage`") || !slices.Equal(lin.CreatedIssues[0].LabelNames, []string{"Bug", "Critical"}) || lin.CreatedIssues[0].Priority != 1 {
+		t.Fatalf("critical triage issue = %+v", lin.CreatedIssues[0])
 	}
-	if lin.CreatedIssues[1].StateName != "Backlog" || !strings.Contains(lin.CreatedIssues[1].Description, "`triage`") {
-		t.Fatalf("triage issue = %+v, want Backlog with triage marker", lin.CreatedIssues[1])
+	if lin.CreatedIssues[1].StateName != "Todo" || !slices.Equal(lin.CreatedIssues[1].LabelNames, []string{"Bug", "Major"}) || lin.CreatedIssues[1].Priority != 2 {
+		t.Fatalf("major auto_fix issue = %+v", lin.CreatedIssues[1])
+	}
+	if lin.CreatedIssues[2].StateName != "Backlog" || !strings.Contains(lin.CreatedIssues[2].Description, "`noted`") || !slices.Equal(lin.CreatedIssues[2].LabelNames, []string{"Bug", "Minor"}) || lin.CreatedIssues[2].Priority != 3 {
+		t.Fatalf("minor noted issue = %+v", lin.CreatedIssues[2])
+	}
+	if lin.CreatedIssues[3].StateName != "Backlog" || !strings.Contains(lin.CreatedIssues[3].Description, "`triage`") || !slices.Equal(lin.CreatedIssues[3].LabelNames, []string{"Bug", "Trivial"}) || lin.CreatedIssues[3].Priority != 4 {
+		t.Fatalf("trivial triage issue = %+v", lin.CreatedIssues[3])
 	}
 	if len(triggered) != 1 || !strings.Contains(triggered[0].Title, "Move picker crashes") {
-		t.Fatalf("triggered bug-flow = %+v, want only auto_fix bug", triggered)
+		t.Fatalf("triggered bug-flow = %+v, want only major auto_fix bug", triggered)
 	}
 	traceJoined := strings.Join(out.Trace, ",")
-	if !strings.Contains(traceJoined, "filed:polestr:") || !strings.Contains(traceJoined, "triaged:polestr:") {
-		t.Fatalf("Trace = %v, want both filed and triaged entries", out.Trace)
+	for _, want := range []string{"filed:polestr:", "triaged:polestr:", "noted:polestr:"} {
+		if !strings.Contains(traceJoined, want) {
+			t.Fatalf("Trace = %v, want %q", out.Trace, want)
+		}
 	}
 	if got := loadExploratoryProjectCursor(trajDir, "polestr").LastExploredSHA; got != "sha-new-99" {
 		t.Fatalf("cursor = %q, want sha-new-99", got)
+	}
+}
+
+func TestExploratoryFlow_MinorOnlyBugsSkipTriggerAndTestingEnsure(t *testing.T) {
+	lin := &flowtest.FakeLinearClient{
+		ProjectTargets: map[string]linear.ProjectTarget{
+			"polestr": {TeamID: "team-sac", ProjectID: "proj-polestr"},
+		},
+	}
+	report := exploratoryReport{
+		Summary:     "Found only a minor polish issue",
+		AreasTested: []string{"Routine tab"},
+		Bugs: []exploratoryCandidateBug{
+			{
+				Title:       "Minor spacing quirk in empty routine banner",
+				Severity:    "minor",
+				Disposition: "auto_fix",
+				Area:        "Routine",
+				ReproSteps:  "Delete last move",
+				Expected:    "12pt gap",
+				Actual:      "8pt gap",
+				Evidence:    "screenshot x2",
+			},
+		},
+	}
+	macSandbox := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			if call.Stage == "exploratory-checkout" {
+				return microvm.Result{ID: "job-clone", State: "completed", Stdout: "HEAD_SHA=sha-minor-1\n"}, nil
+			}
+			return microvm.Result{
+				ID:     "job-explore",
+				State:  "completed",
+				Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(flowtest.MustJSON(t, report))}),
+			}, nil
+		},
+	}
+	rt := workflowrt.Runtime{
+		Sandbox:       macSandbox,
+		MacOSSandbox:  macSandbox,
+		Linear:        lin,
+		Prompts:       flowtest.MustTestPrompts(t),
+		TrajectoryDir: t.TempDir(),
+		Projects: map[string]linear.ProjectConfig{
+			"polestr": {
+				Repo:        "sachin/polestr",
+				BaseBranch:  "main",
+				GitRemote:   "http://forgejo.test/sachin/polestr.git",
+				CodeRunner:  "macos",
+				Exploratory: linear.ExploratoryConfig{Enabled: true},
+			},
+		},
+	}
+
+	out, err := runTestExploratoryDAG(&flowtest.FakeDurableContext{}, workflowrt.ExploratoryFlowInput{}, rt)
+	if err != nil {
+		t.Fatalf("minor-only run should succeed without TriggerBugFlow: %v", err)
+	}
+	if len(lin.EnsuredStates) != 0 {
+		t.Fatalf("expected 0 EnsureTeamWorkflowState calls for minor-only bugs, got %+v", lin.EnsuredStates)
+	}
+	if len(lin.CreatedIssues) != 1 || lin.CreatedIssues[0].StateName != "Backlog" || !slices.Equal(lin.CreatedIssues[0].LabelNames, []string{"Bug", "Minor"}) {
+		t.Fatalf("unexpected created issues: %+v", lin.CreatedIssues)
+	}
+	if len(out.Projects[0].FiledIssues) != 1 || out.Projects[0].FiledIssues[0].Disposition != "noted" || out.Projects[0].FiledIssues[0].BugFlowRunID != "" {
+		t.Fatalf("unexpected FiledIssues: %+v", out.Projects[0].FiledIssues)
 	}
 }

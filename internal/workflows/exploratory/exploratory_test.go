@@ -497,10 +497,10 @@ func TestExploratoryExploreAndFileFilteringSortingDedupAndDispatch(t *testing.T)
 						{Title: "Missing repro steps bug", Severity: "critical", Area: "cli", ReproSteps: "  \n ", Expected: "ok", Actual: "err", Evidence: "log"},
 						{Title: "  nil-pointer dereference on empty batch! ", Severity: "critical", Area: "worker", ReproSteps: "call ProcessBatch(nil)", Expected: "no panic", Actual: "panic", Evidence: "stack"},
 						{Title: "[Bug] Webhook timestamp replay window off by one in linear/webhook.go", Severity: "critical", Area: "linear", ReproSteps: "send boundary ts", Expected: "accept", Actual: "reject", Evidence: "401"},
-						{Title: "Minor CLI usage alignment glitch", Severity: "low", Area: "cli", ReproSteps: "hatchery --help", Expected: "aligned", Actual: "misaligned", Evidence: "stdout"},
-						{Title: "Timeout duration truncated on sub-second values", Severity: "medium", Area: "config", ReproSteps: "set timeout=500ms", Expected: "500ms", Actual: "0s", Evidence: "parsed=0s"},
-						{Title: "Stream parser drops final line without trailing newline", Severity: "high", Area: "trajectory", ReproSteps: "feed NDJSON without EOF newline", Expected: "parsed", Actual: "dropped", Evidence: "steps=0"},
-						{Title: "stream parser drops final line without trailing newline!", Severity: "medium", Area: "trajectory", ReproSteps: "duplicate in batch", Expected: "parsed", Actual: "dropped", Evidence: "dup"},
+						{Title: "Minor CLI usage alignment glitch", Severity: "trivial", Area: "cli", ReproSteps: "hatchery --help", Expected: "aligned", Actual: "misaligned", Evidence: "stdout"},
+						{Title: "Timeout duration truncated on sub-second values", Severity: "minor", Area: "config", ReproSteps: "set timeout=500ms", Expected: "500ms", Actual: "0s", Evidence: "parsed=0s"},
+						{Title: "Stream parser drops final line without trailing newline", Severity: "major", Area: "trajectory", ReproSteps: "feed NDJSON without EOF newline", Expected: "parsed", Actual: "dropped", Evidence: "steps=0"},
+						{Title: "stream parser drops final line without trailing newline!", Severity: "minor", Area: "trajectory", ReproSteps: "duplicate in batch", Expected: "parsed", Actual: "dropped", Evidence: "dup"},
 						{
 							Title:          "Sandbox runner leaks file descriptor on failed VM boot",
 							Severity:       "critical",
@@ -570,7 +570,8 @@ func TestExploratoryExploreAndFileFilteringSortingDedupAndDispatch(t *testing.T)
 		t.Fatalf("unexpected ensuredStates: %+v", lin.EnsuredStates)
 	}
 
-	// Verify top 3 deduplicated bugs sorted by severity (critical -> high -> medium) were created in Todo with Bug label.
+	// Verify top 3 deduplicated bugs sorted by severity (critical -> major -> minor) were created with Bug + Severity labels,
+	// with only critical & major routed to Todo and minor noted in Backlog.
 	if len(lin.CreatedIssues) != 3 {
 		t.Fatalf("createdIssues len = %d, want 3: %+v", len(lin.CreatedIssues), lin.CreatedIssues)
 	}
@@ -580,6 +581,12 @@ func TestExploratoryExploreAndFileFilteringSortingDedupAndDispatch(t *testing.T)
 		"Timeout duration truncated on sub-second values",
 	}
 	wantPriorities := []int{1, 2, 3}
+	wantStates := []string{"Todo", "Todo", "Backlog"}
+	wantLabels := [][]string{
+		{"Bug", "Critical"},
+		{"Bug", "Major"},
+		{"Bug", "Minor"},
+	}
 	for i, created := range lin.CreatedIssues {
 		if created.Title != wantTitles[i] {
 			t.Fatalf("createdIssues[%d].Title = %q, want %q", i, created.Title, wantTitles[i])
@@ -587,8 +594,8 @@ func TestExploratoryExploreAndFileFilteringSortingDedupAndDispatch(t *testing.T)
 		if created.Priority != wantPriorities[i] {
 			t.Fatalf("createdIssues[%d].Priority = %d, want %d", i, created.Priority, wantPriorities[i])
 		}
-		if created.StateName != "Todo" || !slices.Equal(created.LabelNames, []string{"Bug"}) {
-			t.Fatalf("createdIssues[%d] state/labels = (%q, %v)", i, created.StateName, created.LabelNames)
+		if created.StateName != wantStates[i] || !slices.Equal(created.LabelNames, wantLabels[i]) {
+			t.Fatalf("createdIssues[%d] state/labels = (%q, %v), want (%q, %v)", i, created.StateName, created.LabelNames, wantStates[i], wantLabels[i])
 		}
 	}
 	firstBody := lin.CreatedIssues[0].Description
@@ -605,10 +612,13 @@ func TestExploratoryExploreAndFileFilteringSortingDedupAndDispatch(t *testing.T)
 			t.Fatalf("formatted issue body missing %q:\n%s", wantSection, firstBody)
 		}
 	}
+	if !strings.Contains(lin.CreatedIssues[2].Description, "- **Disposition:** `noted` (`minor` severity") {
+		t.Fatalf("minor issue body missing noted disposition explanation:\n%s", lin.CreatedIssues[2].Description)
+	}
 
-	// Verify triggerBugFlow dispatched once per filed issue with WaitForHuman=true and AutoMerge=true.
-	if len(triggered) != 3 {
-		t.Fatalf("triggered len = %d, want 3", len(triggered))
+	// Verify triggerBugFlow dispatched ONLY for critical and major bugs (not minor), with WaitForHuman=true and AutoMerge=true.
+	if len(triggered) != 2 {
+		t.Fatalf("triggered len = %d, want 2 (critical + major only): %+v", len(triggered), triggered)
 	}
 	for i, trig := range triggered {
 		wantID := fmt.Sprintf("SAC-%d", 501+i)
@@ -618,13 +628,27 @@ func TestExploratoryExploreAndFileFilteringSortingDedupAndDispatch(t *testing.T)
 	}
 
 	ps := state.Projects[0]
-	if len(ps.FiledIssues) != 3 || ps.FiledIssues[0].IssueID != "SAC-501" || ps.FiledIssues[0].BugFlowRunID != "run-sac-501" {
+	if len(ps.FiledIssues) != 3 ||
+		ps.FiledIssues[0].IssueID != "SAC-501" || ps.FiledIssues[0].Severity != "critical" || ps.FiledIssues[0].Disposition != "auto_fix" || ps.FiledIssues[0].BugFlowRunID != "run-sac-501" ||
+		ps.FiledIssues[1].IssueID != "SAC-502" || ps.FiledIssues[1].Severity != "major" || ps.FiledIssues[1].Disposition != "auto_fix" || ps.FiledIssues[1].BugFlowRunID != "run-sac-502" ||
+		ps.FiledIssues[2].IssueID != "SAC-503" || ps.FiledIssues[2].Severity != "minor" || ps.FiledIssues[2].Disposition != "noted" || ps.FiledIssues[2].BugFlowRunID != "" {
 		t.Fatalf("unexpected FiledIssues: %+v", ps.FiledIssues)
 	}
 
-	// Also verify priority mapping for low and default severities.
-	if workflowrt.MapBugSeverityToLinearPriority("low") != 4 || workflowrt.MapBugSeverityToLinearPriority("unknown") != 3 {
-		t.Fatal("unexpected severity priority mapping for low/default")
+	// Verify priority mapping for both critical/major/minor/trivial and legacy high/medium/low severities.
+	for sev, wantPrio := range map[string]int{
+		"critical": 1,
+		"major":    2,
+		"high":     2,
+		"minor":    3,
+		"medium":   3,
+		"trivial":  4,
+		"low":      4,
+		"unknown":  3,
+	} {
+		if got := workflowrt.MapBugSeverityToLinearPriority(sev); got != wantPrio {
+			t.Fatalf("MapBugSeverityToLinearPriority(%q) = %d, want %d", sev, got, wantPrio)
+		}
 	}
 }
 

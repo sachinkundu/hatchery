@@ -789,6 +789,11 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			"read_file",
 			`"auto_fix"`,
 			`"triage"`,
+			`"critical"`,
+			`"major"`,
+			`"minor"`,
+			`"trivial"`,
+			`only auto-dispatches`,
 		} {
 			if !strings.Contains(iosExp, want) {
 				t.Errorf("iOS ExploratoryTester missing %q\ngot:\n%s", want, iosExp)
@@ -1100,7 +1105,7 @@ func TestJSONSchemas(t *testing.T) {
 				t.Errorf("bugs.items.properties[%q] = %+v (ok=%v)", prop, p, ok)
 			}
 		}
-		if want := []string{"critical", "high", "medium", "low"}; !slices.Equal(bugs.Items.Properties["severity"].Enum, want) {
+		if want := []string{"critical", "major", "minor", "trivial"}; !slices.Equal(bugs.Items.Properties["severity"].Enum, want) {
 			t.Fatalf("severity.enum = %v, want %v", bugs.Items.Properties["severity"].Enum, want)
 		}
 		suspected := bugs.Items.Properties["suspected_files"]

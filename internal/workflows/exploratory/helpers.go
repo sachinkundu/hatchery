@@ -54,6 +54,12 @@ type bugVerifyBatch struct {
 const (
 	exploratoryDispositionAutoFix = "auto_fix"
 	exploratoryDispositionTriage  = "triage"
+	exploratoryDispositionNoted   = "noted"
+
+	exploratorySeverityCritical = "critical"
+	exploratorySeverityMajor    = "major"
+	exploratorySeverityMinor    = "minor"
+	exploratorySeverityTrivial  = "trivial"
 )
 
 type exploratoryCandidateBug struct {
@@ -75,13 +81,50 @@ func (b exploratoryCandidateBug) effectiveDisposition() string {
 	return exploratoryDispositionAutoFix
 }
 
+func (b exploratoryCandidateBug) isAutoFixSeverity() bool {
+	sev := normalizeExploratorySeverity(b.Severity)
+	return sev == exploratorySeverityCritical || sev == exploratorySeverityMajor
+}
+
+func (b exploratoryCandidateBug) shouldAutoFix() bool {
+	return b.effectiveDisposition() == exploratoryDispositionAutoFix && b.isAutoFixSeverity()
+}
+
 func hasAutoFixExploratoryBugs(bugs []exploratoryCandidateBug) bool {
 	for _, b := range bugs {
-		if b.effectiveDisposition() == exploratoryDispositionAutoFix {
+		if b.shouldAutoFix() {
 			return true
 		}
 	}
 	return false
+}
+
+func normalizeExploratorySeverity(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case exploratorySeverityCritical:
+		return exploratorySeverityCritical
+	case exploratorySeverityMajor, "high":
+		return exploratorySeverityMajor
+	case exploratorySeverityMinor, "medium":
+		return exploratorySeverityMinor
+	case exploratorySeverityTrivial, "low":
+		return exploratorySeverityTrivial
+	default:
+		return exploratorySeverityMinor
+	}
+}
+
+func exploratorySeverityLabel(severity string) string {
+	switch normalizeExploratorySeverity(severity) {
+	case exploratorySeverityCritical:
+		return "Critical"
+	case exploratorySeverityMajor:
+		return "Major"
+	case exploratorySeverityTrivial:
+		return "Trivial"
+	default:
+		return "Minor"
+	}
 }
 
 func isIOSAppExplorationProject(cfg linear.ProjectConfig) bool {
@@ -592,7 +635,7 @@ func filterAndRankExploratoryBugs(
 
 func normalizeCandidateBug(b exploratoryCandidateBug) exploratoryCandidateBug {
 	b.Title = strings.TrimSpace(b.Title)
-	b.Severity = strings.ToLower(strings.TrimSpace(b.Severity))
+	b.Severity = normalizeExploratorySeverity(b.Severity)
 	b.Disposition = b.effectiveDisposition()
 	b.Area = strings.TrimSpace(b.Area)
 	b.ReproSteps = strings.TrimSpace(b.ReproSteps)
@@ -681,13 +724,13 @@ func hasHighTokenContainment(a, b map[string]struct{}) bool {
 
 func bugSeverityRank(severity string) int {
 	switch strings.ToLower(strings.TrimSpace(severity)) {
-	case "critical":
+	case exploratorySeverityCritical:
 		return 0
-	case "high":
+	case exploratorySeverityMajor, "high":
 		return 1
-	case "medium":
+	case exploratorySeverityMinor, "medium":
 		return 2
-	case "low":
+	case exploratorySeverityTrivial, "low":
 		return 3
 	default:
 		return 4
@@ -771,10 +814,13 @@ func formatVerifyEscalatedComment(baseBranch, headSHA string, attempt, maxAttemp
 
 func formatExploratoryBugIssueBody(bug exploratoryCandidateBug, baseBranch, headSHA string) string {
 	var b strings.Builder
-	sev := cmp.Or(bug.Severity, "medium")
+	sev := normalizeExploratorySeverity(bug.Severity)
 	fmt.Fprintf(&b, "- **Severity:** `%s`\n", sev)
-	if bug.effectiveDisposition() == exploratoryDispositionTriage {
+	switch {
+	case bug.effectiveDisposition() == exploratoryDispositionTriage:
 		b.WriteString("- **Disposition:** `triage` (filed to Backlog for human review; `bug-flow` not auto-dispatched)\n")
+	case !bug.isAutoFixSeverity():
+		fmt.Fprintf(&b, "- **Disposition:** `noted` (`%s` severity — filed to Backlog; only `critical` and `major` bugs auto-dispatch `bug-flow`)\n", sev)
 	}
 	if bug.Area != "" {
 		fmt.Fprintf(&b, "- **Area:** %s\n", bug.Area)

@@ -81,7 +81,7 @@ const (
           },
           "severity": {
             "type": "string",
-            "enum": ["critical", "high", "medium", "low"]
+            "enum": ["critical", "major", "minor", "trivial"]
           },
           "disposition": {
             "type": "string",

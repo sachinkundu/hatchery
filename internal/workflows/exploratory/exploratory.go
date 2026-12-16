@@ -514,10 +514,11 @@ func fileSingleExploratoryBug(
 	projState *exploratoryProjectState,
 	trace *[]string,
 ) error {
-	disposition := bug.effectiveDisposition()
-	stateName := "Todo"
-	if disposition == exploratoryDispositionTriage {
-		stateName = "Backlog"
+	sev := normalizeExploratorySeverity(bug.Severity)
+	autoFix := bug.shouldAutoFix()
+	stateName := "Backlog"
+	if autoFix {
+		stateName = "Todo"
 	}
 
 	body := formatExploratoryBugIssueBody(bug, projState.BaseBranch, projState.HeadSHA)
@@ -527,8 +528,8 @@ func fileSingleExploratoryBug(
 		Title:       bug.Title,
 		Description: body,
 		StateName:   stateName,
-		LabelNames:  []string{"Bug"},
-		Priority:    workflowrt.MapBugSeverityToLinearPriority(bug.Severity),
+		LabelNames:  []string{"Bug", exploratorySeverityLabel(sev)},
+		Priority:    workflowrt.MapBugSeverityToLinearPriority(sev),
 	})
 	if err != nil {
 		return fmt.Errorf("explore-and-file: create Linear issue %q: %w", bug.Title, err)
@@ -537,7 +538,10 @@ func fileSingleExploratoryBug(
 	issueID := cmp.Or(strings.TrimSpace(created.Identifier), strings.TrimSpace(created.ID))
 
 	var runID string
-	if disposition == exploratoryDispositionAutoFix {
+	filedDisposition := exploratoryDispositionNoted
+	switch {
+	case autoFix:
+		filedDisposition = exploratoryDispositionAutoFix
 		runID, err = rt.TriggerBugFlow(ctx, buildProjectBugTriggerPayload(sel.Config, created))
 		if err != nil {
 			return fmt.Errorf("explore-and-file: trigger bug-flow for %s: %w", issueID, err)
@@ -546,15 +550,18 @@ func fileSingleExploratoryBug(
 			projState.TriggeredRuns = append(projState.TriggeredRuns, runID)
 		}
 		*trace = append(*trace, fmt.Sprintf("filed:%s:%s", sel.Name, issueID))
-	} else {
+	case bug.effectiveDisposition() == exploratoryDispositionTriage:
+		filedDisposition = exploratoryDispositionTriage
 		*trace = append(*trace, fmt.Sprintf("triaged:%s:%s", sel.Name, issueID))
+	default:
+		*trace = append(*trace, fmt.Sprintf("noted:%s:%s", sel.Name, issueID))
 	}
 
 	projState.FiledIssues = append(projState.FiledIssues, exploratoryFiledIssue{
 		IssueID:      issueID,
 		Title:        created.Title,
-		Severity:     bug.Severity,
-		Disposition:  disposition,
+		Severity:     sev,
+		Disposition:  filedDisposition,
 		IssueURL:     created.URL,
 		BugFlowRunID: runID,
 	})

@@ -33,11 +33,11 @@ func MapBugSeverityToLinearPriority(severity string) int {
 	switch strings.ToLower(strings.TrimSpace(severity)) {
 	case "critical":
 		return 1
-	case "high":
+	case "major", "high":
 		return 2
-	case "medium":
+	case "minor", "medium":
 		return 3
-	case "low":
+	case "trivial", "low":
 		return 4
 	default:
 		return 3
