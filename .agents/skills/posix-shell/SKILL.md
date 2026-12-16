@@ -25,8 +25,9 @@ Write scripts that behave identically under BusyBox `ash`, Debian `dash`, macOS 
 `set -e` is **disabled** in three easy-to-miss places:
 
 1. **Left-hand side of `&&` and `||`, and negated `!` commands:**
-   - Inside `if cond; then a && b; fi`, a failure in `a` does **not** trigger `set -e` — `a && b` evaluates to non-zero, and if it is the last command before `fi` (or part of another `&&`/`||` chain), control flow or exit status can silently diverge from expectations.
-   - Prefer explicit statements and `if` blocks over chained `&&` / `||`:
+   - Only the last command of an `&&`/`||` list can trigger `set -e`. A failure in an earlier element is swallowed.
+   - Inside `if cond; then a && b; fi`, a failure in `a` does **not** trigger `set -e` — `a && b` simply stops before `b`, and when it is not a standalone command or is followed by other logic/conditionals, failures can silently slip past `set -e` (whereas if `a && b` is the last command of a script or function and `a` fails, the script/function still exits non-zero).
+   - Prefer explicit newline-separated statements inside `if` blocks over chained `&&` / `||`:
      ```sh
      # Prefer:
      if [ -f "$cfg" ]; then

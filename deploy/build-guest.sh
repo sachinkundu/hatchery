@@ -326,14 +326,25 @@ install_shellcheck() {
 
     local version="${HATCHERY_SHELLCHECK_VERSION:-v0.10.0}"
     local url="${HATCHERY_SHELLCHECK_URL:-https://github.com/koalaman/shellcheck/releases/download/${version}/shellcheck-${version}.linux.x86_64.tar.xz}"
-    local expected_sha256="${HATCHERY_SHELLCHECK_SHA256-6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87}"
+    local expected_sha256="${HATCHERY_SHELLCHECK_SHA256:-6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87}"
     local archive="$stage/shellcheck.tar.xz"
-    curl -fsSL -o "$archive" "$url"
-    if [[ -n "$expected_sha256" ]]; then
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$archive" "$url"
+    if [[ "${HATCHERY_SHELLCHECK_INSECURE_SKIP_SHA256:-0}" == "1" ]]; then
+        echo "WARNING: skipping shellcheck SHA-256 verification (HATCHERY_SHELLCHECK_INSECURE_SKIP_SHA256=1)" >&2
+    else
+        local verify_ok=0
         if command -v sha256sum >/dev/null 2>&1; then
-            printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c - >/dev/null
+            if printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c - >/dev/null; then
+                verify_ok=1
+            fi
         else
-            printf '%s  %s\n' "$expected_sha256" "$archive" | shasum -a 256 -c - >/dev/null
+            if printf '%s  %s\n' "$expected_sha256" "$archive" | shasum -a 256 -c - >/dev/null; then
+                verify_ok=1
+            fi
+        fi
+        if [[ "$verify_ok" -ne 1 ]]; then
+            echo "shellcheck SHA-256 verification failed for $url (expected $expected_sha256; update HATCHERY_SHELLCHECK_SHA256 when overriding version or URL)" >&2
+            exit 1
         fi
     fi
     mkdir -p "$stage/shellcheck-unpack"

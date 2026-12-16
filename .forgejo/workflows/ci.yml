@@ -71,8 +71,20 @@ jobs:
       - name: ShellCheck lint (checked-in shell scripts)
         run: |
           if ! command -v shellcheck >/dev/null 2>&1; then
-            apt-get update -qq
-            apt-get install -y --no-install-recommends shellcheck
+            if ! command -v xz >/dev/null 2>&1; then
+              apt-get update -qq
+              apt-get install -y --no-install-recommends xz-utils
+            fi
+            sc_version="v0.10.0"
+            sc_sha256="6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87"
+            sc_tmp="$(mktemp -d)"
+            trap 'rm -rf -- "${sc_tmp}"' EXIT
+            curl -fsSL --proto '=https' --tlsv1.2 \
+              "https://github.com/koalaman/shellcheck/releases/download/${sc_version}/shellcheck-${sc_version}.linux.x86_64.tar.xz" \
+              -o "${sc_tmp}/shellcheck.tar.xz"
+            printf '%s  %s\n' "${sc_sha256}" "${sc_tmp}/shellcheck.tar.xz" | sha256sum -c -
+            tar -xJf "${sc_tmp}/shellcheck.tar.xz" -C "${sc_tmp}"
+            install -m 0755 "${sc_tmp}/shellcheck-${sc_version}/shellcheck" /usr/local/bin/shellcheck
           fi
           shellcheck --version
           make shellcheck

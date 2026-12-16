@@ -1,21 +1,25 @@
 package workflowrt
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 )
 
 // BuildShellCheckScriptCommand returns a portable POSIX sh command that
 // validates scriptPath with `shellcheck -S warning` when shellcheck is
-// installed, falling back to `sh -n` syntax checking when shellcheck is
-// unavailable (for example, in an older guest rootfs image). The returned
-// command works both standalone and embedded inside a larger `set -eu` script,
-// failing fast with actionable diagnostics on missing files, syntax errors, or
-// ShellCheck warnings.
+// installed, falling back to syntax-only checking (`bash -n` for bash shebangs
+// when bash is available, otherwise `sh -n`) with a stderr notice when
+// shellcheck is unavailable (for example, in an older guest rootfs image). The
+// returned command works both standalone and embedded inside a larger `set -eu`
+// script, failing fast with actionable diagnostics on missing files, syntax
+// errors, or ShellCheck warnings.
 //
 // scriptPath is treated as a literal filesystem path and single-quoted via
 // ShellQuote.
@@ -33,8 +37,21 @@ func BuildShellCheckScriptCommand(scriptPath string) string {
 		`    exit 1`,
 		`  fi`,
 		`else`,
-		fmt.Sprintf(`  if ! sh -n -- %s; then`, quoted),
-		fmt.Sprintf(`    printf 'POSIX syntax check (sh -n) failed for %%s (shellcheck not installed)\n' %s >&2`, quoted),
+		`  _sc_shebang=""`,
+		fmt.Sprintf(`  IFS= read -r _sc_shebang < %s || true`, quoted),
+		`  _sc_cr=$(printf '\r')`,
+		`  _sc_shebang=${_sc_shebang%"$_sc_cr"}`,
+		`  _sc_shell="sh"`,
+		`  case "$_sc_shebang" in`,
+		`    '#!'*/bash|'#!'*/bash[[:space:]]*|'#!'*[[:space:]]bash|'#!'*[[:space:]]bash[[:space:]]*)`,
+		`      if command -v bash >/dev/null 2>&1; then`,
+		`        _sc_shell="bash"`,
+		`      fi`,
+		`      ;;`,
+		`  esac`,
+		fmt.Sprintf(`  printf 'note: shellcheck not installed; running syntax-only check (%%s -n) on %%s\n' "$_sc_shell" %s >&2`, quoted),
+		fmt.Sprintf(`  if ! "$_sc_shell" -n -- %s; then`, quoted),
+		fmt.Sprintf(`    printf 'syntax check (%%s -n) failed for %%s (shellcheck not installed)\n' "$_sc_shell" %s >&2`, quoted),
 		`    exit 1`,
 		`  fi`,
 		`fi`,
@@ -43,17 +60,20 @@ func BuildShellCheckScriptCommand(scriptPath string) string {
 }
 
 // ValidateShellScript validates a local shell script at scriptPath using
-// `shellcheck -S warning` when shellcheck is on PATH, falling back to `sh -n`
-// when shellcheck is not installed. It returns nil on success or a descriptive
-// error containing the tool's diagnostics on failure.
+// `shellcheck -S warning` when shellcheck is on PATH, falling back to
+// shebang-aware syntax checking (`bash -n` for bash shebangs when bash is
+// installed, otherwise `sh -n`) with a stderr notice when shellcheck is not
+// installed. It returns nil on success or a descriptive error containing the
+// tool's diagnostics on failure.
 func ValidateShellScript(ctx context.Context, scriptPath string) error {
-	return validateShellScriptWithLookPath(ctx, scriptPath, exec.LookPath)
+	return validateShellScriptWithDeps(ctx, scriptPath, exec.LookPath, os.Stderr)
 }
 
-func validateShellScriptWithLookPath(
+func validateShellScriptWithDeps(
 	ctx context.Context,
 	scriptPath string,
 	lookPath func(string) (string, error),
+	stderr io.Writer,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -74,8 +94,11 @@ func validateShellScriptWithLookPath(
 	if err != nil {
 		return fmt.Errorf("shellcheck validation failed for %s: %w", trimmed, err)
 	}
+	if toolName != "shellcheck" && stderr != nil {
+		_, _ = fmt.Fprintf(stderr, "note: shellcheck not installed; running syntax-only check (%s) on %s\n", toolName, trimmed)
+	}
 
-	cmd := exec.CommandContext(ctx, cmdPath, args...) //nolint:gosec // G204: cmdPath comes from LookPath ("shellcheck" or "sh") and scriptPath is stat-validated after "--"
+	cmd := exec.CommandContext(ctx, cmdPath, args...) //nolint:gosec // G204: cmdPath comes from LookPath ("shellcheck", "bash", or "sh") and scriptPath is stat-validated after "--"
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil {
 		detail := strings.TrimSpace(string(out))
@@ -99,9 +122,59 @@ func resolveShellCheckCommand(
 		return "", "", nil, fmt.Errorf("lookup shellcheck: %w", lookErr)
 	}
 
+	if hasBashShebang(scriptPath) {
+		bashPath, bashErr := lookPath("bash")
+		if bashErr == nil && strings.TrimSpace(bashPath) != "" {
+			return "bash -n", bashPath, []string{"-n", "--", scriptPath}, nil
+		}
+		if bashErr != nil && !errors.Is(bashErr, exec.ErrNotFound) {
+			return "", "", nil, fmt.Errorf("lookup bash: %w", bashErr)
+		}
+	}
+
 	shPath, shErr := lookPath("sh")
 	if shErr != nil {
 		return "", "", nil, fmt.Errorf("shellcheck not found and sh fallback unavailable: %w", shErr)
 	}
 	return "sh -n", shPath, []string{"-n", "--", scriptPath}, nil
+}
+
+func hasBashShebang(scriptPath string) bool {
+	f, err := os.Open(scriptPath) //nolint:gosec // G304: scriptPath was stat-validated by caller
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+
+	line, readErr := bufio.NewReader(f).ReadString('\n')
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return false
+	}
+	return isBashShebangLine(line)
+}
+
+func isBashShebangLine(line string) bool {
+	trimmed := strings.TrimSpace(strings.TrimRight(line, "\r\n"))
+	rest, ok := strings.CutPrefix(trimmed, "#!")
+	if !ok {
+		return false
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return false
+	}
+	interp := path.Base(fields[0])
+	if interp == "bash" {
+		return true
+	}
+	if interp != "env" {
+		return false
+	}
+	for _, tok := range fields[1:] {
+		if strings.HasPrefix(tok, "-") || strings.Contains(tok, "=") {
+			continue
+		}
+		return path.Base(tok) == "bash"
+	}
+	return false
 }
