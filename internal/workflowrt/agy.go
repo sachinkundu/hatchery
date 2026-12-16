@@ -1594,7 +1594,7 @@ const (
 )
 
 func shouldAttachMobbinCredential(state *DevFlowState, stage, runner string) bool {
-	if state == nil || !state.HasIOSMobbinUIDesign() {
+	if state == nil || !state.HasMobbinUIDesign() {
 		return false
 	}
 	if cmp.Or(strings.TrimSpace(runner), models.RunnerAgy) != models.RunnerAgy {
@@ -1976,12 +1976,14 @@ func (rt Runtime) RenderPrompt(name prompts.Name, data any) (string, error) {
 	if rt.Prompts == nil {
 		return "", fmt.Errorf("prompt renderer is not configured (needed for %q)", name)
 	}
-	return rt.Prompts.Render(name, data)
+	return rt.Prompts.Render(name, refreshPackContextFromRuntime(rt, name, data))
 }
 
 func (s DevFlowState) ProposerPromptData(feedback string) prompts.ProposerData {
 	s.EnsureOpenSpecDefaults()
+	uiEnabled := s.HasMobbinUIDesign()
 	return prompts.ProposerData{
+		PackContext:        s.promptPackContext(prompts.Proposer),
 		IssueID:            s.IssueID,
 		Title:              s.Title,
 		IssueDescription:   s.IssueDescription,
@@ -1995,7 +1997,8 @@ func (s DevFlowState) ProposerPromptData(feedback string) prompts.ProposerData {
 		CodeRunner:         s.CodeRunner,
 		VerifyCommand:      s.VerifyCommand,
 		Feedback:           feedback,
-		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:    uiEnabled,
+		IOSUIDesignEnabled: uiEnabled,
 		DesignSystemPath:   s.UIDesign.DesignSystemPath,
 		ScreensPath:        s.UIDesign.ScreensPath,
 		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
@@ -2005,7 +2008,9 @@ func (s DevFlowState) ProposerPromptData(feedback string) prompts.ProposerData {
 
 func (s DevFlowState) ProposalReviewerPromptData() prompts.ProposalReviewerData {
 	s.EnsureOpenSpecDefaults()
+	uiEnabled := s.HasMobbinUIDesign()
 	return prompts.ProposalReviewerData{
+		PackContext:        s.promptPackContext(prompts.ProposalReviewer),
 		IssueID:            s.IssueID,
 		Title:              s.Title,
 		IssueDescription:   s.IssueDescription,
@@ -2014,7 +2019,8 @@ func (s DevFlowState) ProposalReviewerPromptData() prompts.ProposalReviewerData 
 		BaseBranch:         s.BaseBranch,
 		ChangeID:           s.ChangeID,
 		ChangeDir:          s.ChangeDir,
-		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:    uiEnabled,
+		IOSUIDesignEnabled: uiEnabled,
 		DesignSystemPath:   s.UIDesign.DesignSystemPath,
 		ScreensPath:        s.UIDesign.ScreensPath,
 		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
@@ -2024,7 +2030,9 @@ func (s DevFlowState) ProposalReviewerPromptData() prompts.ProposalReviewerData 
 
 func (s DevFlowState) DesignerPromptData(feedback string) prompts.DesignerData {
 	s.EnsureOpenSpecDefaults()
+	uiEnabled := s.HasMobbinUIDesign()
 	return prompts.DesignerData{
+		PackContext:        s.promptPackContext(prompts.Designer),
 		IssueID:            s.IssueID,
 		Title:              s.Title,
 		IssueDescription:   s.IssueDescription,
@@ -2038,7 +2046,8 @@ func (s DevFlowState) DesignerPromptData(feedback string) prompts.DesignerData {
 		CodeRunner:         s.CodeRunner,
 		VerifyCommand:      s.VerifyCommand,
 		Feedback:           feedback,
-		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:    uiEnabled,
+		IOSUIDesignEnabled: uiEnabled,
 		DesignSystemPath:   s.UIDesign.DesignSystemPath,
 		ScreensPath:        s.UIDesign.ScreensPath,
 		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
@@ -2049,7 +2058,9 @@ func (s DevFlowState) DesignerPromptData(feedback string) prompts.DesignerData {
 
 func (s DevFlowState) DesignReviewerPromptData() prompts.DesignReviewerData {
 	s.EnsureOpenSpecDefaults()
+	uiEnabled := s.HasMobbinUIDesign()
 	return prompts.DesignReviewerData{
+		PackContext:        s.promptPackContext(prompts.DesignReviewer),
 		IssueID:            s.IssueID,
 		Title:              s.Title,
 		IssueDescription:   s.IssueDescription,
@@ -2058,7 +2069,8 @@ func (s DevFlowState) DesignReviewerPromptData() prompts.DesignReviewerData {
 		BaseBranch:         s.BaseBranch,
 		ChangeID:           s.ChangeID,
 		ChangeDir:          s.ChangeDir,
-		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:    uiEnabled,
+		IOSUIDesignEnabled: uiEnabled,
 		DesignSystemPath:   s.UIDesign.DesignSystemPath,
 		ScreensPath:        s.UIDesign.ScreensPath,
 		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
@@ -2069,7 +2081,9 @@ func (s DevFlowState) DesignReviewerPromptData() prompts.DesignReviewerData {
 
 func (s DevFlowState) SpecTasksPromptData(feedback string) prompts.SpecTasksData {
 	s.EnsureOpenSpecDefaults()
+	uiEnabled := s.HasMobbinUIDesign()
 	return prompts.SpecTasksData{
+		PackContext:        s.promptPackContext(prompts.SpecTasks),
 		IssueID:            s.IssueID,
 		Title:              s.Title,
 		IssueDescription:   s.IssueDescription,
@@ -2080,9 +2094,12 @@ func (s DevFlowState) SpecTasksPromptData(feedback string) prompts.SpecTasksData
 		ChangeID:           s.ChangeID,
 		ChangeDir:          s.ChangeDir,
 		CodeRunner:         s.CodeRunner,
+		CIMode:             s.EffectiveCIMode(),
 		VerifyCommand:      s.VerifyCommand,
+		FastVerifyCommand:  s.FastVerifyCommand,
 		Feedback:           feedback,
-		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:    uiEnabled,
+		IOSUIDesignEnabled: uiEnabled,
 		DesignSystemPath:   s.UIDesign.DesignSystemPath,
 		ScreensPath:        s.UIDesign.ScreensPath,
 		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
@@ -2093,7 +2110,9 @@ func (s DevFlowState) SpecTasksPromptData(feedback string) prompts.SpecTasksData
 
 func (s DevFlowState) SpecTasksReviewerPromptData() prompts.SpecTasksReviewerData {
 	s.EnsureOpenSpecDefaults()
+	uiEnabled := s.HasMobbinUIDesign()
 	return prompts.SpecTasksReviewerData{
+		PackContext:        s.promptPackContext(prompts.SpecTasksReviewer),
 		IssueID:            s.IssueID,
 		Title:              s.Title,
 		IssueDescription:   s.IssueDescription,
@@ -2102,7 +2121,8 @@ func (s DevFlowState) SpecTasksReviewerPromptData() prompts.SpecTasksReviewerDat
 		BaseBranch:         s.BaseBranch,
 		ChangeID:           s.ChangeID,
 		ChangeDir:          s.ChangeDir,
-		IOSUIDesignEnabled: s.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:    uiEnabled,
+		IOSUIDesignEnabled: uiEnabled,
 		DesignSystemPath:   s.UIDesign.DesignSystemPath,
 		ScreensPath:        s.UIDesign.ScreensPath,
 		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
@@ -2113,7 +2133,9 @@ func (s DevFlowState) SpecTasksReviewerPromptData() prompts.SpecTasksReviewerDat
 
 func (s DevFlowState) DemoPlannerPromptData(feedback string) prompts.DemoPlannerData {
 	s.EnsureOpenSpecDefaults()
+	uiEnabled := s.HasMobbinUIDesign()
 	return prompts.DemoPlannerData{
+		PackContext:              s.promptPackContext(prompts.DemoPlanner),
 		IssueID:                  s.IssueID,
 		Title:                    s.Title,
 		IssueDescription:         s.IssueDescription,
@@ -2125,7 +2147,8 @@ func (s DevFlowState) DemoPlannerPromptData(feedback string) prompts.DemoPlanner
 		ChangeDir:                s.ChangeDir,
 		CodeRunner:               s.CodeRunner,
 		Feedback:                 feedback,
-		IOSUIDesignEnabled:       s.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:          uiEnabled,
+		IOSUIDesignEnabled:       uiEnabled,
 		DesignSystemPath:         s.UIDesign.DesignSystemPath,
 		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
 		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
@@ -2137,7 +2160,9 @@ func (s DevFlowState) DemoPlannerPromptData(feedback string) prompts.DemoPlanner
 
 func (s DevFlowState) DemoVerifierPromptData(cycle int) prompts.DemoVerifierData {
 	s.EnsureOpenSpecDefaults()
+	uiEnabled := s.HasMobbinUIDesign()
 	return prompts.DemoVerifierData{
+		PackContext:              s.promptPackContext(prompts.DemoVerifier),
 		IssueID:                  s.IssueID,
 		Title:                    s.Title,
 		IssueDescription:         s.IssueDescription,
@@ -2150,7 +2175,8 @@ func (s DevFlowState) DemoVerifierPromptData(cycle int) prompts.DemoVerifierData
 		ChangeDir:                s.ChangeDir,
 		CodeRunner:               s.CodeRunner,
 		Cycle:                    cycle,
-		IOSUIDesignEnabled:       s.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:          uiEnabled,
+		IOSUIDesignEnabled:       uiEnabled,
 		DesignSystemPath:         s.UIDesign.DesignSystemPath,
 		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
 		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
@@ -2166,7 +2192,9 @@ func (s DevFlowState) ImplementerPromptData(feedback string) prompts.Implementer
 	if !s.FastTrack && !s.SkipsDemo() && s.ChangeDir != "" {
 		demoPlanFile = s.ChangeDir + "/demo-plan.md"
 	}
+	uiEnabled := s.HasMobbinUIDesign()
 	return prompts.ImplementerData{
+		PackContext:              s.promptPackContext(prompts.Implementer),
 		IssueID:                  s.IssueID,
 		Title:                    s.Title,
 		IssueDescription:         s.IssueDescription,
@@ -2182,7 +2210,8 @@ func (s DevFlowState) ImplementerPromptData(feedback string) prompts.Implementer
 		FastVerifyCommand:        s.FastVerifyCommand,
 		Branch:                   s.Branch,
 		BaseBranch:               s.BaseBranch,
-		IOSUIDesignEnabled:       s.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:          uiEnabled,
+		IOSUIDesignEnabled:       uiEnabled,
 		DesignSystemPath:         s.UIDesign.DesignSystemPath,
 		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
 		HasApprovedDesignMockups: s.HasApprovedDesignMockups,
@@ -2196,40 +2225,45 @@ func (s DevFlowState) ImplementerPromptData(feedback string) prompts.Implementer
 func (s DevFlowState) CodeReviewerPromptData(cycle int) prompts.CodeReviewerData {
 	s.EnsureOpenSpecDefaults()
 	return prompts.CodeReviewerData{
-		IssueID:          s.IssueID,
-		Title:            s.Title,
-		IssueDescription: s.IssueDescription,
-		IssueComments:    s.IssueComments,
-		IssueLinks:       s.IssueLinks,
-		Repo:             s.Repo,
-		PRNumber:         s.PRNumber,
-		PRURL:            s.PRURL,
-		HeadSHA:          s.HeadSHA,
-		ChangeID:         s.ChangeID,
-		ChangeDir:        s.ChangeDir,
-		Branch:           s.Branch,
-		BaseBranch:       s.BaseBranch,
-		Cycle:            cycle,
-		FastTrack:        s.FastTrack,
+		PackContext:       s.promptPackContext(prompts.CodeReviewer),
+		IssueID:           s.IssueID,
+		Title:             s.Title,
+		IssueDescription:  s.IssueDescription,
+		IssueComments:     s.IssueComments,
+		IssueLinks:        s.IssueLinks,
+		Repo:              s.Repo,
+		PRNumber:          s.PRNumber,
+		PRURL:             s.PRURL,
+		HeadSHA:           s.HeadSHA,
+		ChangeID:          s.ChangeID,
+		ChangeDir:         s.ChangeDir,
+		Branch:            s.Branch,
+		BaseBranch:        s.BaseBranch,
+		CIMode:            s.EffectiveCIMode(),
+		FastVerifyCommand: s.FastVerifyCommand,
+		Cycle:             cycle,
+		FastTrack:         s.FastTrack,
 	}
 }
 
 func (s DevFlowState) ArchiverPromptData() prompts.ArchiverData {
 	s.EnsureOpenSpecDefaults()
 	return prompts.ArchiverData{
-		IssueID:    s.IssueID,
-		Title:      s.Title,
-		Repo:       s.Repo,
-		PRURL:      s.PRURL,
-		ChangeID:   s.ChangeID,
-		ChangeDir:  s.ChangeDir,
-		BaseBranch: s.BaseBranch,
+		PackContext: s.promptPackContext(prompts.Archiver),
+		IssueID:     s.IssueID,
+		Title:       s.Title,
+		Repo:        s.Repo,
+		PRURL:       s.PRURL,
+		ChangeID:    s.ChangeID,
+		ChangeDir:   s.ChangeDir,
+		BaseBranch:  s.BaseBranch,
 	}
 }
 
 func (s DevFlowState) CIFixerPromptData(summary, failingLogs, humanGuidance string) prompts.CIFixerData {
 	s.EnsureOpenSpecDefaults()
 	return prompts.CIFixerData{
+		PackContext:       s.promptPackContext(prompts.CIFixer),
 		IssueID:           s.IssueID,
 		Title:             s.Title,
 		ChangeID:          s.ChangeID,
@@ -2252,7 +2286,9 @@ func (s DevFlowState) PRFeedbackPromptData(prFeedback, reviewFeedback, demoFeedb
 	if !s.FastTrack && !s.SkipsDemo() && s.ChangeDir != "" {
 		demoPlanFile = s.ChangeDir + "/demo-plan.md"
 	}
+	uiEnabled := s.HasMobbinUIDesign()
 	return prompts.PRFeedbackData{
+		PackContext:              s.promptPackContext(prompts.PRFeedback),
 		IssueID:                  s.IssueID,
 		Title:                    s.Title,
 		IssueDescription:         s.IssueDescription,
@@ -2271,7 +2307,8 @@ func (s DevFlowState) PRFeedbackPromptData(prFeedback, reviewFeedback, demoFeedb
 		CIMode:                   s.EffectiveCIMode(),
 		VerifyCommand:            s.VerifyCommand,
 		FastVerifyCommand:        s.FastVerifyCommand,
-		IOSUIDesignEnabled:       s.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:          uiEnabled,
+		IOSUIDesignEnabled:       uiEnabled,
 		DesignSystemPath:         s.UIDesign.DesignSystemPath,
 		MobbinCollections:        slices.Clone(s.UIDesign.MobbinCollections),
 		HasApprovedDesignMockups: s.HasApprovedDesignMockups,

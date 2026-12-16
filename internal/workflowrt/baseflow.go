@@ -6,6 +6,9 @@ import (
 	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+
+	"hatchery/internal/packs"
+	"hatchery/internal/prompts"
 )
 
 const (
@@ -204,6 +207,18 @@ func (b BaseFlow) WithLinearForFlow(in DevFlowInput, state DevFlowState) BaseFlo
 func (b BaseFlow) WithProjectImage(image string) BaseFlow {
 	b.Runtime = b.Runtime.WithProjectImage(image)
 	return b
+}
+
+// WithPacks returns a copy of BaseFlow with the given platform pack loader while preserving policies.
+func (b BaseFlow) WithPacks(loader *packs.Loader) BaseFlow {
+	b.Packs = loader
+	return b
+}
+
+// RenderStatePrompt renders stage with data enriched by the 3-part PackContext resolved
+// from state's effective platform and loaded project delta using b's pack loader.
+func (b BaseFlow) RenderStatePrompt(stage prompts.Name, data any, state DevFlowState) (string, error) {
+	return b.RenderStagePrompt(stage, data, state.EffectivePlatform(), state.ProjectDelta)
 }
 
 // WithCodeRunner returns a copy of BaseFlow bound to the state's code runner while preserving policies.
