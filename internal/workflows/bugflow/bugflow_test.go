@@ -167,8 +167,9 @@ func TestBugFlowHappyPathEndToEnd(t *testing.T) {
 			id := fmt.Sprintf("job-%s-%d", call.Stage, call.Cycle)
 			switch call.Stage {
 			case "intake":
-				if !strings.Contains(call.Req.Command, "git fetch origin") ||
-					!strings.Contains(call.Req.Command, "git checkout -B 'hatchery/fix-sac-323' 'origin/main'") {
+				if !strings.Contains(call.Req.Command, "'--fetch-origin'") ||
+					!strings.Contains(call.Req.Command, "'--branch' 'hatchery/fix-sac-323'") ||
+					!strings.Contains(call.Req.Command, "'--start-point' 'origin/main'") {
 					t.Fatalf("unexpected intake clone command:\n%s", call.Req.Command)
 				}
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=base1111\n"}, nil
@@ -846,11 +847,14 @@ func TestBugFlowHelpersAndErrorBranches(t *testing.T) {
 	t.Run("command builders quote and sanitize inputs cleanly", func(t *testing.T) {
 		cloneCmd := buildBugCloneCommand("https://forgejo.local/o'hare/repo.git", "main", "hatchery/fix-1", "O'Hare", "bot@local", "make deps")
 		for _, want := range []string{
-			"git clone --branch 'main' 'https://forgejo.local/o'\\''hare/repo.git' .",
-			"git fetch origin",
-			"git checkout -B 'hatchery/fix-1' 'origin/main'",
-			"git config user.name 'O'\\''Hare'",
-			"git config user.email 'bot@local'",
+			`"${HATCHERY_GIT_BIN:?HATCHERY_GIT_BIN must be set}" git 'clone'`,
+			`'--url' 'https://forgejo.local/o'\''hare/repo.git'`,
+			`'--base' 'main'`,
+			`'--branch' 'hatchery/fix-1'`,
+			`'--fetch-origin'`,
+			`'--start-point' 'origin/main'`,
+			`'--author-name' 'O'\''Hare'`,
+			`'--author-email' 'bot@local'`,
 			"make deps",
 		} {
 			if !strings.Contains(cloneCmd, want) {
@@ -860,7 +864,9 @@ func TestBugFlowHelpersAndErrorBranches(t *testing.T) {
 
 		openCmd := buildBugOpenPRPushCommand("hatchery/fix-1", "main", "SAC-1", "Line one\n  line two\twith tabs")
 		if !strings.Contains(openCmd, "'fix(SAC-1): Line one line two with tabs'") ||
-			!strings.Contains(openCmd, "git push --force-with-lease -u origin 'hatchery/fix-1'") {
+			!strings.Contains(openCmd, "'--force-with-lease'") ||
+			!strings.Contains(openCmd, "'--set-upstream'") ||
+			!strings.Contains(openCmd, "'--require-ahead-of' 'origin/main'") {
 			t.Fatalf("unexpected buildBugOpenPRPushCommand:\n%s", openCmd)
 		}
 		emptyTitleCmd := buildBugOpenPRPushCommand("hatchery/fix-1", "main", "SAC-1", "   ")

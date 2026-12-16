@@ -364,8 +364,8 @@ func TestDevFlowPublishDemo_UnsupportedAttachmentsAndGitExclusions(t *testing.T)
 				t.Errorf("%s command still contains forbidden repo-pollution hack %q:\n%s", name, forbidden, cmd)
 			}
 		}
-		if strings.HasPrefix(name, "push-") && !strings.Contains(cmd, "git add -A && git commit") {
-			t.Errorf("%s command missing clean git add -A:\n%s", name, cmd)
+		if strings.HasPrefix(name, "push-") && !strings.Contains(cmd, `"${HATCHERY_GIT_BIN:?HATCHERY_GIT_BIN must be set}" git 'commit-push'`) {
+			t.Errorf("%s command missing typed gitctrl commit-push:\n%s", name, cmd)
 		}
 	}
 }

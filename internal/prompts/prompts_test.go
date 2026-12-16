@@ -2956,3 +2956,50 @@ func TestForgeCIModeUsesSharedVerificationPolicy(t *testing.T) {
 		})
 	})
 }
+
+func TestPromptTemplatesEnforceAgentReadOnlyGitRule(t *testing.T) {
+	promptsDir := filepath.Join("..", "..", "prompts")
+	entries, err := os.ReadDir(promptsDir)
+	if err != nil {
+		t.Fatalf("read prompts dir: %v", err)
+	}
+	ambiguous := []string{
+		"or leave clean changes ready to commit",
+		"Commit your fix (or leave clean changes ready to commit)",
+		"Commit your repository changes",
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tmpl") {
+			continue
+		}
+		raw, readErr := os.ReadFile(filepath.Join(promptsDir, entry.Name()))
+		if readErr != nil {
+			t.Fatalf("read %s: %v", entry.Name(), readErr)
+		}
+		text := string(raw)
+		for _, phrase := range ambiguous {
+			if strings.Contains(text, phrase) {
+				t.Errorf("prompt %s still contains ambiguous commit wording %q", entry.Name(), phrase)
+			}
+		}
+	}
+
+	mustForbidCommit := []string{
+		"implementer.tmpl",
+		"ci_fixer.tmpl",
+		"pr_feedback.tmpl",
+		"bug_fixer.tmpl",
+		"archiver.tmpl",
+		"compounder.tmpl",
+	}
+	for _, name := range mustForbidCommit {
+		raw, readErr := os.ReadFile(filepath.Join(promptsDir, name))
+		if readErr != nil {
+			t.Fatalf("read %s: %v", name, readErr)
+		}
+		text := string(raw)
+		if !strings.Contains(text, "do **NOT** run `git commit` or `git push`") {
+			t.Errorf("prompt %s missing deterministic no-commit rule", name)
+		}
+	}
+}

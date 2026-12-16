@@ -138,8 +138,8 @@ func TestHandleBugIntake_HydratesAndMaterializesLinearContext(t *testing.T) {
 				t.Fatalf("%s still contains forbidden repo-pollution hack %q:\n%s", name, forbidden, cmd)
 			}
 		}
-		if strings.HasSuffix(name, "-push") && !strings.Contains(cmd, "git add -A && git commit") {
-			t.Fatalf("%s missing clean git add -A:\n%s", name, cmd)
+		if strings.HasSuffix(name, "-push") && !strings.Contains(cmd, `"${HATCHERY_GIT_BIN:?HATCHERY_GIT_BIN must be set}" git 'commit-push'`) {
+			t.Fatalf("%s missing typed gitctrl commit-push:\n%s", name, cmd)
 		}
 	}
 

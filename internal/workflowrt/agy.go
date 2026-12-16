@@ -20,6 +20,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/cockpit"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/jsonrepair"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
@@ -733,7 +734,7 @@ func buildAgyCommand(prompt, mode, jsonSchema string) string {
 		parts = append(parts, fmt.Sprintf(`printf '%%s' %s | base64 -d > "$schema_file"`, ShellQuote(schemaB64)))
 		parts = append(parts, `set -- "$@" --json-schema "$schema_file"`)
 	}
-	parts = append(parts, `agy "$@"`)
+	parts = append(parts, fmt.Sprintf(`%s=1 agy "$@"`, EnvAgentTurn))
 	return strings.Join(parts, "\n")
 }
 
@@ -774,7 +775,7 @@ func BuildOpenCodeCommand(prompt, mode, jsonSchema string) string {
 	}
 	parts = append(parts,
 		`if [ -n "${HATCHERY_MODEL:-}" ]; then set -- "$@" --model "$HATCHERY_MODEL"; fi`,
-		`opencode "$@" "$(cat "$prompt_file")"`,
+		fmt.Sprintf(`%s=1 opencode "$@" "$(cat "$prompt_file")"`, EnvAgentTurn),
 	)
 	if isReadOnly {
 		parts = append(parts,
@@ -844,37 +845,22 @@ func mergeStepCredentials(primary string, extra []string) []string {
 }
 
 func BuildCloneCommand(cloneURL, baseBranch, branch, authorName, authorEmail string) string {
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git clone --branch %s %s .", ShellQuote(baseBranch), ShellQuote(cloneURL)),
-		fmt.Sprintf("git checkout -B %s", ShellQuote(branch)),
-	}
-	if strings.TrimSpace(authorName) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.name %s", ShellQuote(strings.TrimSpace(authorName))))
-	}
-	if strings.TrimSpace(authorEmail) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.email %s", ShellQuote(strings.TrimSpace(authorEmail))))
-	}
-	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
-	return strings.Join(lines, "\n")
+	return BuildGitCloneCommand(gitctrl.CloneOptions{
+		URL:         cloneURL,
+		BaseBranch:  baseBranch,
+		Branch:      branch,
+		AuthorName:  authorName,
+		AuthorEmail: authorEmail,
+	}, "")
 }
 
 func BuildCodeCheckoutCommand(cloneURL, branch, authorName, authorEmail, setupCmd string) string {
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git clone --branch %s %s .", ShellQuote(branch), ShellQuote(cloneURL)),
-	}
-	if strings.TrimSpace(authorName) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.name %s", ShellQuote(strings.TrimSpace(authorName))))
-	}
-	if strings.TrimSpace(authorEmail) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.email %s", ShellQuote(strings.TrimSpace(authorEmail))))
-	}
-	if strings.TrimSpace(setupCmd) != "" {
-		lines = append(lines, strings.TrimSpace(setupCmd))
-	}
-	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
-	return strings.Join(lines, "\n")
+	return BuildGitCloneCommand(gitctrl.CloneOptions{
+		URL:         cloneURL,
+		BaseBranch:  branch,
+		AuthorName:  authorName,
+		AuthorEmail: authorEmail,
+	}, setupCmd)
 }
 
 var (
@@ -969,8 +955,10 @@ func BuildBootstrapOpenSpecCommand(baseBranch, proposalBranch, changeID string) 
 	changeDir := OpenSpecChangeDir(changeID)
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf("git fetch origin %s", ShellQuote(baseBranch)),
-		fmt.Sprintf("git checkout -B %s %s", ShellQuote(proposalBranch), ShellQuote("origin/"+baseBranch)),
+		GitControllerLine(gitctrl.SyncOpenSpecArgs(gitctrl.SyncOpenSpecOptions{
+			BaseBranch: baseBranch,
+			Branch:     proposalBranch,
+		})...),
 		`if [ ! -f openspec/config.yaml ]; then`,
 		`  if command -v openspec >/dev/null 2>&1; then`,
 		`    openspec init --tools none --no-copilot-cloud --force >/dev/null 2>&1 || true`,
@@ -987,7 +975,6 @@ func BuildBootstrapOpenSpecCommand(baseBranch, proposalBranch, changeID string) 
 		fmt.Sprintf(`    mkdir -p %s`, ShellQuote(changeDir)),
 		`  fi`,
 		`fi`,
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}
 	return strings.Join(lines, "\n")
 }
@@ -997,78 +984,33 @@ func scopedOpenSpecChangeDir(changeID, fallbackIssueID string) (string, bool) {
 	if id == "" {
 		id = OpenSpecChangeID(fallbackIssueID)
 	}
-	if id == "" || id == "." || id == ".." || id == "archive" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
-		return "", false
-	}
-	return OpenSpecChangeDir(id), true
-}
-
-func scopedOpenSpecSyncLines(baseBranch, targetBranch, changeDir string, hasChangeDir bool) []string {
-	lines := []string{
-		"set -eu",
-		`carry_dir="${TMPDIR:-/tmp}/hatchery-openspec-carry-$$"`,
-		`carry_cfg="${TMPDIR:-/tmp}/hatchery-openspec-config-$$.yaml"`,
-		`rm -rf "$carry_dir" "$carry_cfg"`,
-		`trap 'rm -rf "$carry_dir" "$carry_cfg"' EXIT`,
-	}
-	if hasChangeDir {
-		lines = append(lines,
-			fmt.Sprintf(`if [ -d %s ]; then mkdir -p "$carry_dir" && cp -a %s "$carry_dir/"; fi`,
-				ShellQuote(changeDir), ShellQuote(changeDir+"/.")),
-		)
-	}
-	lines = append(lines,
-		`if [ -f openspec/config.yaml ]; then cp -a openspec/config.yaml "$carry_cfg"; fi`,
-		fmt.Sprintf("git fetch origin %s", ShellQuote(baseBranch)),
-		"git reset --hard",
-		"git clean -fd",
-		fmt.Sprintf("git checkout -B %s %s", ShellQuote(targetBranch), ShellQuote("origin/"+baseBranch)),
-	)
-	if hasChangeDir {
-		lines = append(lines,
-			fmt.Sprintf(`if [ -d "$carry_dir" ]; then mkdir -p %s && cp -a "$carry_dir/." %s && rm -rf "$carry_dir"; fi`,
-				ShellQuote(changeDir), ShellQuote(changeDir+"/")),
-		)
-	}
-	lines = append(lines,
-		`if [ ! -f openspec/config.yaml ]; then if [ -f "$carry_cfg" ]; then mkdir -p openspec && cp -a "$carry_cfg" openspec/config.yaml; fi; fi`,
-		`rm -f "$carry_cfg"`,
-	)
-	return lines
+	return gitctrl.ValidateScopedOpenSpecChangeDir(id)
 }
 
 func BuildSyncOpenSpecBranchCommand(baseBranch, nextBranch, changeID string) string {
-	changeDir, hasChangeDir := scopedOpenSpecChangeDir(changeID, "")
-	lines := scopedOpenSpecSyncLines(baseBranch, nextBranch, changeDir, hasChangeDir)
-	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
-	return strings.Join(lines, "\n")
+	id := strings.TrimSpace(changeID)
+	if _, ok := gitctrl.ValidateScopedOpenSpecChangeDir(id); !ok {
+		id = ""
+	}
+	return BuildGitSyncOpenSpecCommand(gitctrl.SyncOpenSpecOptions{
+		BaseBranch: baseBranch,
+		Branch:     nextBranch,
+		ChangeID:   id,
+	})
 }
 
 func BuildPushArtifactBranchCommand(baseBranch, artifactBranch string, allowedPaths []string, msg string, round int) string {
-	lines := []string{"set -eu"}
+	opts := gitctrl.CommitPushOptions{
+		Branch:       artifactBranch,
+		CreateBranch: round == 0,
+		Message:      msg,
+		AllowedPaths: allowedPaths,
+		SetUpstream:  round == 0,
+	}
 	if round == 0 {
-		lines = append(lines, fmt.Sprintf("git checkout -B %s", ShellQuote(artifactBranch)))
-	} else {
-		lines = append(lines, fmt.Sprintf("git checkout %s", ShellQuote(artifactBranch)))
+		opts.AllowEmptyAnchorBase = baseBranch
 	}
-	for _, p := range allowedPaths {
-		quoted := ShellQuote(p)
-		lines = append(lines, fmt.Sprintf(`if [ -e %s ]; then git add -- %s; fi`, quoted, quoted))
-	}
-	lines = append(lines,
-		fmt.Sprintf(`if ! git diff --cached --quiet; then git commit -m %s; fi`, ShellQuote(msg)),
-	)
-	if round == 0 {
-		lines = append(lines,
-			fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then git commit --allow-empty -m %s; fi`,
-				ShellQuote("origin/"+baseBranch), ShellQuote(msg)),
-			fmt.Sprintf("git push -u origin %s", ShellQuote(artifactBranch)),
-		)
-	} else {
-		lines = append(lines, fmt.Sprintf("git push origin %s", ShellQuote(artifactBranch)))
-	}
-	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
-	return strings.Join(lines, "\n")
+	return BuildGitCommitPushCommand(opts)
 }
 
 func BuildValidateOpenSpecCommand(changeID, changeDir string) string {
@@ -1089,112 +1031,70 @@ func BuildValidateOpenSpecCommand(changeID, changeDir string) string {
 
 func BuildOpenPRPushCommand(baseBranch, branch, issueID, title, changeID string) string {
 	msg := fmt.Sprintf("chore(%s): add OpenSpec specs and tasks for %s", issueID, title)
-	changeDir, hasChangeDir := scopedOpenSpecChangeDir(changeID, issueID)
-	lines := scopedOpenSpecSyncLines(baseBranch, branch, changeDir, hasChangeDir)
-	if hasChangeDir {
-		quotedDir := ShellQuote(changeDir)
-		lines = append(lines, fmt.Sprintf(`if [ -d %s ]; then git add -- %s; fi`, quotedDir, quotedDir))
+	id := strings.TrimSpace(changeID)
+	if id == "" {
+		id = OpenSpecChangeID(issueID)
 	}
-	lines = append(lines,
-		`if [ -f openspec/config.yaml ]; then git add -- openspec/config.yaml; fi`,
-		fmt.Sprintf(`if ! git diff --cached --quiet; then git commit -m %s; fi`, ShellQuote(msg)),
-		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then git commit --allow-empty -m %s; fi`,
-			ShellQuote("origin/"+baseBranch), ShellQuote(msg)),
-		fmt.Sprintf("git push -u origin %s", ShellQuote(branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	)
-	return strings.Join(lines, "\n")
+	if _, ok := gitctrl.ValidateScopedOpenSpecChangeDir(id); !ok {
+		id = ""
+	}
+	return BuildGitSyncOpenSpecCommand(gitctrl.SyncOpenSpecOptions{
+		BaseBranch: baseBranch,
+		Branch:     branch,
+		ChangeID:   id,
+		CommitPush: true,
+		Message:    msg,
+	})
 }
 
 // BuildFastTrackOpenWIPPRPushCommand pushes the fast-track improvement branch without
 // staging any OpenSpec files, creating an empty anchor commit when no commits exist yet.
 func BuildFastTrackOpenWIPPRPushCommand(baseBranch, branch, issueID, title string) string {
 	msg := fmt.Sprintf("chore(%s): start fast-track improvement for %s", issueID, title)
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git fetch origin %s", ShellQuote(baseBranch)),
-		fmt.Sprintf("git checkout -B %s %s", ShellQuote(branch), ShellQuote("origin/"+baseBranch)),
-		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then git commit --allow-empty -m %s; fi`,
-			ShellQuote("origin/"+baseBranch), ShellQuote(msg)),
-		fmt.Sprintf("git push -u origin %s", ShellQuote(branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	}
-	return strings.Join(lines, "\n")
+	return BuildGitCommitPushCommand(gitctrl.CommitPushOptions{
+		Branch:               branch,
+		CreateBranch:         true,
+		FetchBase:            baseBranch,
+		StartPoint:           "origin/" + baseBranch,
+		Message:              msg,
+		NoStage:              true,
+		AllowEmptyAnchorBase: baseBranch,
+		SetUpstream:          true,
+	})
 }
 
 func BuildPushPRCommand(branch, issueID, title string) string {
 	msg := fmt.Sprintf("feat(%s): %s", issueID, title)
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git checkout %s", ShellQuote(branch)),
-		`prev_sha=$(git rev-parse HEAD)`,
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, ShellQuote(msg)),
-		fmt.Sprintf("git push origin %s", ShellQuote(branch)),
-		`new_sha=$(git rev-parse HEAD)`,
-		`printf 'HEAD_SHA=%s\n' "$new_sha"`,
-		`if [ "$prev_sha" != "$new_sha" ]; then printf 'CHANGED_FILES=%s\n' "$(git diff --name-only "$prev_sha" "$new_sha" | tr '\n' ',')"; fi`,
-	}
-	return strings.Join(lines, "\n")
+	return BuildGitCommitPushCommand(gitctrl.CommitPushOptions{
+		Branch:             branch,
+		Message:            msg,
+		ReportChangedFiles: true,
+	})
 }
 
 func BuildPushCIFixCommand(branch, issueID string, cycle int) string {
 	msg := fmt.Sprintf("fix(%s): resolve CI failure (cycle %d)", issueID, cycle)
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git checkout %s", ShellQuote(branch)),
-		`prev_sha=$(git rev-parse HEAD)`,
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, ShellQuote(msg)),
-		fmt.Sprintf("git push origin %s", ShellQuote(branch)),
-		`new_sha=$(git rev-parse HEAD)`,
-		`printf 'HEAD_SHA=%s\n' "$new_sha"`,
-		`if [ "$prev_sha" != "$new_sha" ]; then printf 'CHANGED_FILES=%s\n' "$(git diff --name-only "$prev_sha" "$new_sha" | tr '\n' ',')"; fi`,
-	}
-	return strings.Join(lines, "\n")
+	return BuildGitCommitPushCommand(gitctrl.CommitPushOptions{
+		Branch:             branch,
+		Message:            msg,
+		ReportChangedFiles: true,
+	})
 }
 
 func BuildPushPRFeedbackCommand(branch, issueID string, cycle int) string {
 	msg := fmt.Sprintf("fix(%s): address PR review feedback (round %d)", issueID, cycle)
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git checkout %s", ShellQuote(branch)),
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, ShellQuote(msg)),
-		fmt.Sprintf("git push origin %s", ShellQuote(branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	}
-	return strings.Join(lines, "\n")
+	return BuildGitCommitPushCommand(gitctrl.CommitPushOptions{
+		Branch:  branch,
+		Message: msg,
+	})
 }
 
 func BuildArchiveCheckoutCommand(baseBranch string) string {
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git fetch origin %s", ShellQuote(baseBranch)),
-		"git reset --hard",
-		"git clean -fd",
-		fmt.Sprintf("git checkout -B %s %s", ShellQuote(baseBranch), ShellQuote("origin/"+baseBranch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	}
-	return strings.Join(lines, "\n")
+	return BuildGitArchiveCheckoutCommand(baseBranch)
 }
 
 func BuildArchivePushCommand(baseBranch, issueID, changeID string) string {
-	changeDir := OpenSpecChangeDir(changeID)
-	msg := fmt.Sprintf("chore(openspec): archive %s (%s)", changeID, issueID)
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git checkout %s", ShellQuote(baseBranch)),
-		fmt.Sprintf(`if [ -d %s ] && command -v openspec >/dev/null 2>&1; then openspec archive %s --yes; fi`,
-			ShellQuote(changeDir), ShellQuote(changeID)),
-		fmt.Sprintf(`if [ -d %s ]; then echo "active change directory %s still exists after archive" >&2; exit 1; fi`,
-			ShellQuote(changeDir), changeDir),
-		`if [ -d openspec ]; then git add -A -- openspec; fi`,
-		fmt.Sprintf(`if ! git diff --cached --quiet; then git commit -m %s; fi`, ShellQuote(msg)),
-		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -gt 0 ]; then git push origin %s && printf 'ARCHIVE_PUSHED=true\n'; else printf 'ARCHIVE_PUSHED=false\n'; fi`,
-			ShellQuote("origin/"+baseBranch), ShellQuote(baseBranch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-		fmt.Sprintf(`arch_dir=$(ls -d openspec/changes/archive/*-%s 2>/dev/null | tail -n 1 || true)`, ShellQuote(changeID)),
-		`if [ -n "$arch_dir" ]; then printf 'ARCHIVED_DIR=%s\n' "$arch_dir"; fi`,
-	}
-	return strings.Join(lines, "\n")
+	return BuildGitArchivePushCommand(baseBranch, issueID, changeID)
 }
 
 func ShellQuote(value string) string {

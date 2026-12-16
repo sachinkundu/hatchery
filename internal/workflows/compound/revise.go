@@ -13,6 +13,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/langfuse"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
@@ -623,25 +624,22 @@ func buildCompoundReviseCheckoutCommand(cloneURL, baseBranch, compoundBranch, au
 	baseRef := "origin/" + cmp.Or(strings.TrimSpace(baseBranch), "main")
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf("git clone --branch %s %s .", workflowrt.ShellQuote(baseBranch), workflowrt.ShellQuote(cloneURL)),
-		fmt.Sprintf("git fetch origin %s", workflowrt.ShellQuote(compoundBranch)),
-		fmt.Sprintf("git checkout -B %s %s", workflowrt.ShellQuote(compoundBranch), workflowrt.ShellQuote("origin/"+compoundBranch)),
-	}
-	if strings.TrimSpace(authorName) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.name %s", workflowrt.ShellQuote(strings.TrimSpace(authorName))))
-	}
-	if strings.TrimSpace(authorEmail) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.email %s", workflowrt.ShellQuote(strings.TrimSpace(authorEmail))))
-	}
-	lines = append(lines,
+		workflowrt.GitControllerLine(gitctrl.CloneArgs(gitctrl.CloneOptions{
+			URL:         cloneURL,
+			BaseBranch:  baseBranch,
+			Branch:      compoundBranch,
+			FetchBranch: compoundBranch,
+			StartPoint:  "origin/" + compoundBranch,
+			AuthorName:  authorName,
+			AuthorEmail: authorEmail,
+		})...),
 		fmt.Sprintf(`if [ -d %s ] && find %s -maxdepth 2 -name task.toml -type f 2>/dev/null | grep -q .; then echo "HAS_EVALS_DIR=true"; else echo "HAS_EVALS_DIR=false"; fi`, workflowrt.ShellQuote(tasksDir), workflowrt.ShellQuote(tasksDir)),
 		`if [ -d prompts ] && [ -d internal/prompts ]; then echo "IS_HATCHERY_REPO=true"; else echo "IS_HATCHERY_REPO=false"; fi`,
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 		`echo "COMPOUND_DIFF_START"`,
 		fmt.Sprintf(`git diff %s..HEAD | head -c 24000`, workflowrt.ShellQuote(baseRef)),
 		`echo ""`,
 		`echo "COMPOUND_DIFF_END"`,
-	)
+	}
 	return strings.Join(lines, "\n")
 }
 

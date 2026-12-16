@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
 )
 
@@ -24,6 +25,9 @@ const (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "git" {
+		os.Exit(gitctrl.RunCLI(os.Args[2:]))
+	}
 	if os.Getpid() != 1 {
 		panic("hatchery-guest must run as PID 1")
 	}

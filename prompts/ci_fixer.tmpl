@@ -20,4 +20,4 @@ Human guidance:
 {{- end }}
 {{- verifyCommandsBlock .CIMode .FastVerifyCommand .VerifyCommand }}
 
-Diagnose the CI failure, fix the root cause in the repository while keeping `{{ .ChangeDir }}/` active (do NOT run `openspec archive`) and OpenSpec validation passing (`openspec validate {{ .ChangeID }} --strict`), verify the specific failing check/test class locally, and apply local verification policy: {{ localVerifyPolicy .CIMode .FastVerifyCommand .VerifyCommand }} Commit your fix (or leave clean changes ready to commit) and summarize the root cause and fix.
+Diagnose the CI failure, fix the root cause in the repository while keeping `{{ .ChangeDir }}/` active (do NOT run `openspec archive`) and OpenSpec validation passing (`openspec validate {{ .ChangeID }} --strict`), verify the specific failing check/test class locally, and apply local verification policy: {{ localVerifyPolicy .CIMode .FastVerifyCommand .VerifyCommand }} Leave your edits cleanly in the working tree (do **NOT** run `git commit` or `git push`; Hatchery handles commits and pushes automatically) and summarize the root cause and fix.

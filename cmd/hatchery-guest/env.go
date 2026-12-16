@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
 )
 
@@ -14,6 +15,7 @@ const (
 	workDir             = "/work/workspace"
 	toolDir             = "/work/.hatchery"
 	scratchDir          = microvm.GuestScratchDir
+	guestGitBin         = "/init"
 	busyboxPath         = "/bin/busybox"
 )
 
@@ -47,6 +49,8 @@ var reservedGuestEnvKeys = map[string]struct{}{
 	"HOME":                {},
 	"TMPDIR":              {},
 	microvm.EnvScratchDir: {},
+	gitctrl.EnvGitBin:     {},
+	gitctrl.EnvAgentTurn:  {},
 	"SSL_CERT_FILE":       {},
 	"GIT_EXEC_PATH":       {},
 	"GIT_SSL_CAINFO":      {},
@@ -87,6 +91,7 @@ func buildGuestEnv(imageEnvPath string, fileExists func(string) bool) []string {
 		"HOME=" + toolDir,
 		"TMPDIR=" + toolDir,
 		microvm.EnvScratchDir + "=" + scratchDir,
+		gitctrl.EnvGitBin + "=" + guestGitBin,
 		"GOCACHE=" + toolDir + "/cache",
 		"GOPATH=" + toolDir + "/go",
 		"GOMODCACHE=" + toolDir + "/go/pkg/mod",

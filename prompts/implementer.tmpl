@@ -56,7 +56,7 @@ Execute this **Fast-Track Improvement** directly without OpenSpec `openspec/chan
    - Keep all demo scripts and outputs under `$HATCHERY_SCRATCH_DIR/demo/` (out-of-repo scratch — never inside the Git repository). Keep `$HATCHERY_SCRATCH_DIR/demo/demo.md` human-first (no unit test counts, `make check` logs, or file-by-file code changelogs). Follow this style:
 {{ humanWritingStyle }}
 {{- end }}
-5. Commit your repository changes on `{{ .Branch }}` or leave clean changes ready to commit, and return a concise plain-English summary of what changed and how it was verified.
+5. Leave your repository edits cleanly in the working tree on `{{ .Branch }}` (do **NOT** run `git commit` or `git push`; Hatchery handles commits and pushes automatically), and return a concise plain-English summary of what changed and how it was verified.
 {{- else }}
 Execute the OpenSpec `apply-change` workflow (`openspec-apply-change` skill / `openspec instructions apply --change {{ .ChangeID }} --json`) and satisfy the Demo Plan:
 1. Read `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, `{{ .ChangeDir }}/specs/`, `{{ .ChangeDir }}/tasks.md`, and `{{ .ChangeDir }}/demo-plan.md` (if present).
@@ -76,7 +76,7 @@ Execute the OpenSpec `apply-change` workflow (`openspec-apply-change` skill / `o
 {{ humanWritingStyle }}
    - Note: `$HATCHERY_SCRATCH_DIR` is out-of-repo persistent runtime scratch and MUST NEVER be copied or committed into the Git repository; Hatchery replays `$HATCHERY_SCRATCH_DIR/demo/run.sh` independently during verification and uploads `$HATCHERY_SCRATCH_DIR/demo/assets/` as PR attachments. When addressing **demo-only feedback** without changing repository code, existing valid assets in `$HATCHERY_SCRATCH_DIR/demo/assets/` are preserved — update `$HATCHERY_SCRATCH_DIR/demo/run.sh` and regenerate only the missing/failing asset or `$HATCHERY_SCRATCH_DIR/demo/demo.md` instead of re-recording every passing screenshot from scratch.
 {{- end }}
-5. Commit your repository changes on `{{ .Branch }}` or leave clean changes ready to commit, and summarize what was delivered.
+5. Leave your repository edits cleanly in the working tree on `{{ .Branch }}` (do **NOT** run `git commit` or `git push`; Hatchery handles commits and pushes automatically), and summarize what was delivered.
 {{- end }}
 {{- if .HasApprovedDesignMockups }}
 

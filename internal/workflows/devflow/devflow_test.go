@@ -1268,7 +1268,7 @@ func TestDevFlowArchiveChangePostPRApproval(t *testing.T) {
 			case "demo-bundle":
 				return microvm.Result{ID: id, State: "completed", Stdout: "DEMO_BUNDLE_EMPTY=true\n"}, nil
 			case "archive-checkout":
-				if !strings.Contains(call.Req.Command, "git checkout -B 'main' 'origin/main'") {
+				if !strings.Contains(call.Req.Command, "git 'archive-checkout' '--base' 'main'") {
 					t.Fatalf("unexpected archive-checkout command: %s", call.Req.Command)
 				}
 				return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=merged01\n"}, nil
@@ -1280,7 +1280,7 @@ func TestDevFlowArchiveChangePostPRApproval(t *testing.T) {
 					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: "Synced specs and archived sac-300"}),
 				}, nil
 			case "archive-push":
-				if !strings.Contains(call.Req.Command, "openspec/changes/sac-300") {
+				if !strings.Contains(call.Req.Command, "git 'archive-push'") || !strings.Contains(call.Req.Command, "'--change-id' 'sac-300'") {
 					t.Fatalf("unexpected archive-push command: %s", call.Req.Command)
 				}
 				return microvm.Result{
@@ -4253,11 +4253,11 @@ func TestDevFlowIntakeStartFromSeedsBranchAndOpenPR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handleIntake: %v", err)
 	}
-	if !strings.Contains(cloneCmd, "git clone --branch 'hatchery/sac-demo-fixture'") {
+	if !strings.Contains(cloneCmd, "git 'clone'") || !strings.Contains(cloneCmd, "'--base' 'hatchery/sac-demo-fixture'") {
 		t.Fatalf("expected existing-branch clone, got %q", cloneCmd)
 	}
-	if strings.Contains(cloneCmd, "git checkout -B") {
-		t.Fatalf("expected no git checkout -B reset when resuming existing branch, got %q", cloneCmd)
+	if strings.Contains(cloneCmd, "'--branch'") {
+		t.Fatalf("expected no --branch reset when resuming existing branch, got %q", cloneCmd)
 	}
 	if st.Branch != "hatchery/sac-demo-fixture" || st.ChangeID != "sac-demo-fixture" || st.ChangeDir != "openspec/changes/sac-demo-fixture" {
 		t.Fatalf("unexpected branch/change seeding: %+v", st)

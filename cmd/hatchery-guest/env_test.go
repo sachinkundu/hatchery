@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
 )
 
@@ -50,6 +51,7 @@ func TestBuildGuestEnvMinimalBusyBoxFallback(t *testing.T) {
 		"HOME":                     "/work/.hatchery",
 		"TMPDIR":                   "/work/.hatchery",
 		"HATCHERY_SCRATCH_DIR":     "/work/scratch",
+		"HATCHERY_GIT_BIN":         "/init",
 		"GOCACHE":                  "/work/.hatchery/cache",
 		"GOPATH":                   "/work/.hatchery/go",
 		"GOMODCACHE":               "/work/.hatchery/go/pkg/mod",
@@ -393,8 +395,24 @@ func TestGuestFileExistsAndGuestEnv(t *testing.T) {
 	if env[microvm.EnvScratchDir] != microvm.GuestScratchDir {
 		t.Fatalf("guestEnv() %s = %q, want %q", microvm.EnvScratchDir, env[microvm.EnvScratchDir], microvm.GuestScratchDir)
 	}
+	if env[gitctrl.EnvGitBin] != guestGitBin {
+		t.Fatalf("guestEnv() %s = %q, want %q", gitctrl.EnvGitBin, env[gitctrl.EnvGitBin], guestGitBin)
+	}
 	if env["SSL_CERT_FILE"] != "/etc/ssl/certs/ca-certificates.crt" {
 		t.Fatalf("guestEnv() SSL_CERT_FILE = %q", env["SSL_CERT_FILE"])
+	}
+
+	// Verify reserved git controller env keys cannot be overridden by image.env.
+	imgEnvFile := filepath.Join(dir, "image.env")
+	if err := os.WriteFile(imgEnvFile, []byte(gitctrl.EnvGitBin+"=/tmp/evil\n"+gitctrl.EnvAgentTurn+"=1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	overridden := envSliceToMap(t, buildGuestEnv(imgEnvFile, guestFileExists))
+	if overridden[gitctrl.EnvGitBin] != guestGitBin {
+		t.Fatalf("buildGuestEnv allowed overriding %s: got %q, want %q", gitctrl.EnvGitBin, overridden[gitctrl.EnvGitBin], guestGitBin)
+	}
+	if _, leaked := overridden[gitctrl.EnvAgentTurn]; leaked {
+		t.Fatalf("buildGuestEnv allowed injecting %s", gitctrl.EnvAgentTurn)
 	}
 }
 

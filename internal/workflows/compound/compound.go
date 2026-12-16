@@ -25,6 +25,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/langfuse"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
@@ -568,23 +569,19 @@ func buildCompoundCheckoutCommand(cloneURL, baseBranch, compoundBranch, authorNa
 	tasksDir := cmp.Or(strings.TrimSpace(evalTasksDir), linear.DefaultCompoundEvalTasksDir)
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf("git clone --branch %s %s .", workflowrt.ShellQuote(baseBranch), workflowrt.ShellQuote(cloneURL)),
-		fmt.Sprintf("git checkout -B %s", workflowrt.ShellQuote(compoundBranch)),
-	}
-	if strings.TrimSpace(authorName) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.name %s", workflowrt.ShellQuote(strings.TrimSpace(authorName))))
-	}
-	if strings.TrimSpace(authorEmail) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.email %s", workflowrt.ShellQuote(strings.TrimSpace(authorEmail))))
-	}
-	lines = append(lines,
+		workflowrt.GitControllerLine(gitctrl.CloneArgs(gitctrl.CloneOptions{
+			URL:         cloneURL,
+			BaseBranch:  baseBranch,
+			Branch:      compoundBranch,
+			AuthorName:  authorName,
+			AuthorEmail: authorEmail,
+		})...),
 		`digest_path="${TMPDIR:-/tmp}/hatchery-friction-digest.json"`,
 		`mkdir -p "$(dirname "$digest_path")"`,
 		fmt.Sprintf(`printf '%%s' %s | base64 -d > "$digest_path"`, workflowrt.ShellQuote(b64Digest)),
 		fmt.Sprintf(`if [ -d %s ] && find %s -maxdepth 2 -name task.toml -type f 2>/dev/null | grep -q .; then echo "HAS_EVALS_DIR=true"; else echo "HAS_EVALS_DIR=false"; fi`, workflowrt.ShellQuote(tasksDir), workflowrt.ShellQuote(tasksDir)),
 		`if [ -d prompts ] && [ -d internal/prompts ]; then echo "IS_HATCHERY_REPO=true"; else echo "IS_HATCHERY_REPO=false"; fi`,
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	)
+	}
 	return strings.Join(lines, "\n")
 }
 
@@ -633,9 +630,11 @@ func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int,
 
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf("git checkout %s", workflowrt.ShellQuote(compoundBranch)),
-		`git add -A`,
-		fmt.Sprintf(`if ! git diff --cached --quiet; then git commit -m %s; fi`, workflowrt.ShellQuote(msg)),
+		workflowrt.GitControllerLine(gitctrl.CommitPushArgs(gitctrl.CommitPushOptions{
+			Branch:  compoundBranch,
+			Message: msg,
+			NoPush:  true,
+		})...),
 		`echo "CHANGED_FILES_START"`,
 		fmt.Sprintf(`git diff --name-only %s..HEAD`, workflowrt.ShellQuote(baseRef)),
 		`echo "CHANGED_FILES_END"`,
@@ -649,7 +648,6 @@ func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int,
 		`printf 'BASELINE_TAR_B64=%s\n' "$(tar -czf - -C "$base_dir" . | base64 | tr -d '\n')"`,
 		`printf 'CANDIDATE_TAR_B64=%s\n' "$(tar -czf - -C "$cand_dir" . | base64 | tr -d '\n')"`,
 		`rm -rf "$base_dir" "$cand_dir"`,
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}
 	return strings.Join(lines, "\n")
 }
@@ -1448,13 +1446,12 @@ func resolveCompoundReviewers(cfg linear.ProjectConfig, repo string) []string {
 }
 
 func buildCompoundPushCommand(branch string) string {
-	return strings.Join([]string{
-		"set -eu",
-		fmt.Sprintf("git checkout %s", workflowrt.ShellQuote(branch)),
-		fmt.Sprintf("git fetch origin %s >/dev/null 2>&1 || true", workflowrt.ShellQuote(branch)),
-		fmt.Sprintf("git push --force-with-lease -u origin %s", workflowrt.ShellQuote(branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	}, "\n")
+	return workflowrt.BuildGitCommitPushCommand(gitctrl.CommitPushOptions{
+		Branch:         branch,
+		NoStage:        true,
+		ForceWithLease: true,
+		SetUpstream:    true,
+	})
 }
 
 func renderCompoundPRBody(target compoundTargetState, runDate string) string {

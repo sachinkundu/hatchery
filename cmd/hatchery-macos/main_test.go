@@ -22,6 +22,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/cockpit"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
 	"hatchery/internal/trajectory"
 )
@@ -249,6 +250,8 @@ func TestPrepareJobEnvAndCredentials(t *testing.T) {
 	origReader := readKeychainSecret
 	t.Cleanup(func() { readKeychainSecret = origReader })
 	t.Setenv("HATCHERY_FORGEJO_TOKEN", "")
+	t.Setenv(gitctrl.EnvGitBin, "/tmp/should-be-overridden")
+	t.Setenv(gitctrl.EnvAgentTurn, "1")
 	readKeychainSecret = func(service, account string) (string, error) {
 		if service == forgejoBotKeychainService && account == forgejoBotKeychainAccount {
 			return "secret-forgejo-pat-1234", nil
@@ -270,10 +273,15 @@ func TestPrepareJobEnvAndCredentials(t *testing.T) {
 	if !slices.Contains(redact, "secret-forgejo-pat-1234") {
 		t.Fatalf("redact = %v, missing forgejo token", redact)
 	}
+	wantGitBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
 	hasModel := false
 	hasAskPass := false
 	hasCache := false
 	hasScratch := false
+	hasGitBin := false
 	for _, kv := range env {
 		if kv == "HATCHERY_MODEL=gemini-4-neon-medium" {
 			hasModel = true
@@ -284,6 +292,12 @@ func TestPrepareJobEnvAndCredentials(t *testing.T) {
 		if kv == microvm.EnvScratchDir+"="+scratchDir {
 			hasScratch = true
 		}
+		if kv == gitctrl.EnvGitBin+"="+wantGitBin {
+			hasGitBin = true
+		}
+		if strings.HasPrefix(kv, gitctrl.EnvAgentTurn+"=") {
+			t.Fatalf("prepareJobEnv leaked %s into base sandbox env: %s", gitctrl.EnvAgentTurn, kv)
+		}
 		if val, ok := strings.CutPrefix(kv, "GIT_ASKPASS="); ok {
 			hasAskPass = true
 			if _, statErr := os.Stat(val); statErr != nil {
@@ -291,8 +305,8 @@ func TestPrepareJobEnvAndCredentials(t *testing.T) {
 			}
 		}
 	}
-	if !hasModel || !hasAskPass || !hasCache || !hasScratch {
-		t.Fatalf("missing expected env vars: model=%v askpass=%v cache=%v scratch=%v", hasModel, hasAskPass, hasCache, hasScratch)
+	if !hasModel || !hasAskPass || !hasCache || !hasScratch || !hasGitBin {
+		t.Fatalf("missing expected env vars: model=%v askpass=%v cache=%v scratch=%v gitbin=%v", hasModel, hasAskPass, hasCache, hasScratch, hasGitBin)
 	}
 }
 

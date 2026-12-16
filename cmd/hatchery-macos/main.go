@@ -27,6 +27,7 @@ import (
 
 	"hatchery/internal/cockpit"
 	"hatchery/internal/executil"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
 	"hatchery/internal/otel"
@@ -54,6 +55,9 @@ const (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "git" {
+		os.Exit(gitctrl.RunCLI(os.Args[2:]))
+	}
 	slotsFlag := flag.Int("slots", 0, "number of concurrent iOS worker slots (overrides HATCHERY_IOS_SLOTS)")
 	flag.Parse()
 

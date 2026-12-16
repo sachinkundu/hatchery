@@ -699,7 +699,7 @@ func readRepoFile(t *testing.T, root, rel string) string {
 }
 
 func TestScopedOpenSpecBranchSyncAndPushCarryOver(t *testing.T) {
-	t.Run("command structure scopes strictly to openspec/changes/<change-id> and conditional config.yaml", func(t *testing.T) {
+	t.Run("command structure scopes strictly to openspec/changes/<change-id> via gitctrl", func(t *testing.T) {
 		syncCmd := BuildSyncOpenSpecBranchCommand("main", "hatchery/sac-475-design", "sac-475")
 		pushCmd := BuildOpenPRPushCommand("main", "hatchery/sac-475", "SAC-475", "Concurrent isolation", "")
 
@@ -711,14 +711,17 @@ func TestScopedOpenSpecBranchSyncAndPushCarryOver(t *testing.T) {
 				t.Fatalf("%s command must not copy entire openspec/ tree:\n%s", name, cmd)
 			}
 			for _, want := range []string{
-				`'openspec/changes/sac-475'`,
-				`'openspec/changes/sac-475/.'`,
-				`if [ ! -f openspec/config.yaml ]`,
+				`"${HATCHERY_GIT_BIN:?HATCHERY_GIT_BIN must be set}" git 'sync-openspec'`,
+				`'--base' 'main'`,
+				`'--change-id' 'sac-475'`,
 			} {
 				if !strings.Contains(cmd, want) {
 					t.Fatalf("%s command missing %q:\n%s", name, want, cmd)
 				}
 			}
+		}
+		if !strings.Contains(pushCmd, "'--commit-push'") {
+			t.Fatalf("push command missing --commit-push:\n%s", pushCmd)
 		}
 
 		// Unsafe/archive changeIDs are rejected by scopedOpenSpecChangeDir.

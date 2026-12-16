@@ -15,10 +15,21 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
 	"hatchery/internal/workflowrt"
 	"hatchery/internal/workflowrt/flowtest"
 )
+
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "git" {
+		os.Exit(gitctrl.RunCLI(os.Args[2:]))
+	}
+	if exe, err := os.Executable(); err == nil {
+		_ = os.Setenv(workflowrt.EnvGitBin, exe)
+	}
+	os.Exit(m.Run())
+}
 
 func TestIsMergeConflictOrOutOfDateErrorAndOutcomeParser(t *testing.T) {
 	conflictErrs := []error{
