@@ -54,6 +54,7 @@ type compoundFlowInput struct {
 	MinPatternOccurrences int      `json:"min_pattern_occurrences,omitempty"`
 	MaxNetAgentsMDLines   int      `json:"max_net_agents_md_lines,omitempty"`
 	MaxTokenDeltaPct      float64  `json:"max_token_delta_pct,omitempty"`
+	MaxCICycles           int      `json:"max_ci_cycles,omitempty"`
 	Model                 string   `json:"model,omitempty"`
 	EvalTiers             []string `json:"eval_tiers,omitempty"`
 	EvalTasks             []string `json:"eval_tasks,omitempty"`
@@ -73,6 +74,9 @@ func (in compoundFlowInput) withDefaults() compoundFlowInput {
 	}
 	if in.MaxTokenDeltaPct <= 0 {
 		in.MaxTokenDeltaPct = defaultMaxTokenDeltaPct
+	}
+	if in.MaxCICycles <= 0 {
+		in.MaxCICycles = defaultMaxCompoundCICycles
 	}
 	in.Model = strings.TrimSpace(in.Model)
 	return in
@@ -105,6 +109,11 @@ type compoundTargetState struct {
 	CandidateTarB64  string                     `json:"candidate_tar_b64,omitempty"`
 	EvalAttempts     int                        `json:"eval_attempts,omitempty"`
 	EvalPassed       bool                       `json:"eval_passed,omitempty"`
+	CICycles         int                        `json:"ci_cycles,omitempty"`
+	CIPassed         bool                       `json:"ci_passed,omitempty"`
+	CISkippedReason  string                     `json:"ci_skipped_reason,omitempty"`
+	CISummary        string                     `json:"ci_summary,omitempty"`
+	CIFailureLogs    string                     `json:"ci_failure_logs,omitempty"`
 	Scorecard        workflowrt.HarborScorecard `json:"scorecard,omitzero"`
 	ScorecardMD      string                     `json:"scorecard_md,omitempty"`
 	PRNumber         int                        `json:"pr_number,omitempty"`
@@ -178,9 +187,13 @@ func Register(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBas
 		return handleEvalGate(ctx, raw, proposeCompound, rt)
 	}, workflowrt.SandboxTaskOpts(proposeCompound)...)
 
-	wf.NewDurableTask("open-compound-pr", func(ctx hatchet.DurableContext, raw compoundFlowInput) (compoundFlowState, error) {
+	openCompoundPR := wf.NewDurableTask("open-compound-pr", func(ctx hatchet.DurableContext, raw compoundFlowInput) (compoundFlowState, error) {
 		return handleOpenCompoundPR(ctx, raw, evalGate, rt)
 	}, workflowrt.SandboxTaskOpts(evalGate)...)
+
+	wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw compoundFlowInput) (compoundFlowState, error) {
+		return handleCompoundCIAndFix(ctx, raw, openCompoundPR, rt)
+	}, workflowrt.SandboxTaskOpts(openCompoundPR)...)
 
 	return wf
 }
@@ -1137,17 +1150,12 @@ func openPRForCompoundTarget(
 	if err != nil {
 		return fmt.Errorf("open-compound-pr: init forge provider: %w", err)
 	}
-	title := formatCompoundPRTitle(runDate, target.Proposal.Summary, target.EvalPassed)
+	title := formatCompoundPRTitle(runDate, target.Proposal.Summary, target.EvalPassed, false)
 	body := renderCompoundPRBody(*target, runDate)
-	pr, updated, err := upsertCompoundPR(ctx, provider, *target, title, body)
+	pr, updated, err := upsertCompoundPR(ctx, provider, *target, title, body, false)
 	if err != nil {
 		return err
 	}
-	reviewers, err := requestCompoundReviewers(ctx, provider, cfg, target.Repo, pr.Number)
-	if err != nil {
-		return err
-	}
-	target.RequestedReview = reviewers
 	target.PRNumber = pr.Number
 	target.PRURL = pr.HTMLURL
 	target.PRDraft = pr.Draft
@@ -1159,6 +1167,118 @@ func openPRForCompoundTarget(
 	}
 	*trace = append(*trace, fmt.Sprintf("open-compound-pr:%s:%s:#%d", target.Repo, action, pr.Number))
 	return nil
+}
+
+func handleCompoundCIAndFix(ctx hatchet.DurableContext, raw compoundFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (compoundFlowState, error) {
+	state, err := readCompoundParentState(ctx, parent)
+	if err != nil {
+		return compoundFlowState{}, err
+	}
+	if !state.ActionRequired || len(state.Targets) == 0 {
+		state.Trace = append(state.Trace, "ci-and-fix:skipped")
+		return state, nil
+	}
+	in := raw.withDefaults()
+	if in.DryRun {
+		state.Trace = append(state.Trace, "ci-and-fix:dry-run")
+		return state, nil
+	}
+	workflowRunID := workflowrt.SafeWorkflowRunID(ctx, "")
+	var ciErrs []error
+	for i := range state.Targets {
+		if err := verifyAndPublishCompoundTargetCI(ctx, rt, in, state.RunDate, workflowRunID, &state.Targets[i], &state.Trace); err != nil {
+			ciErrs = append(ciErrs, err)
+		}
+	}
+	return state, errors.Join(ciErrs...)
+}
+
+func verifyAndPublishCompoundTargetCI(
+	ctx hatchet.DurableContext,
+	rt workflowrt.Runtime,
+	in compoundFlowInput,
+	runDate, workflowRunID string,
+	target *compoundTargetState,
+	trace *[]string,
+) error {
+	if target.PRNumber <= 0 || !target.EvalPassed {
+		*trace = append(*trace, fmt.Sprintf("ci-and-fix:%s:skipped", target.Repo))
+		return nil
+	}
+	if rt.Forge == nil {
+		return errors.New("ci-and-fix: forge provider is not configured")
+	}
+	cfg, ok := rt.Projects[target.Project]
+	if !ok {
+		return fmt.Errorf("ci-and-fix: unknown project %q", target.Project)
+	}
+	provider, err := rt.Forge(cfg.GitProvider, cfg.GitRemote)
+	if err != nil {
+		return fmt.Errorf("ci-and-fix: init forge provider: %w", err)
+	}
+	opts := compoundCIRunOptions{
+		WorkflowName: compoundFlowWorkflowName,
+		RunDate:      runDate,
+		WorkflowID:   workflowRunID,
+		Input:        in,
+		PRNumber:     target.PRNumber,
+	}
+	if err := runCompoundCIAndFix(ctx, rt, cfg, provider, opts, target, trace); err != nil {
+		return fmt.Errorf("ci-and-fix %s#%d: %w", target.Repo, target.PRNumber, err)
+	}
+	if target.CIPassed {
+		return finalizeCompoundPRReady(ctx, provider, cfg, runDate, target, trace)
+	}
+	return finalizeCompoundPRCIFailed(ctx, provider, runDate, target, trace)
+}
+
+func finalizeCompoundPRReady(
+	ctx hatchet.Context,
+	provider forge.Provider,
+	cfg linear.ProjectConfig,
+	runDate string,
+	target *compoundTargetState,
+	trace *[]string,
+) error {
+	title := formatCompoundPRTitle(runDate, target.Proposal.Summary, target.EvalPassed, false)
+	body := renderCompoundPRBody(*target, runDate)
+	pr, err := updateExistingCompoundPR(ctx, provider, target.Repo, target.PRNumber, title, body)
+	if err != nil {
+		return err
+	}
+	pr.Draft = pr.Draft || target.PRDraft
+	pr, err = maybeMarkCompoundPRReady(ctx, provider, target.Repo, pr, true)
+	if err != nil {
+		return err
+	}
+	reviewers, err := requestCompoundReviewers(ctx, provider, cfg, target.Repo, pr.Number)
+	if err != nil {
+		return err
+	}
+	target.PRDraft = pr.Draft
+	target.RequestedReview = reviewers
+	*trace = append(*trace, fmt.Sprintf("ci-and-fix:%s:ready:#%d", target.Repo, target.PRNumber))
+	return nil
+}
+
+func finalizeCompoundPRCIFailed(
+	ctx hatchet.Context,
+	provider forge.Provider,
+	runDate string,
+	target *compoundTargetState,
+	trace *[]string,
+) error {
+	title := formatCompoundPRTitle(runDate, target.Proposal.Summary, target.EvalPassed, true)
+	body := renderCompoundPRBody(*target, runDate)
+	if _, err := updateExistingCompoundPR(ctx, provider, target.Repo, target.PRNumber, title, body); err != nil {
+		workflowrt.SafeLog(ctx, fmt.Sprintf("[compound] warning: failed updating PR #%d metadata after CI failure: %v", target.PRNumber, err))
+	}
+	comment := formatCompoundCIFailureComment("Compound PR CI verification failed", *target)
+	if _, err := provider.CreatePRComment(ctx, target.Repo, target.PRNumber, comment); err != nil {
+		workflowrt.SafeLog(ctx, fmt.Sprintf("[compound] warning: failed posting CI failure comment on %s#%d: %v", target.Repo, target.PRNumber, err))
+	}
+	*trace = append(*trace, fmt.Sprintf("ci-and-fix:%s:blocked:#%d", target.Repo, target.PRNumber))
+	return fmt.Errorf("ci-and-fix %s#%d: CI failed on %s: %s", target.Repo, target.PRNumber, shortCompoundSHA(target.HeadSHA), cmp.Or(strings.TrimSpace(target.CISummary), "checks failed"))
 }
 
 func pushCompoundBranch(ctx hatchet.Context, rt workflowrt.Runtime, cfg linear.ProjectConfig, target *compoundTargetState) error {
@@ -1182,11 +1302,14 @@ func pushCompoundBranch(ctx hatchet.Context, rt workflowrt.Runtime, cfg linear.P
 	return nil
 }
 
-func formatCompoundPRTitle(runDate, summary string, evalPassed bool) string {
+func formatCompoundPRTitle(runDate, summary string, evalPassed, ciFailed bool) string {
 	clean := cmp.Or(strings.TrimSpace(summary), "Trace-driven repository compounding")
 	title := fmt.Sprintf("[Compound %s] %s", runDate, workflowrt.TruncateText(clean, 96))
-	if !evalPassed {
+	switch {
+	case !evalPassed:
 		title += " (Eval Gate Failed)"
+	case ciFailed:
+		title += " (CI Failed)"
 	}
 	return title
 }
@@ -1206,7 +1329,7 @@ func requestCompoundReviewers(ctx context.Context, provider forge.Provider, cfg 
 	return reviewers, nil
 }
 
-func upsertCompoundPR(ctx context.Context, provider forge.Provider, target compoundTargetState, title, body string) (forge.PullRequest, bool, error) {
+func upsertCompoundPR(ctx context.Context, provider forge.Provider, target compoundTargetState, title, body string, markReady bool) (forge.PullRequest, bool, error) {
 	if existing, found, err := findOpenCompoundPR(ctx, provider, target); err != nil {
 		return forge.PullRequest{}, false, err
 	} else if found {
@@ -1214,7 +1337,7 @@ func upsertCompoundPR(ctx context.Context, provider forge.Provider, target compo
 		if updErr != nil {
 			return forge.PullRequest{}, false, updErr
 		}
-		pr, readyErr := maybeMarkCompoundPRReady(ctx, provider, target.Repo, pr, target.EvalPassed)
+		pr, readyErr := maybeMarkCompoundPRReady(ctx, provider, target.Repo, pr, markReady)
 		return pr, true, readyErr
 	}
 
@@ -1229,7 +1352,7 @@ func upsertCompoundPR(ctx context.Context, provider forge.Provider, target compo
 	if err != nil {
 		return forge.PullRequest{}, false, fmt.Errorf("open-compound-pr: create PR for %s: %w", target.Repo, err)
 	}
-	pr, readyErr := maybeMarkCompoundPRReady(ctx, provider, target.Repo, pr, target.EvalPassed)
+	pr, readyErr := maybeMarkCompoundPRReady(ctx, provider, target.Repo, pr, markReady)
 	return pr, false, readyErr
 }
 
@@ -1347,6 +1470,7 @@ func renderCompoundPRBody(target compoundTargetState, runDate string) string {
 	}
 	fmt.Fprintf(&b, "- **Median Token Delta:** `%+.2f%%` (limit `<= +%.2f%%`)\n", sc.MedianTokenDelta, maxDelta)
 	fmt.Fprintf(&b, "- **`AGENTS.md` Net Delta:** `%+d` lines\n", target.AgentsMDNetDelta)
+	writeCompoundPRCIStatusLine(&b, target)
 	if compareURL := resolvePublicLangfuseURL(sc.LangfuseCompareURL); compareURL != "" {
 		fmt.Fprintf(&b, "- **Langfuse Experiment:** [View per-task comparison](%s)\n", compareURL)
 	}
@@ -1357,6 +1481,17 @@ func renderCompoundPRBody(target compoundTargetState, runDate string) string {
 		}
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func writeCompoundPRCIStatusLine(b *strings.Builder, target compoundTargetState) {
+	switch {
+	case target.CISkippedReason != "":
+		fmt.Fprintf(b, "- **CI:** `SKIPPED` (%s)\n", strings.TrimSpace(target.CISkippedReason))
+	case target.CIPassed:
+		b.WriteString("- **CI:** `PASS`\n")
+	case target.CICycles > 0:
+		fmt.Fprintf(b, "- **CI:** `FAIL` (%s)\n", cmp.Or(strings.TrimSpace(target.CISummary), "checks failed"))
+	}
 }
 
 func formatCompoundSignalLine(d langfuse.FrictionDigest, runDate string) string {

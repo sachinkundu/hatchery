@@ -39,6 +39,7 @@ type ReviseInput struct {
 	Model               string  `json:"model,omitempty"`
 	MaxNetAgentsMDLines int     `json:"max_net_agents_md_lines,omitempty"`
 	MaxTokenDeltaPct    float64 `json:"max_token_delta_pct,omitempty"`
+	MaxCICycles         int     `json:"max_ci_cycles,omitempty"`
 	DryRun              bool    `json:"dry_run,omitempty"`
 }
 
@@ -51,6 +52,9 @@ func (in ReviseInput) withDefaults() ReviseInput {
 	if in.MaxTokenDeltaPct <= 0 {
 		in.MaxTokenDeltaPct = defaultMaxTokenDeltaPct
 	}
+	if in.MaxCICycles <= 0 {
+		in.MaxCICycles = defaultMaxCompoundCICycles
+	}
 	return in
 }
 
@@ -58,26 +62,28 @@ func (in ReviseInput) asCompoundFlowInput() compoundFlowInput {
 	return compoundFlowInput{
 		MaxNetAgentsMDLines: in.MaxNetAgentsMDLines,
 		MaxTokenDeltaPct:    in.MaxTokenDeltaPct,
+		MaxCICycles:         in.MaxCICycles,
 		Model:               in.Model,
 		DryRun:              in.DryRun,
 	}.withDefaults()
 }
 
 type compoundReviseState struct {
-	RunDate        string                  `json:"run_date"`
-	Repo           string                  `json:"repo"`
-	PRNumber       int                     `json:"pr_number"`
-	Decision       string                  `json:"decision"`
-	Round          int                     `json:"round,omitempty"`
-	Feedback       string                  `json:"feedback,omitempty"`
-	InlineComments []forge.PRReviewComment `json:"inline_comments,omitempty"`
-	BeforeHeadSHA  string                  `json:"before_head_sha,omitempty"`
-	CurrentDiff    string                  `json:"current_diff,omitempty"`
-	ReplyOnly      bool                    `json:"reply_only,omitempty"`
-	Merged         bool                    `json:"merged,omitempty"`
-	DryRun         bool                    `json:"dry_run,omitempty"`
-	Target         compoundTargetState     `json:"target,omitzero"`
-	Trace          []string                `json:"trace,omitempty"`
+	RunDate           string                  `json:"run_date"`
+	Repo              string                  `json:"repo"`
+	PRNumber          int                     `json:"pr_number"`
+	Decision          string                  `json:"decision"`
+	Round             int                     `json:"round,omitempty"`
+	Feedback          string                  `json:"feedback,omitempty"`
+	InitialCIFeedback string                  `json:"initial_ci_feedback,omitempty"`
+	InlineComments    []forge.PRReviewComment `json:"inline_comments,omitempty"`
+	BeforeHeadSHA     string                  `json:"before_head_sha,omitempty"`
+	CurrentDiff       string                  `json:"current_diff,omitempty"`
+	ReplyOnly         bool                    `json:"reply_only,omitempty"`
+	Merged            bool                    `json:"merged,omitempty"`
+	DryRun            bool                    `json:"dry_run,omitempty"`
+	Target            compoundTargetState     `json:"target,omitzero"`
+	Trace             []string                `json:"trace,omitempty"`
 }
 
 func compoundReviseConcurrency() hatchet.Concurrency {
@@ -106,9 +112,13 @@ func RegisterRevise(client *hatchet.Client, rt workflowrt.Runtime) hatchet.Workf
 		return handleReviseCompound(ctx, raw, triage, rt)
 	}, workflowrt.SandboxTaskOpts(triage)...)
 
-	wf.NewDurableTask("eval-and-update-pr", func(ctx hatchet.DurableContext, raw ReviseInput) (compoundReviseState, error) {
+	evalAndUpdate := wf.NewDurableTask("eval-and-update-pr", func(ctx hatchet.DurableContext, raw ReviseInput) (compoundReviseState, error) {
 		return handleEvalAndUpdateCompoundPR(ctx, raw, revise, rt)
 	}, workflowrt.SandboxTaskOpts(revise)...)
+
+	wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw ReviseInput) (compoundReviseState, error) {
+		return handleCompoundReviseCIAndFix(ctx, raw, evalAndUpdate, rt)
+	}, workflowrt.SandboxTaskOpts(evalAndUpdate)...)
 
 	return wf
 }
@@ -157,7 +167,7 @@ func handleTriageCompoundPR(ctx hatchet.DurableContext, raw ReviseInput, rt work
 	}
 
 	if approver, approved := compoundLatestApprovalWins(reviews, comments); approved {
-		return handleCompoundApprovalMerge(ctx, provider, in, approver, state)
+		return handleCompoundApprovalMerge(ctx, rt, binding.Config, provider, in, activity.PR.HeadSHA, approver, state)
 	}
 
 	feedback := formatCompoundPRFeedback(reviews, comments)
@@ -170,12 +180,14 @@ func handleTriageCompoundPR(ctx hatchet.DurableContext, raw ReviseInput, rt work
 	state.Decision = compoundReviseActionRevise
 	state.Round = handledRounds + 1
 	state.Feedback = feedback
+	state.InitialCIFeedback = fetchExistingCIFailureForTriage(ctx, binding.Config, provider, in.Repo, activity.PR.HeadSHA)
 	state.InlineComments = collectCompoundInlineComments(reviews)
 	state.Target = compoundTargetState{
 		Project:        binding.Name,
 		Repo:           binding.Config.Repo,
 		BaseBranch:     baseBranch,
 		CompoundBranch: defaultCompoundBranch,
+		HeadSHA:        strings.TrimSpace(activity.PR.HeadSHA),
 		PRNumber:       activity.PR.Number,
 		PRURL:          activity.PR.HTMLURL,
 		PRDraft:        activity.PR.Draft,
@@ -186,10 +198,12 @@ func handleTriageCompoundPR(ctx hatchet.DurableContext, raw ReviseInput, rt work
 }
 
 func handleCompoundApprovalMerge(
-	ctx hatchet.Context,
+	ctx hatchet.DurableContext,
+	rt workflowrt.Runtime,
+	cfg linear.ProjectConfig,
 	provider forge.Provider,
 	in ReviseInput,
-	approver string,
+	headSHA, approver string,
 	state compoundReviseState,
 ) (compoundReviseState, error) {
 	if in.DryRun {
@@ -197,6 +211,18 @@ func handleCompoundApprovalMerge(
 		state.Decision = compoundReviseActionNoop
 		state.Trace = append(state.Trace, "triage:approved-dry-run")
 		return state, nil
+	}
+	ciOK, ciSummary, err := checkApprovalCIStatus(ctx, rt, cfg, provider, in.Repo, headSHA)
+	if err != nil {
+		return state, fmt.Errorf("triage-compound-pr: check CI before auto-merge %s#%d: %w", in.Repo, in.PRNumber, err)
+	}
+	if !ciOK {
+		msg := fmt.Sprintf("Auto-merge blocked after approval by @%s: CI is failing on `%s` (%s). Fix CI before merging.", approver, shortCompoundSHA(headSHA), ciSummary)
+		if _, commentErr := provider.CreatePRComment(ctx, in.Repo, in.PRNumber, msg); commentErr != nil {
+			workflowrt.SafeLog(ctx, fmt.Sprintf("[compound-revise] warning: failed posting CI merge block comment on %s#%d: %v", in.Repo, in.PRNumber, commentErr))
+		}
+		state.Trace = append(state.Trace, "triage:merge-blocked-ci")
+		return state, fmt.Errorf("triage-compound-pr: auto-merge blocked for %s#%d because CI is failing on %s: %s", in.Repo, in.PRNumber, shortCompoundSHA(headSHA), ciSummary)
 	}
 	if err := provider.MergePR(ctx, in.Repo, in.PRNumber); err != nil {
 		return state, fmt.Errorf("triage-compound-pr: auto-merge %s#%d: %w", in.Repo, in.PRNumber, err)
@@ -492,6 +518,7 @@ func reviseCompoundTarget(
 		PRNumber:            state.PRNumber,
 		PRFeedback:          state.Feedback,
 		CurrentDiff:         state.CurrentDiff,
+		CIFeedback:          state.InitialCIFeedback,
 	})
 	if err != nil {
 		return err
@@ -845,29 +872,113 @@ func finishCompoundRevisePublished(
 	if err := pushCompoundBranch(ctx, rt, cfg, &state.Target); err != nil {
 		return state, err
 	}
-	title := formatCompoundPRTitle(state.RunDate, state.Target.Proposal.Summary, true)
+	title := formatCompoundPRTitle(state.RunDate, state.Target.Proposal.Summary, true, false)
 	body := renderCompoundPRBody(state.Target, state.RunDate)
 	pr, err := updateExistingCompoundPR(ctx, provider, state.Repo, state.PRNumber, title, body)
 	if err != nil {
 		return state, err
 	}
-	if _, err := maybeMarkCompoundPRReady(ctx, provider, state.Repo, pr, true); err != nil {
+	state.Target.PRDraft = pr.Draft
+	state.Target.PRUpdated = true
+	state.Trace = append(state.Trace, fmt.Sprintf("eval-and-update-pr:pushed:#%d", state.PRNumber))
+	return state, nil
+}
+
+func handleCompoundReviseCIAndFix(ctx hatchet.DurableContext, raw ReviseInput, parent *hatchet.Task, rt workflowrt.Runtime) (compoundReviseState, error) {
+	state, err := readCompoundReviseParentState(ctx, parent)
+	if err != nil {
+		return compoundReviseState{}, err
+	}
+	in := raw.withDefaults()
+	if state.Decision != compoundReviseActionRevise || state.ReplyOnly || !state.Target.EvalPassed || in.DryRun {
+		state.Trace = append(state.Trace, "ci-and-fix:skipped")
+		return state, nil
+	}
+	cfg, ok := rt.Projects[state.Target.Project]
+	if !ok {
+		return state, fmt.Errorf("ci-and-fix: unknown project %q", state.Target.Project)
+	}
+	if rt.Forge == nil {
+		return state, errors.New("ci-and-fix: forge provider is not configured")
+	}
+	provider, err := rt.Forge(cfg.GitProvider, cfg.GitRemote)
+	if err != nil {
+		return state, fmt.Errorf("ci-and-fix: init forge provider: %w", err)
+	}
+
+	opts := compoundCIRunOptions{
+		WorkflowName: forge.CompoundReviseWorkflowName,
+		RunDate:      state.RunDate,
+		WorkflowID:   workflowrt.SafeWorkflowRunID(ctx, ""),
+		Input:        in.asCompoundFlowInput(),
+		PRNumber:     state.PRNumber,
+		PRFeedback:   state.Feedback,
+		CurrentDiff:  state.CurrentDiff,
+	}
+	if err := runCompoundCIAndFix(ctx, rt, cfg, provider, opts, &state.Target, &state.Trace); err != nil {
+		return state, fmt.Errorf("ci-and-fix %s#%d: %w", state.Repo, state.PRNumber, err)
+	}
+	if state.Target.CIPassed {
+		return finalizeCompoundReviseReady(ctx, provider, cfg, state)
+	}
+	return finalizeCompoundReviseCIFailed(ctx, provider, state)
+}
+
+func finalizeCompoundReviseReady(
+	ctx hatchet.Context,
+	provider forge.Provider,
+	cfg linear.ProjectConfig,
+	state compoundReviseState,
+) (compoundReviseState, error) {
+	title := formatCompoundPRTitle(state.RunDate, state.Target.Proposal.Summary, true, false)
+	body := renderCompoundPRBody(state.Target, state.RunDate)
+	pr, err := updateExistingCompoundPR(ctx, provider, state.Repo, state.PRNumber, title, body)
+	if err != nil {
+		return state, err
+	}
+	pr.Draft = pr.Draft || state.Target.PRDraft
+	pr, err = maybeMarkCompoundPRReady(ctx, provider, state.Repo, pr, true)
+	if err != nil {
 		return state, err
 	}
 	postCompoundInlineReplies(ctx, provider, state, "**Acknowledged:** Addressed in this revision — see summary comment.")
 	replyBody := cmp.Or(strings.TrimSpace(state.Target.Proposal.Reply), strings.TrimSpace(state.Target.Proposal.Summary), "Updated branch to address review feedback.")
-	comment := fmt.Sprintf("%s%d):\n\n%s", compoundReplyPrefixAddressed, state.Round, replyBody)
+	ciNote := "CI is green. Ready for re-review."
+	if state.Target.CISkippedReason != "" {
+		ciNote = fmt.Sprintf("CI skipped (%s). Ready for re-review.", state.Target.CISkippedReason)
+	}
+	comment := fmt.Sprintf("%s%d):\n\n%s\n\n%s", compoundReplyPrefixAddressed, state.Round, replyBody, ciNote)
 	if _, err := provider.CreatePRComment(ctx, state.Repo, state.PRNumber, comment); err != nil {
-		return state, fmt.Errorf("eval-and-update-pr: post reply comment on %s#%d: %w", state.Repo, state.PRNumber, err)
+		return state, fmt.Errorf("ci-and-fix: post reply comment on %s#%d: %w", state.Repo, state.PRNumber, err)
 	}
 	reviewers, err := requestCompoundReviewers(ctx, provider, cfg, state.Repo, state.PRNumber)
 	if err != nil {
 		return state, err
 	}
+	state.Target.PRDraft = pr.Draft
 	state.Target.RequestedReview = reviewers
 	state.Target.PRUpdated = true
-	state.Trace = append(state.Trace, fmt.Sprintf("eval-and-update-pr:updated:#%d", state.PRNumber))
+	state.Trace = append(state.Trace, fmt.Sprintf("ci-and-fix:updated:#%d", state.PRNumber))
 	return state, nil
+}
+
+func finalizeCompoundReviseCIFailed(
+	ctx hatchet.Context,
+	provider forge.Provider,
+	state compoundReviseState,
+) (compoundReviseState, error) {
+	title := formatCompoundPRTitle(state.RunDate, state.Target.Proposal.Summary, true, true)
+	body := renderCompoundPRBody(state.Target, state.RunDate)
+	if _, err := updateExistingCompoundPR(ctx, provider, state.Repo, state.PRNumber, title, body); err != nil {
+		workflowrt.SafeLog(ctx, fmt.Sprintf("[compound-revise] warning: failed updating PR #%d metadata after CI failure: %v", state.PRNumber, err))
+	}
+	prefix := fmt.Sprintf("%s%d): CI failed after revision", compoundReplyPrefixHeld, state.Round)
+	comment := formatCompoundCIFailureComment(prefix, state.Target)
+	if _, err := provider.CreatePRComment(ctx, state.Repo, state.PRNumber, comment); err != nil {
+		workflowrt.SafeLog(ctx, fmt.Sprintf("[compound-revise] warning: failed posting CI failure comment on %s#%d: %v", state.Repo, state.PRNumber, err))
+	}
+	state.Trace = append(state.Trace, fmt.Sprintf("ci-and-fix:held:#%d", state.PRNumber))
+	return state, fmt.Errorf("ci-and-fix %s#%d: CI failed on %s: %s", state.Repo, state.PRNumber, shortCompoundSHA(state.Target.HeadSHA), cmp.Or(strings.TrimSpace(state.Target.CISummary), "checks failed"))
 }
 
 func readCompoundReviseParentState(ctx hatchet.Context, parent *hatchet.Task) (compoundReviseState, error) {

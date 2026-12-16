@@ -988,11 +988,11 @@ func phaseSpecsForWorkflow(workflow string) []phaseSpec {
 		}
 	case workflowCompoundFlow:
 		return []phaseSpec{
-			{key: "compound", label: "COMPOUND", title: "Compound Phase Ledger", tasks: []string{"mine-traces", "propose-compound", "eval-gate", "open-compound-pr"}},
+			{key: "compound", label: "COMPOUND", title: "Compound Phase Ledger", tasks: []string{"mine-traces", "propose-compound", "eval-gate", "open-compound-pr", "ci-and-fix"}},
 		}
 	case workflowCompoundRevise:
 		return []phaseSpec{
-			{key: "compound", label: "COMPOUND", title: "Compound PR Revision Ledger", tasks: []string{"triage-compound-pr", "revise-compound", "eval-and-update-pr"}},
+			{key: "compound", label: "COMPOUND", title: "Compound PR Revision Ledger", tasks: []string{"triage-compound-pr", "revise-compound", "eval-and-update-pr", "ci-and-fix"}},
 		}
 	case workflowFeedbackFlow:
 		return []phaseSpec{
@@ -1559,6 +1559,9 @@ var taskDisplayTitles = map[string][2]string{
 	"propose-compound":   {"Proposed instruction improvements", "Propose improvements"},
 	"eval-gate":          {"Evaluated Harbor candidate gate", "Run Harbor eval gate"},
 	"open-compound-pr":   {"Opened Compound PR", "Open Compound PR"},
+	"triage-compound-pr": {"Triaged Compound PR feedback", "Triage Compound PR feedback"},
+	"revise-compound":    {"Revised Compound PR changes", "Revise Compound PR"},
+	"eval-and-update-pr": {"Evaluated & pushed Compound revision", "Evaluate & push Compound revision"},
 	"ingest-and-persist": {"Ingested feedback & persisted media", "Ingest feedback & persist media"},
 	"triage-submission":  {"Completed multimodal triage", "Multimodal agent triage"},
 	"record-triage":      {"Recorded Linear intake", "Record Linear intake"},
@@ -2191,6 +2194,9 @@ var taskPresentTenseStatus = map[string]string{
 	"propose-compound":   "Proposing improvements",
 	"eval-gate":          "Running Harbor eval gate",
 	"open-compound-pr":   "Opening Compound PR",
+	"triage-compound-pr": "Triaging Compound PR feedback",
+	"revise-compound":    "Revising Compound PR",
+	"eval-and-update-pr": "Evaluating & pushing Compound PR",
 	"ingest-and-persist": "Ingesting feedback",
 	"triage-submission":  "Triaging submission",
 	"record-triage":      "Recording Linear intake",

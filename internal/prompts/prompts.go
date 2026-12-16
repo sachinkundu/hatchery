@@ -471,6 +471,7 @@ type CompounderData struct {
 	PRNumber            int
 	PRFeedback          string
 	CurrentDiff         string
+	CIFeedback          string
 }
 
 // FeedbackTriagerData holds variables for feedback_triager.tmpl (feedback-flow multimodal user feedback triage).

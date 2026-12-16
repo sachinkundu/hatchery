@@ -36,6 +36,17 @@ PREVIOUS HARBOR EVAL GATE FAILED — address these regressions, token budget ove
 {{ truncate .EvalFeedback 16000 }}
 ```
 {{- end }}
+{{- if .CIFeedback }}
+
+CI FAILED ON `{{ .CompoundBranch }}` — diagnose the failing CI check below before finishing:
+```
+{{ truncate .CIFeedback 16000 }}
+```
+
+CI follow-through rules:
+- If the CI failure is caused by or fixable within the allowed compound paths (e.g. `scripts/check-*.sh`, `Makefile`, `.forgejo/workflows/**`, `.golangci.yml`, `evals/tasks/**`, skills, or instructions), fix the root cause cleanly on `{{ .CompoundBranch }}` and keep any regression tasks in `evals/tasks/` consistent.
+- If the CI failure is strictly outside the allowed compound paths (for example a pre-existing `.go`/`.swift` application code failure or an external CI runner/cache flake you cannot fix within the allowlist), do **NOT** modify disallowed paths — leave the repository unchanged and explain the exact root cause concisely in `reply` so the reviewer knows why CI failed.
+{{- end }}
 
 Apply surgical, high-leverage improvements using the **lowest-entropy fix hierarchy**:
 1. **Tier 1 — Mechanical / deterministic guardrail (`script_or_lint`, preferred):** Add or tighten a standalone executable `scripts/check-<name>.sh` (`chmod +x`), a `.golangci.yml` rule, or a `Makefile` / `.forgejo/workflows/**` hook calling `./scripts/check-<name>.sh` whenever a recurring error class can be caught deterministically instead of adding prose. **Never inline multi-line bash scripts inside `Makefile` targets** — put reusable logic in `scripts/check-<name>.sh` and invoke it cleanly from `Makefile`.

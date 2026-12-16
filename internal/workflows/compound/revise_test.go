@@ -27,7 +27,12 @@ func runTestCompoundReviseDAG(ctx *flowtest.FakeDurableContext, in ReviseInput, 
 		return s2, err
 	}
 	ctx.ParentQueue = []any{s2}
-	return handleEvalAndUpdateCompoundPR(ctx, in, nil, rt)
+	s3, err := handleEvalAndUpdateCompoundPR(ctx, in, nil, rt)
+	if err != nil {
+		return s3, err
+	}
+	ctx.ParentQueue = []any{s3}
+	return handleCompoundReviseCIAndFix(ctx, in, nil, rt)
 }
 
 func testReviseProjectRegistry() map[string]linear.ProjectConfig {
@@ -270,10 +275,10 @@ func TestCompoundReviseFullFeedbackEvalAndUpdatePR(t *testing.T) {
 	if !evalCalled || !state.Target.EvalPassed || !state.Target.PRUpdated {
 		t.Fatalf("unexpected final state: evalCalled=%v state=%+v", evalCalled, state)
 	}
-	if len(fp.UpdatedPRTitles) != 1 || !strings.Contains(fp.UpdatedPRTitles[0], "[Compound 2026-12-15]") {
+	if len(fp.UpdatedPRTitles) != 2 || !strings.Contains(fp.UpdatedPRTitles[len(fp.UpdatedPRTitles)-1], "[Compound 2026-12-15]") {
 		t.Fatalf("UpdatedPRTitles = %v", fp.UpdatedPRTitles)
 	}
-	if len(fp.PRComments) != 1 || !strings.HasPrefix(fp.PRComments[0], compoundReplyPrefixAddressed+"1):") {
+	if len(fp.PRComments) != 1 || !strings.HasPrefix(fp.PRComments[0], compoundReplyPrefixAddressed+"1):") || !strings.Contains(fp.PRComments[0], "CI is green.") {
 		t.Fatalf("PRComments = %+v", fp.PRComments)
 	}
 	if len(fp.RequestedReviewers) != 1 || len(fp.RequestedReviewers[0]) != 1 || fp.RequestedReviewers[0][0] != "sachin" {

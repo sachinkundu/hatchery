@@ -66,7 +66,12 @@ func runTestCompoundDAG(ctx *flowtest.FakeDurableContext, in compoundFlowInput, 
 		return state, err
 	}
 	ctx.ParentQueue = []any{state}
-	return handleOpenCompoundPR(ctx, in, nil, rt)
+	state, err = handleOpenCompoundPR(ctx, in, nil, rt)
+	if err != nil {
+		return state, err
+	}
+	ctx.ParentQueue = []any{state}
+	return handleCompoundCIAndFix(ctx, in, nil, rt)
 }
 
 func makeTestTarGzB64(t *testing.T, files map[string]string) string {
@@ -218,7 +223,7 @@ func TestCompoundNoOpShortCircuit(t *testing.T) {
 	if len(sb.Calls) != 0 || evalCalled {
 		t.Fatalf("expected 0 sandbox calls and evalCalled=false, got %d / %v", len(sb.Calls), evalCalled)
 	}
-	wantTrace := []string{"mine-traces:no-action", "propose-compound:skipped", "eval-gate:skipped", "open-compound-pr:skipped"}
+	wantTrace := []string{"mine-traces:no-action", "propose-compound:skipped", "eval-gate:skipped", "open-compound-pr:skipped", "ci-and-fix:skipped"}
 	if !slices.Equal(state.Trace, wantTrace) {
 		t.Fatalf("trace = %v, want %v", state.Trace, wantTrace)
 	}
@@ -1520,14 +1525,20 @@ func TestCompoundRollingPRUpdateAndReviewers(t *testing.T) {
 	if err := openPRForCompoundTarget(&flowtest.FakeDurableContext{}, rt, compoundFlowInput{}.withDefaults(), "2026-12-15", &target, &trace); err != nil {
 		t.Fatalf("openPRForCompoundTarget: %v", err)
 	}
+	if fp.MarkReadyCalls != 0 || len(fp.RequestedReviewers) != 0 {
+		t.Fatalf("open-compound-pr should not mark ready or request reviewers before ci-and-fix: ready=%d reviewers=%+v", fp.MarkReadyCalls, fp.RequestedReviewers)
+	}
+	if err := verifyAndPublishCompoundTargetCI(&flowtest.FakeDurableContext{}, rt, compoundFlowInput{}.withDefaults(), "2026-12-15", "run-rolling", &target, &trace); err != nil {
+		t.Fatalf("verifyAndPublishCompoundTargetCI: %v", err)
+	}
 	if len(fp.CreatedPRs) != 0 {
 		t.Fatalf("expected 0 new PRs when rolling PR #42 is open, got %d", len(fp.CreatedPRs))
 	}
-	if len(fp.UpdatedPRTitles) != 1 || !strings.HasPrefix(fp.UpdatedPRTitles[0], "[Compound 2026-12-15]") {
+	if len(fp.UpdatedPRTitles) != 2 || !strings.HasPrefix(fp.UpdatedPRTitles[len(fp.UpdatedPRTitles)-1], "[Compound 2026-12-15]") {
 		t.Fatalf("expected updated rolling PR title, got %+v", fp.UpdatedPRTitles)
 	}
-	if fp.MarkReadyCalls != 1 || !target.PRUpdated || target.PRNumber != 42 {
-		t.Fatalf("expected PR #42 marked ready and PRUpdated=true, got ready=%d target=%+v", fp.MarkReadyCalls, target)
+	if fp.MarkReadyCalls != 1 || !target.PRUpdated || target.PRNumber != 42 || !target.CIPassed {
+		t.Fatalf("expected PR #42 marked ready and CIPassed=true, got ready=%d target=%+v", fp.MarkReadyCalls, target)
 	}
 	if len(fp.RequestedReviewers) != 1 || !slices.Equal(fp.RequestedReviewers[0], []string{"sachin", "alice"}) {
 		t.Fatalf("RequestedReviewers = %+v, want [[sachin alice]] (bot filtered)", fp.RequestedReviewers)
