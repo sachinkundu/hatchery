@@ -843,7 +843,7 @@ func TestDevFlowPromptDataPropagatesIOSUIDesignAndApprovedMockups(t *testing.T) 
 
 		// Render all 4 templates end-to-end with populated workflowrt.DevFlowState data.
 		dpOut, err := renderer.Render(prompts.DemoPlanner, dp)
-		if err != nil || !strings.Contains(dpOut, "/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock") || !strings.Contains(dpOut, "$HATCHERY_SCRATCH_DIR/design/approved/") {
+		if err != nil || !strings.Contains(dpOut, "$HATCHERY_SCRATCH_DIR/demo/") || !strings.Contains(dpOut, "$HATCHERY_SCRATCH_DIR/design/approved/") {
 			t.Fatalf("Render(DemoPlanner) = (%q, %v)", dpOut, err)
 		}
 		implOut, err := renderer.Render(prompts.Implementer, impl)
@@ -855,7 +855,7 @@ func TestDevFlowPromptDataPropagatesIOSUIDesignAndApprovedMockups(t *testing.T) 
 			t.Fatalf("Render(PRFeedback) = (%q, %v)", fbOut, err)
 		}
 		dvOut, err := renderer.Render(prompts.DemoVerifier, dv)
-		if err != nil || !strings.Contains(dvOut, "Criterion 5 — iOS Design Fidelity, Motion Smoothness & Craft") || !strings.Contains(dvOut, "$HATCHERY_SCRATCH_DIR/design/approved/assets/*") {
+		if err != nil || !strings.Contains(dvOut, "Criterion 5 — Design Fidelity, Motion Smoothness & Craft") || !strings.Contains(dvOut, "$HATCHERY_SCRATCH_DIR/design/approved/assets/*") {
 			t.Fatalf("Render(DemoVerifier) = (%q, %v)", dvOut, err)
 		}
 	})

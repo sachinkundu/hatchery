@@ -17,10 +17,6 @@ Related Linear issues:
 
 Repository: {{ .Repo }} (branch: {{ .ProposalBranch }}, base: {{ .BaseBranch }}{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}{{- if .VerifyCommand }}, verify command: `{{ .VerifyCommand }}`{{- end }}).
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
-{{- if eq .CodeRunner "macos" }}
-
-Execution environment note: OpenSpec planning runs inside a Linux planning container, while downstream `apply-change`, `demo-run`, `demo-verify`, and verification execute natively on the macOS iOS worker with Xcode (`xcodebuild`, `xcodegen`), Swift (`swift`), iOS Simulator (`xcrun simctl`), `sips`, and `termshot`.
-{{- end }}
 {{- if .Feedback }}
 
 Feedback to address:
@@ -32,21 +28,19 @@ When feedback includes inline PR comments (`[#<ID>]`), end your response with a 
 Follow the OpenSpec explore-and-propose phase (using `openspec-explore` / `openspec-new-change` skills and the `openspec` CLI if available):
 1. Explore the codebase and existing specifications (`openspec list --specs` and `openspec show "<spec-id>" --type spec` for related capabilities) to understand the current system, boundaries, and options before locking down the proposal.
 2. Ensure the OpenSpec change scaffold exists at `{{ .ChangeDir }}` (run `openspec new change {{ .ChangeID }}` if `{{ .ChangeDir }}` does not exist yet, and inspect `openspec instructions proposal --change {{ .ChangeID }} --json` when `openspec` is installed).
-3. Write or revise ONLY `{{ .ChangeDir }}/proposal.md` (plus `{{ .ChangeDir }}/.openspec.yaml`{{- if .IOSUIDesignEnabled }} for `ui_impact` and, ONLY if this is a pure refactor/chore with zero behavioral requirement changes, `skip_specs: true`{{- else }} with `skip_specs: true` ONLY if this is a pure refactor/chore with zero behavioral requirement changes{{- end }}). Cover **Why**, **What Changes**, **Capabilities** (New Capabilities and Modified Capabilities matching `openspec/specs/` paths), and **Impact**.
+3. Write or revise ONLY `{{ .ChangeDir }}/proposal.md` (plus `{{ .ChangeDir }}/.openspec.yaml`{{- if .UIDesignEnabled }} for `ui_impact` and, ONLY if this is a pure refactor/chore with zero behavioral requirement changes, `skip_specs: true`{{- else }} with `skip_specs: true` ONLY if this is a pure refactor/chore with zero behavioral requirement changes{{- end }}). Cover **Why**, **What Changes**, **Capabilities** (New Capabilities and Modified Capabilities matching `openspec/specs/` paths), and **Impact**.
 4. Do NOT create `design.md`, `specs/`, `tasks.md`, or modify application source code in this step — those happen in dedicated downstream stages after proposal review. Summarize your exploration findings and proposal.
-{{- if .IOSUIDesignEnabled }}
+{{- if .UIDesignEnabled }}
 
-iOS UI/UX Exploration, Mobbin Research & Concept Mockups:
-1. Ground in the repository's iOS design system first: read {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system guide{{ end }}{{- if .ScreensPath }} and `{{ .ScreensPath }}`{{- end }} before proposing UI options to freeze the semantic palette, typography scale, spacing tokens, corner-radius/elevation rules, shared SwiftUI components, and baseline screens.
-2. Classify whether this ticket modifies user-facing iOS UI/UX and record `ui_impact: true` or `ui_impact: false` in `{{ .ChangeDir }}/.openspec.yaml` (keeping `skip_specs: true` ONLY for pure non-behavioral refactors). If `ui_impact: false` (pure SwiftData/persistence, networking, parser, or headless Swift domain logic), skip Mobbin MCP calls and `hatchery-mockup` generation completely with zero overhead and do NOT create `$HATCHERY_SCRATCH_DIR/design/proposal/`.
-3. If `ui_impact: true`, run evidence-backed iOS UX exploration:
-   - Read the Mobbin `best-practices` and `search` skills first.
-   - Inspect curated iOS Mobbin collections first via `list_collections` and `get_collection_contents`{{- if .MobbinCollections }} (configured collections: `{{ .MobbinCollections }}`){{- end }}, then run **iOS-filtered** `search_flows` and `search_screens` queries (never desktop web `search_sections`), visually inspecting candidate iOS screens before choosing patterns.
-   - Author **2–3 distinct UX Concept Variations** following Mobbin `--explore` discipline: build each variation whole from one coherent iOS interaction direction rather than mixing two patterns or producing trivial color swaps. Render every concept board strictly in the repo's {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}design-system{{ end }} tokens using offline HTML/CSS (zero external `http://`/`https://` imports) and `/usr/share/hatchery/mockup-kit/` helpers (`iphone-frame.css`, `sf-icons.svg`) into `$HATCHERY_SCRATCH_DIR/design/proposal/assets/`:
+UI/UX Exploration & Concept Mockups:
+1. Ground in the repository's design system first: read {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system guide{{ end }}{{- if .ScreensPath }} and `{{ .ScreensPath }}`{{- end }} before proposing UI options to freeze the semantic palette, typography scale, spacing tokens, corner-radius/elevation rules, shared UI components, and baseline screens.
+2. Classify whether this ticket modifies user-facing UI/UX and record `ui_impact: true` or `ui_impact: false` in `{{ .ChangeDir }}/.openspec.yaml` (keeping `skip_specs: true` ONLY for pure non-behavioral refactors). If `ui_impact: false` (pure persistence, networking, parser, or headless domain logic), skip external UI research and `hatchery-mockup` generation completely with zero overhead and do NOT create `$HATCHERY_SCRATCH_DIR/design/proposal/`.
+3. If `ui_impact: true`, run evidence-backed UX exploration following any platform pack UX research guidance{{- if .MobbinCollections }} (configured reference collections: `{{ .MobbinCollections }}`){{- end }}:
+   - Author **2–3 distinct UX Concept Variations**: build each variation whole from one coherent interaction direction rather than mixing two patterns or producing trivial color swaps. Render every concept board strictly in the repo's {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}design-system{{ end }} tokens using offline HTML/CSS (zero external `http://`/`https://` imports) into `$HATCHERY_SCRATCH_DIR/design/proposal/assets/`:
      `hatchery-mockup render --in <board.html> --out "$HATCHERY_SCRATCH_DIR/design/proposal/assets/<slug>.png" --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`
    - Validate all generated concept mockups and links before finishing:
      `hatchery-mockup validate --dir "$HATCHERY_SCRATCH_DIR/design/proposal"`
-   - Write `$HATCHERY_SCRATCH_DIR/design/proposal/walkthrough.md` comparing the 2–3 concept boards (embedding images via relative `![Caption](assets/<slug>.png)` links) with concrete named iOS apps and `mobbin_url` links backing each direction (no vague "best-in-class" or "industry-leading" puffery), and recommend one clear direction for human approval.
+   - Write `$HATCHERY_SCRATCH_DIR/design/proposal/walkthrough.md` comparing the 2–3 concept boards (embedding images via relative `![Caption](assets/<slug>.png)` links) with concrete precedent references backing each direction (no vague "best-in-class" or "industry-leading" puffery), and recommend one clear direction for human approval.
    - Follow this style for `$HATCHERY_SCRATCH_DIR/design/proposal/walkthrough.md`:
 {{ humanWritingStyle }}
    - Remember: `$HATCHERY_SCRATCH_DIR` is out-of-repo persistent runtime scratch — keep binary mockup images and HTML sources under `$HATCHERY_SCRATCH_DIR/design/proposal/` and NEVER commit them into the Git repository (Hatchery automatically publishes `$HATCHERY_SCRATCH_DIR/design/proposal/` assets to the `[Proposal]` PR description).

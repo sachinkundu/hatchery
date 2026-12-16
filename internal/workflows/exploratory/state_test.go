@@ -181,10 +181,10 @@ func TestExploratoryFlow_SkipGuardAndForceExplore(t *testing.T) {
 	if len(macSandbox.Calls) != 2 {
 		t.Fatalf("expected 2 sandbox calls on ForceExplore, got %d", len(macSandbox.Calls))
 	}
-	if !strings.Contains(capturedExplorePrompt, "Live iOS Simulator Exploration") ||
+	if !strings.Contains(capturedExplorePrompt, "platform pack live-driving and visual inspection guidance") ||
 		!strings.Contains(capturedExplorePrompt, "openspec/capabilities.md") ||
 		!strings.Contains(capturedExplorePrompt, "docs/design/ui-design-and-interactions.md") {
-		t.Fatalf("explore prompt missing iOS/capabilities instructions:\n%s", capturedExplorePrompt)
+		t.Fatalf("explore prompt missing capabilities/platform-pack instructions:\n%s", capturedExplorePrompt)
 	}
 	if got := loadExploratoryProjectCursor(trajDir, "polestr").LastExploredSHA; got != "sha-bugfix-2" {
 		t.Fatalf("cursor after forced run = %q, want sha-bugfix-2", got)
