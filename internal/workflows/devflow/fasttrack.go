@@ -8,6 +8,7 @@ import (
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
+	"hatchery/internal/linear"
 	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 )
@@ -99,7 +100,7 @@ func runFastTrackPlanDemo(
 		// so a small improvement never stalls on demo-mode classification.
 		if forcedMode != "" {
 			state.DemoMode = forcedMode
-			state.DemoModeReason = "explicit demo_mode override"
+			state.DemoModeReason = "set by issue label or explicit demo override"
 			state.Trace = append(state.Trace, fmt.Sprintf("plan-demo:fast-track:%s", state.DemoMode))
 			return nil
 		}
@@ -196,6 +197,64 @@ func isLikelyVisualOrUIFile(rawPath string, isMacOS bool) bool {
 
 	// For non-iOS Go/CLI projects, cmd/ changes may affect CLI terminal output.
 	return strings.HasPrefix(lower, "cmd/")
+}
+
+func formatFastTrackStartComment(state workflowrt.DevFlowState, issue linear.Issue) string {
+	var b strings.Builder
+	reason := strings.TrimSpace(state.FastTrackReason)
+	switch {
+	case issue.HasLabel("improvement") || strings.Contains(strings.ToLower(reason), "improvement"):
+		b.WriteString("Starting in **fast-track mode** because this issue is labeled **Improvement** (without **Feature**) and no comment requested the full dev flow.\n\n")
+		b.WriteString("Skipping the separate Proposal, Design, and Specs stages and going straight to implementation and PR review.")
+		if line := formatFastTrackDemoSummaryLine(state.DemoMode, state.DemoModeReason); line != "" {
+			b.WriteString(" ")
+			b.WriteString(line)
+		}
+		b.WriteString(" To run the full dev flow instead, add the **Feature** label or mention it in a comment before moving the issue to Todo.")
+	default:
+		if reason != "" {
+			fmt.Fprintf(&b, "Starting in **fast-track mode** (%s).\n\n", reason)
+		} else {
+			b.WriteString("Starting in **fast-track mode** as requested when this run started.\n\n")
+		}
+		b.WriteString("Skipping the separate Proposal, Design, and Specs stages and going straight to implementation and PR review.")
+		if line := formatFastTrackDemoSummaryLine(state.DemoMode, state.DemoModeReason); line != "" {
+			b.WriteString(" ")
+			b.WriteString(line)
+		}
+	}
+	return b.String()
+}
+
+func formatFastTrackOverrideComment(_ workflowrt.DevFlowState) string {
+	return "Starting the **full dev flow** (Proposal, Design, and Specs) based on your comment, overriding the **Improvement** fast-track default."
+}
+
+func formatFastTrackDemoSummaryLine(mode, reason string) string {
+	norm := workflowrt.NormalizeDemoMode(mode)
+	if norm == "" || norm == workflowrt.DemoModeFull {
+		return ""
+	}
+	trimmedReason := strings.TrimRight(strings.TrimSpace(reason), ".")
+	switch norm {
+	case workflowrt.DemoModeNone:
+		if trimmedReason != "" {
+			return fmt.Sprintf("Visual demo is skipped (%s).", trimmedReason)
+		}
+		return "Visual demo is skipped."
+	case workflowrt.DemoModeSnapshot:
+		if trimmedReason != "" {
+			return fmt.Sprintf("Visual demo: **Snapshot** — %s.", trimmedReason)
+		}
+		return "Visual demo: **Snapshot** (static screenshots)."
+	case workflowrt.DemoModeMotion:
+		if trimmedReason != "" {
+			return fmt.Sprintf("Visual demo: **Motion** — %s.", trimmedReason)
+		}
+		return "Visual demo: **Motion** (short recording + keyframes)."
+	default:
+		return ""
+	}
 }
 
 func formatFastTrackNoDemoPRBody(state workflowrt.DevFlowState) string {

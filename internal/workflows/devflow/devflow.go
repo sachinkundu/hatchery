@@ -11,6 +11,7 @@ import (
 
 	"hatchery/internal/cockpit"
 	"hatchery/internal/forge"
+	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/prompts"
 	"hatchery/internal/trajectory"
@@ -260,12 +261,13 @@ func initDevFlowStateFromInput(rt workflowrt.Runtime, in workflowrt.DevFlowInput
 		StagingCD:         in.StagingCD || rt.ResolveProjectStagingCD(in.Repo),
 		UIDesign:          rt.ResolveProjectUIDesign(in.Repo, in.UIDesign),
 		FastTrack:         in.FastTrack,
+		FastTrackReason:   strings.TrimSpace(in.FastTrackReason),
 		DemoMode:          workflowrt.NormalizeDemoMode(in.DemoMode),
 		SkipLinear:        in.SkipLinear,
 		ResolvedModels:    in.Models,
 	}
 	if state.DemoMode != "" {
-		state.DemoModeReason = "explicit demo_mode override"
+		state.DemoModeReason = "set by issue label or explicit demo override"
 	}
 	if key := strings.TrimSpace(in.ApprovedDesignBundleKey); key != "" {
 		state.ApprovedDesignBundleKey = key
@@ -327,6 +329,8 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 	state, resumeExistingBranch := initDevFlowStateFromInput(rt, in)
 
 	rt = rt.WithLinearFor(state.SkipLinear)
+	var fetchedIssue linear.IssueContext
+	hasFetchedIssue := false
 	if lin := rt.LinearFor(state.SkipLinear); lin != nil {
 		ic, err := workflowrt.FetchLinearIssueContext(ctx, lin, in.IssueID)
 		if err != nil {
@@ -335,9 +339,13 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 		if err := workflowrt.ApplyLinearIssueContext(rt, &state, ic); err != nil {
 			return workflowrt.DevFlowState{}, fmt.Errorf("intake: prepare linear context %s: %w", in.IssueID, err)
 		}
+		fetchedIssue = ic
+		hasFetchedIssue = true
 	} else if state.SkipLinear {
 		ctx.Log(fmt.Sprintf("[linear] skip_linear=true; skipping Linear API calls for %s", state.IssueID))
 	}
+
+	applyIntakeFastTrackCommentOverride(ctx, &state, fetchedIssue, hasFetchedIssue)
 
 	if err := cloneIntakeWorkspace(ctx, rt, in, &state, cloneURL, resumeExistingBranch); err != nil {
 		return workflowrt.DevFlowState{}, err
@@ -352,13 +360,53 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 
 	applyIntakeFeedbackDemoMode(&state)
 
-	if !state.FastTrack && !shouldSkipDevFlowStage(in, "propose-and-review") {
-		if err := rt.MoveLinear(ctx, state.IssueID, "Planning", "", ""); err != nil {
-			return state, fmt.Errorf("intake: move linear issue to Planning: %w", err)
-		}
-		state.Trace = append(state.Trace, "linear:Planning")
+	if err := announceIntakeLinearStart(ctx, rt, in, &state, fetchedIssue.Issue); err != nil {
+		return state, err
 	}
 	return state, nil
+}
+
+func applyIntakeFastTrackCommentOverride(ctx hatchet.Context, state *workflowrt.DevFlowState, ic linear.IssueContext, hasIssueCtx bool) {
+	if state == nil || !state.FastTrack || !hasIssueCtx {
+		return
+	}
+	overrideFull, excerpt := linear.EvaluateFastTrackCommentOverride(ic.Comments, "")
+	if !overrideFull {
+		return
+	}
+	state.FastTrack = false
+	state.FastTrackReason = "human comment requested full dev flow"
+	ctx.Log(fmt.Sprintf("[intake] overriding fast-track to full dev-flow based on human comment: %s", excerpt))
+	state.Trace = append(state.Trace, "fast-track:overridden-by-comment")
+}
+
+func announceIntakeLinearStart(
+	ctx hatchet.Context,
+	rt workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	state *workflowrt.DevFlowState,
+	issue linear.Issue,
+) error {
+	if shouldSkipDevFlowStage(in, "propose-and-review") {
+		return nil
+	}
+	if state.FastTrack {
+		if err := rt.CommentLinear(ctx, state.IssueID, "Hatchery", formatFastTrackStartComment(*state, issue)); err != nil {
+			return fmt.Errorf("intake: post fast-track reasoning comment: %w", err)
+		}
+		state.Trace = append(state.Trace, "linear:fast-track-notice")
+		return nil
+	}
+	persona, comment := "", ""
+	if strings.TrimSpace(state.FastTrackReason) != "" {
+		persona = "Hatchery"
+		comment = formatFastTrackOverrideComment(*state)
+	}
+	if err := rt.MoveLinear(ctx, state.IssueID, "Planning", persona, comment); err != nil {
+		return fmt.Errorf("intake: move linear issue to Planning: %w", err)
+	}
+	state.Trace = append(state.Trace, "linear:Planning")
+	return nil
 }
 
 func applyIntakeFeedbackDemoMode(state *workflowrt.DevFlowState) {
@@ -373,10 +421,18 @@ func applyIntakeFeedbackDemoMode(state *workflowrt.DevFlowState) {
 }
 
 func formatOpenWIPPRComment(state workflowrt.DevFlowState) string {
+	var base string
 	if state.PRNumber > 0 {
-		return fmt.Sprintf("WIP Draft PR #%d opened (follow implementation commits live): %s", state.PRNumber, state.PRURL)
+		base = fmt.Sprintf("WIP Draft PR #%d opened (follow implementation commits live): %s", state.PRNumber, state.PRURL)
+	} else {
+		base = fmt.Sprintf("WIP Draft PR opened (follow implementation commits live): %s", state.PRURL)
 	}
-	return fmt.Sprintf("WIP Draft PR opened (follow implementation commits live): %s", state.PRURL)
+	if state.FastTrack {
+		if demoLine := formatFastTrackDemoSummaryLine(state.DemoMode, state.DemoModeReason); demoLine != "" {
+			return base + "\n\n" + demoLine
+		}
+	}
+	return base
 }
 
 func handleOpenWIPPR(ctx hatchet.Context, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {

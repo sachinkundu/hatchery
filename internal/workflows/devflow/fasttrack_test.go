@@ -307,3 +307,182 @@ func TestDevFlowFastTrackPlanDemoClassifiesSnapshot(t *testing.T) {
 		t.Fatalf("missing trace plan-demo:fast-track:snapshot in %v", state.Trace)
 	}
 }
+
+func TestDevFlowFastTrackStartReasoningAndCommentOverride(t *testing.T) {
+	newSandbox := func() *flowtest.FakeSandboxRunner {
+		return &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				switch call.Stage {
+				case "intake":
+					return microvm.Result{ID: "job-intake", State: "completed", Stdout: "HEAD_SHA=aaa111\n"}, nil
+				case workflowrt.DevFlowOpenWIPPRNode:
+					return microvm.Result{ID: "job-wip", State: "completed", Stdout: "HEAD_SHA=aaa112\n"}, nil
+				default:
+					return microvm.Result{ID: "job-other", State: "completed"}, nil
+				}
+			},
+		}
+	}
+
+	t.Run("fast-track intake posts human-readable reasoning and WIP PR includes demo decision", func(t *testing.T) {
+		lin := &flowtest.FakeLinearClient{
+			IssueContext: &linear.IssueContext{
+				Issue: linear.Issue{
+					ID:         "uuid-524",
+					Identifier: "SAC-524",
+					Title:      "Collapse Quick Frame header",
+					URL:        "https://linear.app/sachinkundu/issue/SAC-524",
+					Labels:     []linear.IssueLabel{{Name: "User Feedback"}, {Name: "Improvement"}},
+				},
+			},
+		}
+		fg := &flowtest.FakeForgeProvider{}
+		rt := workflowrt.Runtime{
+			Sandbox: newSandbox(),
+			Linear:  lin,
+			Forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			Prompts: flowtest.MustTestPrompts(t),
+		}
+		in := workflowrt.DevFlowInput{
+			IssueID:         "SAC-524",
+			Title:           "Collapse Quick Frame header",
+			GitProvider:     "forgejo",
+			GitRemote:       "https://forgejo.example/sachin/polestr.git",
+			Repo:            "sachin/polestr",
+			BaseBranch:      "main",
+			FastTrack:       true,
+			FastTrackReason: "labeled Improvement without Feature",
+		}.WithDefaults()
+
+		ctx := &flowtest.FakeDurableContext{RunID: "run-ft-reason"}
+		state, err := handleIntake(ctx, in, rt)
+		if err != nil {
+			t.Fatalf("handleIntake: %v", err)
+		}
+		if !state.FastTrack {
+			t.Fatal("expected state.FastTrack=true")
+		}
+		if len(lin.CreatedComments) != 1 {
+			t.Fatalf("CreatedComments = %d, want 1", len(lin.CreatedComments))
+		}
+		body := lin.CreatedComments[0].Body
+		if !strings.Contains(body, "fast-track mode") || !strings.Contains(body, "Improvement") || !strings.Contains(body, "Feature") {
+			t.Fatalf("expected human-readable fast-track explanation, got:\n%s", body)
+		}
+		if strings.Contains(body, "{") || strings.Contains(body, "fast_track") {
+			t.Fatalf("fast-track comment should be human-readable prose, not JSON or raw keys:\n%s", body)
+		}
+		if !slices.Contains(state.Trace, "linear:fast-track-notice") {
+			t.Fatalf("missing linear:fast-track-notice trace in %v", state.Trace)
+		}
+
+		// Open WIP PR should also include human-readable visual demo reasoning once plan-demo runs.
+		state.DemoMode = workflowrt.DemoModeSnapshot
+		state.DemoModeReason = "Layout changes on the Routine screen are best proven with two static screenshots."
+		ctx.ParentState = state
+		if _, err := handleOpenWIPPR(ctx, in, nil, rt); err != nil {
+			t.Fatalf("handleOpenWIPPR: %v", err)
+		}
+		if len(lin.Moves) != 1 {
+			t.Fatalf("Moves = %d, want 1", len(lin.Moves))
+		}
+		wipComment := lin.Moves[0].Comment.Body
+		if !strings.Contains(wipComment, "Visual demo: **Snapshot**") || !strings.Contains(wipComment, "two static screenshots") {
+			t.Fatalf("expected human-readable demo reasoning in WIP PR comment, got:\n%s", wipComment)
+		}
+	})
+
+	t.Run("human comment in intake overrides fast-track to full dev-flow", func(t *testing.T) {
+		lin := &flowtest.FakeLinearClient{
+			IssueContext: &linear.IssueContext{
+				Issue: linear.Issue{
+					ID:         "uuid-524",
+					Identifier: "SAC-524",
+					Title:      "Collapse Quick Frame header",
+					URL:        "https://linear.app/sachinkundu/issue/SAC-524",
+					Labels:     []linear.IssueLabel{{Name: "User Feedback"}, {Name: "Improvement"}},
+				},
+				Comments: []linear.Comment{
+					{ID: "c1", CreatedAt: "2026-12-15T18:19:52Z", User: &linear.Actor{ID: "u1", Name: "Sachin"}, Body: "Put details behind an edit button."},
+					{ID: "c2", CreatedAt: "2026-12-15T18:20:16Z", User: &linear.Actor{ID: "u1", Name: "Sachin"}, Body: "This issue needs full dev flow cycle"},
+				},
+			},
+		}
+		rt := workflowrt.Runtime{
+			Sandbox: newSandbox(),
+			Linear:  lin,
+			Prompts: flowtest.MustTestPrompts(t),
+		}
+		in := workflowrt.DevFlowInput{
+			IssueID:         "SAC-524",
+			Title:           "Collapse Quick Frame header",
+			GitProvider:     "forgejo",
+			GitRemote:       "https://forgejo.example/sachin/polestr.git",
+			Repo:            "sachin/polestr",
+			BaseBranch:      "main",
+			FastTrack:       true,
+			FastTrackReason: "labeled Improvement without Feature",
+		}.WithDefaults()
+
+		ctx := &flowtest.FakeDurableContext{RunID: "run-ft-override"}
+		state, err := handleIntake(ctx, in, rt)
+		if err != nil {
+			t.Fatalf("handleIntake: %v", err)
+		}
+		if state.FastTrack {
+			t.Fatal("expected state.FastTrack=false when human comment requested full dev flow")
+		}
+		if !slices.Contains(state.Trace, "fast-track:overridden-by-comment") {
+			t.Fatalf("missing fast-track:overridden-by-comment trace in %v", state.Trace)
+		}
+		if len(lin.CreatedComments) != 0 {
+			t.Fatalf("should not post fast-track notice when overridden, got %+v", lin.CreatedComments)
+		}
+		if len(lin.Moves) != 1 || lin.Moves[0].State != "Planning" {
+			t.Fatalf("expected move to Planning, got %+v", lin.Moves)
+		}
+		if !strings.Contains(lin.Moves[0].Comment.Body, "full dev flow") || !strings.Contains(lin.Moves[0].Comment.Body, "comment") {
+			t.Fatalf("expected override confirmation comment on Planning move, got:\n%s", lin.Moves[0].Comment.Body)
+		}
+	})
+
+	t.Run("webhook-overridden full dev-flow posts confirmation comment on Planning move", func(t *testing.T) {
+		lin := &flowtest.FakeLinearClient{
+			IssueContext: &linear.IssueContext{
+				Issue: linear.Issue{
+					ID:         "uuid-524",
+					Identifier: "SAC-524",
+					Title:      "Collapse Quick Frame header",
+					Labels:     []linear.IssueLabel{{Name: "Improvement"}},
+				},
+			},
+		}
+		rt := workflowrt.Runtime{
+			Sandbox: newSandbox(),
+			Linear:  lin,
+			Prompts: flowtest.MustTestPrompts(t),
+		}
+		in := workflowrt.DevFlowInput{
+			IssueID:         "SAC-524",
+			Title:           "Collapse Quick Frame header",
+			GitProvider:     "forgejo",
+			GitRemote:       "https://forgejo.example/sachin/polestr.git",
+			Repo:            "sachin/polestr",
+			BaseBranch:      "main",
+			FastTrack:       false,
+			FastTrackReason: "human comment requested full dev flow",
+		}.WithDefaults()
+
+		ctx := &flowtest.FakeDurableContext{RunID: "run-ft-webhook-override"}
+		state, err := handleIntake(ctx, in, rt)
+		if err != nil {
+			t.Fatalf("handleIntake: %v", err)
+		}
+		if state.FastTrack {
+			t.Fatal("expected state.FastTrack=false")
+		}
+		if len(lin.Moves) != 1 || lin.Moves[0].State != "Planning" || !strings.Contains(lin.Moves[0].Comment.Body, "full dev flow") {
+			t.Fatalf("expected Planning move with override confirmation, got %+v", lin.Moves)
+		}
+	})
+}

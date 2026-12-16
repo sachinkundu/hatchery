@@ -129,6 +129,7 @@ type TriggerPayload struct {
 	StagingCD         bool              `json:"staging_cd,omitempty"`
 	UIDesign          UIDesignConfig    `json:"ui_design,omitzero"`
 	FastTrack         bool              `json:"fast_track,omitempty"`
+	FastTrackReason   string            `json:"fast_track_reason,omitempty"`
 	DemoMode          string            `json:"demo_mode,omitempty"`
 }
 
@@ -340,6 +341,7 @@ func applyDevFlowLabelHints(issue WebhookIssueData, trigger *TriggerPayload) {
 	}
 	if issue.HasLabel("improvement") && !issue.HasLabel("feature") {
 		trigger.FastTrack = true
+		trigger.FastTrackReason = "labeled Improvement without Feature"
 	}
 	switch {
 	case issue.HasLabel("no demo"):

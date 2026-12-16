@@ -526,6 +526,10 @@ func (rt Runtime) WithCodeRunner(state DevFlowState) (Runtime, error) {
 	return codeRT, nil
 }
 
+type linearCommentCreator interface {
+	CreateComment(ctx context.Context, input linear.CommentInput) (linear.Comment, error)
+}
+
 func (rt Runtime) MoveLinear(ctx hatchet.Context, issueID, stateName, persona, body string) error {
 	if strings.TrimSpace(body) != "" {
 		ctx.Log(fmt.Sprintf("[linear] %s -> %s (%s)", issueID, stateName, TruncateText(strings.ReplaceAll(body, "\n", " "), 160)))
@@ -540,6 +544,26 @@ func (rt Runtime) MoveLinear(ctx hatchet.Context, issueID, stateName, persona, b
 		Body:         body,
 		CreateAsUser: persona,
 	})
+}
+
+func (rt Runtime) CommentLinear(ctx hatchet.Context, issueID, persona, body string) error {
+	if strings.TrimSpace(body) == "" {
+		return nil
+	}
+	ctx.Log(fmt.Sprintf("[linear] comment on %s (%s)", issueID, TruncateText(strings.ReplaceAll(body, "\n", " "), 160)))
+	if rt.Linear == nil {
+		return nil
+	}
+	creator, ok := rt.Linear.(linearCommentCreator)
+	if !ok {
+		return nil
+	}
+	_, err := creator.CreateComment(ctx, linear.CommentInput{
+		IssueID:      issueID,
+		Body:         body,
+		CreateAsUser: persona,
+	})
+	return err
 }
 
 type DevFlowModels struct {
@@ -601,6 +625,7 @@ type DevFlowInput struct {
 	StagingCD               bool                  `json:"staging_cd,omitempty"`
 	UIDesign                linear.UIDesignConfig `json:"ui_design,omitzero"`
 	FastTrack               bool                  `json:"fast_track,omitempty"`
+	FastTrackReason         string                `json:"fast_track_reason,omitempty"`
 	DemoMode                string                `json:"demo_mode,omitempty"`
 }
 
@@ -631,6 +656,7 @@ type DevFlowState struct {
 	StagingCD                  bool                  `json:"staging_cd,omitempty"`
 	UIDesign                   linear.UIDesignConfig `json:"ui_design,omitzero"`
 	FastTrack                  bool                  `json:"fast_track,omitempty"`
+	FastTrackReason            string                `json:"fast_track_reason,omitempty"`
 	DemoMode                   string                `json:"demo_mode,omitempty"`
 	DemoModeReason             string                `json:"demo_mode_reason,omitempty"`
 	FastTrackDemoPlan          string                `json:"fast_track_demo_plan,omitempty"`

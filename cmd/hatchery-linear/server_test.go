@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1436,4 +1437,99 @@ func TestForgejoWebhookTriggersCompoundRevise(t *testing.T) {
 	if rec.Code != http.StatusOK || len(disp.triggeredCompoundRevise) != 3 {
 		t.Fatalf("compound.enabled=false repo should not trigger compound-revise, got %+v", disp.triggeredCompoundRevise)
 	}
+}
+
+func TestBridge_ImprovementFastTrackCommentOverride(t *testing.T) {
+	secret := []byte("test-secret")
+	now := time.Date(2026, 12, 15, 18, 20, 26, 0, time.UTC)
+
+	sendTodoWebhook := func(t *testing.T, labels []linear.IssueLabel, comments []linear.Comment) (linear.TriggerPayload, webhookResponse) {
+		t.Helper()
+		disp := &fakeDispatcher{}
+		fetcher := &fakeRichIssueFetcher{
+			fakeIssueFetcher: fakeIssueFetcher{
+				issue: linear.Issue{
+					ID:         "iss-524",
+					Identifier: "SAC-524",
+					Title:      "Collapse Quick Frame header",
+					State:      linear.WorkflowState{ID: "st-todo", Name: "Todo", Type: "unstarted"},
+					Team:       linear.Team{ID: "t1", Key: "SAC"},
+					Project:    &linear.Project{ID: "p1", Name: "polestr"},
+					Labels:     labels,
+				},
+			},
+			comments: comments,
+		}
+		b := &bridge{
+			webhookSecret: secret,
+			router: linear.RouterConfig{
+				AppActorID:   "app-1",
+				ProjectNames: []string{"polestr"},
+			},
+			issues:     fetcher,
+			dispatcher: disp,
+			now:        func() time.Time { return now },
+		}
+		payload := `{"action":"update","type":"Issue","webhookTimestamp":1797358825000,"actor":{"id":"u1","type":"user","name":"Sachin"},"updatedFrom":{"stateId":"st-backlog"},"data":{"id":"iss-524","identifier":"SAC-524","title":"Collapse Quick Frame header","state":{"id":"st-todo","name":"Todo"},"team":{"id":"t1","key":"SAC"},"project":{"id":"p1","name":"polestr"}}}`
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/linear", bytes.NewBufferString(payload))
+		req.Header.Set(linear.SignatureHeader, sign([]byte(payload), secret))
+		rec := httptest.NewRecorder()
+		b.handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+		}
+		if len(disp.triggered) != 1 {
+			t.Fatalf("triggered = %d, want 1", len(disp.triggered))
+		}
+		var resp webhookResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		return disp.triggered[0], resp
+	}
+
+	t.Run("human comment overrides Improvement fast-track to full dev-flow", func(t *testing.T) {
+		trig, resp := sendTodoWebhook(t,
+			[]linear.IssueLabel{{Name: "User Feedback"}, {Name: "Improvement"}},
+			[]linear.Comment{
+				{ID: "c1", CreatedAt: "2026-12-15T18:19:52Z", User: &linear.Actor{ID: "u1", Name: "Sachin"}, Body: "Put the details behind an edit button."},
+				{ID: "c2", CreatedAt: "2026-12-15T18:20:16Z", User: &linear.Actor{ID: "u1", Name: "Sachin"}, Body: "This issue needs full dev flow cycle"},
+			},
+		)
+		if trig.FastTrack {
+			t.Fatalf("expected FastTrack=false when human comment requested full dev flow, got %+v", trig)
+		}
+		if !strings.Contains(trig.FastTrackReason, "human comment") {
+			t.Fatalf("expected FastTrackReason to mention human comment, got %q", trig.FastTrackReason)
+		}
+		if !strings.Contains(resp.Reason, "overridden to full dev-flow by human comment") {
+			t.Fatalf("unexpected webhook reason: %q", resp.Reason)
+		}
+	})
+
+	t.Run("ordinary comments keep Improvement fast-track", func(t *testing.T) {
+		trig, resp := sendTodoWebhook(t,
+			[]linear.IssueLabel{{Name: "User Feedback"}, {Name: "Improvement"}},
+			[]linear.Comment{
+				{ID: "c1", CreatedAt: "2026-12-15T18:19:52Z", User: &linear.Actor{ID: "u1", Name: "Sachin"}, Body: "Put the details behind an edit button."},
+				{ID: "c2", CreatedAt: "2026-12-15T18:19:55Z", BotActor: &linear.Actor{ID: "app-1", Name: "Hatchery"}, Body: "This issue needs full dev flow cycle"},
+			},
+		)
+		if !trig.FastTrack {
+			t.Fatalf("expected FastTrack=true, got %+v", trig)
+		}
+		if trig.FastTrackReason == "" || !strings.Contains(resp.Reason, "(fast-track)") {
+			t.Fatalf("unexpected fast-track trigger/reason: trig=%+v resp=%+v", trig, resp)
+		}
+	})
+
+	t.Run("Feature label forces full dev-flow without fast-track", func(t *testing.T) {
+		trig, _ := sendTodoWebhook(t,
+			[]linear.IssueLabel{{Name: "Improvement"}, {Name: "Feature"}},
+			nil,
+		)
+		if trig.FastTrack || trig.FastTrackReason != "" {
+			t.Fatalf("expected FastTrack=false and empty FastTrackReason for Feature label, got %+v", trig)
+		}
+	})
 }

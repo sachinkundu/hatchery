@@ -401,10 +401,40 @@ func (b *bridge) classifyIssue(ctx context.Context, event linear.WebhookEvent) (
 		return linear.ClassifiedAction{}, nil, err
 	}
 	action := linear.ClassifyIssueEventWithContext(event, issue, b.router, prevStateName, feedbackText)
+	if action.Kind == linear.ActionTriggerFlow && action.Trigger != nil && action.Trigger.FastTrack {
+		b.applyFastTrackCommentOverride(ctx, issue, &action)
+	}
 	if action.Kind == linear.ActionTriggerEpicReconcile {
 		return b.resolveEpicReconcileAction(ctx, issue, action)
 	}
 	return action, nil, nil
+}
+
+func (b *bridge) applyFastTrackCommentOverride(ctx context.Context, issue linear.WebhookIssueData, action *linear.ClassifiedAction) {
+	if action == nil || action.Trigger == nil || !action.Trigger.FastTrack {
+		return
+	}
+	lister, ok := b.issues.(issueCommentLister)
+	if !ok {
+		return
+	}
+	issueRef := cmp.Or(strings.TrimSpace(issue.ID), strings.TrimSpace(issue.Identifier))
+	if issueRef == "" {
+		return
+	}
+	comments, err := lister.ListIssueComments(ctx, issueRef)
+	if err != nil {
+		log.Printf("list comments for fast-track override check on %s failed: %v", sanitizeLogValue(issueRef), err)
+		return
+	}
+	overrideFull, excerpt := linear.EvaluateFastTrackCommentOverride(comments, b.router.AppActorID)
+	if !overrideFull {
+		return
+	}
+	displayID := cmp.Or(strings.TrimSpace(issue.Identifier), issueRef)
+	action.Trigger.FastTrack = false
+	action.Trigger.FastTrackReason = "human comment requested full dev flow"
+	action.Reason = fmt.Sprintf("improvement issue %s overridden to full dev-flow by human comment (%s)", displayID, excerpt)
 }
 
 func shouldHydrateIssue(event linear.WebhookEvent, issue linear.WebhookIssueData, appActorID string) bool {

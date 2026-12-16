@@ -125,9 +125,11 @@ type FakeLinearClient struct {
 	ProjectIssuesFn func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error)
 	ListFilters     []linear.ListProjectIssuesFilter
 
-	CommentsByIssue map[string][]linear.Comment
-	ListCommentsErr error
-	CommentQueries  []string
+	CommentsByIssue  map[string][]linear.Comment
+	ListCommentsErr  error
+	CommentQueries   []string
+	CreatedComments  []linear.CommentInput
+	CreateCommentErr error
 
 	ProjectTargets map[string]linear.ProjectTarget
 	ResolveProjErr error
@@ -200,6 +202,17 @@ func (f *FakeLinearClient) ListIssueComments(_ context.Context, issueIDOrIdentif
 		return f.CommentsByIssue[issueIDOrIdentifier], nil
 	}
 	return nil, nil
+}
+
+func (f *FakeLinearClient) CreateComment(_ context.Context, input linear.CommentInput) (linear.Comment, error) {
+	if f.CreateCommentErr != nil {
+		return linear.Comment{}, f.CreateCommentErr
+	}
+	f.CreatedComments = append(f.CreatedComments, input)
+	return linear.Comment{
+		ID:   fmt.Sprintf("comment-%d", len(f.CreatedComments)),
+		Body: input.Body,
+	}, nil
 }
 
 func (f *FakeLinearClient) ResolveProjectTarget(_ context.Context, projectName string) (linear.ProjectTarget, error) {
