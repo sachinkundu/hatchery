@@ -48,9 +48,9 @@ type OverlayConfig struct {
 }
 
 // ApplyOverlay installs the 5 Hatchery guest harness binaries, optional
-// openspec-skills, mobbin-plugin, hatchery-mockup + mockup-kit, and busybox,
-// runtime mountpoint directories, OCI image.env, UID/GID 1000 hatchery account
-// entries, CA bundle, resolv.conf, and hosts.
+// openspec-skills, mobbin-plugin, hatchery-mockup + mockup-kit, shellcheck,
+// and busybox, runtime mountpoint directories, OCI image.env, UID/GID 1000
+// hatchery account entries, CA bundle, resolv.conf, and hosts.
 func ApplyOverlay(stageRoot string, cfg OverlayConfig) error {
 	if strings.TrimSpace(cfg.HarnessDir) == "" {
 		return errors.New("harness directory is required")
@@ -66,6 +66,9 @@ func ApplyOverlay(stageRoot string, cfg OverlayConfig) error {
 		return err
 	}
 	if err := installOptionalMockupHarness(cleanRoot, cfg.HarnessDir); err != nil {
+		return err
+	}
+	if err := installOptionalShellcheck(cleanRoot, cfg.HarnessDir); err != nil {
 		return err
 	}
 	if err := installOptionalBusybox(cleanRoot, cfg.HarnessDir); err != nil {
@@ -199,6 +202,28 @@ func installOptionalHarnessTree(stageRoot, harnessDir, srcSubdir, dstRel string)
 		}
 		return copyRegularFile(srcPath, dstPath, 0644)
 	})
+}
+
+func installOptionalShellcheck(stageRoot, harnessDir string) error {
+	src := filepath.Join(harnessDir, "shellcheck")
+	info, err := os.Stat(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat shellcheck: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("shellcheck in harness directory must be a regular file")
+	}
+	dst, err := resolveSafeParent(stageRoot, "usr/bin/shellcheck")
+	if err != nil {
+		return fmt.Errorf("resolve shellcheck target: %w", err)
+	}
+	if err := copyRegularFile(src, dst, 0755); err != nil {
+		return fmt.Errorf("install optional shellcheck: %w", err)
+	}
+	return nil
 }
 
 func installOptionalBusybox(stageRoot, harnessDir string) error {
