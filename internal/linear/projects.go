@@ -278,7 +278,7 @@ type ProjectConfig struct {
 	StagingCD         bool              `json:"staging_cd,omitempty"`          // deploy origin/main to Staging before Done/Testing
 	SetupCommand      string            `json:"setup_command,omitempty"`       // optional command run once after checkout on code_runner
 	VerifyCommand     string            `json:"verify_command,omitempty"`      // full verification command used by ci_mode=local and CI
-	FastVerifyCommand string            `json:"fast_verify_command,omitempty"` // optional fast local check (static + unit tests, no full UI suite) used by agents in ci_mode=forge
+	FastVerifyCommand string            `json:"fast_verify_command,omitempty"` // optional fast local check (fast static + unit checks) used by agents in ci_mode=forge
 	DeveloperDir      string            `json:"developer_dir,omitempty"`       // optional Xcode DEVELOPER_DIR for code_runner=macos
 	Dockerfile        string            `json:"dockerfile,omitempty"`          // optional relative Dockerfile path for Firecracker rootfs
 	Exploratory       ExploratoryConfig `json:"exploratory,omitzero"`

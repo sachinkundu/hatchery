@@ -18,17 +18,6 @@ Failing CI logs:
 Human guidance:
 {{ .HumanGuidance }}
 {{- end }}
-{{- if .FastVerifyCommand }}
+{{- verifyCommandsBlock .CIMode .FastVerifyCommand .VerifyCommand }}
 
-Fast local verification command (static + unit tests, no full UI suite): `{{ .FastVerifyCommand }}`
-{{- end }}
-{{- if .VerifyCommand }}
-
-Project verification command: `{{ .VerifyCommand }}`
-{{- end }}
-
-{{- if eq .CIMode "local" }}
-Diagnose the CI failure, fix the root cause in the repository while keeping `{{ .ChangeDir }}/` active (do NOT run `openspec archive`) and OpenSpec validation passing (`openspec validate {{ .ChangeID }} --strict`), run the local tests/checks ({{ if .VerifyCommand }}`{{ .VerifyCommand }}`{{ else }}repo check suite{{ end }}) to confirm they pass, and commit your fix (or leave clean changes ready to commit). Summarize the root cause and fix.
-{{- else }}
-Diagnose the CI failure, fix the root cause in the repository while keeping `{{ .ChangeDir }}/` active (do NOT run `openspec archive`) and OpenSpec validation passing (`openspec validate {{ .ChangeID }} --strict`), and verify **only** the specific failing check/test class plus {{ if .FastVerifyCommand }}`{{ .FastVerifyCommand }}`{{ else }}fast static/unit checks{{ end }} locally. Do **NOT** re-run the full repo-wide {{ if .VerifyCommand }}`{{ .VerifyCommand }}`{{ else }}`make check`{{ end }} or the whole UI test suite locally (even if `AGENTS.md` recommends it for human pre-push checks) — pushing immediately triggers Forge CI to run the full suite once. Commit your fix (or leave clean changes ready to commit) and summarize the root cause and fix.
-{{- end }}
+Diagnose the CI failure, fix the root cause in the repository while keeping `{{ .ChangeDir }}/` active (do NOT run `openspec archive`) and OpenSpec validation passing (`openspec validate {{ .ChangeID }} --strict`), verify the specific failing check/test class locally, and apply local verification policy: {{ localVerifyPolicy .CIMode .FastVerifyCommand .VerifyCommand }} Commit your fix (or leave clean changes ready to commit) and summarize the root cause and fix.

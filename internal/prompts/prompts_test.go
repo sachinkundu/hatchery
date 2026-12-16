@@ -347,8 +347,8 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			"HATCHERY_IOS_DERIVED_DATA_DIR",
 			"HATCHERY_IOS_SIM_UDID",
 			"Do **NOT** execute `sh .hatchery/demo/run.sh` here",
-			"Stage 5 — Final Local Check (Fast + Selective UI Only, No Full CI / No `demo/run.sh`)",
-			"Do **NOT** run the full repo-wide `make check` or the whole UI test suite locally",
+			"Stage 5 — Final Local Check (No `demo/run.sh` Execution)",
+			"Do **NOT** run the full repo-wide `make check` locally",
 			"test-without-building",
 		})
 		s1 := strings.Index(impl, "Stage 1 — Static & Schema")
@@ -780,6 +780,10 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			t.Fatalf("Render(ExploratoryTester iOS) error: %v", err)
 		}
 		for _, want := range []string{
+			"Representative 3-Pass QA",
+			"Pass 1 — Basic Functionality",
+			"Pass 2 — Recent Change Seams",
+			"Pass 3 — Random Seams",
 			"Last explored commit: `8ddafe66`",
 			"openspec/capabilities.md",
 			"docs/design/ui-design-and-interactions.md",
@@ -2721,10 +2725,16 @@ func TestConciseSTEStyleGuidesRendered(t *testing.T) {
 	}
 }
 
-func TestForgeCIModeSkipsFullRepoCheckAndWholeUISuite(t *testing.T) {
+func TestForgeCIModeUsesSharedVerificationPolicy(t *testing.T) {
 	r, err := NewDirRenderer(filepath.Join("..", "..", "prompts"))
 	if err != nil {
 		t.Fatalf("NewDirRenderer failed: %v", err)
+	}
+
+	staleUISuitePhrases := []string{
+		"whole UI test suite",
+		"whole UI suite",
+		"no full UI suite",
 	}
 
 	t.Run("implementer forge vs local (full and fast-track)", func(t *testing.T) {
@@ -2747,14 +2757,15 @@ func TestForgeCIModeSkipsFullRepoCheckAndWholeUISuite(t *testing.T) {
 				t.Fatalf("Render(Implementer forge fastTrack=%v): %v", fastTrack, err)
 			}
 			assertContainsAll(t, "Implementer forge", forgeOut, []string{
-				"Fast local verification command (static + unit tests, no full UI suite): `make check-fast`",
-				"Do **NOT** run the full repo-wide `make check` or the whole UI test suite locally",
-				"testing pyramid & selective UI test discipline",
-				"Stage 5 — Final Local Check (Fast + Selective UI Only, No Full CI / No `demo/run.sh`)",
+				"Fast local verification command (fast static + unit checks): `make check-fast`",
+				"Do **NOT** run the full repo-wide `make check` locally",
+				"Follow the repository's testing policy in `AGENTS.md`",
+				"Do **NOT** add or maintain flaky UI/XCUITest suites unless the repository's `AGENTS.md` and CI pipeline explicitly require them",
+				"Stage 5 — Final Local Check (No `demo/run.sh` Execution)",
 			})
-			assertContainsNone(t, "Implementer forge must not ask for full final check", forgeOut, []string{
-				"Run the project's full deterministic check (`make check`) **once**",
-			})
+			assertContainsNone(t, "Implementer forge must not hardcode CI UI suite or full local check", forgeOut, append([]string{
+				"Run the project's full deterministic verification suite (`make check`) **once**",
+			}, staleUISuitePhrases...))
 
 			localOut, err := r.Render(Implementer, ImplementerData{
 				IssueID:       "SAC-522",
@@ -2773,16 +2784,16 @@ func TestForgeCIModeSkipsFullRepoCheckAndWholeUISuite(t *testing.T) {
 				t.Fatalf("Render(Implementer local fastTrack=%v): %v", fastTrack, err)
 			}
 			assertContainsAll(t, "Implementer local", localOut, []string{
-				"Stage 5 — Final Check (Once, No `demo/run.sh` Execution)",
-				"Run the project's full deterministic check (`make check`) **once**",
+				"Stage 5 — Final Local Check (No `demo/run.sh` Execution)",
+				"Run the project's full deterministic verification suite (`make check`) **once**",
 			})
-			assertContainsNone(t, "Implementer local must not forbid full verify_command", localOut, []string{
+			assertContainsNone(t, "Implementer local must not forbid full verify_command", localOut, append([]string{
 				"Do **NOT** run the full repo-wide",
-			})
+			}, staleUISuitePhrases...))
 		}
 	})
 
-	t.Run("bug_fixer, ci_fixer, and pr_feedback forge vs local", func(t *testing.T) {
+	t.Run("bug_fixer, bug_reproducer, ci_fixer, pr_feedback, and spec_tasks share single-source policy", func(t *testing.T) {
 		bugForge, err := r.Render(BugFixer, BugFixerData{
 			IssueID:           "SAC-525",
 			Title:             "Fix eligible filter",
@@ -2799,8 +2810,9 @@ func TestForgeCIModeSkipsFullRepoCheckAndWholeUISuite(t *testing.T) {
 		}
 		assertContainsAll(t, "BugFixer forge", bugForge, []string{
 			"`make check-fast`",
-			"Do **NOT** run the full repo-wide `make check` or the whole UI test suite locally",
+			"Do **NOT** run the full repo-wide `make check` locally",
 		})
+		assertContainsNone(t, "BugFixer forge stale UI suite phrasing", bugForge, staleUISuitePhrases)
 
 		bugLocal, err := r.Render(BugFixer, BugFixerData{
 			IssueID:       "SAC-525",
@@ -2815,8 +2827,24 @@ func TestForgeCIModeSkipsFullRepoCheckAndWholeUISuite(t *testing.T) {
 			t.Fatalf("Render(BugFixer local): %v", err)
 		}
 		assertContainsAll(t, "BugFixer local", bugLocal, []string{
-			"Full verification:",
-			"the full repository verification suite (`make check`)",
+			"**Verification:**",
+			"Run the project's full deterministic verification suite (`make check`) **once**",
+		})
+
+		bugRepro, err := r.Render(BugReproducer, BugReproducerData{
+			IssueID:       "SAC-525",
+			Title:         "Fix eligible filter",
+			Repo:          "sachin/polestr",
+			Branch:        "hatchery/fix-sac-525",
+			BaseBranch:    "main",
+			VerifyCommand: "make check",
+		})
+		if err != nil {
+			t.Fatalf("Render(BugReproducer): %v", err)
+		}
+		assertContainsAll(t, "BugReproducer testingPolicy", bugRepro, []string{
+			"that actually executes in CI",
+			"Follow the repository's testing policy in `AGENTS.md`",
 		})
 
 		ciForge, err := r.Render(CIFixer, CIFixerData{
@@ -2836,8 +2864,9 @@ func TestForgeCIModeSkipsFullRepoCheckAndWholeUISuite(t *testing.T) {
 		}
 		assertContainsAll(t, "CIFixer forge", ciForge, []string{
 			"`make check-fast`",
-			"Do **NOT** re-run the full repo-wide `make check` or the whole UI test suite locally",
+			"Do **NOT** run the full repo-wide `make check` locally",
 		})
+		assertContainsNone(t, "CIFixer forge stale UI suite phrasing", ciForge, staleUISuitePhrases)
 
 		fbForge, err := r.Render(PRFeedback, PRFeedbackData{
 			IssueID:           "SAC-522",
@@ -2859,7 +2888,25 @@ func TestForgeCIModeSkipsFullRepoCheckAndWholeUISuite(t *testing.T) {
 		}
 		assertContainsAll(t, "PRFeedback forge", fbForge, []string{
 			"`make check-fast`",
-			"do **NOT** run the full repo-wide `make check` or the whole UI test suite locally",
+			"Do **NOT** run the full repo-wide `make check` locally",
+			"Follow the repository's testing policy in `AGENTS.md`",
+		})
+		assertContainsNone(t, "PRFeedback forge stale UI suite phrasing", fbForge, staleUISuitePhrases)
+
+		stOut, err := r.Render(SpecTasks, SpecTasksData{
+			IssueID:    "SAC-522",
+			Title:      "Unify add flow",
+			Repo:       "sachin/polestr",
+			BaseBranch: "main",
+			ChangeID:   "sac-522",
+			ChangeDir:  "openspec/changes/sac-522",
+		})
+		if err != nil {
+			t.Fatalf("Render(SpecTasks): %v", err)
+		}
+		assertContainsAll(t, "SpecTasks testingPolicy", stOut, []string{
+			"Follow the repository's testing policy in `AGENTS.md`",
+			"Do **NOT** add or maintain flaky UI/XCUITest suites",
 		})
 	})
 

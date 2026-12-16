@@ -580,9 +580,13 @@ func NewRenderer(loader Loader) (*Renderer, error) {
 	return &Renderer{
 		loader: loader,
 		funcs: template.FuncMap{
-			"truncate":           truncateText,
-			"humanWritingStyle":  humanWritingStyle,
-			"reviewSummaryStyle": reviewSummaryStyle,
+			"truncate":                 truncateText,
+			"humanWritingStyle":        humanWritingStyle,
+			"reviewSummaryStyle":       reviewSummaryStyle,
+			"testingPolicy":            testingPolicy,
+			"verifyCommandsBlock":      verifyCommandsBlock,
+			"localVerifyPolicy":        localVerifyPolicy,
+			"iosSimMotionCaptureRules": iosSimMotionCaptureRules,
 		},
 	}, nil
 }

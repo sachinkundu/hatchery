@@ -239,6 +239,34 @@ def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> st
             '- On "revise": write 1-2 short plain-English sentences naming the blocking issue; '
             "put exact file/line details in feedback or findings."
         ),
+        "testingPolicy": (
+            "Follow the repository's testing policy in `AGENTS.md` (and `openspec/config.yaml` "
+            "when present) and the **testing pyramid**: cover domain rules, validation, "
+            "persistence, navigation/state, and view-model/rendering logic with fast "
+            "deterministic unit tests that run in CI. Do **NOT** add or maintain flaky "
+            "UI/XCUITest suites unless the repository's `AGENTS.md` and CI pipeline explicitly "
+            "require them; for visual or UI-wiring proof, rely on deterministic unit/rendering "
+            "tests plus the PR visual demo."
+        ),
+        "iosSimMotionCaptureRules": (
+            "Wrap Simulator commands in `/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock` "
+            '(honoring `"$HATCHERY_IOS_SIM_LOCK"` when set so `com.hatchery.ios-worker` and '
+            "`com.forgejo.macos-runner` serialize cleanly onto the single Simulator), honor "
+            '`"$HATCHERY_IOS_SIM_UDID"` (or select/boot an available iPhone Simulator UDID via '
+            '`xcrun simctl boot "$UDID" 2>/dev/null || true && xcrun simctl bootstatus "$UDID" -b`), '
+            'build with `-derivedDataPath '
+            '"${HATCHERY_IOS_DERIVED_DATA_DIR:-${HATCHERY_CACHE_DIR:-$TMPDIR}/DerivedData}" '
+            "CODE_SIGNING_ALLOWED=NO`, downscale `.png` captures with `sips -Z 1280`, and record "
+            'deterministic SwiftUI transitions via `xcrun simctl io "$UDID" recordVideo` transcoded '
+            "into `.hatchery/demo/assets/<slug>-motion.webp` (`<= 8 MiB`, embedded inline via "
+            "`![Caption](assets/<slug>-motion.webp)` in `.hatchery/demo/demo.md`) using "
+            "`ffmpeg -vcodec libwebp -loop 0 -r 24 -q:v 75 -an` when `ffmpeg -hide_banner -encoders` "
+            'supports `libwebp` or `ffmpeg` scaled PNG frame extraction (`-vf "fps=24,scale=590:-2"`) '
+            "+ `img2webp -loop 0 -d 42 -lossy -q 75` when Homebrew `ffmpeg` omits `libwebp`. When "
+            "recording animated `.webp` motion clips, keep UIKit/SwiftUI animations enabled (opt out "
+            "of any UI-test `UIView.setAnimationsEnabled(false)` shortcut via the repo's "
+            "keep-animations env flag or by launching the app directly)."
+        ),
     }
     tokens = _tokenize_go_template(template_text)
 
@@ -285,6 +313,53 @@ def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> st
                         parts.append(raw_val[:max_len] + "...")
                     else:
                         parts.append(raw_val)
+                cur += 1
+                continue
+
+            if expr.startswith("verifyCommandsBlock "):
+                args = expr.split()
+                if len(args) != 4:
+                    raise ValueError(f"Invalid verifyCommandsBlock expression: {expr!r}")
+                fast_cmd = str(_lookup_field(args[2], data) or "").strip()
+                full_cmd = str(_lookup_field(args[3], data) or "").strip()
+                if active:
+                    lines = []
+                    if fast_cmd:
+                        lines.append(
+                            f"Fast local verification command (fast static + unit checks): `{fast_cmd}`"
+                        )
+                    if full_cmd:
+                        lines.append(f"Project verification command: `{full_cmd}`")
+                    if lines:
+                        parts.append("\n" + "\n".join(lines))
+                cur += 1
+                continue
+
+            if expr.startswith("localVerifyPolicy "):
+                args = expr.split()
+                if len(args) != 4:
+                    raise ValueError(f"Invalid localVerifyPolicy expression: {expr!r}")
+                ci_mode = str(_lookup_field(args[1], data) or "").strip()
+                fast_cmd = str(_lookup_field(args[2], data) or "").strip()
+                full_cmd = str(_lookup_field(args[3], data) or "").strip()
+                full_label = f"`{full_cmd}`" if full_cmd else "`make check`"
+                fast_label = f"`{fast_cmd}`" if fast_cmd else "fast static + unit test checks"
+                if active:
+                    if ci_mode == "local":
+                        parts.append(
+                            f"Run the project's full deterministic verification suite ({full_label}) "
+                            "**once** after targeted checks pass (reusing build caches / `DerivedData` "
+                            "/ `test-without-building` when possible)."
+                        )
+                    else:
+                        parts.append(
+                            f"Run {fast_label} plus any targeted test class directly touched by your "
+                            "change (reusing build caches / `DerivedData` / `test-without-building` "
+                            f"when possible). Do **NOT** run the full repo-wide {full_label} locally "
+                            "(even if `AGENTS.md` recommends it for human pre-push checks) — Hatchery "
+                            "runs the full authoritative CI suite **once** in `ci-and-fix` "
+                            "immediately after push."
+                        )
                 cur += 1
                 continue
 
