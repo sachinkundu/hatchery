@@ -18,6 +18,7 @@ import (
 	"hatchery/internal/langfuse"
 	"hatchery/internal/linear"
 	"hatchery/internal/models"
+	"hatchery/internal/packs"
 	"hatchery/internal/prompts"
 )
 
@@ -30,6 +31,10 @@ func NewDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 	if err != nil {
 		return Runtime{}, fmt.Errorf("load prompt templates from %q: %w", promptsDir, err)
 	}
+	packLoader, err := packs.NewLoaderFromEnv()
+	if err != nil {
+		return Runtime{}, fmt.Errorf("load platform packs: %w", err)
+	}
 
 	cockpitPub := NewHatchetCockpitPublisher(client)
 	workerEnv, err := ResolveWorkerEnv()
@@ -40,6 +45,7 @@ func NewDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 		Sandbox:                HTTPSandboxRunner{Client: sandbox, TenantEnv: workerEnv, publisher: cockpitPub},
 		MacOSSandbox:           HatchetMacSandboxRunner{client: client, Workers: NewMacJobWorkerRegistry()},
 		Prompts:                promptStore,
+		Packs:                  packLoader,
 		Tracer:                 tracer,
 		Cockpit:                cockpitPub,
 		TrajectoryDir:          strings.TrimSpace(os.Getenv("HATCHERY_TRAJECTORY_DIR")),
@@ -80,11 +86,12 @@ func NewDevFlowRuntime(client *hatchet.Client, sandbox *http.Client, tracer trac
 		rt.Linear = linClient
 	}
 
-	forgeFactoryFn, err := newForgeFactory()
+	forgeFactoryFn, repoFilesFactoryFn, err := newForgeFactories()
 	if err != nil {
 		return Runtime{}, err
 	}
 	rt.Forge = forgeFactoryFn
+	rt.RepoFiles = repoFilesFactoryFn
 	return rt, nil
 }
 
@@ -180,15 +187,15 @@ func LoadRuntimeProjectsForEnv(workerEnv string) (map[string]linear.ProjectConfi
 	return filtered, nil
 }
 
-func newForgeFactory() (ForgeFactory, error) {
+func newForgeFactories() (ForgeFactory, RepoFileReaderFactory, error) {
 	forgejoToken := LoadOptionalSecret("FORGEJO_TOKEN", "forgejo-token")
 	forgejoURLOverride := strings.TrimSpace(os.Getenv("HATCHERY_FORGEJO_URL"))
 	githubURLOverride := strings.TrimSpace(os.Getenv("HATCHERY_GITHUB_API_URL"))
 	githubTokenSource, hasGitHubAuth, err := newGitHubTokenSource(githubURLOverride)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return func(gitProvider, gitRemote string) (forge.Provider, error) {
+	forgeFactory := func(gitProvider, gitRemote string) (forge.Provider, error) {
 		switch strings.ToLower(strings.TrimSpace(gitProvider)) {
 		case "", "forgejo":
 			return newForgejoProvider(forgejoToken, forgejoURLOverride, gitRemote)
@@ -203,7 +210,36 @@ func newForgeFactory() (ForgeFactory, error) {
 		default:
 			return nil, fmt.Errorf("unsupported git provider %q", gitProvider)
 		}
-	}, nil
+	}
+	repoFilesFactory := func(gitProvider, gitRemote string) (RepoFileReader, error) {
+		switch strings.ToLower(strings.TrimSpace(gitProvider)) {
+		case "", "forgejo":
+			return newForgejoRepoFileReaderFromConfig(forgejoToken, forgejoURLOverride, gitRemote)
+		case "github":
+			if !hasGitHubAuth {
+				return nil, fmt.Errorf("github auth is not configured (GitHub App credentials github-app-id/github-installation-id/github-app-private-key or GITHUB_TOKEN)")
+			}
+			return NewGitHubRepoFileReader(githubURLOverride, githubTokenSource, nil)
+		default:
+			return nil, fmt.Errorf("unsupported git provider %q", gitProvider)
+		}
+	}
+	return forgeFactory, repoFilesFactory, nil
+}
+
+func newForgejoRepoFileReaderFromConfig(token, urlOverride, gitRemote string) (RepoFileReader, error) {
+	if token == "" {
+		return nil, fmt.Errorf("forgejo token is not configured (FORGEJO_TOKEN or credential forgejo-token)")
+	}
+	baseURL := urlOverride
+	if baseURL == "" {
+		var urlErr error
+		baseURL, urlErr = ForgeBaseURLFromRemote(gitRemote)
+		if urlErr != nil {
+			return nil, urlErr
+		}
+	}
+	return NewForgejoRepoFileReader(baseURL, token, nil)
 }
 
 func newForgejoProvider(token, urlOverride, gitRemote string) (forge.Provider, error) {
