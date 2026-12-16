@@ -1315,6 +1315,57 @@ func TestPromoteProdPacksSyncAndRollbackSnapshot(t *testing.T) {
 		if got, err := os.ReadFile(filepath.Join(f.prevDir, "packs", "obsolete.yaml")); err != nil || string(got) != "old-pack\n" {
 			t.Errorf("prev/packs/obsolete.yaml = %q (err=%v), want v1 snapshot", string(got), err)
 		}
+
+		// Rollback --dry-run reports packs_sync and real rollback restores v1 packs and removes v2-only files.
+		rbDryOut, rbDryErr, err := runScript(t, rollbackScriptPath(t), f.env(), "--dry-run")
+		if err != nil {
+			t.Fatalf("rollback-prod.sh --dry-run failed: %v\nstdout:\n%s\nstderr:\n%s", err, rbDryOut, rbDryErr)
+		}
+		if !strings.Contains(rbDryOut, "packs_sync:") || !strings.Contains(rbDryOut, filepath.Join(f.prodDir, "packs/")) {
+			t.Errorf("rollback --dry-run stdout missing packs_sync plan:\n%s", rbDryOut)
+		}
+
+		rbOut, rbErr, err := runScript(t, rollbackScriptPath(t), f.env())
+		if err != nil {
+			t.Fatalf("rollback-prod.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, rbOut, rbErr)
+		}
+		if got, err := os.ReadFile(filepath.Join(f.prodDir, "packs", "ios", "pack.yaml")); err != nil || string(got) != "name: ios\nversion: v1\n" {
+			t.Errorf("rolled-back prod/packs/ios/pack.yaml = %q (err=%v), want v1", string(got), err)
+		}
+		if got, err := os.ReadFile(filepath.Join(f.prodDir, "packs", "obsolete.yaml")); err != nil || string(got) != "old-pack\n" {
+			t.Errorf("rolled-back prod/packs/obsolete.yaml = %q (err=%v), want old-pack", string(got), err)
+		}
+		if _, err := os.Stat(filepath.Join(f.prodDir, "packs", "ios", "prompts", "review.tmpl")); !os.IsNotExist(err) {
+			t.Errorf("expected v2-only prod/packs/ios/prompts/review.tmpl removed after rollback, stat err=%v", err)
+		}
+	})
+
+	t.Run("rollback removes stale prod packs when pre-packs snapshot lacks packs directory", func(t *testing.T) {
+		f := newPromoteFixture(t, nil, nil, nil, 0)
+		writeRepoFile(t, f.stagingDir, "packs/ios/pack.yaml", "name: ios\nversion: v2\n")
+
+		// Promote packs into pre-packs prod (prevDir snapshot will have no packs/).
+		if stdout, stderr, err := runScript(t, promoteScriptPath(t), f.env()); err != nil {
+			t.Fatalf("promote-prod.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if _, err := os.Stat(filepath.Join(f.prodDir, "packs", "ios", "pack.yaml")); err != nil {
+			t.Fatalf("expected prod/packs synced after promote: %v", err)
+		}
+
+		rbDryOut, rbDryErr, err := runScript(t, rollbackScriptPath(t), f.env(), "--dry-run")
+		if err != nil {
+			t.Fatalf("rollback-prod.sh --dry-run failed: %v\nstdout:\n%s\nstderr:\n%s", err, rbDryOut, rbDryErr)
+		}
+		if !strings.Contains(rbDryOut, "remove "+filepath.Join(f.prodDir, "packs")) {
+			t.Errorf("rollback --dry-run stdout missing stale packs removal plan:\n%s", rbDryOut)
+		}
+
+		if rbOut, rbErr, err := runScript(t, rollbackScriptPath(t), f.env()); err != nil {
+			t.Fatalf("rollback-prod.sh failed: %v\nstdout:\n%s\nstderr:\n%s", err, rbOut, rbErr)
+		}
+		if _, err := os.Stat(filepath.Join(f.prodDir, "packs")); !os.IsNotExist(err) {
+			t.Errorf("expected stale prod/packs removed when rolling back to pre-packs snapshot, stat err=%v", err)
+		}
 	})
 
 	t.Run("succeeds cleanly when staging has no packs directory", func(t *testing.T) {

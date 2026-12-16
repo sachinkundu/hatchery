@@ -531,24 +531,8 @@ func resolveExploratoryConfig(name string, exp ExploratoryConfig) (ExploratoryCo
 }
 
 func resolveUIDesignConfig(name, projectPlatform string, ui UIDesignConfig) (UIDesignConfig, error) {
-	ui.Platform = strings.ToLower(strings.TrimSpace(ui.Platform))
-	ui.Provider = strings.ToLower(strings.TrimSpace(ui.Provider))
-
-	if err := validateUIPlatform(name, ui.Platform); err != nil {
+	if err := resolveUIDesignPlatformAndProvider(name, projectPlatform, &ui); err != nil {
 		return UIDesignConfig{}, err
-	}
-	if err := validateUIProvider(name, ui.Provider); err != nil {
-		return UIDesignConfig{}, err
-	}
-	effectivePlatform := ui.Platform
-	if effectivePlatform == "" {
-		effectivePlatform = projectPlatform
-	}
-	if ui.Provider == UIProviderMobbin && effectivePlatform != UIPlatformIOS {
-		return UIDesignConfig{}, fmt.Errorf("linear: project %q ui_design provider %q is only supported for platform %q", name, UIProviderMobbin, UIPlatformIOS)
-	}
-	if ui.Enabled && effectivePlatform != UIPlatformIOS && ui.Provider != UIProviderNone {
-		return UIDesignConfig{}, fmt.Errorf("linear: project %q ui_design provider %q is only supported for platform %q", name, UIProviderMobbin, UIPlatformIOS)
 	}
 
 	designSystemPath, err := validateRelativeRepoPath(name, "design_system_path", ui.DesignSystemPath)
@@ -572,6 +556,37 @@ func resolveUIDesignConfig(name, projectPlatform string, ui UIDesignConfig) (UID
 	ui.MockupViewport = viewport
 
 	return ui, nil
+}
+
+func resolveUIDesignPlatformAndProvider(name, projectPlatform string, ui *UIDesignConfig) error {
+	ui.Platform = strings.ToLower(strings.TrimSpace(ui.Platform))
+	ui.Provider = strings.ToLower(strings.TrimSpace(ui.Provider))
+
+	if err := validateUIPlatform(name, ui.Platform); err != nil {
+		return err
+	}
+	if err := validateUIProvider(name, ui.Provider); err != nil {
+		return err
+	}
+	effectivePlatform := ui.Platform
+	if effectivePlatform == "" {
+		effectivePlatform = projectPlatform
+	}
+	if ui.Provider == UIProviderMobbin && effectivePlatform != UIPlatformIOS {
+		return fmt.Errorf("linear: project %q ui_design provider %q is only supported for platform %q", name, UIProviderMobbin, UIPlatformIOS)
+	}
+	if ui.Enabled && effectivePlatform != UIPlatformIOS && ui.Provider != UIProviderNone {
+		return fmt.Errorf("linear: project %q ui_design provider %q is only supported for platform %q", name, UIProviderMobbin, UIPlatformIOS)
+	}
+	if ui.Enabled {
+		if ui.Platform == "" && effectivePlatform != "" && validateUIPlatform(name, effectivePlatform) == nil {
+			ui.Platform = effectivePlatform
+		}
+		if ui.Provider == "" {
+			ui.Provider = ui.EffectiveProviderForPlatform(effectivePlatform)
+		}
+	}
+	return nil
 }
 
 func validateUIPlatform(name, platform string) error {

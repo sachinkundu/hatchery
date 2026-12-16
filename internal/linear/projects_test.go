@@ -1202,10 +1202,20 @@ func TestProjectConfig_PlatformValidationAndInference(t *testing.T) {
 	}
 
 	// Project with platform: "ios" and ui_design: {"enabled": true} (without repeating ui_design.platform)
-	// resolves provider "mobbin" cleanly via platform-aware helpers.
+	// persists resolved platform/provider so runtime helpers work without extra context.
 	minUI := projects["ios-project-minimal-ui"]
 	if !minUI.UIDesign.IsEnabled() {
 		t.Fatalf("ios-project-minimal-ui UIDesign.IsEnabled() = false, want true")
+	}
+	if minUI.UIDesign.Platform != UIPlatformIOS || minUI.UIDesign.Provider != UIProviderMobbin {
+		t.Fatalf("ios-project-minimal-ui UIDesign = (platform=%q, provider=%q), want (%q, %q)",
+			minUI.UIDesign.Platform, minUI.UIDesign.Provider, UIPlatformIOS, UIProviderMobbin)
+	}
+	if !minUI.UIDesign.HasIOSMobbinUIDesign() {
+		t.Fatal("ios-project-minimal-ui HasIOSMobbinUIDesign() = false, want true")
+	}
+	if !minUI.UIDesign.HasMobbinUIDesign() {
+		t.Fatal("ios-project-minimal-ui HasMobbinUIDesign() = false, want true")
 	}
 	if got := minUI.UIDesign.EffectiveProviderForPlatform(minUI.EffectivePlatform()); got != UIProviderMobbin {
 		t.Fatalf("ios-project-minimal-ui EffectiveProviderForPlatform = %q, want %q", got, UIProviderMobbin)

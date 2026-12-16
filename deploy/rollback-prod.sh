@@ -15,9 +15,10 @@ usage() {
   cat <<'EOF'
 Usage: rollback-prod.sh [--dry-run] [-h|--help]
 
-Atomically restore hatchery, hatchery-linear, prompts/, optional evals/, and
-VERSION from HATCHERY_PREV_DIR into HATCHERY_PROD_DIR via .next + atomic mv,
-restart hatchery.service and hatchery-linear.service, and verify /healthz.
+Atomically restore hatchery, hatchery-linear, prompts/, optional packs/,
+optional evals/, and VERSION from HATCHERY_PREV_DIR into HATCHERY_PROD_DIR via
+.next + atomic mv, restart hatchery.service and hatchery-linear.service, and
+verify /healthz.
 
 Note: This is an emergency recovery path and deliberately does NOT drain
 in-flight Production runs before restarting services.
@@ -221,7 +222,7 @@ sync_dir() {
 
   if command -v rsync >/dev/null 2>&1; then
     mkdir -p "$dst"
-    local -a rsync_args=(-a --delete)
+    local -a rsync_args=(-a -c --delete)
     local excl
     for excl in "$@"; do
       rsync_args+=("--exclude=${excl}")
@@ -379,6 +380,12 @@ if [[ -f "${PREV_DIR}/VERSION" ]]; then
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
+  packs_plan="remove ${PROD_DIR}/packs (absent in snapshot)"
+  if [[ -d "${PREV_DIR}/packs" ]]; then
+    packs_plan="${PREV_DIR}/packs/ -> ${PROD_DIR}/packs/"
+  elif [[ ! -e "${PROD_DIR}/packs" ]]; then
+    packs_plan="skipped (absent in snapshot and prod)"
+  fi
   evals_plan="skipped (absent in snapshot)"
   if [[ -d "${PREV_DIR}/evals" ]]; then
     evals_plan="${PREV_DIR}/evals/ -> ${PROD_DIR}/evals/ (preserving runtime caches)"
@@ -393,6 +400,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   prev_version:    ${PREV_VERSION}
   prod_dir:        ${PROD_DIR}
   prompts_sync:    ${PREV_DIR}/prompts/ -> ${PROD_DIR}/prompts/
+  packs_sync:      ${packs_plan}
   evals_sync:      ${evals_plan}
   hatchery:        ${PREV_DIR}/hatchery -> ${PROD_DIR}/hatchery.next -> ${PROD_DIR}/hatchery
   hatchery-linear: ${PREV_DIR}/hatchery-linear -> ${PROD_DIR}/hatchery-linear.next -> ${PROD_DIR}/hatchery-linear
@@ -409,6 +417,14 @@ PROD_TOUCHED=1
 
 printf 'Restoring prompts/ from %s to %s...\n' "$PREV_DIR" "$PROD_DIR"
 sync_dir "${PREV_DIR}/prompts" "${PROD_DIR}/prompts"
+
+if [[ -d "${PREV_DIR}/packs" ]]; then
+  printf 'Restoring packs/ from %s to %s...\n' "$PREV_DIR" "$PROD_DIR"
+  sync_dir "${PREV_DIR}/packs" "${PROD_DIR}/packs"
+elif [[ -e "${PROD_DIR}/packs" ]]; then
+  printf 'Removing %s/packs/ (absent in snapshot)...\n' "$PROD_DIR"
+  rm -rf "${PROD_DIR}/packs"
+fi
 
 if [[ -d "${PREV_DIR}/evals" ]]; then
   printf 'Restoring evals/ from %s to %s...\n' "$PREV_DIR" "$PROD_DIR"
