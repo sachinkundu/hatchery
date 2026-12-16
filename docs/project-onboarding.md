@@ -12,11 +12,13 @@ It serves two purposes:
 
 Hatchery supports three proven execution topologies via `/etc/hatchery/projects.json` (see [`deploy/projects.example.json`](../deploy/projects.example.json)):
 
-| Archetype | Example | `code_runner` | `ci_mode` | Planning / PR / Archive | Code / Demo / Verify | CI Backstop |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Linux / Go / Backend** | `hatchery-test` | `firecracker` *(default)* | `forge` *(default)* | `homedesktop` Firecracker | `homedesktop` Firecracker | Forgejo Actions (Linux) + SonarQube |
-| **macOS Headless Swift / CLI** | `hatchery-ios-test` | `macos` | `local` | `homedesktop` Firecracker | `com.hatchery.ios-worker` (Mac) | Local `verify_command` (`swift test`) |
-| **Hybrid macOS / iOS UI App** | `polestr` | `macos` | `forge` | `homedesktop` Firecracker | `com.hatchery.ios-worker` (Mac) | Forgejo Actions (`macos-latest` runner) + SonarQube |
+| Archetype | Example | `platform` | `code_runner` | `ci_mode` | Planning / PR / Archive | Code / Demo / Verify | CI Backstop |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Linux / Go / Backend** | `hatchery-test` | `default` *(default)* | `firecracker` *(default)* | `forge` *(default)* | `homedesktop` Firecracker | `homedesktop` Firecracker | Forgejo Actions (Linux) + SonarQube |
+| **macOS Headless Swift / CLI** | `hatchery-ios-test` | `ios` | `macos` | `local` | `homedesktop` Firecracker | `com.hatchery.ios-worker` (Mac) | Local `verify_command` (`swift test`) |
+| **Hybrid macOS / iOS UI App** | `polestr` | `ios` | `macos` | `forge` | `homedesktop` Firecracker | `com.hatchery.ios-worker` (Mac) | Forgejo Actions (`macos-latest` runner) + SonarQube |
+
+See [`docs/platform-packs.md`](platform-packs.md) for the 3-tier Platform Pack & `.hatchery/` repo extension model (`Pack Defaults < .hatchery/config.yaml < projects.json`) and built-in `default` / `ios` pack conventions.
 
 ---
 
@@ -31,10 +33,10 @@ Every repository managed by Hatchery should satisfy these local conventions befo
 1. **Agent Instructions (`AGENTS.md`):** Document architecture invariants, build/test commands, design rules, and pre-push verification expectations concisely.
 2. **Single-Command Verification (`Makefile`):** Expose one deterministic local gate (`make check`) that runs code generation, architecture/boundary tests, formatting, strict linting, dead-code/security scans, and unit/UI tests with exit code `0`.
 3. **OpenSpec Configuration (`openspec/config.yaml`):** Initialize OpenSpec (`schema: spec-driven`) with project context, proposal/spec/design/tasks rules, and `operations.apply.guidance` so `propose-and-review`, `design-and-review`, `specs-and-tasks`, and `archive-change` produce domain-accurate artifacts.
-4. **Clean-Replay `.gitignore` Invariant:**
-   - Exclude `.hatchery/` (used by `demo-run` for `.hatchery/demo/run.sh`, `demo.md`, and `assets/`).
-   - Exclude any generated project/build files (`*.xcodeproj/`, `build/`, `DerivedData/`, `.scannerwork/`, `.periphery/`, `xcuserdata/`).
-   - **Why:** `dev-flow`'s `demo-run` snapshots `git status --porcelain` before and after `sh .hatchery/demo/run.sh` and rejects any run that leaves untracked or dirty files outside `.hatchery/`. Verify that running `setup_command` (e.g., `make generate`) leaves `git status --porcelain` completely empty.
+4. **Optional `.hatchery/` Extensions & Clean-Replay `.gitignore` Invariant:**
+   - Optional committed extensions: `.hatchery/config.yaml` (project overrides for commands, `focus_hints`, `ui_design`) and `.hatchery/agents/{architect,builder,reviewer,qa}.md` (additive per-hat domain guidance; see [`docs/platform-packs.md`](platform-packs.md)).
+   - Exclude runtime scratch directories (`.hatchery/demo/`, `.hatchery/design/`, `.hatchery/linear/`, `.hatchery/feedback/` — or `.hatchery/` if you commit no extensions) and any generated project/build files (`*.xcodeproj/`, `build/`, `DerivedData/`, `.scannerwork/`, `.periphery/`, `xcuserdata/`).
+   - **Why:** `dev-flow`'s `demo-run` snapshots `git status --porcelain` before and after `sh .hatchery/demo/run.sh` and rejects any run that leaves untracked or dirty files outside `.hatchery/`. Verify that running `setup_command` (e.g., `make generate`) leaves `git status --porcelain` completely empty (`hatchery doctor <project> --run-setup` checks this automatically).
 
 ### Layer 2 — CI, SonarQube & Single-Host Simulator Serialization
 
@@ -108,10 +110,10 @@ Every repository managed by Hatchery should satisfy these local conventions befo
      security find-generic-password -s hatchery-forgejo -a hatchery-bot >/dev/null && echo "OK"
      security find-generic-password -s hatchery-melious >/dev/null && echo "OK"
      ```
-  4. Verify every required tool resolves inside the exact LaunchAgent `PATH` from [`deploy/com.hatchery.ios-worker.plist`](../deploy/com.hatchery.ios-worker.plist) (and [`deploy/com.hatchery.ios-worker-staging.plist`](../deploy/com.hatchery.ios-worker-staging.plist)), including `hatchery-mockup` (`~/.local/bin/hatchery-mockup`), `ffmpeg`, and `img2webp`/`cwebp` (`brew install ffmpeg webp`) for iOS UI/UX mockup rendering and animated `.webp` Simulator demo captures:
+  4. Verify every required tool resolves inside the exact LaunchAgent `PATH` from [`deploy/com.hatchery.ios-worker.plist`](../deploy/com.hatchery.ios-worker.plist) (and [`deploy/com.hatchery.ios-worker-staging.plist`](../deploy/com.hatchery.ios-worker-staging.plist)), including **`axe`** (`brew install cameroncooke/axe/axe`, required by the `ios` Platform Pack for `<1s` interactive Simulator driving without throwaway XCUITests), `hatchery-mockup` (`~/.local/bin/hatchery-mockup`), `ffmpeg`, and `img2webp`/`cwebp` (`brew install ffmpeg webp`) for iOS UI/UX mockup rendering and animated `.webp` Simulator demo captures:
      ```bash
      PATH="$HOME/.opencode/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-       zsh -c 'for c in agy opencode openspec termshot hatchery-mockup ffmpeg img2webp cwebp xcodegen swiftformat swiftlint periphery gitleaks semgrep sonar-scanner jq sips xcrun xcodebuild; do printf "%-15s %s\n" "$c" "$(command -v "$c" || echo MISSING)"; done'
+       zsh -c 'for c in agy opencode openspec termshot hatchery-mockup axe ffmpeg img2webp cwebp xcodegen swiftformat swiftlint periphery gitleaks semgrep sonar-scanner jq sips xcrun xcodebuild lockf; do printf "%-15s %s\n" "$c" "$(command -v "$c" || echo MISSING)"; done'
      ```
   5. Confirm the target iOS Simulator (`iPhone 16`) is available via `xcrun simctl list devices available`.
 
@@ -123,6 +125,7 @@ Every repository managed by Hatchery should satisfy these local conventions befo
    "polestr": {
      "host": "local-forgejo",
      "repo": "sachin/polestr",
+     "platform": "ios",
      "base_branch": "main",
      "trigger_states": ["Ready", "Todo"],
      "code_runner": "macos",
@@ -146,6 +149,7 @@ Every repository managed by Hatchery should satisfy these local conventions befo
    - `host`: inherits `git_provider`, `git_remote`, `vm_git_remote`, `bot_username`, and `git_author` from `hosts.<name>`.
    - `env`: `"prod"` (default when omitted) or `"staging"` (validated fail-closed). Projects marked `"staging"` route webhooks to the Staging Hatchet tenant, must also be mirrored into `/etc/hatchery/projects-staging.json` (`0600`), and require restarting `hatchery-staging.service` in addition to `hatchery-linear.service`.
    - `staging_cd`: optional boolean (`false` by default). Note that `hatchery` itself is **not** registered in `/etc/hatchery/projects.json` (infrastructure/compiler changes are developed locally, merged to Forgejo `main`, continuously deployed to Staging via `hatchery-cd`, verified on `hatchery-test` / `hatchery-ios-test`, and promoted via `deploy/promote-prod.sh`).
+   - `platform`: `"default"` *(default)* or `"ios"` — selects the built-in Platform Pack (`packs/<platform>/`) for runner/CI defaults, required worker tools, and per-hat agent guidance (`architect`, `builder`, `reviewer`, `qa`). Omitted `platform` auto-infers `"ios"` when `code_runner: "macos"` or `ui_design.platform: "ios"`. See [`docs/platform-packs.md`](platform-packs.md).
    - `code_runner`: `"firecracker"` (default) or `"macos"`.
    - `ci_mode`: `"forge"` (default, waits for Forgejo/GitHub CI) or `"local"` (runs `verify_command` inside the worker).
    - `dockerfile`: optional relative path to a Dockerfile inside the repository (e.g., `"deploy/ci.Dockerfile"`) used to build and cache a per-project Firecracker `ext4` rootfs (`hatchery-rootfs-v2` 5-binary harness: `init`, `agy`, `opencode`, `openspec`, `termshot`) via `POST /images/ensure` (ignored when `code_runner: "macos"`). Paths are validated fail-closed (no leading `/`, `..`, `\`, or NUL). When omitted, Firecracker projects auto-detect `.hatchery/Dockerfile` if present or fall back to Hatchery's default `rootfs.ext4`. When explicitly configured, a missing file fails intake with HTTP 400. In `dev-flow` and `bug-flow`, active project images are automatically refreshed after agent code pushes (cache hit when unchanged; fails fast if a Dockerfile edit breaks the build).
@@ -183,9 +187,16 @@ Every repository managed by Hatchery should satisfy these local conventions befo
 
 ---
 
-## 3. Zero-Job Onboarding Verification (Smoke Test)
+## 3. Automated Preflight (`hatchery doctor`) & Zero-Job Smoke Test
 
 Verify full readiness **before** moving any feature issue into `Todo`:
+
+0. **Automated 3-Seam Preflight (`hatchery doctor <project>`):**
+   Run `hatchery doctor <project>` (available on the main `hatchery` binary, supporting `--json`, `--projects-file`, `--packs-dir`, `--repo-dir`, `--run-setup`, `--skip-control-plane`, `--skip-worker`, `--local-tools`, and `--worker-ssh <host>`) to check control-plane wiring (registry, Platform Pack, Git host bot write permissions & active webhook, Linear project & required states including `Testing`), repository conventions & `.hatchery/` schema/path validation + clean `setup_command`, and worker `requires_tools` (including `axe` on macOS):
+   ```bash
+   hatchery doctor polestr --repo-dir ~/src/polestr --run-setup --worker-ssh mac-worker.tailnet
+   ```
+   Exit code `0` means all blocking checks passed (warnings allowed); exit code `1` lists exact failing checks and remediation steps.
 
 1. **Registry Reload Check (`homedesktop`):**
    Confirm `hatchery.service` logs `loaded <N> project(s) from HATCHERY_PROJECTS_FILE` and `hatchery-linear.service` logs `hatchery-linear listening on "0.0.0.0:8100"` with zero startup errors.
@@ -206,12 +217,8 @@ Verify full readiness **before** moving any feature issue into `Todo`:
 
 To turn this runbook into a one-command onboarding experience, build these four follow-up capabilities in Hatchery:
 
-1. **`hatchery-onboard` Preflight & Provisioning CLI (`cmd/hatchery-onboard` or `make onboard`):**
-   - Validates repo files (`AGENTS.md`, `Makefile`, `openspec/config.yaml`, `.gitignore` clean-replay check).
-   - Verifies Linear project lookup and required team workflow states (including `Testing`).
-   - Idempotently grants `hatchery-bot` Write collaborator access, creates/updates the Forgejo webhook using `/etc/hatchery/forgejo-webhook-secret`, triggers `POST .../hooks/{id}/tests`, and asserts the `200 OK` tracked-repo response.
-   - Runs the worker runtime preflight (`PATH`, Keychain, Simulators) for `code_runner: "macos"`.
-   - Updates `/etc/hatchery/projects.json` via `linear.ParseProjectRegistry` validation and restarts `hatchery-linear.service` + `hatchery.service`.
+1. **`hatchery-onboard` Provisioning CLI (`cmd/hatchery-onboard`):**
+   - Builds on the shipped `hatchery doctor <project>` read-only preflight validator to also idempotently provision `hatchery-bot` collaborator access, create/update the Forgejo webhook, trigger test delivery, update `/etc/hatchery/projects.json`, and restart `hatchery-linear.service` + `hatchery.service`.
 2. **Webhook Epic & Manual-Task Guardrail (`internal/linear/webhook.go`):**
    - Automatically ignore issues that have child sub-issues (Parent Epics) or carry an `Epic` / `Manual` / `no-hatchery` label even if moved into `Todo` or `Ready`.
 3. **Host-Level Simulator Lock in `cmd/hatchery-macos`:**
