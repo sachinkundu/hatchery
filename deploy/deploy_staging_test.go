@@ -1450,3 +1450,95 @@ func TestDeployStagingPacksSyncAndRollbackSnapshot(t *testing.T) {
 		t.Errorf("hatchery-staging.service missing Environment=HATCHERY_PACKS_DIR=/opt/hatchery-staging/packs")
 	}
 }
+
+func TestDeployStagingEnsuresEvalBaseImageBeforeSwap(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	stagingDir := filepath.Join(tmp, "staging")
+	stagingPrevDir := filepath.Join(tmp, "staging-prev")
+	lockFile := filepath.Join(tmp, "deploy.lock")
+	sysLog := filepath.Join(tmp, "systemctl.log")
+	evalLog := filepath.Join(tmp, "eval-base.log")
+
+	initFixtureRepo(t, srcDir, true)
+	writeRepoFile(t, srcDir, "evals/docker/Dockerfile.eval-base", "FROM golang:1.26-bookworm\n")
+	runGit(t, srcDir, "add", "evals/docker/Dockerfile.eval-base")
+	runGit(t, srcDir, "commit", "-m", "add Dockerfile.eval-base")
+	sha := runGit(t, srcDir, "rev-parse", "HEAD")
+
+	systemctlStub := writeSystemctlStub(t, tmp, sysLog, 0)
+	goStub := writeGoBuildStub(t, tmp, "")
+	evalStub := writeStubScript(t, tmp, "eval-base-stub", `printf '%s\n' "$*" >> `+shellQuote(evalLog)+`
+if [[ "${EVAL_BASE_SHOULD_FAIL:-0}" == "1" ]]; then
+  echo "simulated eval-base build failure" >&2
+  exit 1
+fi
+`)
+
+	env := map[string]string{
+		"HATCHERY_SRC_DIR":          srcDir,
+		"HATCHERY_STAGING_DIR":      stagingDir,
+		"HATCHERY_STAGING_PREV_DIR": stagingPrevDir,
+		"HATCHERY_SYSTEMCTL":        systemctlStub,
+		"HATCHERY_GO":               goStub,
+		"HATCHERY_LOCK_FILE":        lockFile,
+		"HATCHERY_NO_FETCH":         "1",
+		"HATCHERY_SETTLE_SECONDS":   "0",
+		"HATCHERY_EVAL_BASE_SCRIPT": evalStub,
+	}
+
+	// 1. --dry-run prints eval_base_image plan and does not invoke helper.
+	dryOut, dryErr, err := runDeploy(t, env, "--dry-run", "--ref", sha)
+	if err != nil {
+		t.Fatalf("--dry-run failed: %v\nstdout:\n%s\nstderr:\n%s", err, dryOut, dryErr)
+	}
+	if !strings.Contains(dryOut, "eval_base_image:") || !strings.Contains(dryOut, evalStub) {
+		t.Fatalf("--dry-run missing eval_base_image plan:\n%s", dryOut)
+	}
+	if _, err := os.Stat(evalLog); !os.IsNotExist(err) {
+		t.Fatalf("expected --dry-run not to invoke eval-base helper")
+	}
+
+	// 2. Failing eval-base build aborts BEFORE mutating live Staging or restarting service.
+	failEnv := maps.Clone(env)
+	failEnv["EVAL_BASE_SHOULD_FAIL"] = "1"
+	if _, stderr, err := runDeploy(t, failEnv, "--ref", sha); err == nil {
+		t.Fatalf("expected deploy failure when eval-base helper fails")
+	} else if !strings.Contains(stderr, "failed to ensure Harbor eval base image") {
+		t.Fatalf("unexpected stderr on eval-base failure: %s", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(stagingDir, "VERSION")); !os.IsNotExist(err) {
+		t.Fatalf("expected staging VERSION untouched when eval-base helper fails")
+	}
+	if _, err := os.Stat(sysLog); !os.IsNotExist(err) {
+		t.Fatalf("expected systemctl not invoked when eval-base helper fails")
+	}
+
+	// 3. Normal deploy runs eval-base helper with --evals-dir <worktree>/evals and succeeds.
+	if err := os.Remove(evalLog); err != nil {
+		t.Fatal(err)
+	}
+	if stdout, stderr, err := runDeploy(t, env, "--ref", sha); err != nil {
+		t.Fatalf("deploy failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	gotEvalArgs, err := os.ReadFile(evalLog)
+	if err != nil {
+		t.Fatalf("read eval-base.log: %v", err)
+	}
+	if !strings.Contains(string(gotEvalArgs), "--evals-dir ") || !strings.Contains(string(gotEvalArgs), "/evals") {
+		t.Fatalf("unexpected eval-base helper args: %q", string(gotEvalArgs))
+	}
+
+	// 4. HATCHERY_SKIP_EVAL_BASE=1 skips invoking the helper on --force redeploy.
+	if err := os.Remove(evalLog); err != nil {
+		t.Fatal(err)
+	}
+	skipEnv := maps.Clone(env)
+	skipEnv["HATCHERY_SKIP_EVAL_BASE"] = "1"
+	if stdout, stderr, err := runDeploy(t, skipEnv, "--force", "--ref", sha); err != nil {
+		t.Fatalf("deploy with HATCHERY_SKIP_EVAL_BASE=1 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if _, err := os.Stat(evalLog); !os.IsNotExist(err) {
+		t.Fatalf("expected eval-base helper skipped when HATCHERY_SKIP_EVAL_BASE=1")
+	}
+}

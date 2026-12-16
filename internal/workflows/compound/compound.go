@@ -1824,10 +1824,14 @@ func preflightLocalHarborCompare(ctx context.Context, pythonBin, runSuitePy, bas
 	if !req.RequireTargetTasks || strings.EqualFold(strings.TrimSpace(req.EvalMode), linear.CompoundEvalModeProjectPlusTierA) {
 		scanDirs = append(scanDirs, fallbackTasksDir)
 	}
+	evalsDir := filepath.Dir(filepath.Dir(runSuitePy))
 	images := collectLocalHarborDockerImages(scanDirs...)
 	for _, img := range images {
 		if err := harborDockerInspectFn(ctx, img); err != nil {
 			return fmt.Errorf("eval-gate preflight: required local Docker image %q not found (rebuild via ./deploy/ensure-eval-base.sh): %w", img, err)
+		}
+		if err := verifyEvalBaseImageFresh(ctx, evalsDir, img); err != nil {
+			return err
 		}
 	}
 	return nil

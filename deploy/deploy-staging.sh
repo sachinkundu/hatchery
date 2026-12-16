@@ -40,6 +40,8 @@ Environment overrides:
   HATCHERY_LOCK_FILE        flock path (default: /var/lock/hatchery-deploy.lock)
   HATCHERY_NO_FETCH         Set to 1 to skip git fetch (default: 0)
   HATCHERY_SETTLE_SECONDS   Seconds to wait after restart before is-active check (default: 2)
+  HATCHERY_EVAL_BASE_SCRIPT Override path to ensure-eval-base.sh (default: <worktree>/deploy/ensure-eval-base.sh)
+  HATCHERY_SKIP_EVAL_BASE   Set to 1 to skip ensure-eval-base.sh Harbor image sync (default: 0)
 EOF
 }
 
@@ -205,11 +207,23 @@ GO_BIN="$(resolve_go_bin)"
 LOCK_FILE="$(resolve_abs_path "${HATCHERY_LOCK_FILE:-/var/lock/hatchery-deploy.lock}")"
 NO_FETCH="${HATCHERY_NO_FETCH:-0}"
 SETTLE_SECONDS="${HATCHERY_SETTLE_SECONDS:-2}"
+SKIP_EVAL_BASE="${HATCHERY_SKIP_EVAL_BASE:-0}"
+EVAL_BASE_SCRIPT_RAW="${HATCHERY_EVAL_BASE_SCRIPT:-}"
 
 case "$NO_FETCH" in
   0|1) ;;
   *) die "HATCHERY_NO_FETCH must be 0 or 1 (got: ${NO_FETCH})" ;;
 esac
+
+case "$SKIP_EVAL_BASE" in
+  0|1) ;;
+  *) die "HATCHERY_SKIP_EVAL_BASE must be 0 or 1 (got: ${SKIP_EVAL_BASE})" ;;
+esac
+
+EVAL_BASE_SCRIPT=""
+if [[ -n "$EVAL_BASE_SCRIPT_RAW" ]]; then
+  EVAL_BASE_SCRIPT="$(resolve_cmd_path "$EVAL_BASE_SCRIPT_RAW")"
+fi
 
 if [[ ! "$SETTLE_SECONDS" =~ ^[0-9]+$ ]]; then
   die "HATCHERY_SETTLE_SECONDS must be a non-negative integer (got: ${SETTLE_SECONDS})"
@@ -454,6 +468,12 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   if git -C "$SRC_DIR" cat-file -e "${SHA}:evals" 2>/dev/null; then
     evals_plan="evals/ -> ${STAGING_DIR}/evals/ (excluding /.venv/, /.pytest_cache/, /.ruff_cache/, /jobs/, __pycache__/)"
   fi
+  eval_base_plan="skipped (evals/docker/Dockerfile.eval-base absent in commit)"
+  if [[ "$SKIP_EVAL_BASE" -eq 1 ]]; then
+    eval_base_plan="skipped (HATCHERY_SKIP_EVAL_BASE=1)"
+  elif git -C "$SRC_DIR" cat-file -e "${SHA}:evals/docker/Dockerfile.eval-base" 2>/dev/null; then
+    eval_base_plan="${EVAL_BASE_SCRIPT:-<worktree>/deploy/ensure-eval-base.sh} --evals-dir <worktree>/evals (rebuild only if inputs changed)"
+  fi
   force_label="false"
   if [[ "$FORCE" -eq 1 ]]; then
     force_label="true (--force)"
@@ -474,6 +494,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   prompts_sync:     prompts/ -> ${STAGING_DIR}/prompts/
   packs_sync:       ${packs_plan}
   evals_sync:       ${evals_plan}
+  eval_base_image:  ${eval_base_plan}
   version_file:     ${STAGING_DIR}/VERSION.next -> ${STAGING_DIR}/VERSION
   version_value:    ${VERSION_CONTENT}
   restart:          ${SYSTEMCTL_BIN} restart ${STAGING_SERVICE}
@@ -507,6 +528,21 @@ chmod 0755 "${STAGING_DIR}/hatchery-linear.next"
 
 printf '%s\n' "$VERSION_CONTENT" > "${STAGING_DIR}/VERSION.next"
 chmod 0644 "${STAGING_DIR}/VERSION.next"
+
+# Ensure the local Harbor eval base image matches the candidate commit's
+# Dockerfile.eval-base and COPYed inputs before mutating live Staging files.
+if [[ "$SKIP_EVAL_BASE" -eq 0 && -f "${TMP_WT}/evals/docker/Dockerfile.eval-base" ]]; then
+  eval_base_helper="${EVAL_BASE_SCRIPT:-${TMP_WT}/deploy/ensure-eval-base.sh}"
+  if [[ -n "$EVAL_BASE_SCRIPT" && ! -f "$eval_base_helper" ]]; then
+    die "HATCHERY_EVAL_BASE_SCRIPT not found: ${eval_base_helper}"
+  fi
+  if [[ -f "$eval_base_helper" ]]; then
+    printf 'Ensuring Harbor eval base image from %s/evals...\n' "$TMP_WT"
+    if ! bash "$eval_base_helper" --evals-dir "${TMP_WT}/evals"; then
+      die "failed to ensure Harbor eval base image (${eval_base_helper})"
+    fi
+  fi
+fi
 
 # Snapshot current known-good Staging installation before mutating live files.
 PREV_UNVERIFIED_MARKER="${STAGING_PREV_DIR}/.deploy-unverified"
