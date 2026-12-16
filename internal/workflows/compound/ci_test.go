@@ -11,6 +11,7 @@ import (
 
 	"hatchery/internal/forge"
 	"hatchery/internal/langfuse"
+	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/workflowrt"
 	"hatchery/internal/workflowrt/flowtest"
@@ -771,4 +772,138 @@ func TestCompoundCIAndFixFailsCleanlyOnMaxWaitTimeout(t *testing.T) {
 	if fp.MarkReadyCalls != 0 || len(fp.RequestedReviewers) != 0 {
 		t.Fatalf("must not mark PR ready or request reviewers on CI timeout, got ready=%d reviewers=%+v", fp.MarkReadyCalls, fp.RequestedReviewers)
 	}
+}
+
+func TestCompoundCIFixAgentDeltaValidationAndGenericUIDesignGating(t *testing.T) {
+	cfg := linear.ProjectConfig{
+		GitProvider: "forgejo",
+		GitRemote:   "https://forgejo.local/sachin/web-app.git",
+		VMGitRemote: "http://10.200.0.1:8098/sachin/web-app.git",
+		Repo:        "sachin/web-app",
+		BaseBranch:  "main",
+		BotUsername: "hatchery-bot",
+		GitAuthor:   linear.GitAuthorConfig{Name: "Hatchery Bot", Email: "bot@hatchery.local"},
+		Compound:    linear.CompoundConfig{Enabled: true},
+		UIDesign: linear.UIDesignConfig{
+			Enabled:          true,
+			Platform:         "web",
+			DesignSystemPath: "docs/design-system.md",
+		},
+	}
+
+	t.Run("accepts plain-markdown qa hat delta and passes UIDesignEnabled in fix-ci prompt", func(t *testing.T) {
+		candTar := makeTestTarGzB64(t, map[string]string{
+			".hatchery/agents/qa.md": "# QA\n- Verify console has zero errors.\n",
+		})
+		var seenPrompt string
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				switch call.Stage {
+				case "compound-ci-prep":
+					return microvm.Result{ID: "ws-prep", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\n"}, nil
+				case "fix-ci":
+					seenPrompt = flowtest.ExtractDecodedPromptFromAgyCmd(t, call.Req.Command)
+					prop := compoundProposal{
+						Summary:      "Fix qa hat delta",
+						TargetLayer:  "repo_instructions",
+						ChangedFiles: []string{".hatchery/agents/qa.md"},
+						Reply:        "Cleaned up qa.md",
+					}
+					return microvm.Result{
+						ID:     "ws-fix",
+						State:  "completed",
+						Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(flowtest.MustJSON(t, prop))}),
+					}, nil
+				case "compound-ci-inspect":
+					stdout := strings.Join([]string{
+						"CHANGED_FILES_START",
+						".hatchery/agents/qa.md",
+						"CHANGED_FILES_END",
+						"AGENTS_MD_NET_DELTA=0",
+						"BASELINE_TAR_B64=" + makeTestTarGzB64(t, map[string]string{}),
+						"CANDIDATE_TAR_B64=" + candTar,
+						"HEAD_SHA=newsha2",
+					}, "\n")
+					return microvm.Result{ID: "ws-ins", State: "completed", Stdout: stdout}, nil
+				case "compound-push":
+					return microvm.Result{ID: "ws-push", State: "completed", Stdout: "HEAD_SHA=newsha2\n"}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.Stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		rt := workflowrt.Runtime{
+			Sandbox:  sb,
+			Prompts:  flowtest.MustTestPrompts(t),
+			Projects: map[string]linear.ProjectConfig{"web-app": cfg},
+		}
+		target := compoundTargetState{
+			Project:        "web-app",
+			Repo:           "sachin/web-app",
+			BaseBranch:     "main",
+			CompoundBranch: defaultCompoundBranch,
+			HeadSHA:        "oldsha1",
+			WorkspaceJobID: "ws-init",
+			PRNumber:       71,
+		}
+		pushed, stopReason, err := attemptCompoundCIFix(
+			&flowtest.FakeDurableContext{},
+			rt,
+			cfg,
+			compoundCIRunOptions{WorkflowName: compoundFlowWorkflowName, RunDate: "2026-12-16", Input: compoundFlowInput{}.withDefaults(), PRNumber: 71},
+			&target,
+			1,
+			"lint failed",
+			"details",
+		)
+		if err != nil || !pushed || stopReason != "" {
+			t.Fatalf("attemptCompoundCIFix = (%v, %q, %v), want (true, '', nil)", pushed, stopReason, err)
+		}
+		if !strings.Contains(seenPrompt, "docs/design-system.md") {
+			t.Fatalf("fix-ci prompt missing enabled non-iOS DesignSystemPath:\n%s", seenPrompt)
+		}
+	})
+
+	t.Run("rejects Go template syntax in CI fix .hatchery/agents/qa.md", func(t *testing.T) {
+		candTar := makeTestTarGzB64(t, map[string]string{
+			".hatchery/agents/qa.md": "# QA\nBad {{ .BaseBranch }}\n",
+		})
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				switch call.Stage {
+				case "compound-ci-inspect":
+					stdout := strings.Join([]string{
+						"CHANGED_FILES_START",
+						".hatchery/agents/qa.md",
+						"CHANGED_FILES_END",
+						"AGENTS_MD_NET_DELTA=0",
+						"BASELINE_TAR_B64=" + makeTestTarGzB64(t, map[string]string{}),
+						"CANDIDATE_TAR_B64=" + candTar,
+						"HEAD_SHA=badsha2",
+					}, "\n")
+					return microvm.Result{ID: "ws-ins", State: "completed", Stdout: stdout}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.Stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		rt := workflowrt.Runtime{
+			Sandbox:  sb,
+			Projects: map[string]linear.ProjectConfig{"web-app": cfg},
+		}
+		target := compoundTargetState{
+			Project:        "web-app",
+			Repo:           "sachin/web-app",
+			BaseBranch:     "main",
+			CompoundBranch: defaultCompoundBranch,
+			HeadSHA:        "oldsha1",
+			WorkspaceJobID: "ws-init",
+		}
+		_, err := inspectAndValidateCompoundCIFix(&flowtest.FakeDurableContext{}, rt, compoundFlowInput{}.withDefaults(), cfg, &target, "oldsha1", 1)
+		if err == nil || !strings.Contains(err.Error(), "Go template delimiters") {
+			t.Fatalf("expected Go template delimiter rejection in inspectAndValidateCompoundCIFix, got: %v", err)
+		}
+	})
 }

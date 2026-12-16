@@ -22,6 +22,7 @@ import (
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
+	"hatchery/internal/packs"
 	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 	"hatchery/internal/workflowrt/flowtest"
@@ -1166,7 +1167,50 @@ func TestCompoundIOSDesignSystemPathAllowlistAndArchiving(t *testing.T) {
 		}
 	}
 
-	// Non-iOS or disabled UIDesign configs NEVER allowlist DesignSystemPath.
+	// Enabled non-iOS UIDesign configs ALSO allowlist validated DesignSystemPath via UIDesign.IsEnabled().
+	enabledNonIOSConfigs := []struct {
+		name string
+		cfg  linear.UIDesignConfig
+	}{
+		{
+			name: "web-mobbin",
+			cfg: linear.UIDesignConfig{
+				Enabled:          true,
+				Platform:         "web",
+				Provider:         linear.UIProviderMobbin,
+				DesignSystemPath: "docs/design-system.md",
+			},
+		},
+		{
+			name: "web-empty-provider",
+			cfg: linear.UIDesignConfig{
+				Enabled:          true,
+				Platform:         "web",
+				DesignSystemPath: "docs/design-system.md",
+			},
+		},
+		{
+			name: "android-custom-provider",
+			cfg: linear.UIDesignConfig{
+				Enabled:          true,
+				Platform:         "android",
+				Provider:         "figma",
+				DesignSystemPath: "docs/design-system.md",
+			},
+		},
+	}
+	for _, tc := range enabledNonIOSConfigs {
+		t.Run("enabled-"+tc.name, func(t *testing.T) {
+			if p, allowed := allowedDesignSystemCompoundPath(tc.cfg); !allowed || p != "docs/design-system.md" {
+				t.Fatalf("expected allowedDesignSystemCompoundPath(%s) = (docs/design-system.md, true), got (%q, %v)", tc.name, p, allowed)
+			}
+			if err := validateCompoundChangesForProject([]string{"docs/design-system.md"}, 0, 25, tc.cfg); err != nil {
+				t.Fatalf("expected enabled config %s to allow docs/design-system.md, got: %v", tc.name, err)
+			}
+		})
+	}
+
+	// Disabled or provider="none" UIDesign configs NEVER allowlist DesignSystemPath.
 	disabledConfigs := []struct {
 		name string
 		cfg  linear.UIDesignConfig
@@ -1194,7 +1238,7 @@ func TestCompoundIOSDesignSystemPathAllowlistAndArchiving(t *testing.T) {
 			},
 		},
 		{
-			name: "platform-web",
+			name: "platform-web-provider-none",
 			cfg: linear.UIDesignConfig{
 				Enabled:          true,
 				Platform:         "web",
@@ -1210,7 +1254,7 @@ func TestCompoundIOSDesignSystemPathAllowlistAndArchiving(t *testing.T) {
 			}
 			err := validateCompoundChangesForProject([]string{"docs/design-system.md"}, 0, 25, tc.cfg)
 			if err == nil || !strings.Contains(err.Error(), "disallowed file path") {
-				t.Fatalf("expected non-iOS/disabled config %s to reject docs/design-system.md, got: %v", tc.name, err)
+				t.Fatalf("expected disabled/provider-none config %s to reject docs/design-system.md, got: %v", tc.name, err)
 			}
 		})
 	}
@@ -1616,6 +1660,444 @@ func TestIsAllowedCompoundPathScriptsCheck(t *testing.T) {
 	for _, disallowed := range []string{"scripts/deploy.sh", "scripts/sub/check-demo.sh", "scripts/check-demo.py", "scripts/../Makefile"} {
 		if isAllowedCompoundPath(disallowed) {
 			t.Errorf("isAllowedCompoundPath(%q) = true, want false", disallowed)
+		}
+	}
+}
+
+func makeTestTarGzWithEntriesB64(t *testing.T, entries []tar.Header, bodies map[string]string) string {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, hdr := range entries {
+		body := bodies[hdr.Name]
+		if hdr.Typeflag == tar.TypeReg {
+			hdr.Size = int64(len(body))
+			if hdr.Mode == 0 {
+				hdr.Mode = 0o644
+			}
+		}
+		if err := tw.WriteHeader(&hdr); err != nil {
+			t.Fatalf("WriteHeader(%s): %v", hdr.Name, err)
+		}
+		if hdr.Typeflag == tar.TypeReg && len(body) > 0 {
+			if _, err := tw.Write([]byte(body)); err != nil {
+				t.Fatalf("Write(%s): %v", hdr.Name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar.Close: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("gzip.Close: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestCompoundAgentsAllowlistAndContentValidation(t *testing.T) {
+	wantPaths := []string{
+		".hatchery/agents/architect.md",
+		".hatchery/agents/builder.md",
+		".hatchery/agents/reviewer.md",
+		".hatchery/agents/qa.md",
+	}
+	gotPaths := canonicalCompoundAgentPaths()
+	if !slices.Equal(gotPaths, wantPaths) || len(gotPaths) != len(packs.AllHats()) {
+		t.Fatalf("canonicalCompoundAgentPaths() = %v, want %v (from packs.AllHats())", gotPaths, wantPaths)
+	}
+
+	for _, allowed := range wantPaths {
+		if !isAllowedCompoundPath(allowed) {
+			t.Errorf("isAllowedCompoundPath(%q) = false, want true", allowed)
+		}
+	}
+	if err := validateCompoundChanges(wantPaths, 0, 25); err != nil {
+		t.Fatalf("validateCompoundChanges(all 4 canonical hat files) failed: %v", err)
+	}
+
+	disallowedPaths := []string{
+		".hatchery/agents/unknown.md",
+		".hatchery/agents/foo/builder.md",
+		".hatchery/agents/BUILDER.md",
+		".hatchery/agents/builder.txt",
+		".hatchery/agents/builder.md/",
+		".hatchery/agents",
+		".hatchery/agents/",
+		".hatchery/config.yaml",
+		".hatchery/design/walkthrough.md",
+		".hatchery/agents/../config.yaml",
+		"../.hatchery/agents/builder.md",
+		"/.hatchery/agents/builder.md",
+		`.hatchery\agents\builder.md`,
+		".hatchery/agents/builder.md\x00",
+	}
+	for _, disallowed := range disallowedPaths {
+		if isAllowedCompoundPath(disallowed) {
+			t.Errorf("isAllowedCompoundPath(%q) = true, want false", disallowed)
+		}
+		err := validateCompoundChanges([]string{disallowed}, 0, 25)
+		if err == nil || !strings.Contains(err.Error(), "disallowed file path") {
+			t.Errorf("validateCompoundChanges(%q) = %v, want disallowed file path error", disallowed, err)
+		}
+	}
+
+	t.Run("plain markdown agent delta passes with or without dot-slash tar prefix", func(t *testing.T) {
+		candTar := makeTestTarGzB64(t, map[string]string{
+			"./.hatchery/agents/builder.md": "# Builder Guidance\n- Always run `make check`.\n",
+			".hatchery/agents/qa.md":        "# QA Guidance\n- Capture deterministic logs.\n",
+		})
+		if err := validateCompoundInspection(
+			[]string{".hatchery/agents/builder.md", ".hatchery/agents/qa.md"},
+			0, 25, linear.UIDesignConfig{}, linear.DefaultCompoundEvalTasksDir, candTar,
+		); err != nil {
+			t.Fatalf("expected plain markdown agent deltas to pass, got: %v", err)
+		}
+	})
+
+	t.Run("deleted agent delta passes when valid archive omits file", func(t *testing.T) {
+		emptyCandTar := makeTestTarGzB64(t, map[string]string{"AGENTS.md": "# Rules\n"})
+		if err := validateCompoundInspection(
+			[]string{".hatchery/agents/builder.md"},
+			0, 25, linear.UIDesignConfig{}, linear.DefaultCompoundEvalTasksDir, emptyCandTar,
+		); err != nil {
+			t.Fatalf("expected deleted agent delta with valid archive to pass, got: %v", err)
+		}
+	})
+
+	t.Run("missing or corrupt candidate archive fails closed for agent delta", func(t *testing.T) {
+		err := validateCompoundInspection(
+			[]string{".hatchery/agents/builder.md"},
+			0, 25, linear.UIDesignConfig{}, linear.DefaultCompoundEvalTasksDir, "",
+		)
+		if err == nil || !strings.Contains(err.Error(), "missing candidate archive") {
+			t.Fatalf("expected fail-closed missing archive error, got: %v", err)
+		}
+		err = validateCompoundInspection(
+			[]string{".hatchery/agents/builder.md"},
+			0, 25, linear.UIDesignConfig{}, linear.DefaultCompoundEvalTasksDir, "not-valid-base64!!!",
+		)
+		if err == nil || !strings.Contains(err.Error(), "decode base64") {
+			t.Fatalf("expected fail-closed base64 error, got: %v", err)
+		}
+	})
+
+	t.Run("Go template syntax in proposed agent markdown fails closed", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+		}{
+			{name: "template-expr", content: "# Builder\nRepo: {{ .Repo }}\n"},
+			{name: "open-delim-only", content: "# Builder\nAvoid {{ syntax\n"},
+			{name: "close-delim-only", content: "# Builder\nAvoid }} syntax\n"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				candTar := makeTestTarGzB64(t, map[string]string{
+					".hatchery/agents/builder.md": tc.content,
+				})
+				err := validateCompoundInspection(
+					[]string{".hatchery/agents/builder.md"},
+					0, 25, linear.UIDesignConfig{}, linear.DefaultCompoundEvalTasksDir, candTar,
+				)
+				if err == nil || !strings.Contains(err.Error(), "Go template delimiters") {
+					t.Fatalf("expected Go template delimiter rejection for %s, got: %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("oversized agent markdown fails closed", func(t *testing.T) {
+		candTar := makeTestTarGzB64(t, map[string]string{
+			".hatchery/agents/architect.md": strings.Repeat("a", maxCompoundAgentDeltaBytes+1),
+		})
+		err := validateCompoundInspection(
+			[]string{".hatchery/agents/architect.md"},
+			0, 25, linear.UIDesignConfig{}, linear.DefaultCompoundEvalTasksDir, candTar,
+		)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected oversized agent delta rejection, got: %v", err)
+		}
+	})
+
+	t.Run("symlinks hardlinks non-regular files and unknown agent files in candidate archive fail closed", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			entries []tar.Header
+			wantErr string
+		}{
+			{
+				name: "agent-file-symlink",
+				entries: []tar.Header{
+					{Name: ".hatchery/agents/builder.md", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+				},
+				wantErr: "guardrail rejected symlink",
+			},
+			{
+				name: "agents-dir-symlink",
+				entries: []tar.Header{
+					{Name: ".hatchery/agents", Typeflag: tar.TypeSymlink, Linkname: "../outside"},
+				},
+				wantErr: "guardrail rejected symlink",
+			},
+			{
+				name: "hatchery-dir-symlink",
+				entries: []tar.Header{
+					{Name: ".hatchery", Typeflag: tar.TypeSymlink, Linkname: "/tmp/evil"},
+				},
+				wantErr: "guardrail rejected symlink",
+			},
+			{
+				name: "agent-file-hardlink",
+				entries: []tar.Header{
+					{Name: ".hatchery/agents/qa.md", Typeflag: tar.TypeLink, Linkname: "AGENTS.md"},
+				},
+				wantErr: "guardrail rejected symlink",
+			},
+			{
+				name: "agent-file-as-dir",
+				entries: []tar.Header{
+					{Name: ".hatchery/agents/architect.md", Typeflag: tar.TypeDir, Mode: 0o755},
+				},
+				wantErr: "guardrail rejected non-regular file",
+			},
+			{
+				name: "unknown-agent-file-in-tar",
+				entries: []tar.Header{
+					{Name: ".hatchery/agents/unknown.md", Typeflag: tar.TypeReg, Mode: 0o644},
+				},
+				wantErr: "disallowed file path",
+			},
+			{
+				name: "traversal-entry-in-tar",
+				entries: []tar.Header{
+					{Name: "../.hatchery/agents/builder.md", Typeflag: tar.TypeReg, Mode: 0o644},
+				},
+				wantErr: "unsafe candidate archive entry",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				candTar := makeTestTarGzWithEntriesB64(t, tc.entries, nil)
+				err := validateCompoundCandidateArchive(candTar, []string{".hatchery/agents/builder.md"})
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("case %s: got err=%v, want substring %q", tc.name, err, tc.wantErr)
+				}
+			})
+		}
+	})
+}
+
+func TestBuildCompoundInspectCommandArchivesCanonicalAgents(t *testing.T) {
+	cmd := buildCompoundInspectCommand("main", "hatchery/compound", 1)
+	for _, agentPath := range canonicalCompoundAgentPaths() {
+		quoted := "'" + agentPath + "'"
+		if count := strings.Count(cmd, quoted); count < 3 {
+			t.Fatalf("expected %s in symlink check, baseline ls-tree, and candidate copy loop (count=%d):\n%s", quoted, count, cmd)
+		}
+	}
+	if !strings.Contains(cmd, `if [ -L "$p" ]; then echo "guardrail rejected symlink $p"`) {
+		t.Fatalf("expected symlink guard in buildCompoundInspectCommand:\n%s", cmd)
+	}
+	if !strings.Contains(cmd, `if [ -e "$p" ] || [ -L "$p" ]; then`) {
+		t.Fatalf("expected candidate copy loop to handle symlinks for fail-closed validation:\n%s", cmd)
+	}
+	if strings.Contains(cmd, ".hatchery/config.yaml") {
+		t.Fatalf("buildCompoundInspectCommand must NOT archive .hatchery/config.yaml:\n%s", cmd)
+	}
+}
+
+func TestCompoundFlowNonIOSUIDesignAndAgentDeltaProposalEndToEnd(t *testing.T) {
+	now := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
+	projects := map[string]linear.ProjectConfig{
+		"web-app": {
+			GitProvider: "forgejo",
+			GitRemote:   "https://forgejo.local/sachin/web-app.git",
+			VMGitRemote: "http://10.200.0.1:3000/sachin/web-app.git",
+			Repo:        "sachin/web-app",
+			BaseBranch:  "main",
+			BotUsername: "hatchery-bot",
+			GitAuthor:   linear.GitAuthorConfig{Name: "Hatchery Bot", Email: "bot@hatchery.local"},
+			UIDesign: linear.UIDesignConfig{
+				Enabled:          true,
+				Platform:         "web",
+				Provider:         "mobbin",
+				DesignSystemPath: "docs/design-system.md",
+			},
+		},
+	}
+
+	t.Run("accepts non-iOS DesignSystemPath and plain-markdown agent delta", func(t *testing.T) {
+		baseTar := makeTestTarGzB64(t, map[string]string{
+			"docs/design-system.md": "# Tokens\n",
+		})
+		candTar := makeTestTarGzB64(t, map[string]string{
+			"docs/design-system.md":       "# Tokens\n- Use CSS variables.\n",
+			".hatchery/agents/builder.md": "# Builder\n- Keep handlers thin.\n",
+		})
+
+		var seenPrompt string
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				switch call.Stage {
+				case "compound-checkout":
+					return microvm.Result{ID: "ws-web-1", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\nHEAD_SHA=web1\n"}, nil
+				case "propose-compound":
+					seenPrompt = flowtest.ExtractDecodedPromptFromAgyCmd(t, call.Req.Command)
+					prop := compoundProposal{
+						Summary:      "Update builder hat delta and design system tokens",
+						TargetLayer:  "repo_instructions",
+						ChangedFiles: []string{".hatchery/agents/builder.md", "docs/design-system.md"},
+						Rationale:    "Recurring builder and token friction",
+					}
+					return microvm.Result{
+						ID:     "ws-web-2",
+						State:  "completed",
+						Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(flowtest.MustJSON(t, prop))}),
+					}, nil
+				case "compound-inspect":
+					stdout := strings.Join([]string{
+						"CHANGED_FILES_START",
+						".hatchery/agents/builder.md",
+						"docs/design-system.md",
+						"CHANGED_FILES_END",
+						"AGENTS_MD_NET_DELTA=0",
+						"BASELINE_TAR_B64=" + baseTar,
+						"CANDIDATE_TAR_B64=" + candTar,
+						"HEAD_SHA=web2",
+					}, "\n")
+					return microvm.Result{ID: "ws-web-3", State: "completed", Stdout: stdout}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.Stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		target := compoundTargetState{
+			Project:        "web-app",
+			Repo:           "sachin/web-app",
+			BaseBranch:     "main",
+			CompoundBranch: defaultCompoundBranch,
+			Digest:         testActionableDigest("sachin/web-app", now),
+		}
+		rt := workflowrt.Runtime{
+			Sandbox:  sb,
+			Prompts:  flowtest.MustTestPrompts(t),
+			Projects: projects,
+			NowFn:    func() time.Time { return now },
+		}
+
+		if err := proposeCompoundForTarget(&flowtest.FakeDurableContext{}, rt, compoundFlowInput{}.withDefaults(), "2026-12-16", &target, "", 1); err != nil {
+			t.Fatalf("proposeCompoundForTarget(web-app): %v", err)
+		}
+		for _, want := range []string{
+			".hatchery/agents/{architect,builder,reviewer,qa}.md",
+			"docs/design-system.md",
+			"zero Go template syntax",
+		} {
+			if !strings.Contains(seenPrompt, want) {
+				t.Errorf("compounder prompt missing %q:\n%s", want, seenPrompt)
+			}
+		}
+		if !slices.Equal(target.ChangedFiles, []string{".hatchery/agents/builder.md", "docs/design-system.md"}) {
+			t.Fatalf("target.ChangedFiles = %v", target.ChangedFiles)
+		}
+	})
+
+	t.Run("rejects Go template syntax in proposed .hatchery/agents/*.md", func(t *testing.T) {
+		candTar := makeTestTarGzB64(t, map[string]string{
+			".hatchery/agents/builder.md": "# Builder\nNever use {{ .IssueID }} here.\n",
+		})
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				switch call.Stage {
+				case "compound-checkout":
+					return microvm.Result{ID: "ws-bad-1", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\nHEAD_SHA=bad1\n"}, nil
+				case "propose-compound":
+					prop := compoundProposal{
+						Summary:      "Add builder delta",
+						TargetLayer:  "repo_instructions",
+						ChangedFiles: []string{".hatchery/agents/builder.md"},
+						Rationale:    "Test rejection",
+					}
+					return microvm.Result{
+						ID:     "ws-bad-2",
+						State:  "completed",
+						Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(flowtest.MustJSON(t, prop))}),
+					}, nil
+				case "compound-inspect":
+					stdout := strings.Join([]string{
+						"CHANGED_FILES_START",
+						".hatchery/agents/builder.md",
+						"CHANGED_FILES_END",
+						"AGENTS_MD_NET_DELTA=0",
+						"BASELINE_TAR_B64=" + makeTestTarGzB64(t, map[string]string{}),
+						"CANDIDATE_TAR_B64=" + candTar,
+						"HEAD_SHA=bad2",
+					}, "\n")
+					return microvm.Result{ID: "ws-bad-3", State: "completed", Stdout: stdout}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.Stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		target := compoundTargetState{
+			Project:        "web-app",
+			Repo:           "sachin/web-app",
+			BaseBranch:     "main",
+			CompoundBranch: defaultCompoundBranch,
+			Digest:         testActionableDigest("sachin/web-app", now),
+		}
+		rt := workflowrt.Runtime{
+			Sandbox:  sb,
+			Prompts:  flowtest.MustTestPrompts(t),
+			Projects: projects,
+			NowFn:    func() time.Time { return now },
+		}
+
+		err := proposeCompoundForTarget(&flowtest.FakeDurableContext{}, rt, compoundFlowInput{}.withDefaults(), "2026-12-16", &target, "", 1)
+		if err == nil || !strings.Contains(err.Error(), "Go template delimiters") {
+			t.Fatalf("expected Go template delimiter rejection from proposeCompoundForTarget, got: %v", err)
+		}
+	})
+}
+
+func TestCompoundNoLegacyIOSUIDesignReferences(t *testing.T) {
+	forbidden := []string{
+		"HasIOS" + "MobbinUIDesign",
+		"IOS" + "UIDesignEnabled",
+	}
+
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir(.): %v", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		raw, readErr := os.ReadFile(entry.Name())
+		if readErr != nil {
+			t.Fatalf("ReadFile(%s): %v", entry.Name(), readErr)
+		}
+		for _, tok := range forbidden {
+			if strings.Contains(string(raw), tok) {
+				t.Errorf("internal/workflows/compound/%s still references deprecated %q", entry.Name(), tok)
+			}
+		}
+	}
+
+	tmplPath := filepath.Join("..", "..", "..", "prompts", "compounder.tmpl")
+	tmplRaw, err := os.ReadFile(tmplPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", tmplPath, err)
+	}
+	for _, tok := range append(forbidden, ".IOS") {
+		if strings.Contains(string(tmplRaw), tok) {
+			t.Errorf("prompts/compounder.tmpl still contains forbidden token %q", tok)
 		}
 	}
 }

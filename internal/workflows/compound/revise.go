@@ -521,7 +521,7 @@ func reviseCompoundTarget(
 		HasEvalsDir:         hasEvalsDir,
 		IsHatcheryRepo:      isHatcheryRepo,
 		EvalFeedback:        evalFeedback,
-		IOSUIDesignEnabled:  cfg.UIDesign.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:     cfg.UIDesign.IsEnabled(),
 		DesignSystemPath:    designSystemPath,
 		PRNumber:            state.PRNumber,
 		PRFeedback:          state.Feedback,
@@ -712,7 +712,7 @@ func inspectReviseCompoundChanges(
 	}
 
 	changedFiles, netDelta, baselineTar, candidateTar := parseCompoundInspectOutput(stdout)
-	if err := validateCompoundChangesForProjectWithEvalDir(changedFiles, netDelta, in.MaxNetAgentsMDLines, cfg.UIDesign, evalTasksDir); err != nil {
+	if err := validateCompoundInspection(changedFiles, netDelta, in.MaxNetAgentsMDLines, cfg.UIDesign, evalTasksDir, candidateTar); err != nil {
 		return fmt.Errorf("revise-compound %s: %w", target.Repo, err)
 	}
 	state.ReplyOnly = false

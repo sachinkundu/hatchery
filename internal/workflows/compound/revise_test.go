@@ -404,3 +404,158 @@ func TestCompoundReviseRejectsNonCompoundBranch(t *testing.T) {
 		t.Fatalf("unexpected concurrency config: %+v", conc)
 	}
 }
+
+func TestCompoundReviseAgentDeltaValidationAndGenericUIDesignGating(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	projects := map[string]linear.ProjectConfig{
+		"web-app": {
+			GitProvider: "forgejo",
+			GitRemote:   "https://forgejo.local/sachin/web-app.git",
+			VMGitRemote: "http://10.200.0.1:8098/sachin/web-app.git",
+			Repo:        "sachin/web-app",
+			BaseBranch:  "main",
+			BotUsername: "hatchery-bot",
+			GitAuthor:   linear.GitAuthorConfig{Name: "Hatchery Bot", Email: "bot@hatchery.local"},
+			Compound:    linear.CompoundConfig{Enabled: true},
+			UIDesign: linear.UIDesignConfig{
+				Enabled:          true,
+				Platform:         "web",
+				DesignSystemPath: "docs/design-system.md",
+			},
+		},
+	}
+
+	t.Run("accepts reviewer hat delta and non-iOS DesignSystemPath", func(t *testing.T) {
+		candTar := makeTestTarGzB64(t, map[string]string{
+			".hatchery/agents/reviewer.md": "# Reviewer\n- Check error wrapping.\n",
+			"docs/design-system.md":        "# Tokens\n- Keep contrast >= 4.5:1.\n",
+		})
+		var seenPrompt string
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				switch call.Stage {
+				case "compound-revise-checkout":
+					return microvm.Result{ID: "r1", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\nHEAD_SHA=rev1\n"}, nil
+				case "revise-compound":
+					seenPrompt = flowtest.ExtractDecodedPromptFromAgyCmd(t, call.Req.Command)
+					prop := compoundProposal{
+						Summary:      "Update reviewer hat delta",
+						TargetLayer:  "repo_instructions",
+						ChangedFiles: []string{".hatchery/agents/reviewer.md", "docs/design-system.md"},
+						Reply:        "Updated reviewer guidance.",
+					}
+					return microvm.Result{
+						ID:     "r2",
+						State:  "completed",
+						Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(flowtest.MustJSON(t, prop))}),
+					}, nil
+				case "compound-revise-inspect":
+					stdout := strings.Join([]string{
+						"CHANGED_FILES_START",
+						".hatchery/agents/reviewer.md",
+						"docs/design-system.md",
+						"CHANGED_FILES_END",
+						"AGENTS_MD_NET_DELTA=0",
+						"BASELINE_TAR_B64=" + makeTestTarGzB64(t, map[string]string{}),
+						"CANDIDATE_TAR_B64=" + candTar,
+						"HEAD_SHA=rev2",
+					}, "\n")
+					return microvm.Result{ID: "r3", State: "completed", Stdout: stdout}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.Stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		state := compoundReviseState{
+			RunDate:  "2026-12-16",
+			Repo:     "sachin/web-app",
+			PRNumber: 61,
+			Decision: compoundReviseActionRevise,
+			Feedback: "Please move reviewer rules into .hatchery/agents/reviewer.md",
+			Target: compoundTargetState{
+				Project:        "web-app",
+				Repo:           "sachin/web-app",
+				BaseBranch:     "main",
+				CompoundBranch: defaultCompoundBranch,
+				PRNumber:       61,
+			},
+		}
+		rt := workflowrt.Runtime{
+			NowFn:    func() time.Time { return now },
+			Prompts:  flowtest.MustTestPrompts(t),
+			Projects: projects,
+			Sandbox:  sb,
+		}
+		if err := reviseCompoundTarget(&flowtest.FakeDurableContext{}, rt, ReviseInput{Repo: "sachin/web-app", PRNumber: 61}.withDefaults(), &state, "", 1); err != nil {
+			t.Fatalf("reviseCompoundTarget: %v", err)
+		}
+		if !strings.Contains(seenPrompt, "docs/design-system.md") {
+			t.Fatalf("revise prompt missing enabled non-iOS DesignSystemPath:\n%s", seenPrompt)
+		}
+	})
+
+	t.Run("rejects Go template syntax in revised .hatchery/agents/reviewer.md", func(t *testing.T) {
+		candTar := makeTestTarGzB64(t, map[string]string{
+			".hatchery/agents/reviewer.md": "# Reviewer\nBad {{ .Repo }}\n",
+		})
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				switch call.Stage {
+				case "compound-revise-checkout":
+					return microvm.Result{ID: "r1", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\nHEAD_SHA=rev1\n"}, nil
+				case "revise-compound":
+					prop := compoundProposal{
+						Summary:      "Update reviewer hat delta",
+						TargetLayer:  "repo_instructions",
+						ChangedFiles: []string{".hatchery/agents/reviewer.md"},
+						Reply:        "Updated.",
+					}
+					return microvm.Result{
+						ID:     "r2",
+						State:  "completed",
+						Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(flowtest.MustJSON(t, prop))}),
+					}, nil
+				case "compound-revise-inspect":
+					stdout := strings.Join([]string{
+						"CHANGED_FILES_START",
+						".hatchery/agents/reviewer.md",
+						"CHANGED_FILES_END",
+						"AGENTS_MD_NET_DELTA=0",
+						"BASELINE_TAR_B64=" + makeTestTarGzB64(t, map[string]string{}),
+						"CANDIDATE_TAR_B64=" + candTar,
+						"HEAD_SHA=rev2",
+					}, "\n")
+					return microvm.Result{ID: "r3", State: "completed", Stdout: stdout}, nil
+				default:
+					t.Fatalf("unexpected stage %q", call.Stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		state := compoundReviseState{
+			RunDate:  "2026-12-16",
+			Repo:     "sachin/web-app",
+			PRNumber: 62,
+			Decision: compoundReviseActionRevise,
+			Feedback: "Update reviewer delta",
+			Target: compoundTargetState{
+				Project:        "web-app",
+				Repo:           "sachin/web-app",
+				BaseBranch:     "main",
+				CompoundBranch: defaultCompoundBranch,
+				PRNumber:       62,
+			},
+		}
+		rt := workflowrt.Runtime{
+			NowFn:    func() time.Time { return now },
+			Prompts:  flowtest.MustTestPrompts(t),
+			Projects: projects,
+			Sandbox:  sb,
+		}
+		err := reviseCompoundTarget(&flowtest.FakeDurableContext{}, rt, ReviseInput{Repo: "sachin/web-app", PRNumber: 62}.withDefaults(), &state, "", 1)
+		if err == nil || !strings.Contains(err.Error(), "Go template delimiters") {
+			t.Fatalf("expected Go template delimiter rejection in reviseCompoundTarget, got: %v", err)
+		}
+	})
+}
