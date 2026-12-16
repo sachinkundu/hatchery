@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	feedbackDirPath                  = "$" + microvm.EnvScratchDir + "/" + microvm.ScratchSubpathFeedback
+	feedbackDirPath                  = microvm.GuestScratchDir + "/" + microvm.ScratchSubpathFeedback
 	feedbackBundlesSubdir            = "feedback-bundles"
 	feedbackSubmissionJSONName       = "submission.json"
 	feedbackCrashLogName             = "crash.log"
@@ -44,7 +44,7 @@ const (
 	maxFeedbackInlineBundleBytes     = 2 << 20
 	maxFeedbackUncompressedBytes     = 96 << 20
 	maxFeedbackArchiveFiles          = 16
-	crashStateTruncationNoticeSuffix = "\n...[truncated in workflow state; full crash log in $" + microvm.EnvScratchDir + "/feedback/crash.log]"
+	crashStateTruncationNoticeSuffix = "\n...[truncated in workflow state; full crash log in " + microvm.GuestScratchDir + "/" + microvm.ScratchSubpathFeedback + "/crash.log]"
 )
 
 var (

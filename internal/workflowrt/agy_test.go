@@ -889,3 +889,101 @@ func TestOutOfRepoScratchCommandsHaveNoGitExclusionHacks(t *testing.T) {
 		t.Errorf("materialize-linear missing scratch target:\n%s", commands["materialize-linear"])
 	}
 }
+
+func TestBuildAgentCommands_ResolveScratchPathsForReadFile(t *testing.T) {
+	t.Parallel()
+
+	binDir := t.TempDir()
+	// Stub agy captures the -p prompt argument into CAPTURED_PROMPT_FILE.
+	agyStub := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(agyStub, []byte("#!/bin/sh\nset -eu\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-p\" ]; then\n    printf '%s' \"$2\" > \"$CAPTURED_PROMPT_FILE\"\n    exit 0\n  fi\n  shift\ndone\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write agy stub: %v", err)
+	}
+	// Stub opencode captures the last positional argument (the prompt) into CAPTURED_PROMPT_FILE.
+	ocStub := filepath.Join(binDir, "opencode")
+	if err := os.WriteFile(ocStub, []byte("#!/bin/sh\nset -eu\nlast=\"\"\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf '%s' \"$last\" > \"$CAPTURED_PROMPT_FILE\"\n"), 0o755); err != nil {
+		t.Fatalf("write opencode stub: %v", err)
+	}
+
+	links := FormatLinearRelatedLinks(linear.IssueContext{
+		Epic: &linear.RelatedIssue{
+			Identifier: "SAC-532",
+			Title:      "Eliminate Repo Pollution",
+			State:      linear.WorkflowState{Name: "In Progress"},
+		},
+	})
+	promptWithScratch := strings.Join([]string{
+		"Inspect `$HATCHERY_SCRATCH_DIR/demo/assets/` and `$HATCHERY_SCRATCH_DIR/design/approved/assets/*` via `read_file`.",
+		"Replay script: `sh \"$HATCHERY_SCRATCH_DIR/demo/run.sh\"` and validate via `hatchery-mockup validate --dir \"$HATCHERY_SCRATCH_DIR/design/design\"`.",
+		"Read `$HATCHERY_SCRATCH_DIR/design/proposal/walkthrough.md` and `$HATCHERY_SCRATCH_DIR/feedback/submission.json`.",
+		"Keep files under `$HATCHERY_SCRATCH_DIR` out of git.",
+		links,
+	}, "\n")
+
+	runCaptured := func(t *testing.T, shellCmd, scratchEnv string) string {
+		t.Helper()
+		captureFile := filepath.Join(t.TempDir(), "captured-prompt.txt")
+		cmd := exec.Command("sh", "-c", shellCmd)
+		cmd.Env = []string{
+			"PATH=" + binDir + ":" + os.Getenv("PATH"),
+			"TMPDIR=" + t.TempDir(),
+			"CAPTURED_PROMPT_FILE=" + captureFile,
+		}
+		if scratchEnv != "" {
+			cmd.Env = append(cmd.Env, EnvScratchDir+"="+scratchEnv)
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("execute agent command failed: %v\noutput:\n%s", err, string(out))
+		}
+		raw, err := os.ReadFile(captureFile)
+		if err != nil {
+			t.Fatalf("read captured prompt: %v", err)
+		}
+		return string(raw)
+	}
+
+	macScratch := filepath.Join(t.TempDir(), "jobs", "ios-run-42", "scratch")
+	agyDelivered := runCaptured(t, buildAgyCommand(promptWithScratch, AgyModePlan, ""), macScratch)
+	for _, want := range []string{
+		"Runtime scratch directory ($HATCHERY_SCRATCH_DIR): " + macScratch,
+		"`" + macScratch + "/demo/assets/`",
+		"`" + macScratch + "/design/approved/assets/*`",
+		"`" + macScratch + "/design/proposal/walkthrough.md`",
+		"`" + macScratch + "/feedback/submission.json`",
+		"`" + macScratch + "/linear/SAC-532.md`",
+		`sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"`,
+		`hatchery-mockup validate --dir "$HATCHERY_SCRATCH_DIR/design/design"`,
+		"under `$HATCHERY_SCRATCH_DIR` out of git",
+	} {
+		if !strings.Contains(agyDelivered, want) {
+			t.Errorf("agy delivered prompt missing %q:\n%s", want, agyDelivered)
+		}
+	}
+	if strings.Contains(agyDelivered, "`$HATCHERY_SCRATCH_DIR/") {
+		t.Errorf("agy delivered prompt still contains unexpanded backticked scratch path:\n%s", agyDelivered)
+	}
+
+	linuxScratch := filepath.Join(t.TempDir(), "work", "scratch")
+	ocDelivered := runCaptured(t, BuildOpenCodeCommand(promptWithScratch, AgyModePlan, ""), linuxScratch+"/")
+	for _, want := range []string{
+		"Runtime scratch directory ($HATCHERY_SCRATCH_DIR): " + linuxScratch,
+		"`" + linuxScratch + "/demo/assets/`",
+		"`" + linuxScratch + "/design/approved/assets/*`",
+		"`" + linuxScratch + "/linear/SAC-532.md`",
+		`sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"`,
+	} {
+		if !strings.Contains(ocDelivered, want) {
+			t.Errorf("opencode delivered prompt missing %q:\n%s", want, ocDelivered)
+		}
+	}
+	if strings.Contains(ocDelivered, linuxScratch+"//") {
+		t.Errorf("opencode delivered prompt has double slash from trailing slash:\n%s", ocDelivered)
+	}
+
+	// Prompts without $HATCHERY_SCRATCH_DIR are delivered verbatim with no header.
+	plainPrompt := "Review cmd/server/main.go for nil dereferences."
+	plainDelivered := runCaptured(t, buildAgyCommand(plainPrompt, AgyModePlan, ""), linuxScratch)
+	if plainDelivered != plainPrompt {
+		t.Errorf("plain prompt unexpectedly modified:\ngot:  %q\nwant: %q", plainDelivered, plainPrompt)
+	}
+}

@@ -384,8 +384,8 @@ func TestFeedbackFlowNewBugEndToEndAndCredentialIsolation(t *testing.T) {
 					"124",
 					"docs/design-system.md",
 					"docs/screens.md",
-					"$HATCHERY_SCRATCH_DIR/feedback/crash.log",
-					"$HATCHERY_SCRATCH_DIR/feedback/screenshots/Dirty-Screen.png",
+					"/work/scratch/feedback/crash.log",
+					"/work/scratch/feedback/screenshots/Dirty-Screen.png",
 					"SAC-101",
 					`"labels":["Bug"]`,
 				} {

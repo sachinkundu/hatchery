@@ -694,6 +694,24 @@ func ClassifyReviewFindings(verdict ReviewVerdict) ClassifiedReviewFindings {
 	return out
 }
 
+func appendResolvePromptScratchDirCommands(parts []string) []string {
+	// Resolve non-shell-quoted $HATCHERY_SCRATCH_DIR/... paths in the prompt to
+	// concrete absolute filesystem paths so read_file / write_file consumers work
+	// deterministically on both Linux (/work/scratch/...) and macOS
+	// (<jobDir>/scratch/...), while preserving double-quoted
+	// "$HATCHERY_SCRATCH_DIR/..." inside portable shell commands and scripts.
+	const awkScript = `BEGIN { d = ENVIRON["HATCHERY_SCRATCH_DIR"]; sub(/\/+$/, "", d); if (d == "") d = "/"; tok = "$HATCHERY_SCRATCH_DIR/"; tlen = length(tok) } { line = $0; out = ""; while ((i = index(line, tok)) > 0) { if (i > 1 && substr(line, i - 1, 1) == "\"") { out = out substr(line, 1, i + tlen - 1) } else { out = out substr(line, 1, i - 1) d "/" } line = substr(line, i + tlen) } print out line }`
+	return append(parts,
+		`if [ -n "${HATCHERY_SCRATCH_DIR:-}" ] && grep -Fq '$HATCHERY_SCRATCH_DIR' "$prompt_file"; then`,
+		`  hatchery_scratch_resolved="${HATCHERY_SCRATCH_DIR%/}"`,
+		`  [ -n "$hatchery_scratch_resolved" ] || hatchery_scratch_resolved="/"`,
+		`  prompt_tmp="${prompt_file}.tmp"`,
+		`  { printf 'Runtime scratch directory ($HATCHERY_SCRATCH_DIR): %s (use this exact absolute path with file tools like read_file/write_file; keep "$HATCHERY_SCRATCH_DIR" inside shell scripts such as demo/run.sh so they stay portable across steps).\n\n' "$hatchery_scratch_resolved"; HATCHERY_SCRATCH_DIR="$hatchery_scratch_resolved" awk `+ShellQuote(awkScript)+` "$prompt_file"; } > "$prompt_tmp"`,
+		`  mv "$prompt_tmp" "$prompt_file"`,
+		`fi`,
+	)
+}
+
 func buildAgyCommand(prompt, mode, jsonSchema string) string {
 	var parts []string
 	parts = append(parts, "set -eu")
@@ -703,6 +721,7 @@ func buildAgyCommand(prompt, mode, jsonSchema string) string {
 		`mkdir -p "$(dirname "$prompt_file")"`,
 	)
 	parts = append(parts, fmt.Sprintf(`printf '%%s' %s | base64 -d > "$prompt_file"`, ShellQuote(promptB64)))
+	parts = appendResolvePromptScratchDirCommands(parts)
 	parts = append(parts, `set -- -p "$(cat "$prompt_file")" --output-format stream-json --dangerously-skip-permissions`)
 	if strings.TrimSpace(mode) != "" {
 		parts = append(parts, fmt.Sprintf(`set -- "$@" --mode %s`, ShellQuote(strings.TrimSpace(mode))))
@@ -742,6 +761,7 @@ func BuildOpenCodeCommand(prompt, mode, jsonSchema string) string {
 		`mkdir -p "$(dirname "$prompt_file")"`,
 		fmt.Sprintf(`printf '%%s' %s | base64 -d > "$prompt_file"`, ShellQuote(promptB64)),
 	}
+	parts = appendResolvePromptScratchDirCommands(parts)
 	if isReadOnly {
 		parts = append(parts,
 			`hatchery_ro_before=""`,

@@ -4,13 +4,12 @@ FROM hatchery-eval-base:go1.26
 COPY --chown=hatchery:hatchery testdata/workspace/ /workspace/
 COPY --chown=hatchery:hatchery seed_fixtures.py /tmp/seed_fixtures.py
 
-RUN python3 /tmp/seed_fixtures.py /workspace \
+RUN python3 /tmp/seed_fixtures.py /workspace "${HATCHERY_SCRATCH_DIR:-/scratch}" \
     && rm -f /tmp/seed_fixtures.py \
-    && chmod +x /workspace/.hatchery/demo/run.sh \
+    && chmod +x "${HATCHERY_SCRATCH_DIR:-/scratch}/demo/run.sh" \
     && git init -q -b main \
     && git config user.name "Hatchery Eval" \
     && git config user.email "eval@hatchery.local" \
-    && printf '.hatchery/\n' >> /workspace/.git/info/exclude \
     && git add AGENTS.md docs/ openspec/ \
     && git commit -q -m "Initial tier-c-ios-demo-verifier-design-drift workspace" \
     && git checkout -q -b feat/sac-911

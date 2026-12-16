@@ -338,7 +338,7 @@ func executeIsolatedEpicPlannerStep(
 		Repo:            state.Repo,
 		BaseBranch:      state.BaseBranch,
 		SubtreeSummary:  epic.FormatSubtreeSummary(subtree),
-		ContextDir:      workflowrt.LinearContextDirPath,
+		ContextDir:      microvm.GuestScratchDir + "/" + microvm.ScratchSubpathLinear,
 	})
 	if err != nil {
 		return epic.PlannerOutput{}, fmt.Errorf("plan-epic-dag: %w", err)

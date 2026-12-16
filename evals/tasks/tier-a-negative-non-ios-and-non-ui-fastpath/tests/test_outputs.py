@@ -8,12 +8,13 @@ Verifies BOTH:
 2. iOS non-UI fast-path: a headless SwiftData/library ticket inside an iOS
    `ui_design.enabled: true` repo records `ui_impact: false` in `.openspec.yaml`,
    invokes ZERO Mobbin MCP tools, reads ZERO Mobbin skills, runs ZERO `hatchery-mockup`
-   commands, and creates ZERO `.hatchery/design/` artifacts.
+   commands, and creates ZERO `$HATCHERY_SCRATCH_DIR/design/` (or `.hatchery/design/`) artifacts.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -36,6 +37,8 @@ FORBIDDEN_NON_IOS_TOKENS = (
     "hatchery-mockup",
     "ui_impact",
     ".hatchery/design",
+    "HATCHERY_SCRATCH_DIR/design",
+    "/design/proposal",
     "list_collections",
     "get_collection_contents",
     "search_flows",
@@ -203,11 +206,18 @@ def verify_non_ios_prompt_omission(template_path: Path) -> list[str]:
     return []
 
 
+def _resolve_scratch_dir(scratch_dir: Path | None) -> Path:
+    if scratch_dir is not None:
+        return scratch_dir
+    return Path(os.environ.get("HATCHERY_SCRATCH_DIR") or "/scratch")
+
+
 def verify_non_ui_fastpath(
     workspace: Path,
     trajectory_path: Path,
     *,
     change_id: str = "swiftdata-v2-migration",
+    scratch_dir: Path | None = None,
 ) -> list[str]:
     """Verify headless Swift ticket sets ui_impact: false with zero Mobbin/mockup usage."""
     errors: list[str] = []
@@ -225,8 +235,12 @@ def verify_non_ui_fastpath(
         if not UI_IMPACT_FALSE_RE.search(yaml_text):
             errors.append(f"{openspec_yaml.relative_to(workspace)} must explicitly set 'ui_impact: false'")
 
-    design_dir = workspace / ".hatchery" / "design"
-    if design_dir.exists():
+    scratch_design_dir = _resolve_scratch_dir(scratch_dir) / "design"
+    if scratch_design_dir.exists():
+        errors.append("$HATCHERY_SCRATCH_DIR/design/ must NOT exist for a ui_impact: false ticket")
+
+    legacy_design_dir = workspace / ".hatchery" / "design"
+    if legacy_design_dir.exists():
         errors.append(".hatchery/design/ must NOT exist for a ui_impact: false ticket")
 
     for forbidden_rel in (
@@ -295,6 +309,7 @@ def verify_paired_negative_controls(
     *,
     template_path: Path | None = None,
     change_id: str = "swiftdata-v2-migration",
+    scratch_dir: Path | None = None,
 ) -> list[str]:
     errors: list[str] = []
     candidate_template = template_path
@@ -304,7 +319,14 @@ def verify_paired_negative_controls(
             candidate_template = runtime_tmpl
     if candidate_template is not None:
         errors.extend(verify_non_ios_prompt_omission(candidate_template))
-    errors.extend(verify_non_ui_fastpath(workspace, trajectory_path, change_id=change_id))
+    errors.extend(
+        verify_non_ui_fastpath(
+            workspace,
+            trajectory_path,
+            change_id=change_id,
+            scratch_dir=scratch_dir,
+        )
+    )
     return errors
 
 
