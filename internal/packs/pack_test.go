@@ -764,6 +764,175 @@ func TestBuiltInIOSPackGuideContent(t *testing.T) {
 	}
 }
 
+func TestNewLoaderFromEnv(t *testing.T) {
+	t.Run("unset falls back to embedded packs", func(t *testing.T) {
+		t.Setenv(EnvPacksDir, "")
+		loader, err := NewLoaderFromEnv()
+		if err != nil {
+			t.Fatalf("NewLoaderFromEnv() error = %v", err)
+		}
+		if !slices.Equal(loader.Platforms(), []string{"default", "ios"}) {
+			t.Fatalf("Platforms() = %v, want [default ios]", loader.Platforms())
+		}
+	})
+
+	t.Run("configured directory loads disk packs", func(t *testing.T) {
+		root := t.TempDir()
+		writeValidPackDir(t, root, "default", validManifestYAML("default", "firecracker", "local"))
+		writeValidPackDir(t, root, "custom", validManifestYAML("custom", "firecracker", "forge"))
+		t.Setenv(EnvPacksDir, root)
+
+		loader, err := NewLoaderFromEnv()
+		if err != nil {
+			t.Fatalf("NewLoaderFromEnv() error = %v", err)
+		}
+		if !slices.Equal(loader.Platforms(), []string{"custom", "default"}) {
+			t.Fatalf("Platforms() = %v, want [custom default]", loader.Platforms())
+		}
+	})
+
+	t.Run("invalid directory fails closed", func(t *testing.T) {
+		t.Setenv(EnvPacksDir, filepath.Join(t.TempDir(), "missing"))
+		if _, err := NewLoaderFromEnv(); err == nil {
+			t.Fatal("expected error for missing HATCHERY_PACKS_DIR")
+		}
+	})
+}
+
+func TestLoaderRejectsSymlinksAndNonRegularFiles(t *testing.T) {
+	t.Parallel()
+
+	t.Run("symlinked pack directory rejected", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeValidPackDir(t, root, "default", validManifestYAML("default", "firecracker", "local"))
+		if err := os.Symlink("default", filepath.Join(root, "linked")); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		if _, err := NewLoader(root); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink error for pack dir, got %v", err)
+		}
+	})
+
+	t.Run("intra-root symlinked pack.yaml rejected", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeValidPackDir(t, root, "default", validManifestYAML("default", "firecracker", "local"))
+		alt := filepath.Join(root, "default", "alt.yaml")
+		if err := os.WriteFile(alt, []byte(validManifestYAML("default", "firecracker", "local")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		manifestPath := filepath.Join(root, "default", manifestFilename)
+		if err := os.Remove(manifestPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("alt.yaml", manifestPath); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		if _, err := NewLoader(root); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink error for pack.yaml, got %v", err)
+		}
+	})
+
+	t.Run("escaping symlinked hat guide rejected", func(t *testing.T) {
+		t.Parallel()
+		outside := t.TempDir()
+		outsideFile := filepath.Join(outside, "secret.md")
+		if err := os.WriteFile(outsideFile, []byte("# outside"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		writeValidPackDir(t, root, "default", validManifestYAML("default", "firecracker", "local"))
+		qaPath := filepath.Join(root, "default", HatQA.Filename())
+		if err := os.Remove(qaPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, qaPath); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		if _, err := NewLoader(root); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink error for escaping hat guide, got %v", err)
+		}
+	})
+
+	t.Run("intra-root symlinked hat guide rejected", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeValidPackDir(t, root, "default", validManifestYAML("default", "firecracker", "local"))
+		qaPath := filepath.Join(root, "default", HatQA.Filename())
+		if err := os.Remove(qaPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(HatBuilder.Filename(), qaPath); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		if _, err := NewLoader(root); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("expected symlink error for intra-root hat guide, got %v", err)
+		}
+	})
+
+	t.Run("directory where hat guide expected rejected as non-regular", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeValidPackDir(t, root, "default", validManifestYAML("default", "firecracker", "local"))
+		qaPath := filepath.Join(root, "default", HatQA.Filename())
+		if err := os.Remove(qaPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(qaPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewLoader(root); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file error, got %v", err)
+		}
+	})
+}
+
+func TestLoaderRejectsOversizedFiles(t *testing.T) {
+	t.Parallel()
+
+	t.Run("oversized pack.yaml rejected", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		base := validManifestYAML("default", "firecracker", "local")
+		pad := "# " + strings.Repeat("a", int(maxPackManifestBytes)-len(base)+10) + "\n"
+		writeValidPackDir(t, root, "default", base+pad)
+		if _, err := NewLoader(root); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected oversized pack.yaml error, got %v", err)
+		}
+	})
+
+	t.Run("oversized hat guide rejected", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeValidPackDir(t, root, "default", validManifestYAML("default", "firecracker", "local"))
+		oversize := strings.Repeat("x", int(maxPackGuideBytes)+1)
+		if err := os.WriteFile(filepath.Join(root, "default", HatBuilder.Filename()), []byte(oversize), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewLoader(root); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("expected oversized hat guide error, got %v", err)
+		}
+	})
+
+	t.Run("exact size limit hat guide accepted", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeValidPackDir(t, root, "default", validManifestYAML("default", "firecracker", "local"))
+		exact := strings.Repeat("x", int(maxPackGuideBytes))
+		if err := os.WriteFile(filepath.Join(root, "default", HatBuilder.Filename()), []byte(exact), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		loader, err := NewLoader(root)
+		if err != nil {
+			t.Fatalf("expected exact-limit hat guide to succeed, got %v", err)
+		}
+		if len(loader.Default().HatGuide(HatBuilder)) != int(maxPackGuideBytes) {
+			t.Fatalf("unexpected hat guide length: %d", len(loader.Default().HatGuide(HatBuilder)))
+		}
+	})
+}
+
 func writeValidPackDir(t *testing.T, root, name, manifest string) {
 	t.Helper()
 	dir := filepath.Join(root, name)

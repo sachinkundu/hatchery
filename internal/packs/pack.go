@@ -228,18 +228,22 @@ func validateCIMode(packName, raw string) (string, error) {
 }
 
 func validateViewport(packName, raw string) (string, error) {
+	return validateViewportWithContext(fmt.Sprintf("packs: %q", packName), "viewport", raw)
+}
+
+func validateViewportWithContext(prefix, field, raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", nil
 	}
 	m := viewportRe.FindStringSubmatch(trimmed)
 	if len(m) != 3 {
-		return "", fmt.Errorf("packs: %q has invalid viewport %q (expected WxH, e.g. 393x852)", packName, raw)
+		return "", fmt.Errorf("%s has invalid %s %q (expected WxH, e.g. 393x852)", prefix, field, raw)
 	}
 	w, errW := strconv.Atoi(m[1])
 	h, errH := strconv.Atoi(m[2])
 	if errW != nil || errH != nil || w < minViewportDim || w > maxViewportDim || h < minViewportDim || h > maxViewportDim {
-		return "", fmt.Errorf("packs: %q viewport %q dimensions must be between %d and %d", packName, raw, minViewportDim, maxViewportDim)
+		return "", fmt.Errorf("%s %s %q dimensions must be between %d and %d", prefix, field, raw, minViewportDim, maxViewportDim)
 	}
 	return fmt.Sprintf("%dx%d", w, h), nil
 }
@@ -314,21 +318,25 @@ func validateConventions(packName string, conv PackConventions) (PackConventions
 }
 
 func validateSafeRelPath(packName, field, raw string) (string, error) {
+	return validateSafeRelPathWithContext(fmt.Sprintf("packs: %q conventions.%s", packName, field), raw)
+}
+
+func validateSafeRelPathWithContext(fieldLabel, raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", nil
 	}
 	if strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "\\\x00") || hasDrivePrefix(trimmed) {
-		return "", fmt.Errorf("packs: %q conventions.%s must be a safe relative path: %q", packName, field, raw)
+		return "", fmt.Errorf("%s must be a safe relative path: %q", fieldLabel, raw)
 	}
 	for seg := range strings.SplitSeq(trimmed, "/") {
 		if seg == ".." {
-			return "", fmt.Errorf("packs: %q conventions.%s must not contain path traversal: %q", packName, field, raw)
+			return "", fmt.Errorf("%s must not contain path traversal: %q", fieldLabel, raw)
 		}
 	}
 	clean := path.Clean(trimmed)
 	if clean == "." || clean == "" || !fs.ValidPath(clean) {
-		return "", fmt.Errorf("packs: %q conventions.%s is invalid: %q", packName, field, raw)
+		return "", fmt.Errorf("%s is invalid: %q", fieldLabel, raw)
 	}
 	return clean, nil
 }
@@ -342,9 +350,13 @@ func hasDrivePrefix(p string) bool {
 }
 
 func validateCommandField(packName, field, raw string) (string, error) {
+	return validateCommandFieldWithContext(fmt.Sprintf("packs: %q conventions.%s", packName, field), raw)
+}
+
+func validateCommandFieldWithContext(fieldLabel, raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if strings.ContainsAny(trimmed, "\x00\r\n") {
-		return "", fmt.Errorf("packs: %q conventions.%s must be a single-line command", packName, field)
+		return "", fmt.Errorf("%s must be a single-line command", fieldLabel)
 	}
 	return trimmed, nil
 }
