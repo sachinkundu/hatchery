@@ -17,7 +17,7 @@ Usage: deploy-staging.sh [--ref <git-ref>] [--force] [--dry-run] [-h|--help]
 
 Build hatchery and hatchery-linear from a detached git worktree at <git-ref>,
 snapshot the previous known-good Staging installation into
-HATCHERY_STAGING_PREV_DIR, sync prompts/ (and evals/ if present), stamp
+HATCHERY_STAGING_PREV_DIR, sync prompts/ (and packs/, evals/ if present), stamp
 VERSION with "<sha> <utc-timestamp>", atomically swap binaries and VERSION into
 HATCHERY_STAGING_DIR, and restart hatchery-staging.service.
 
@@ -292,6 +292,7 @@ cleanup() {
       "${STAGING_DIR}/hatchery-linear.next" \
       "${STAGING_DIR}/VERSION.next" \
       "${STAGING_DIR}/prompts.next" \
+      "${STAGING_DIR}/packs.next" \
       "${STAGING_DIR}/evals.next"
   fi
   if [[ -n "$TMP_WT" ]]; then
@@ -331,7 +332,7 @@ sync_dir() {
 
   if command -v rsync >/dev/null 2>&1; then
     mkdir -p "$dst" || return 1
-    local -a rsync_args=(-a --delete)
+    local -a rsync_args=(-a -c --delete)
     local excl
     for excl in "$@"; do
       rsync_args+=("--exclude=${excl}")
@@ -445,6 +446,10 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   if [[ "$NO_FETCH" -eq 0 ]]; then
     fetch_note="skipped in --dry-run (resolved against local repo; real deploy fetches origin first)"
   fi
+  packs_plan="packs/ -> ${STAGING_DIR}/packs/ (skipped: packs/ absent in commit)"
+  if git -C "$SRC_DIR" cat-file -e "${SHA}:packs" 2>/dev/null; then
+    packs_plan="packs/ -> ${STAGING_DIR}/packs/"
+  fi
   evals_plan="evals/ -> ${STAGING_DIR}/evals/ (skipped: evals/ absent in commit)"
   if git -C "$SRC_DIR" cat-file -e "${SHA}:evals" 2>/dev/null; then
     evals_plan="evals/ -> ${STAGING_DIR}/evals/ (excluding /.venv/, /.pytest_cache/, /.ruff_cache/, /jobs/, __pycache__/)"
@@ -463,10 +468,11 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   src_dir:          ${SRC_DIR}
   staging_dir:      ${STAGING_DIR}
   staging_prev_dir: ${STAGING_PREV_DIR}
-  snapshot:         ${STAGING_DIR}/{hatchery,hatchery-linear,prompts,VERSION} -> ${STAGING_PREV_DIR}/ (when existing staging is present)
+  snapshot:         ${STAGING_DIR}/{hatchery,hatchery-linear,prompts,packs,VERSION} -> ${STAGING_PREV_DIR}/ (when existing staging is present)
   hatchery:         ${STAGING_DIR}/hatchery.next -> ${STAGING_DIR}/hatchery
   hatchery-linear:  ${STAGING_DIR}/hatchery-linear.next -> ${STAGING_DIR}/hatchery-linear
   prompts_sync:     prompts/ -> ${STAGING_DIR}/prompts/
+  packs_sync:       ${packs_plan}
   evals_sync:       ${evals_plan}
   version_file:     ${STAGING_DIR}/VERSION.next -> ${STAGING_DIR}/VERSION
   version_value:    ${VERSION_CONTENT}
@@ -533,6 +539,9 @@ if has_valid_staging_layout "$STAGING_DIR"; then
       copy_file_mode "${STAGING_DIR}/VERSION" "${PREV_STAGE_NEXT}/VERSION" 0644
     fi
     sync_dir "${STAGING_DIR}/prompts" "${PREV_STAGE_NEXT}/prompts"
+    if [[ -d "${STAGING_DIR}/packs" ]]; then
+      sync_dir "${STAGING_DIR}/packs" "${PREV_STAGE_NEXT}/packs"
+    fi
     if [[ -d "${STAGING_DIR}/evals" ]]; then
       sync_dir "${STAGING_DIR}/evals" "${PREV_STAGE_NEXT}/evals" \
         "/.venv/" \
@@ -561,6 +570,13 @@ fi
 printf 'Syncing prompts/ into %s/prompts/...\n' "$STAGING_DIR"
 if ! sync_dir "${TMP_WT}/prompts" "${STAGING_DIR}/prompts"; then
   die_post_swap "failed to sync prompts/"
+fi
+
+if [[ -d "${TMP_WT}/packs" ]]; then
+  printf 'Syncing packs/ into %s/packs/...\n' "$STAGING_DIR"
+  if ! sync_dir "${TMP_WT}/packs" "${STAGING_DIR}/packs"; then
+    die_post_swap "failed to sync packs/"
+  fi
 fi
 
 if [[ -d "${TMP_WT}/evals" ]]; then
