@@ -718,6 +718,9 @@ type DevFlowState struct {
 	DemoVerdict                string                `json:"demo_verdict,omitempty"`
 	DemoFeedback               string                `json:"demo_feedback,omitempty"`
 	DemoNotes                  []string              `json:"demo_notes,omitempty"`
+	DemoSalvageUsed            bool                  `json:"demo_salvage_used,omitempty"`
+	MaxImplCyclesReached       bool                  `json:"max_impl_cycles_reached,omitempty"`
+	DemoFailureReason          string                `json:"demo_failure_reason,omitempty"`
 	CIPassed                   bool                  `json:"ci_passed,omitempty"`
 	CICycles                   int                   `json:"ci_cycles,omitempty"`
 	VerifiedLocalCISHA         string                `json:"verified_local_ci_sha,omitempty"`

@@ -9,6 +9,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/microvm"
 	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 )
@@ -199,11 +200,7 @@ func runCodeReviewAndReviseLoop(
 		}
 
 		if state.ImplCycles >= in.MaxImplCycles {
-			codeRT.RecordStageFirstPass(ctx, "code-review", cycle, codeVerdict.Verdict == "approve")
-			if codeVerdict.Verdict == "approve" {
-				codeRT.RecordStageFirstPass(ctx, "demo-verify", cycle, demoVerdict.Verdict == "approve")
-			}
-			return nil
+			return handleMaxImplCyclesBoundary(ctx, codeRT, in, state, cycle, codeVerdict, demoVerdict)
 		}
 
 		prevSHA := strings.TrimSpace(state.HeadSHA)
@@ -213,6 +210,30 @@ func runCodeReviewAndReviseLoop(
 		}
 		tracker.recordRevision(prevSHA, state.HeadSHA, state.LastChangedFiles)
 	}
+}
+
+func handleMaxImplCyclesBoundary(
+	ctx hatchet.DurableContext,
+	codeRT workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	state *workflowrt.DevFlowState,
+	cycle int,
+	codeVerdict, demoVerdict workflowrt.ReviewVerdict,
+) error {
+	if codeVerdict.Verdict == "approve" && !state.SkipsDemo() && !state.DemoSalvageUsed {
+		salvaged, salvageVerdict, err := runDemoOnlySalvagePass(ctx, codeRT, in, state, cycle, demoVerdict)
+		if err != nil {
+			return err
+		}
+		demoVerdict = salvageVerdict
+		if salvaged {
+			codeRT.RecordStageFirstPass(ctx, "code-review", cycle, true)
+			codeRT.RecordStageFirstPass(ctx, "demo-verify", cycle, true)
+			return nil
+		}
+	}
+	recordMaxImplCyclesExhaustion(ctx, codeRT, in, state, cycle, codeVerdict, demoVerdict)
+	return nil
 }
 
 func evaluatePostCodeReviewDemo(
@@ -249,6 +270,167 @@ func evaluatePostCodeReviewDemo(
 		return true, demoVerdict, nil
 	}
 	return false, demoVerdict, nil
+}
+
+func runDemoOnlySalvagePass(
+	ctx hatchet.DurableContext,
+	codeRT workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	state *workflowrt.DevFlowState,
+	cycle int,
+	failedDemoVerdict workflowrt.ReviewVerdict,
+) (bool, workflowrt.ReviewVerdict, error) {
+	state.DemoSalvageUsed = true
+	preSalvageWorkspaceID := state.CodeWorkspaceID()
+	preSalvageHeadSHA := strings.TrimSpace(state.HeadSHA)
+	state.Trace = append(state.Trace, fmt.Sprintf("demo-salvage:%d:start", cycle))
+	ctx.Log(fmt.Sprintf("[demo-salvage] cycle %d (MaxImplCycles=%d): code-review approved but demo failed; running 1-shot demo-only salvage pass", cycle, in.MaxImplCycles))
+
+	salvageRes, _, err := workflowrt.RunAgyStepWithAuthEscalation(ctx, codeRT, in, state, workflowrt.AgyStepSpec{
+		Stage:        "demo-salvage",
+		Cycle:        cycle,
+		Model:        in.Models.Implementer,
+		Mode:         workflowrt.AgyModeAuto,
+		PromptName:   prompts.Name("demo_salvage"),
+		Prompt:       buildDemoSalvagePrompt(*state, failedDemoVerdict),
+		ResumeFrom:   preSalvageWorkspaceID,
+		RestoreState: "In Progress",
+	})
+	if err != nil {
+		return false, failedDemoVerdict, err
+	}
+	state.RecordCodeWorkspaceResult(salvageRes)
+
+	guardRes, guardErr := codeRT.Sandbox.RunStep(ctx, "demo-salvage-guard", cycle, microvm.Request{
+		Command:    buildDemoSalvageZeroRepoEditsGuardCommand(preSalvageHeadSHA),
+		ResumeFrom: state.CodeWorkspaceID(),
+		Image:      state.EffectiveRootfsImage(),
+	})
+	if guardErr != nil {
+		stdout, stderr := workflowrt.ReadFullStepLogs(ctx, codeRT.Sandbox, guardRes)
+		detail := strings.TrimSpace(strings.TrimSpace(stdout) + "\n" + strings.TrimSpace(stderr))
+		if detail == "" {
+			detail = guardErr.Error()
+		}
+		// Discard the mutated workspace snapshot so subsequent stages use the clean pre-salvage state.
+		if preSalvageWorkspaceID != "" {
+			state.SetCodeWorkspaceID(preSalvageWorkspaceID)
+		}
+		state.DemoVerdict = "revise"
+		state.DemoNotes = nil
+		state.DemoFeedback = fmt.Sprintf("1-shot demo salvage aborted because repository files were modified (zero repo edits allowed):\n```\n%s\n```", workflowrt.TruncateText(detail, 2000))
+		state.Trace = append(state.Trace, fmt.Sprintf("demo-salvage:%d:repo-dirty", cycle))
+		ctx.Log(fmt.Sprintf("[demo-salvage] cycle %d: rejected salvage pass because repository files were modified", cycle))
+		return false, workflowrt.ReviewVerdict{
+			Verdict:  "revise",
+			Summary:  "1-shot demo salvage rejected because repository files were modified",
+			Feedback: state.DemoFeedback,
+		}, nil
+	}
+	state.RecordCodeWorkspaceResult(guardRes)
+
+	// Zero commits pushed and zero CI re-runs; run a single clean-slate demo-run + demo-verify pass.
+	salvageVerifyCycle := cycle + 1
+	salvageVerdict, err := runSandboxedDemoVerifyWithMode(ctx, codeRT, in, state, salvageVerifyCycle, "In Progress", true)
+	if err != nil {
+		return false, failedDemoVerdict, err
+	}
+	state.DemoVerdict = salvageVerdict.Verdict
+	state.DemoFeedback = salvageVerdict.Feedback
+	state.DemoNotes = collectDemoNonBlockingNotes(salvageVerdict)
+	if salvageVerdict.Verdict == "approve" {
+		state.MaxImplCyclesReached = false
+		state.DemoFailureReason = ""
+		state.Trace = append(state.Trace, fmt.Sprintf("demo-salvage:%d:pass", cycle))
+		return true, salvageVerdict, nil
+	}
+	state.Trace = append(state.Trace, fmt.Sprintf("demo-salvage:%d:fail", cycle))
+	return false, salvageVerdict, nil
+}
+
+func recordMaxImplCyclesExhaustion(
+	ctx hatchet.Context,
+	codeRT workflowrt.Runtime,
+	in workflowrt.DevFlowInput,
+	state *workflowrt.DevFlowState,
+	cycle int,
+	codeVerdict, demoVerdict workflowrt.ReviewVerdict,
+) {
+	state.MaxImplCyclesReached = true
+	state.DemoFailureReason = buildMaxImplCyclesFailureReason(in.MaxImplCycles, codeVerdict, demoVerdict, state.DemoSalvageUsed)
+	state.Trace = append(state.Trace, fmt.Sprintf("code-review:%d:max-cycles-exhausted", cycle))
+	codeRT.RecordStageFirstPass(ctx, "code-review", cycle, codeVerdict.Verdict == "approve")
+	if codeVerdict.Verdict == "approve" {
+		codeRT.RecordStageFirstPass(ctx, "demo-verify", cycle, demoVerdict.Verdict == "approve")
+	}
+}
+
+func buildMaxImplCyclesFailureReason(maxCycles int, codeVerdict, demoVerdict workflowrt.ReviewVerdict, salvageUsed bool) string {
+	if codeVerdict.Verdict != "approve" {
+		base := fmt.Sprintf("Code review did not approve within MaxImplCycles (%d cycle(s)), so visual demo verification could not complete", max(maxCycles, 1))
+		if summary := strings.TrimSpace(codeVerdict.Summary); summary != "" {
+			return base + ": " + workflowrt.TruncateText(summary, 300)
+		}
+		return base + "."
+	}
+	var base string
+	if salvageUsed {
+		base = "Demo capture/verification failed even after the 1-shot demo-only salvage pass"
+	} else {
+		base = fmt.Sprintf("Demo capture/verification did not pass within MaxImplCycles (%d cycle(s))", max(maxCycles, 1))
+	}
+	if summary := strings.TrimSpace(demoVerdict.Summary); summary != "" {
+		return base + ": " + workflowrt.TruncateText(summary, 300)
+	}
+	return base + "."
+}
+
+func buildDemoSalvagePrompt(state workflowrt.DevFlowState, failedDemoVerdict workflowrt.ReviewVerdict) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are running a **1-shot demo-only salvage pass** for issue %s (%s).\n\n", strings.TrimSpace(state.IssueID), strings.TrimSpace(state.Title))
+	b.WriteString("Code review ALREADY APPROVED the repository implementation on the final `MaxImplCycles` cycle, but visual demo capture/verification failed.\n\n")
+	b.WriteString("## STRICT SCOPE RULES (MECHANICALLY ENFORCED)\n\n")
+	fmt.Fprintf(&b, "- Edit **ONLY** `%s` (and scratch demo artifacts under `$%s/%s/`).\n", demoScriptDisplayPath, microvm.EnvScratchDir, demoSubdir)
+	b.WriteString("- Make **ZERO edits** to any tracked or untracked file inside the git repository.\n")
+	b.WriteString("- Do **NOT** run `git add`, `git commit`, or `git push`.\n")
+	b.WriteString("- Any modification to repository files will be mechanically detected and will immediately abort this salvage pass.\n")
+	fmt.Fprintf(&b, "- Ensure `%s` starts with a valid shebang (e.g., `#!/bin/sh` or `#!/usr/bin/env bash`), passes `shellcheck -S warning`, writes non-empty `%s`, and writes at least one visual asset into `%s/` without dirtying the git repository.\n", demoScriptDisplayPath, demoMarkdownDisplayPath, demoAssetsDisplayPath)
+	if strings.TrimSpace(state.ChangeDir) != "" {
+		fmt.Fprintf(&b, "- Follow `%s/demo-plan.md` when fixing the demo script.\n", strings.TrimSpace(state.ChangeDir))
+	}
+	if summary := strings.TrimSpace(failedDemoVerdict.Summary); summary != "" {
+		fmt.Fprintf(&b, "\n## Previous Demo Failure Summary\n\n%s\n", summary)
+	}
+	if fb := strings.TrimSpace(failedDemoVerdict.Feedback); fb != "" {
+		fmt.Fprintf(&b, "\n## Previous Demo Verification Feedback\n\n%s\n", workflowrt.TruncateText(fb, 3000))
+	}
+	return b.String()
+}
+
+func buildDemoSalvageZeroRepoEditsGuardCommand(expectedHeadSHA string) string {
+	lines := []string{
+		"set -eu",
+		`dirty=$(git status --porcelain)`,
+		`if [ -n "$dirty" ]; then`,
+		`  echo "demo-salvage modified repository files (forbidden):" >&2`,
+		`  printf '%s\n' "$dirty" >&2`,
+		`  git checkout -- . >/dev/null 2>&1 || true`,
+		`  git clean -fd >/dev/null 2>&1 || true`,
+		`  exit 1`,
+		`fi`,
+	}
+	if sha := strings.TrimSpace(expectedHeadSHA); sha != "" {
+		quotedSHA := workflowrt.ShellQuote(sha)
+		lines = append(lines,
+			`cur_head=$(git rev-parse HEAD 2>/dev/null || true)`,
+			fmt.Sprintf(`if [ -n "$cur_head" ] && [ "$cur_head" != %s ]; then`, quotedSHA),
+			fmt.Sprintf(`  echo "demo-salvage changed git HEAD from %s to $cur_head (forbidden)" >&2`, sha),
+			fmt.Sprintf(`  git reset --hard %s >/dev/null 2>&1 || true`, quotedSHA),
+			`  exit 1`,
+			`fi`,
+		)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func runCodeReviewRevisionStep(
@@ -332,7 +514,7 @@ func runSandboxedCodeReview(
 	if err != nil {
 		return workflowrt.ReviewVerdict{}, fmt.Errorf("code-review cycle %d: %w", cycle, err)
 	}
-	verdict, triageCost := workflowrt.TriageReviewVerdictIfNeeded(ctx, codeRT, in, state, workflowrt.MinorTriageSpec{
+	verdict, triageCost := workflowrt.NewBaseFlow(codeRT).TriageReviewVerdictIfNeeded(ctx, in, state, workflowrt.MinorTriageSpec{
 		Workflow:     "dev-flow",
 		Stage:        "code-review",
 		Cycle:        cycle,

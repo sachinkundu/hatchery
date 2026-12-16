@@ -671,27 +671,14 @@ type ClassifiedReviewFindings struct {
 }
 
 func IsNonBlockingSeverity(severity string) bool {
-	switch strings.ToLower(strings.TrimSpace(severity)) {
-	case "minor", "low", "info", "nit", "suggestion":
-		return true
-	default:
-		return false
-	}
+	return isNonBlockingSeverityForPolicy(severity, DefaultReviewPolicy())
 }
 
 // ClassifyReviewFindings partitions structured findings into blocking
-// (critical, high, major, medium, or unlabelled/malformed) vs non-blocking
-// (minor, low, info, nit, suggestion) buckets.
+// (critical, high, major, or unlabelled/malformed) vs non-blocking
+// (medium, minor, low, info, nit, suggestion) buckets.
 func ClassifyReviewFindings(verdict ReviewVerdict) ClassifiedReviewFindings {
-	var out ClassifiedReviewFindings
-	for _, f := range verdict.Findings {
-		if strings.TrimSpace(f.Message) != "" && IsNonBlockingSeverity(f.Severity) {
-			out.NonBlocking = append(out.NonBlocking, f)
-		} else {
-			out.Blocking = append(out.Blocking, f)
-		}
-	}
-	return out
+	return ClassifyReviewFindingsWithPolicy(verdict, DefaultReviewPolicy())
 }
 
 func appendResolvePromptScratchDirCommands(parts []string) []string {

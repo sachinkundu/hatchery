@@ -4448,3 +4448,180 @@ func TestDevFlowBoundedCIWaitEscalatesAndFailsFast(t *testing.T) {
 		}
 	})
 }
+
+func TestHandlePRReview_HonestMaxImplCyclesHandoffBody(t *testing.T) {
+	t.Parallel()
+
+	t.Run("replaces stale WIP placeholder when code review never approved within MaxImplCycles", func(t *testing.T) {
+		t.Parallel()
+
+		fg := &flowtest.FakeForgeProvider{
+			PRResp: forge.PullRequest{
+				Number:  77,
+				HTMLURL: "https://forgejo.local/sachin/hatchery-test/pulls/77",
+				HeadSHA: "sha-final",
+				State:   "open",
+				Draft:   true,
+				Body:    buildDraftPRBody(workflowrt.DevFlowState{IssueID: "SAC-537", ChangeID: "sac-537"}),
+			},
+		}
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				t.Fatalf("unexpected sandbox stage %q during MaxImplCycles handoff (must not publish unverified demo bundle)", call.Stage)
+				return microvm.Result{}, nil
+			},
+		}
+		rt := workflowrt.Runtime{
+			Sandbox: sb,
+			Linear:  &flowtest.FakeLinearClient{},
+			Prompts: flowtest.MustTestPrompts(t),
+			Forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		ctx := &flowtest.FakeDurableContext{
+			ParentState: workflowrt.DevFlowState{
+				IssueID:              "SAC-537",
+				IssueURL:             "https://linear.app/sachin/issue/SAC-537",
+				Title:                "Review severity gate",
+				GitProvider:          "forgejo",
+				GitRemote:            "https://forgejo.local/sachin/hatchery-test.git",
+				Repo:                 "sachin/hatchery-test",
+				BaseBranch:           "main",
+				Branch:               "hatchery/sac-537",
+				ProposalPRURL:        "https://forgejo.local/sachin/hatchery-test/pulls/75",
+				DesignPRURL:          "https://forgejo.local/sachin/hatchery-test/pulls/76",
+				PRNumber:             77,
+				PRURL:                "https://forgejo.local/sachin/hatchery-test/pulls/77",
+				HeadSHA:              "sha-final",
+				ImplCycles:           3,
+				ReviewVerdict:        "revise",
+				ReviewFeedback:       "### Required Fixes\n- **[security/high]** Missing rate limit check",
+				MaxImplCyclesReached: true,
+				DemoFailureReason:    "Code review did not approve within MaxImplCycles (3 cycle(s)), so visual demo verification could not complete: Missing rate limit check",
+				WorkspaceJobID:       "job-cr-3",
+			},
+		}
+
+		state, err := handlePRReview(ctx, workflowrt.DevFlowInput{IssueID: "SAC-537", WaitForHuman: false}, nil, rt)
+		if err != nil {
+			t.Fatalf("handlePRReview: %v", err)
+		}
+		if len(fg.UpdatedPRBodies) != 1 || fg.MarkReadyCalls != 1 {
+			t.Fatalf("expected 1 PR body update and 1 MarkPRReady call, got bodies=%d markReady=%d", len(fg.UpdatedPRBodies), fg.MarkReadyCalls)
+		}
+		body := fg.UpdatedPRBodies[0]
+		if strings.Contains(body, wipDraftPRPlaceholder) {
+			t.Fatalf("handoff PR body still contains stale WIP placeholder:\n%s", body)
+		}
+		for _, want := range []string{
+			"MaxImplCycles",
+			"3 cycle(s)",
+			"Code Review Verdict:** `revise`",
+			"not run (blocked by code review)",
+			"Code review did not approve within MaxImplCycles",
+			"Missing rate limit check",
+			"[Linear SAC-537](https://linear.app/sachin/issue/SAC-537)",
+			"[Proposal PR](https://forgejo.local/sachin/hatchery-test/pulls/75)",
+			"[Design PR](https://forgejo.local/sachin/hatchery-test/pulls/76)",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("handoff PR body missing %q:\n%s", want, body)
+			}
+		}
+		if !slices.Contains(state.Trace, "pr:handoff-max-cycles") {
+			t.Fatalf("trace missing pr:handoff-max-cycles: %v", state.Trace)
+		}
+	})
+
+	t.Run("chains code-review post-salvage failure into honest PR handoff body", func(t *testing.T) {
+		t.Parallel()
+
+		fg := &flowtest.FakeForgeProvider{
+			PRResp: forge.PullRequest{
+				Number:  78,
+				HTMLURL: "https://forgejo.local/sachin/hatchery-test/pulls/78",
+				HeadSHA: "sha-code-ok",
+				State:   "open",
+				Draft:   true,
+				Body:    buildDraftPRBody(workflowrt.DevFlowState{IssueID: "SAC-537", ChangeID: "sac-537"}),
+			},
+		}
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				id := fmt.Sprintf("job-%s-%d", call.Stage, call.Cycle)
+				switch call.Stage {
+				case "code-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Code approved"}`})}, nil
+				case "demo-run":
+					return microvm.Result{ID: id, State: "failed", Stderr: "simulator boot timed out"}, errors.New("exit 1")
+				case "demo-salvage":
+					return microvm.Result{ID: id, State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: "Adjusted demo wait timeout"})}, nil
+				case "demo-salvage-guard":
+					return microvm.Result{ID: id, State: "completed"}, nil
+				default:
+					t.Fatalf("unexpected stage %s:%d", call.Stage, call.Cycle)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+		rt := workflowrt.Runtime{
+			Sandbox: sb,
+			Linear:  &flowtest.FakeLinearClient{},
+			Prompts: flowtest.MustTestPrompts(t),
+			Forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		in := workflowrt.DevFlowInput{IssueID: "SAC-537", MaxImplCycles: 1, WaitForHuman: false}
+		crCtx := &flowtest.FakeDurableContext{
+			ParentState: workflowrt.DevFlowState{
+				IssueID:        "SAC-537",
+				IssueURL:       "https://linear.app/sachin/issue/SAC-537",
+				Title:          "Post-salvage handoff",
+				GitProvider:    "forgejo",
+				GitRemote:      "https://forgejo.local/sachin/hatchery-test.git",
+				Repo:           "sachin/hatchery-test",
+				BaseBranch:     "main",
+				Branch:         "hatchery/sac-537",
+				PRNumber:       78,
+				PRURL:          "https://forgejo.local/sachin/hatchery-test/pulls/78",
+				HeadSHA:        "sha-code-ok",
+				ImplCycles:     1,
+				WorkspaceJobID: "job-apply-1",
+			},
+		}
+
+		crState, err := handleCodeReview(crCtx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("handleCodeReview: %v", err)
+		}
+		if !crState.DemoSalvageUsed || !crState.MaxImplCyclesReached {
+			t.Fatalf("expected salvage used and MaxImplCyclesReached after failed salvage: %+v", crState)
+		}
+
+		prCtx := &flowtest.FakeDurableContext{ParentState: crState}
+		prState, err := handlePRReview(prCtx, in, nil, rt)
+		if err != nil {
+			t.Fatalf("handlePRReview: %v", err)
+		}
+		if len(fg.UpdatedPRBodies) != 1 || fg.MarkReadyCalls != 1 {
+			t.Fatalf("expected 1 PR body update and 1 MarkPRReady call, got bodies=%d markReady=%d", len(fg.UpdatedPRBodies), fg.MarkReadyCalls)
+		}
+		body := fg.UpdatedPRBodies[0]
+		if strings.Contains(body, wipDraftPRPlaceholder) {
+			t.Fatalf("post-salvage handoff PR body still contains stale WIP placeholder:\n%s", body)
+		}
+		for _, want := range []string{
+			"MaxImplCycles",
+			"Code Review Verdict:** `approve`",
+			"Visual Demo Verdict:** `revise`",
+			"1-Shot Demo Salvage Pass:** Attempted (demo-only; zero repository edits)",
+			"1-shot demo-only salvage pass",
+			"simulator boot timed out",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("post-salvage handoff PR body missing %q:\n%s", want, body)
+			}
+		}
+		if !slices.Contains(prState.Trace, "pr:handoff-max-cycles") {
+			t.Fatalf("trace missing pr:handoff-max-cycles: %v", prState.Trace)
+		}
+	})
+}

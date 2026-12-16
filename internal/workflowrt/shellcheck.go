@@ -28,17 +28,38 @@ func BuildShellCheckScriptCommand(scriptPath string) string {
 	if trimmed == "" {
 		return `printf 'shellcheck validation failed: script path is empty\n' >&2; exit 1`
 	}
-	quoted := ShellQuote(trimmed)
+	return buildShellCheckCommandForExpr(ShellQuote(trimmed))
+}
+
+// BuildShellCheckScriptExprCommand returns the same POSIX sh validation snippet
+// as BuildShellCheckScriptCommand, except scriptPathExpr is an already-quoted
+// shell expression (such as workflowrt.ScratchShellPath("demo/run.sh")) that
+// expands at shell runtime rather than being single-quoted as a literal path.
+//
+// The expression is evaluated once into `_sc_path` and referenced via
+// `"$_sc_path"` so variable expansion works cleanly in both POSIX sh and zsh
+// without double-quoting breakage.
+func BuildShellCheckScriptExprCommand(scriptPathExpr string) string {
+	trimmed := strings.TrimSpace(scriptPathExpr)
+	if trimmed == "" {
+		return `printf 'shellcheck validation failed: script path is empty\n' >&2; exit 1`
+	}
+	return buildShellCheckCommandForExpr(trimmed)
+}
+
+func buildShellCheckCommandForExpr(scriptPathExpr string) string {
 	lines := []string{
-		fmt.Sprintf(`if [ ! -f %s ]; then printf 'shellcheck validation failed: script not found: %%s\n' %s >&2; exit 1; fi`, quoted, quoted),
+		fmt.Sprintf(`_sc_path=%s`, scriptPathExpr),
+		`if [ -z "$_sc_path" ]; then printf 'shellcheck validation failed: script path is empty\n' >&2; exit 1; fi`,
+		`if [ ! -f "$_sc_path" ]; then printf 'shellcheck validation failed: script not found: %s\n' "$_sc_path" >&2; exit 1; fi`,
 		`if command -v shellcheck >/dev/null 2>&1; then`,
-		fmt.Sprintf(`  if ! shellcheck -S warning -- %s; then`, quoted),
-		fmt.Sprintf(`    printf 'shellcheck validation failed for %%s (fix warnings/errors above)\n' %s >&2`, quoted),
+		`  if ! shellcheck -S warning -- "$_sc_path"; then`,
+		`    printf 'shellcheck validation failed for %s (fix warnings/errors above)\n' "$_sc_path" >&2`,
 		`    exit 1`,
 		`  fi`,
 		`else`,
 		`  _sc_shebang=""`,
-		fmt.Sprintf(`  IFS= read -r _sc_shebang < %s || true`, quoted),
+		`  IFS= read -r _sc_shebang < "$_sc_path" || true`,
 		`  _sc_cr=$(printf '\r')`,
 		`  _sc_shebang=${_sc_shebang%"$_sc_cr"}`,
 		`  _sc_shell="sh"`,
@@ -49,9 +70,9 @@ func BuildShellCheckScriptCommand(scriptPath string) string {
 		`      fi`,
 		`      ;;`,
 		`  esac`,
-		fmt.Sprintf(`  printf 'note: shellcheck not installed; running syntax-only check (%%s -n) on %%s\n' "$_sc_shell" %s >&2`, quoted),
-		fmt.Sprintf(`  if ! "$_sc_shell" -n -- %s; then`, quoted),
-		fmt.Sprintf(`    printf 'syntax check (%%s -n) failed for %%s (shellcheck not installed)\n' "$_sc_shell" %s >&2`, quoted),
+		`  printf 'note: shellcheck not installed; running syntax-only check (%s -n) on %s\n' "$_sc_shell" "$_sc_path" >&2`,
+		`  if ! "$_sc_shell" -n -- "$_sc_path"; then`,
+		`    printf 'syntax check (%s -n) failed for %s (shellcheck not installed)\n' "$_sc_shell" "$_sc_path" >&2`,
 		`    exit 1`,
 		`  fi`,
 		`fi`,

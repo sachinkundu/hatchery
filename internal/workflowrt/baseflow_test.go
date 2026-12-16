@@ -17,13 +17,78 @@ func TestNewBaseFlowDefaultsAndZeroValueSafety(t *testing.T) {
 	if gotCI != wantCI {
 		t.Fatalf("NewBaseFlow().CIWaitPolicy() = %+v, want %+v", gotCI, wantCI)
 	}
-	if bf.ReviewPolicy().NonBlockingSeverities != nil {
-		t.Fatalf("NewBaseFlow().ReviewPolicy().NonBlockingSeverities = %v, want nil", bf.ReviewPolicy().NonBlockingSeverities)
+	wantSevs := DefaultReviewPolicy().NonBlockingSeverities
+	if !slices.Equal(bf.ReviewPolicy().NonBlockingSeverities, wantSevs) {
+		t.Fatalf("NewBaseFlow().ReviewPolicy().NonBlockingSeverities = %v, want %v", bf.ReviewPolicy().NonBlockingSeverities, wantSevs)
 	}
 
 	var zero BaseFlow
 	if got := zero.CIWaitPolicy(); got != wantCI {
 		t.Fatalf("zero BaseFlow.CIWaitPolicy() = %+v, want %+v", got, wantCI)
+	}
+	if !slices.Equal(zero.ReviewPolicy().NonBlockingSeverities, wantSevs) {
+		t.Fatalf("zero BaseFlow.ReviewPolicy().NonBlockingSeverities = %v, want %v", zero.ReviewPolicy().NonBlockingSeverities, wantSevs)
+	}
+}
+
+func TestBaseFlowClassifyReviewFindingsAndPolicyOverrides(t *testing.T) {
+	t.Parallel()
+
+	verdict := ReviewVerdict{
+		Verdict: "revise",
+		Findings: []ReviewFinding{
+			{Severity: "critical", Message: "Remote code execution"},
+			{Severity: "high", Message: "Auth bypass"},
+			{Severity: "major", Message: "Data race"},
+			{Severity: "medium", Message: "Refactor repeated error handling"},
+			{Severity: "minor", Message: "Rename helper"},
+			{Severity: "low", Message: "Simplify boolean"},
+			{Severity: "info", Message: "Add doc comment"},
+			{Severity: "nit", Message: "Whitespace"},
+			{Severity: "suggestion", Message: "Use slices.Contains"},
+			{Severity: "", Message: "Unlabelled"},
+			{Severity: "medium", Message: "   "},
+		},
+	}
+
+	// Default BaseFlow treats critical/high/major + malformed/unlabelled as blocking, and medium..suggestion as non-blocking.
+	bf := NewBaseFlow(Runtime{})
+	gotDefault := bf.ClassifyReviewFindings(verdict)
+	if len(gotDefault.Blocking) != 5 {
+		t.Fatalf("default Blocking count = %d, want 5: %+v", len(gotDefault.Blocking), gotDefault.Blocking)
+	}
+	if len(gotDefault.NonBlocking) != 6 {
+		t.Fatalf("default NonBlocking count = %d, want 6: %+v", len(gotDefault.NonBlocking), gotDefault.NonBlocking)
+	}
+
+	// Zero-value BaseFlow uses identical defaults.
+	var zero BaseFlow
+	gotZero := zero.ClassifyReviewFindings(verdict)
+	if len(gotZero.Blocking) != 5 || len(gotZero.NonBlocking) != 6 {
+		t.Fatalf("zero BaseFlow classification = (%d blocking, %d non-blocking), want (5, 6)", len(gotZero.Blocking), len(gotZero.NonBlocking))
+	}
+
+	// Explicit custom policy excluding medium makes medium blocking while keeping minor/nit non-blocking.
+	strict := NewBaseFlow(Runtime{}, WithReviewPolicy(ReviewPolicy{NonBlockingSeverities: []string{"minor", "nit", "  "}}))
+	gotStrict := strict.ClassifyReviewFindings(verdict)
+	if len(gotStrict.NonBlocking) != 2 {
+		t.Fatalf("custom NonBlocking count = %d, want 2: %+v", len(gotStrict.NonBlocking), gotStrict.NonBlocking)
+	}
+	if len(gotStrict.Blocking) != 9 {
+		t.Fatalf("custom Blocking count = %d, want 9: %+v", len(gotStrict.Blocking), gotStrict.Blocking)
+	}
+
+	// Explicit non-nil empty slice fails closed on all findings.
+	allBlocking := NewBaseFlow(Runtime{}, WithReviewPolicy(ReviewPolicy{NonBlockingSeverities: []string{}}))
+	gotAllBlocking := allBlocking.ClassifyReviewFindings(verdict)
+	if len(gotAllBlocking.NonBlocking) != 0 || len(gotAllBlocking.Blocking) != len(verdict.Findings) {
+		t.Fatalf("empty policy classification = (%d blocking, %d non-blocking), want (%d, 0)", len(gotAllBlocking.Blocking), len(gotAllBlocking.NonBlocking), len(verdict.Findings))
+	}
+
+	// Explicit nil slice preserves defaults.
+	nilOverride := NewBaseFlow(Runtime{}, WithReviewPolicy(ReviewPolicy{NonBlockingSeverities: nil}))
+	if !slices.Equal(nilOverride.ReviewPolicy().NonBlockingSeverities, DefaultReviewPolicy().NonBlockingSeverities) {
+		t.Fatalf("nil ReviewPolicy override did not preserve defaults: %v", nilOverride.ReviewPolicy().NonBlockingSeverities)
 	}
 }
 
