@@ -255,8 +255,6 @@ def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> st
     `{{ if .Field }} ... {{ else }} ... {{ end }}` blocks with `{{-` / `-}}`
     whitespace trimming identically to `internal/prompts/prompts.go`.
     """
-    if not _go_truthy(data.get("UIDesignEnabled")) and _go_truthy(data.get("IOSUIDesignEnabled")):
-        data = {**data, "UIDesignEnabled": True}
     const_funcs = {
         "humanWritingStyle": (
             "Writing style for human-facing output (Simplified Technical English style, "

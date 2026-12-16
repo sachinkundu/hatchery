@@ -268,6 +268,7 @@ func initDevFlowStateFromInput(rt workflowrt.Runtime, in workflowrt.DevFlowInput
 		ChangeDir:         workflowrt.OpenSpecChangeDir(changeID),
 		ProposalBranch:    workflowrt.ProposalBranchName(in.IssueID),
 		DesignBranch:      workflowrt.DesignBranchName(in.IssueID),
+		Platform:          rt.ResolveProjectPlatform(in.Repo, in.Platform),
 		CodeRunner:        strings.ToLower(strings.TrimSpace(in.CodeRunner)),
 		CIMode:            strings.ToLower(strings.TrimSpace(in.CIMode)),
 		SetupCommand:      strings.TrimSpace(in.SetupCommand),
@@ -282,6 +283,9 @@ func initDevFlowStateFromInput(rt workflowrt.Runtime, in workflowrt.DevFlowInput
 		DemoMode:          workflowrt.NormalizeDemoMode(in.DemoMode),
 		SkipLinear:        in.SkipLinear,
 		ResolvedModels:    in.Models,
+	}
+	if state.Platform == "" {
+		state.Platform = state.EffectivePlatform()
 	}
 	if state.DemoMode != "" {
 		state.DemoModeReason = "set by issue label or explicit demo override"
@@ -344,6 +348,9 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 	}
 
 	state, resumeExistingBranch := initDevFlowStateFromInput(rt, in)
+	if err := rt.LoadAndApplyProjectDelta(ctx, &state); err != nil {
+		return workflowrt.DevFlowState{}, fmt.Errorf("intake: %w", err)
+	}
 
 	rt = rt.WithLinearFor(state.SkipLinear)
 	var fetchedIssue linear.IssueContext

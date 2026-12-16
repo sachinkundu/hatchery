@@ -203,13 +203,6 @@ func (u UIDesignConfig) HasMobbinUIDesignForPlatform(projectPlatform string) boo
 	return u.Enabled && u.EffectiveProviderForPlatform(projectPlatform) == UIProviderMobbin
 }
 
-// HasIOSMobbinUIDesign reports whether the iOS Mobbin UI/UX designer flow is enabled.
-func (u UIDesignConfig) HasIOSMobbinUIDesign() bool {
-	return u.Enabled &&
-		strings.EqualFold(strings.TrimSpace(u.Platform), UIPlatformIOS) &&
-		u.EffectiveProvider() == UIProviderMobbin
-}
-
 // EffectiveViewport returns the configured mockup viewport or DefaultMockupViewport ("393x852").
 func (u UIDesignConfig) EffectiveViewport() string {
 	if viewport := strings.TrimSpace(u.MockupViewport); viewport != "" {

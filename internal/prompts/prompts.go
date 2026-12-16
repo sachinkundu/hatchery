@@ -104,64 +104,42 @@ func (n Name) Filename() string {
 // ProposerData holds variables for proposer.tmpl (explore & write proposal.md).
 type ProposerData struct {
 	PackContext
-	IssueID            string
-	Title              string
-	IssueDescription   string
-	IssueComments      string
-	IssueLinks         string
-	Repo               string
-	BaseBranch         string
-	ProposalBranch     string
-	ChangeID           string
-	ChangeDir          string
-	CodeRunner         string
-	VerifyCommand      string
-	Feedback           string
-	UIDesignEnabled    bool
-	IOSUIDesignEnabled bool // Deprecated: transitional shim removed in SAC-554.
-	DesignSystemPath   string
-	ScreensPath        string
-	MobbinCollections  []string
-	MockupViewport     string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d ProposerData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d ProposerData) withNormalizedUIDesign() any {
-	d.UIDesignEnabled = d.HasUIDesign()
-	return d
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	IssueComments     string
+	IssueLinks        string
+	Repo              string
+	BaseBranch        string
+	ProposalBranch    string
+	ChangeID          string
+	ChangeDir         string
+	CodeRunner        string
+	VerifyCommand     string
+	Feedback          string
+	UIDesignEnabled   bool
+	DesignSystemPath  string
+	ScreensPath       string
+	MobbinCollections []string
+	MockupViewport    string
 }
 
 // ProposalReviewerData holds variables for proposal_reviewer.tmpl.
 type ProposalReviewerData struct {
 	PackContext
-	IssueID            string
-	Title              string
-	IssueDescription   string
-	IssueComments      string
-	IssueLinks         string
-	BaseBranch         string
-	ChangeID           string
-	ChangeDir          string
-	UIDesignEnabled    bool
-	IOSUIDesignEnabled bool // Deprecated: transitional shim removed in SAC-554.
-	DesignSystemPath   string
-	ScreensPath        string
-	MobbinCollections  []string
-	MockupViewport     string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d ProposalReviewerData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d ProposalReviewerData) withNormalizedUIDesign() any {
-	d.UIDesignEnabled = d.HasUIDesign()
-	return d
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	IssueComments     string
+	IssueLinks        string
+	BaseBranch        string
+	ChangeID          string
+	ChangeDir         string
+	UIDesignEnabled   bool
+	DesignSystemPath  string
+	ScreensPath       string
+	MobbinCollections []string
+	MockupViewport    string
 }
 
 // DesignerData holds variables for designer.tmpl (write design.md from repo architecture).
@@ -181,22 +159,11 @@ type DesignerData struct {
 	VerifyCommand      string
 	Feedback           string
 	UIDesignEnabled    bool
-	IOSUIDesignEnabled bool // Deprecated: transitional shim removed in SAC-554.
 	DesignSystemPath   string
 	ScreensPath        string
 	MobbinCollections  []string
 	MockupViewport     string
 	ProposalHumanNotes string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d DesignerData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d DesignerData) withNormalizedUIDesign() any {
-	d.UIDesignEnabled = d.HasUIDesign()
-	return d
 }
 
 // DesignReviewerData holds variables for design_reviewer.tmpl.
@@ -211,22 +178,11 @@ type DesignReviewerData struct {
 	ChangeID           string
 	ChangeDir          string
 	UIDesignEnabled    bool
-	IOSUIDesignEnabled bool // Deprecated: transitional shim removed in SAC-554.
 	DesignSystemPath   string
 	ScreensPath        string
 	MobbinCollections  []string
 	MockupViewport     string
 	ProposalHumanNotes string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d DesignReviewerData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d DesignReviewerData) withNormalizedUIDesign() any {
-	d.UIDesignEnabled = d.HasUIDesign()
-	return d
 }
 
 // SpecTasksData holds variables for spec_tasks.tmpl (write specs/** and tasks.md).
@@ -247,22 +203,11 @@ type SpecTasksData struct {
 	FastVerifyCommand  string
 	Feedback           string
 	UIDesignEnabled    bool
-	IOSUIDesignEnabled bool // Deprecated: transitional shim removed in SAC-554.
 	DesignSystemPath   string
 	ScreensPath        string
 	MobbinCollections  []string
 	MockupViewport     string
 	ProposalHumanNotes string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d SpecTasksData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d SpecTasksData) withNormalizedUIDesign() any {
-	d.UIDesignEnabled = d.HasUIDesign()
-	return d
 }
 
 // SpecTasksReviewerData holds variables for spec_tasks_reviewer.tmpl.
@@ -277,22 +222,11 @@ type SpecTasksReviewerData struct {
 	ChangeID           string
 	ChangeDir          string
 	UIDesignEnabled    bool
-	IOSUIDesignEnabled bool // Deprecated: transitional shim removed in SAC-554.
 	DesignSystemPath   string
 	ScreensPath        string
 	MobbinCollections  []string
 	MockupViewport     string
 	ProposalHumanNotes string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d SpecTasksReviewerData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d SpecTasksReviewerData) withNormalizedUIDesign() any {
-	d.UIDesignEnabled = d.HasUIDesign()
-	return d
 }
 
 // DemoPlannerData holds variables for demo_planner.tmpl (independent end-user demo plan).
@@ -310,23 +244,12 @@ type DemoPlannerData struct {
 	CodeRunner               string
 	Feedback                 string
 	UIDesignEnabled          bool
-	IOSUIDesignEnabled       bool // Deprecated: transitional shim removed in SAC-554.
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
 	FastTrack                bool
 	DemoMode                 string
 	DemoModeReason           string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d DemoPlannerData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d DemoPlannerData) withNormalizedUIDesign() any {
-	d.UIDesignEnabled = d.HasUIDesign()
-	return d
 }
 
 // ImplementerData holds variables for implementer.tmpl (apply-change over tasks.md + demo-plan.md).
@@ -348,7 +271,6 @@ type ImplementerData struct {
 	Branch                   string
 	BaseBranch               string
 	UIDesignEnabled          bool
-	IOSUIDesignEnabled       bool // Deprecated: transitional shim removed in SAC-554.
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
@@ -356,16 +278,6 @@ type ImplementerData struct {
 	DemoMode                 string
 	DemoModeReason           string
 	FastTrackDemoPlan        string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d ImplementerData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d ImplementerData) withNormalizedUIDesign() any {
-	d.UIDesignEnabled = d.HasUIDesign()
-	return d
 }
 
 // CodeReviewerData holds variables for code_reviewer.tmpl (multi-agent review subsystem over PR patch).
@@ -406,23 +318,12 @@ type DemoVerifierData struct {
 	CodeRunner               string
 	Cycle                    int
 	UIDesignEnabled          bool
-	IOSUIDesignEnabled       bool // Deprecated: transitional shim removed in SAC-554.
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
 	FastTrack                bool
 	DemoMode                 string
 	FastTrackDemoPlan        string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d DemoVerifierData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d DemoVerifierData) withNormalizedUIDesign() any {
-	d.UIDesignEnabled = d.HasUIDesign()
-	return d
 }
 
 // ArchiverData holds variables for archiver.tmpl (post-PR-approval openspec archive-change on BaseBranch).
@@ -477,23 +378,12 @@ type PRFeedbackData struct {
 	VerifyCommand            string
 	FastVerifyCommand        string
 	UIDesignEnabled          bool
-	IOSUIDesignEnabled       bool // Deprecated: transitional shim removed in SAC-554.
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
 	FastTrack                bool
 	DemoMode                 string
 	FastTrackDemoPlan        string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d PRFeedbackData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d PRFeedbackData) withNormalizedUIDesign() any {
-	d.UIDesignEnabled = d.HasUIDesign()
-	return d
 }
 
 // BugReproducerData holds variables for bug_reproducer.tmpl (OpenSpec-aware TDD red phase).
@@ -576,7 +466,6 @@ type ExploratoryTesterData struct {
 	RecentChangesSummary string
 	CapabilitiesPath     string
 	CodeRunner           string
-	IOSAppExploration    bool // Deprecated: transitional shim removed in SAC-554.
 	ScreensPath          string
 	DesignSystemPath     string
 	SetupCommand         string
@@ -602,24 +491,11 @@ type CompounderData struct {
 	DigestJSON          string
 	EvalFeedback        string
 	UIDesignEnabled     bool
-	IOSUIDesignEnabled  bool // Deprecated: transitional shim removed in SAC-554.
 	DesignSystemPath    string
 	PRNumber            int
 	PRFeedback          string
 	CurrentDiff         string
 	CIFeedback          string
-}
-
-// HasUIDesign reports whether UI design artifacts are enabled.
-func (d CompounderData) HasUIDesign() bool {
-	return d.UIDesignEnabled || d.IOSUIDesignEnabled
-}
-
-func (d CompounderData) withNormalizedUIDesign() any {
-	enabled := d.HasUIDesign()
-	d.UIDesignEnabled = enabled
-	d.IOSUIDesignEnabled = enabled
-	return d
 }
 
 // FeedbackTriagerData holds variables for feedback_triager.tmpl (feedback-flow multimodal user feedback triage).
@@ -787,13 +663,12 @@ func (r *Renderer) Render(name Name, data any) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("parse prompt template %q: %w", name, err)
 	}
-	renderData := normalizePromptData(data)
 	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, renderData); err != nil {
+	if err := tmpl.Execute(&buf, data); err != nil {
 		return "", fmt.Errorf("render prompt template %q: %w", name, err)
 	}
 	rendered := strings.TrimSpace(buf.String())
-	if provider, ok := renderData.(packContextProvider); ok {
+	if provider, ok := data.(packContextProvider); ok {
 		return composePrompt(rendered, provider.packContext()), nil
 	}
 	return rendered, nil

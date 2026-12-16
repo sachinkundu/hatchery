@@ -10,7 +10,7 @@
   "ChangeDir": "openspec/changes/swiftdata-v2-migration",
   "CodeRunner": "macos",
   "VerifyCommand": "swift test",
-  "IOSUIDesignEnabled": true,
+  "UIDesignEnabled": true,
   "DesignSystemPath": "docs/design-system.md",
   "ScreensPath": "docs/screens.md",
   "MobbinCollections": ["Polestr UI & Motion References"],

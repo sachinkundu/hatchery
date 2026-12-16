@@ -174,8 +174,8 @@ func TestPromptComposition_ThreePartAndFenceEscape(t *testing.T) {
 		}
 	})
 
-	t.Run("UIDesignEnabled and deprecated IOSUIDesignEnabled shim render identically", func(t *testing.T) {
-		pNew := ProposerData{
+	t.Run("UIDesignEnabled renders UI guidance for Proposer and Compounder", func(t *testing.T) {
+		pData := ProposerData{
 			IssueID:          "SAC-550",
 			Title:            "UI Parity",
 			Repo:             "sachin/polestr",
@@ -186,46 +186,22 @@ func TestPromptComposition_ThreePartAndFenceEscape(t *testing.T) {
 			UIDesignEnabled:  true,
 			DesignSystemPath: "docs/design-system.md",
 		}
-		pOld := ProposerData{
-			IssueID:            "SAC-550",
-			Title:              "UI Parity",
-			Repo:               "sachin/polestr",
-			BaseBranch:         "main",
-			ProposalBranch:     "hatchery/sac-550",
-			ChangeID:           "sac-550",
-			ChangeDir:          "openspec/changes/sac-550",
-			IOSUIDesignEnabled: true,
-			DesignSystemPath:   "docs/design-system.md",
-		}
-		if !pNew.HasUIDesign() || !pOld.HasUIDesign() || (ProposerData{}).HasUIDesign() {
-			t.Fatal("unexpected ProposerData.HasUIDesign() behavior")
-		}
-		outNew, err := r.Render(Proposer, pNew)
+		outVal, err := r.Render(Proposer, pData)
 		if err != nil {
 			t.Fatalf("Render(Proposer UIDesignEnabled) error: %v", err)
 		}
-		outOld, err := r.Render(Proposer, pOld)
-		if err != nil {
-			t.Fatalf("Render(Proposer IOSUIDesignEnabled) error: %v", err)
+		if !strings.Contains(outVal, "docs/design-system.md") {
+			t.Fatalf("expected DesignSystemPath in Proposer render:\n%s", outVal)
 		}
-		if outNew != outOld {
-			t.Fatalf("UIDesignEnabled vs deprecated IOSUIDesignEnabled diverged:\n--- NEW ---\n%s\n--- OLD ---\n%s", outNew, outOld)
-		}
-		// Pointer input with deprecated shim must also normalize without mutating caller's struct.
-		pOldPtr := pOld
-		outOldPtr, err := r.Render(Proposer, &pOldPtr)
+		outPtr, err := r.Render(Proposer, &pData)
 		if err != nil {
 			t.Fatalf("Render(Proposer *ProposerData) error: %v", err)
 		}
-		if outOldPtr != outNew {
+		if outPtr != outVal {
 			t.Fatalf("pointer render diverged from value render")
 		}
-		if pOldPtr.UIDesignEnabled {
-			t.Fatal("Render mutated caller's *ProposerData.UIDesignEnabled")
-		}
 
-		// CompounderData normalizes both directions so compounder.tmpl works before SAC-552.
-		compNew, err := r.Render(Compounder, CompounderData{
+		compOut, err := r.Render(Compounder, CompounderData{
 			Repo:             "sachin/polestr",
 			BaseBranch:       "main",
 			UIDesignEnabled:  true,
@@ -234,17 +210,8 @@ func TestPromptComposition_ThreePartAndFenceEscape(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Render(Compounder UIDesignEnabled) error: %v", err)
 		}
-		compOld, err := r.Render(Compounder, CompounderData{
-			Repo:               "sachin/polestr",
-			BaseBranch:         "main",
-			IOSUIDesignEnabled: true,
-			DesignSystemPath:   "docs/design/design-system.md",
-		})
-		if err != nil {
-			t.Fatalf("Render(Compounder IOSUIDesignEnabled) error: %v", err)
-		}
-		if compNew != compOld || !strings.Contains(compNew, "docs/design/design-system.md") {
-			t.Fatalf("CompounderData UIDesignEnabled normalization failed")
+		if !strings.Contains(compOut, "docs/design/design-system.md") {
+			t.Fatalf("expected DesignSystemPath in Compounder render:\n%s", compOut)
 		}
 	})
 }
@@ -303,6 +270,19 @@ func TestBugFixerAndBugVerifier_TestingPolicyAndForgeCI(t *testing.T) {
 		"run fast verification `make check-fast`",
 		"Follow the repository's testing policy in `AGENTS.md`",
 	})
+
+	bvEmptyCI, err := r.Render(BugVerifier, BugVerifierData{
+		Repo:              "sachin/polestr",
+		BaseBranch:        "main",
+		FastVerifyCommand: "make check-fast",
+		VerifyCommand:     "make check",
+	})
+	if err != nil {
+		t.Fatalf("Render(BugVerifier empty CIMode) error: %v", err)
+	}
+	if bvEmptyCI != bvForge {
+		t.Fatalf("expected empty CIMode to match forge CI mode on BugVerifier:\n--- EMPTY ---\n%s\n--- FORGE ---\n%s", bvEmptyCI, bvForge)
+	}
 }
 
 func TestSpecTasksAndCodeReviewer_ForgeCIAlignment(t *testing.T) {
@@ -438,19 +418,19 @@ func TestBasePrompts_ZeroHardcodedPlatformToolsOrBlanketChecklists(t *testing.T)
 		assertContainsNone(t, "internal/prompts/"+entry.Name(), string(raw), forbiddenPlatformTokens)
 	}
 
-	// Verify all prompts/*.tmpl (excluding compounder.tmpl owned by SAC-552) contain zero hardcoded
-	// platform commands and never reference deprecated IOSUIDesignEnabled / IOSAppExploration fields.
+	// Verify all prompts/*.tmpl contain zero hardcoded platform commands and never
+	// reference removed legacy platform-specific UI/exploration fields.
 	promptsDir := filepath.Join("..", "..", "prompts")
 	tmplEntries, err := os.ReadDir(promptsDir)
 	if err != nil {
 		t.Fatalf("ReadDir prompts: %v", err)
 	}
 	forbiddenInTemplates := append(append([]string{}, forbiddenPlatformTokens...),
-		"IOSUIDesignEnabled",
-		"IOSAppExploration",
+		"IOS"+"UIDesignEnabled",
+		"IOS"+"AppExploration",
 	)
 	for _, entry := range tmplEntries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tmpl") || entry.Name() == "compounder.tmpl" {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tmpl") {
 			continue
 		}
 		raw, readErr := os.ReadFile(filepath.Join(promptsDir, entry.Name()))

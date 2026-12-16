@@ -147,12 +147,12 @@ func TestDevFlowStatePlatformUIDesignAndProjectDeltaJSON(t *testing.T) {
 		}
 	})
 
-	t.Run("HasUIDesign, HasMobbinUIDesign, and transitional HasIOSMobbinUIDesign", func(t *testing.T) {
+	t.Run("HasUIDesign and HasMobbinUIDesign", func(t *testing.T) {
 		iosMinimal := DevFlowState{
 			Platform: "ios",
 			UIDesign: linear.UIDesignConfig{Enabled: true},
 		}
-		if !iosMinimal.HasUIDesign() || !iosMinimal.HasMobbinUIDesign() || !iosMinimal.HasIOSMobbinUIDesign() {
+		if !iosMinimal.HasUIDesign() || !iosMinimal.HasMobbinUIDesign() {
 			t.Fatalf("expected enabled UI design on platform=ios to enable Mobbin: ui=%+v", iosMinimal.UIDesign)
 		}
 
@@ -160,7 +160,7 @@ func TestDevFlowStatePlatformUIDesignAndProjectDeltaJSON(t *testing.T) {
 			Platform: "ios",
 			UIDesign: linear.UIDesignConfig{Enabled: true, Provider: linear.UIProviderNone},
 		}
-		if disabledProvider.HasUIDesign() || disabledProvider.HasMobbinUIDesign() || disabledProvider.HasIOSMobbinUIDesign() {
+		if disabledProvider.HasUIDesign() || disabledProvider.HasMobbinUIDesign() {
 			t.Fatalf("expected provider=none to disable UI design: ui=%+v", disabledProvider.UIDesign)
 		}
 
@@ -171,7 +171,7 @@ func TestDevFlowStatePlatformUIDesignAndProjectDeltaJSON(t *testing.T) {
 		if !defaultPlatformUI.HasUIDesign() {
 			t.Fatal("expected HasUIDesign() == true when enabled without provider=none")
 		}
-		if defaultPlatformUI.HasMobbinUIDesign() || defaultPlatformUI.HasIOSMobbinUIDesign() {
+		if defaultPlatformUI.HasMobbinUIDesign() {
 			t.Fatal("expected default platform without explicit mobbin provider to have HasMobbinUIDesign() == false")
 		}
 	})
@@ -733,6 +733,69 @@ func TestBuildStagePackContextAndAllPromptDataPackInjection(t *testing.T) {
 					t.Fatalf("stage %s missing fenced project delta %q:\n%s", tc.stage, tc.wantDelta, out)
 				}
 			})
+		}
+	})
+
+	t.Run("promptPackContext always resolves from EffectivePlatform without transitional short-circuit", func(t *testing.T) {
+		inferredIOS := DevFlowState{
+			IssueID:    "SAC-554",
+			Title:      "Inferred iOS state",
+			Repo:       "sachin/polestr",
+			CodeRunner: "macos",
+		}
+		implData := inferredIOS.ImplementerPromptData("")
+		if implData.Platform != "ios" || !strings.Contains(implData.PackGuidance, "iOS Platform Pack — Builder Guide") {
+			t.Fatalf("expected inferred-iOS ImplementerPromptData to carry iOS builder pack, got %+v", implData.PackContext)
+		}
+		defaultState := DevFlowState{
+			IssueID: "SAC-554",
+			Title:   "Default state",
+			Repo:    "sachin/hatchery-test",
+		}
+		defData := defaultState.ImplementerPromptData("")
+		if defData.Platform != "default" || strings.TrimSpace(defData.PackGuidance) == "" {
+			t.Fatalf("expected default ImplementerPromptData to carry default builder pack, got %+v", defData.PackContext)
+		}
+	})
+
+	t.Run("LoadAndApplyProjectDelta merges repo config beneath operator overrides and stays no-op when RepoFiles is nil", func(t *testing.T) {
+		noReaderState := DevFlowState{
+			IssueID: "SAC-554",
+			Repo:    "sachin/hatchery-test",
+		}
+		if err := (Runtime{}).LoadAndApplyProjectDelta(context.Background(), &noReaderState); err != nil {
+			t.Fatalf("LoadAndApplyProjectDelta with nil RepoFiles: %v", err)
+		}
+		if noReaderState.Platform != "default" || noReaderState.CIMode != "" || noReaderState.HasProjectDelta() {
+			t.Fatalf("unexpected zero-reader state: platform=%q ci=%q delta=%+v", noReaderState.Platform, noReaderState.CIMode, noReaderState.ProjectDelta)
+		}
+
+		reader := mapOnlyRepoFileReader{
+			".hatchery/config.yaml":       []byte("setup_command: make repo-setup\nfast_verify_command: make repo-fast\nverify_command: make repo-verify\nui_design:\n  design_system_path: docs/design/ds.md\n  mockup_viewport: 402x874\n"),
+			".hatchery/agents/builder.md": []byte("Run make generate after adding files."),
+		}
+		rtWithReader := Runtime{
+			RepoFiles: func(_, _ string) (RepoFileReader, error) { return reader, nil },
+		}
+		iosState := DevFlowState{
+			IssueID:       "SAC-554",
+			Repo:          "sachin/polestr",
+			BaseBranch:    "main",
+			Platform:      "ios",
+			VerifyCommand: "make operator-verify",
+			UIDesign:      linear.UIDesignConfig{Enabled: true},
+		}
+		if err := rtWithReader.LoadAndApplyProjectDelta(context.Background(), &iosState); err != nil {
+			t.Fatalf("LoadAndApplyProjectDelta with reader: %v", err)
+		}
+		if iosState.SetupCommand != "make repo-setup" || iosState.FastVerifyCommand != "make repo-fast" || iosState.VerifyCommand != "make operator-verify" {
+			t.Fatalf("unexpected merged commands: setup=%q fast=%q verify=%q", iosState.SetupCommand, iosState.FastVerifyCommand, iosState.VerifyCommand)
+		}
+		if iosState.UIDesign.DesignSystemPath != "docs/design/ds.md" || iosState.UIDesign.MockupViewport != "402x874" || !iosState.HasMobbinUIDesign() {
+			t.Fatalf("unexpected merged UIDesign: %+v", iosState.UIDesign)
+		}
+		if iosState.ProjectDelta.AgentGuidance(packs.HatBuilder) != "Run make generate after adding files." {
+			t.Fatalf("unexpected builder delta: %q", iosState.ProjectDelta.AgentGuidance(packs.HatBuilder))
 		}
 	})
 }

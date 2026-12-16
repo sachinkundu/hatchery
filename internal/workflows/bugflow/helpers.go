@@ -34,6 +34,7 @@ func NewBugFlowState(in workflowrt.DevFlowInput) workflowrt.DevFlowState {
 		BaseBranch:        in.BaseBranch,
 		BotUsername:       in.BotUsername,
 		Branch:            in.Branch,
+		Platform:          strings.ToLower(strings.TrimSpace(in.Platform)),
 		CodeRunner:        strings.ToLower(strings.TrimSpace(in.CodeRunner)),
 		CIMode:            strings.ToLower(strings.TrimSpace(in.CIMode)),
 		SetupCommand:      strings.TrimSpace(in.SetupCommand),
@@ -180,6 +181,7 @@ func unmarshalBugReproVerdict(cleaned string) (bugReproVerdict, error) {
 
 func bugReproducerPromptData(s workflowrt.DevFlowState, humanGuidance string) prompts.BugReproducerData {
 	return prompts.BugReproducerData{
+		PackContext:      s.StagePackContext(prompts.BugReproducer),
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,
@@ -195,6 +197,7 @@ func bugReproducerPromptData(s workflowrt.DevFlowState, humanGuidance string) pr
 
 func bugFixerPromptData(s workflowrt.DevFlowState, feedback string) prompts.BugFixerData {
 	return prompts.BugFixerData{
+		PackContext:       s.StagePackContext(prompts.BugFixer),
 		IssueID:           s.IssueID,
 		Title:             s.Title,
 		IssueDescription:  s.IssueDescription,
@@ -216,6 +219,7 @@ func bugFixerPromptData(s workflowrt.DevFlowState, feedback string) prompts.BugF
 
 func bugReviewerPromptData(s workflowrt.DevFlowState, cycle int) prompts.BugReviewerData {
 	return prompts.BugReviewerData{
+		PackContext:      s.StagePackContext(prompts.BugReviewer),
 		IssueID:          s.IssueID,
 		Title:            s.Title,
 		IssueDescription: s.IssueDescription,

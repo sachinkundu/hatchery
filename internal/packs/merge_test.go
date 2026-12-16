@@ -96,8 +96,8 @@ check-fast check: generate
 			eff.UIDesign.ScreensPath != "docs/design/ui-design-and-interactions.md" {
 			t.Fatalf("unexpected UIDesign: %+v", eff.UIDesign)
 		}
-		if !eff.UIDesign.HasIOSMobbinUIDesign() {
-			t.Fatal("expected merged UIDesign.HasIOSMobbinUIDesign() == true")
+		if !eff.UIDesign.HasMobbinUIDesign() {
+			t.Fatal("expected merged UIDesign.HasMobbinUIDesign() == true")
 		}
 	})
 

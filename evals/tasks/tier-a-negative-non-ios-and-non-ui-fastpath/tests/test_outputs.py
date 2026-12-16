@@ -2,7 +2,7 @@
 """Deterministic paired anti-bloat negative-control verifier.
 
 Verifies BOTH:
-1. Non-iOS skip seam: rendering `prompts/proposer.tmpl` with `IOSUIDesignEnabled=False`
+1. Non-iOS skip seam: rendering `prompts/proposer.tmpl` with `UIDesignEnabled=False`
    (simulating `ui_design.enabled: false` / `provider: "none"`) omits all Mobbin,
    `hatchery-mockup`, and `ui_impact` instructions completely.
 2. iOS non-UI fast-path: a headless SwiftData/library ticket inside an iOS
@@ -177,7 +177,7 @@ def render_minimal_go_template(template_text: str, data: Mapping[str, Any]) -> s
 
 
 def verify_non_ios_prompt_omission(template_path: Path) -> list[str]:
-    """Verify rendering proposer.tmpl with IOSUIDesignEnabled=False omits all Mobbin/mockup content."""
+    """Verify rendering proposer.tmpl with UIDesignEnabled=False omits all Mobbin/mockup content."""
     if not template_path.is_file():
         return [f"Missing proposer template at {template_path}"]
     rendered = render_minimal_go_template(
@@ -193,7 +193,7 @@ def verify_non_ios_prompt_omission(template_path: Path) -> list[str]:
             "ChangeDir": "openspec/changes/webhook-backoff",
             "CodeRunner": "firecracker",
             "VerifyCommand": "go test ./...",
-            "IOSUIDesignEnabled": False,
+            "UIDesignEnabled": False,
             "DesignSystemPath": "docs/design-system.md",
             "ScreensPath": "docs/screens.md",
             "MobbinCollections": ["Polestr UI & Motion References"],
@@ -202,7 +202,7 @@ def verify_non_ios_prompt_omission(template_path: Path) -> list[str]:
     )
     leaked = [tok for tok in FORBIDDEN_NON_IOS_TOKENS if tok in rendered]
     if leaked:
-        return [f"Non-iOS proposer.tmpl (IOSUIDesignEnabled=false) leaked UI/Mobbin token(s): {leaked}"]
+        return [f"Non-iOS proposer.tmpl (UIDesignEnabled=false) leaked UI/Mobbin token(s): {leaked}"]
     return []
 
 

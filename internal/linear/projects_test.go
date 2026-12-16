@@ -401,8 +401,8 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 	if zero.EffectiveProvider() != UIProviderNone {
 		t.Fatalf("zero EffectiveProvider() = %q, want %q", zero.EffectiveProvider(), UIProviderNone)
 	}
-	if zero.HasIOSMobbinUIDesign() {
-		t.Fatal("zero HasIOSMobbinUIDesign() = true, want false")
+	if zero.HasMobbinUIDesign() {
+		t.Fatal("zero HasMobbinUIDesign() = true, want false")
 	}
 	if zero.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("zero EffectiveViewport() = %q, want %q", zero.EffectiveViewport(), DefaultMockupViewport)
@@ -413,8 +413,8 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 	if got := (UIDesignConfig{Enabled: true, Platform: "  IOS  "}).EffectiveProvider(); got != UIProviderMobbin {
 		t.Fatalf("ios defaulted EffectiveProvider() = %q, want %q", got, UIProviderMobbin)
 	}
-	if !(UIDesignConfig{Enabled: true, Platform: "  IOS  "}).HasIOSMobbinUIDesign() {
-		t.Fatal("expected enabled iOS config with omitted provider to have HasIOSMobbinUIDesign() == true")
+	if !(UIDesignConfig{Enabled: true, Platform: "  IOS  "}).HasMobbinUIDesign() {
+		t.Fatal("expected enabled iOS config with omitted provider to have HasMobbinUIDesign() == true")
 	}
 
 	raw := `{
@@ -497,12 +497,12 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 	}
 
 	omitted := projects["omitted"].UIDesign
-	if omitted.HasIOSMobbinUIDesign() || omitted.EffectiveProvider() != UIProviderNone || omitted.EffectiveViewport() != DefaultMockupViewport {
+	if omitted.HasMobbinUIDesign() || omitted.EffectiveProvider() != UIProviderNone || omitted.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("unexpected omitted ui_design: %+v", omitted)
 	}
 
 	iosFull := projects["ios-full"].UIDesign
-	if !iosFull.HasIOSMobbinUIDesign() || iosFull.Platform != UIPlatformIOS || iosFull.Provider != UIProviderMobbin {
+	if !iosFull.HasMobbinUIDesign() || iosFull.Platform != UIPlatformIOS || iosFull.Provider != UIProviderMobbin {
 		t.Fatalf("unexpected ios-full ui_design: %+v", iosFull)
 	}
 	if iosFull.DesignSystemPath != "docs/design-system.md" || iosFull.ScreensPath != "docs/screens.md" {
@@ -517,7 +517,7 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 	}
 
 	iosDef := projects["ios-default-provider"].UIDesign
-	if !iosDef.HasIOSMobbinUIDesign() || iosDef.EffectiveProvider() != UIProviderMobbin || iosDef.EffectiveViewport() != DefaultMockupViewport {
+	if !iosDef.HasMobbinUIDesign() || iosDef.EffectiveProvider() != UIProviderMobbin || iosDef.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("unexpected ios-default-provider ui_design: %+v", iosDef)
 	}
 	if iosDef.MobbinCollections != nil {
@@ -525,8 +525,8 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 	}
 
 	for _, name := range []string{"ios-provider-none", "ios-disabled", "web-disabled", "android-skip", "desktop-skip"} {
-		if projects[name].UIDesign.HasIOSMobbinUIDesign() {
-			t.Fatalf("project %q unexpectedly has HasIOSMobbinUIDesign() == true: %+v", name, projects[name].UIDesign)
+		if projects[name].UIDesign.HasMobbinUIDesign() {
+			t.Fatalf("project %q unexpectedly has HasMobbinUIDesign() == true: %+v", name, projects[name].UIDesign)
 		}
 	}
 	if projects["web-disabled"].UIDesign.Platform != "web" || projects["web-disabled"].UIDesign.EffectiveProvider() != UIProviderNone {
@@ -542,15 +542,15 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 		t.Fatalf("LoadProjectRegistry(deploy/projects.example.json): %v", err)
 	}
 	htUI := exampleProjects["hatchery-test"].UIDesign
-	if htUI.Enabled || htUI.Platform != "" || htUI.Provider != "" || htUI.HasIOSMobbinUIDesign() {
+	if htUI.Enabled || htUI.Platform != "" || htUI.Provider != "" || htUI.HasMobbinUIDesign() {
 		t.Fatalf("hatchery-test must remain without ui_design, got %+v", htUI)
 	}
 	iosTestUI := exampleProjects["hatchery-ios-test"].UIDesign
-	if !iosTestUI.HasIOSMobbinUIDesign() || iosTestUI.DesignSystemPath != "docs/design-system.md" || iosTestUI.ScreensPath != "docs/screens.md" || iosTestUI.EffectiveViewport() != DefaultMockupViewport {
+	if !iosTestUI.HasMobbinUIDesign() || iosTestUI.DesignSystemPath != "docs/design-system.md" || iosTestUI.ScreensPath != "docs/screens.md" || iosTestUI.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("unexpected hatchery-ios-test ui_design: %+v", iosTestUI)
 	}
 	polestrUI := exampleProjects["polestr"].UIDesign
-	if !polestrUI.HasIOSMobbinUIDesign() || polestrUI.DesignSystemPath != "docs/design/design-system.md" || polestrUI.ScreensPath != "docs/design/ui-design-and-interactions.md" || polestrUI.EffectiveViewport() != DefaultMockupViewport {
+	if !polestrUI.HasMobbinUIDesign() || polestrUI.DesignSystemPath != "docs/design/design-system.md" || polestrUI.ScreensPath != "docs/design/ui-design-and-interactions.md" || polestrUI.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("unexpected polestr ui_design: %+v", polestrUI)
 	}
 	if !slices.Equal(polestrUI.MobbinCollections, []string{"Polestr UI & Motion References"}) {
@@ -1211,9 +1211,6 @@ func TestProjectConfig_PlatformValidationAndInference(t *testing.T) {
 		t.Fatalf("ios-project-minimal-ui UIDesign = (platform=%q, provider=%q), want (%q, %q)",
 			minUI.UIDesign.Platform, minUI.UIDesign.Provider, UIPlatformIOS, UIProviderMobbin)
 	}
-	if !minUI.UIDesign.HasIOSMobbinUIDesign() {
-		t.Fatal("ios-project-minimal-ui HasIOSMobbinUIDesign() = false, want true")
-	}
 	if !minUI.UIDesign.HasMobbinUIDesign() {
 		t.Fatal("ios-project-minimal-ui HasMobbinUIDesign() = false, want true")
 	}
@@ -1287,7 +1284,6 @@ func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
 		wantProviderForPlt string
 		wantMobbin         bool
 		wantMobbinForPlt   bool
-		wantIOSMobbin      bool
 	}{
 		{
 			name:               "zero config",
@@ -1298,7 +1294,6 @@ func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
 			wantProviderForPlt: UIProviderNone,
 			wantMobbin:         false,
 			wantMobbinForPlt:   false,
-			wantIOSMobbin:      false,
 		},
 		{
 			name:               "enabled with ios project platform only",
@@ -1309,7 +1304,6 @@ func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
 			wantProviderForPlt: UIProviderMobbin,
 			wantMobbin:         false,
 			wantMobbinForPlt:   true,
-			wantIOSMobbin:      false,
 		},
 		{
 			name:               "enabled with default project platform only",
@@ -1320,7 +1314,6 @@ func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
 			wantProviderForPlt: UIProviderNone,
 			wantMobbin:         false,
 			wantMobbinForPlt:   false,
-			wantIOSMobbin:      false,
 		},
 		{
 			name:               "enabled with provider none overrides ios project platform",
@@ -1331,7 +1324,6 @@ func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
 			wantProviderForPlt: UIProviderNone,
 			wantMobbin:         false,
 			wantMobbinForPlt:   false,
-			wantIOSMobbin:      false,
 		},
 		{
 			name:               "enabled with explicit mobbin provider",
@@ -1342,7 +1334,6 @@ func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
 			wantProviderForPlt: UIProviderMobbin,
 			wantMobbin:         true,
 			wantMobbinForPlt:   true,
-			wantIOSMobbin:      false,
 		},
 		{
 			name:               "enabled with ui_design.platform ios",
@@ -1353,7 +1344,6 @@ func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
 			wantProviderForPlt: UIProviderMobbin,
 			wantMobbin:         true,
 			wantMobbinForPlt:   true,
-			wantIOSMobbin:      true,
 		},
 		{
 			name:               "disabled with explicit mobbin provider",
@@ -1364,7 +1354,6 @@ func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
 			wantProviderForPlt: UIProviderMobbin,
 			wantMobbin:         false,
 			wantMobbinForPlt:   false,
-			wantIOSMobbin:      false,
 		},
 		{
 			name:               "ui_design.platform web overrides ios projectPlatform",
@@ -1375,7 +1364,6 @@ func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
 			wantProviderForPlt: UIProviderNone,
 			wantMobbin:         false,
 			wantMobbinForPlt:   false,
-			wantIOSMobbin:      false,
 		},
 	}
 
@@ -1395,9 +1383,6 @@ func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
 			}
 			if got := tc.ui.HasMobbinUIDesignForPlatform(tc.projectPlatform); got != tc.wantMobbinForPlt {
 				t.Errorf("HasMobbinUIDesignForPlatform(%q) = %v, want %v", tc.projectPlatform, got, tc.wantMobbinForPlt)
-			}
-			if got := tc.ui.HasIOSMobbinUIDesign(); got != tc.wantIOSMobbin {
-				t.Errorf("HasIOSMobbinUIDesign() = %v, want %v", got, tc.wantIOSMobbin)
 			}
 		})
 	}

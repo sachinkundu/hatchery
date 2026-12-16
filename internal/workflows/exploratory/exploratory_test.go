@@ -18,6 +18,7 @@ import (
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
+	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 	"hatchery/internal/workflowrt/flowtest"
 )
@@ -1425,5 +1426,167 @@ func TestExploratoryFlowDynamicModelHotReloadPrecedenceAndFallback(t *testing.T)
 	vf, ef := runPair(missingRT, workflowrt.ExploratoryFlowInput{DryRun: true})
 	if vf != workflowrt.DefaultDevFlowModel || ef != workflowrt.DefaultDevFlowModel {
 		t.Fatalf("missing models.json fallback = (%q, %q), want (%q, %q)", vf, ef, workflowrt.DefaultDevFlowModel, workflowrt.DefaultDevFlowModel)
+	}
+}
+
+type fakeExploratoryRepoFileReader map[string][]byte
+
+func (m fakeExploratoryRepoFileReader) ReadRepoFile(_ context.Context, _, _, filePath string) ([]byte, bool, error) {
+	data, ok := m[filePath]
+	return data, ok, nil
+}
+
+type recordingExploratoryPromptStore struct {
+	base     prompts.Store
+	rendered map[prompts.Name]string
+}
+
+func (r *recordingExploratoryPromptStore) Render(name prompts.Name, data any) (string, error) {
+	out, err := r.base.Render(name, data)
+	if err == nil {
+		r.rendered[name] = out
+	}
+	return out, err
+}
+
+func TestBuildProjectBugTriggerPayloadForwardsFastVerifyCommandAndPlatform(t *testing.T) {
+	cfg := linear.ProjectConfig{
+		GitProvider:       "forgejo",
+		GitRemote:         "https://forgejo.local/sachin/polestr.git",
+		Repo:              "sachin/polestr",
+		BaseBranch:        "main",
+		Platform:          linear.PlatformIOS,
+		CodeRunner:        "macos",
+		CIMode:            "forge",
+		SetupCommand:      "make generate",
+		VerifyCommand:     "make check",
+		FastVerifyCommand: "make check-fast",
+		DeveloperDir:      "/Applications/Xcode.app/Contents/Developer",
+	}
+	issue := linear.Issue{Identifier: "SAC-701", Title: "Crash on timeline scroll"}
+	payload := buildProjectBugTriggerPayload(cfg, issue)
+	if payload.Platform != linear.PlatformIOS {
+		t.Fatalf("Platform = %q, want ios", payload.Platform)
+	}
+	if payload.FastVerifyCommand != "make check-fast" {
+		t.Fatalf("FastVerifyCommand = %q, want make check-fast", payload.FastVerifyCommand)
+	}
+	if payload.VerifyCommand != "make check" || payload.CIMode != "forge" || payload.CodeRunner != "macos" {
+		t.Fatalf("unexpected trigger payload fields: %+v", payload)
+	}
+
+	inferredCfg := linear.ProjectConfig{
+		Repo:              "sachin/inferred-ios",
+		CodeRunner:        "macos",
+		FastVerifyCommand: "swift test --filter Fast",
+	}
+	inferredPayload := buildProjectBugTriggerPayload(inferredCfg, issue)
+	if inferredPayload.Platform != linear.PlatformIOS || inferredPayload.FastVerifyCommand != "swift test --filter Fast" {
+		t.Fatalf("unexpected inferred trigger payload: platform=%q fast=%q", inferredPayload.Platform, inferredPayload.FastVerifyCommand)
+	}
+}
+
+func TestExploratoryIOSPlatformPackAndProjectDeltaComposition(t *testing.T) {
+	reader := fakeExploratoryRepoFileReader{
+		".hatchery/config.yaml":  []byte("fast_verify_command: make check-fast\nfocus_hints:\n  - Check offline persistence\n"),
+		".hatchery/agents/qa.md": []byte("EXPLORATORY_REPO_QA_DELTA"),
+	}
+	promptStore := &recordingExploratoryPromptStore{
+		base:     flowtest.MustTestPrompts(t),
+		rendered: make(map[prompts.Name]string),
+	}
+	lin := &flowtest.FakeLinearClient{
+		ProjectIssuesFn: func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error) {
+			if slices.Equal(filter.StateNames, []string{"Testing"}) {
+				return []linear.Issue{
+					{
+						ID:          "u-bug-1",
+						Identifier:  "SAC-777",
+						Title:       "Fix iOS empty state crash",
+						Description: "App crashes when deleting last workout",
+						State:       linear.WorkflowState{Name: "Testing", Type: "started"},
+					},
+				}, nil
+			}
+			return nil, nil
+		},
+	}
+	macSB := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			switch call.Stage {
+			case "exploratory-checkout", "exploratory-clean":
+				return microvm.Result{ID: "mac-" + call.Stage, State: "completed", Stdout: "HEAD_SHA=abcd1234\n"}, nil
+			case "verify-testing":
+				return microvm.Result{
+					ID:     "mac-verify",
+					State:  "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"results":[{"issue_id":"SAC-777","status":"verified","summary":"Verified fix","evidence":"make check-fast passed"}]}`}),
+				}, nil
+			case "explore":
+				return microvm.Result{
+					ID:     "mac-explore",
+					State:  "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"summary":"All green","areas_tested":["timeline"],"bugs":[]}`}),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.Stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := workflowrt.Runtime{
+		MacOSSandbox: macSB,
+		Linear:       lin,
+		Prompts:      promptStore,
+		RepoFiles:    func(_, _ string) (workflowrt.RepoFileReader, error) { return reader, nil },
+		Projects: map[string]linear.ProjectConfig{
+			"polestr": {
+				Repo:          "sachin/polestr",
+				GitRemote:     "https://forgejo.local/sachin/polestr.git",
+				BaseBranch:    "main",
+				Platform:      linear.PlatformIOS,
+				CodeRunner:    "macos",
+				CIMode:        "forge",
+				SetupCommand:  "make generate",
+				VerifyCommand: "make check",
+				Exploratory:   linear.ExploratoryConfig{Enabled: true},
+			},
+		},
+	}
+
+	if _, err := runTestExploratoryDAG(&flowtest.FakeDurableContext{}, workflowrt.ExploratoryFlowInput{DryRun: true}, rt); err != nil {
+		t.Fatalf("runTestExploratoryDAG: %v", err)
+	}
+
+	verifyPrompt := promptStore.rendered[prompts.BugVerifier]
+	for _, want := range []string{
+		"## Platform Pack Guidance (platform: ios)",
+		"iOS Platform Pack — QA Guide",
+		"axe",
+		"/usr/bin/lockf",
+		"-test-timeouts-enabled YES -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 90",
+		"testing pyramid",
+		"make check-fast",
+		"<project_delta>\nEXPLORATORY_REPO_QA_DELTA\n</project_delta>",
+	} {
+		if !strings.Contains(verifyPrompt, want) {
+			t.Errorf("iOS bug_verifier prompt missing %q", want)
+		}
+	}
+
+	explorePrompt := promptStore.rendered[prompts.ExploratoryTester]
+	for _, want := range []string{
+		"## Platform Pack Guidance (platform: ios)",
+		"iOS Platform Pack — QA Guide",
+		"axe",
+		"/usr/bin/lockf",
+		"-test-timeouts-enabled YES -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 90",
+		"Check offline persistence",
+		"<project_delta>\nEXPLORATORY_REPO_QA_DELTA\n</project_delta>",
+	} {
+		if !strings.Contains(explorePrompt, want) {
+			t.Errorf("iOS exploratory_tester prompt missing %q", want)
+		}
 	}
 }

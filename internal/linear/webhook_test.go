@@ -587,7 +587,7 @@ func TestClassifyIssueEvent_UIDesignPropagation(t *testing.T) {
 	if devRes.Kind != ActionTriggerFlow || devRes.Trigger == nil {
 		t.Fatalf("got %+v, want ActionTriggerFlow", devRes)
 	}
-	if !devRes.Trigger.UIDesign.HasIOSMobbinUIDesign() ||
+	if !devRes.Trigger.UIDesign.HasMobbinUIDesign() ||
 		devRes.Trigger.UIDesign.DesignSystemPath != "docs/design-system.md" ||
 		devRes.Trigger.UIDesign.ScreensPath != "docs/screens.md" ||
 		devRes.Trigger.UIDesign.MockupViewport != DefaultMockupViewport ||
@@ -606,7 +606,7 @@ func TestClassifyIssueEvent_UIDesignPropagation(t *testing.T) {
 	if nonIOSRes.Kind != ActionTriggerFlow || nonIOSRes.Trigger == nil {
 		t.Fatalf("got %+v, want ActionTriggerFlow", nonIOSRes)
 	}
-	if nonIOSRes.Trigger.UIDesign.HasIOSMobbinUIDesign() {
+	if nonIOSRes.Trigger.UIDesign.HasMobbinUIDesign() {
 		t.Fatalf("non-iOS Trigger.UIDesign unexpectedly enabled: %+v", nonIOSRes.Trigger.UIDesign)
 	}
 	encodedNonIOS, err := json.Marshal(nonIOSRes.Trigger)

@@ -411,7 +411,7 @@ async def test_agy_agent_stages_resolved_prompt_template_into_runtime_prompts(tm
 
     prompts_dir = tmp_path / "prompts"
     prompts_dir.mkdir()
-    tmpl_body = "Proposer for {{ .IssueID }}{{- if .IOSUIDesignEnabled }} [iOS]{{- end }}"
+    tmpl_body = "Proposer for {{ .IssueID }}{{- if .UIDesignEnabled }} [iOS]{{- end }}"
     (prompts_dir / "proposer.tmpl").write_text(tmpl_body, encoding="utf-8")
 
     env = FakeSandboxEnvironment(tmp_path, agy_behavior="success")
@@ -420,7 +420,7 @@ async def test_agy_agent_stages_resolved_prompt_template_into_runtime_prompts(tm
         prompts_dir=str(prompts_dir),
         oauth_token_file=str(oauth_file),
     )
-    instruction = '<!-- hatchery:prompt_template=proposer.tmpl -->\n{"IssueID": "SAC-912", "IOSUIDesignEnabled": false}'
+    instruction = '<!-- hatchery:prompt_template=proposer.tmpl -->\n{"IssueID": "SAC-912", "UIDesignEnabled": false}'
     await agent.run(instruction, env, AgentContext())
     assert env.files["/runtime/prompts/proposer.tmpl"].decode("utf-8") == tmpl_body
 

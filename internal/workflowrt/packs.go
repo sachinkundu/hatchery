@@ -417,6 +417,64 @@ func isCanonicalAgentFilename(name string) bool {
 	return false
 }
 
+// LoadAndApplyProjectDelta fetches optional .hatchery/ deltas for state's repo/base_branch
+// via rt's configured repo file reader (returning cleanly when no reader or .hatchery/ dir
+// exists) and applies merged config + agent deltas onto state while keeping operator/input
+// overrides authoritative.
+func (rt Runtime) LoadAndApplyProjectDelta(ctx context.Context, state *DevFlowState) error {
+	if state == nil {
+		return nil
+	}
+	ref := cmp.Or(strings.TrimSpace(state.BaseBranch), "main")
+	delta, err := rt.LoadRepoProjectDeltaForRemote(ctx, state.GitProvider, state.GitRemote, state.Repo, ref)
+	if err != nil {
+		return fmt.Errorf("load repo .hatchery/ delta for %s: %w", state.Repo, err)
+	}
+	return rt.ApplyProjectDeltaToState(state, delta)
+}
+
+// ApplyProjectDeltaToState attaches delta to state and merges any repo-declared
+// .hatchery/config.yaml settings beneath state's explicit operator/input overrides via
+// packs.MergeProjectConfig.
+func (rt Runtime) ApplyProjectDeltaToState(state *DevFlowState, delta packs.ProjectDelta) error {
+	if state == nil {
+		return nil
+	}
+	state.ProjectDelta = delta
+	if strings.TrimSpace(state.Platform) == "" {
+		state.Platform = state.EffectivePlatform()
+	}
+	if !delta.HasConfig {
+		return nil
+	}
+	reg := linear.ProjectConfig{
+		Platform:          state.EffectivePlatform(),
+		CodeRunner:        state.CodeRunner,
+		CIMode:            state.CIMode,
+		SetupCommand:      state.SetupCommand,
+		VerifyCommand:     state.VerifyCommand,
+		FastVerifyCommand: state.FastVerifyCommand,
+		UIDesign:          state.UIDesign,
+	}
+	eff, err := rt.MergeEffectiveProjectConfig(state.EffectivePlatform(), reg, delta, "")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(state.SetupCommand) == "" && strings.TrimSpace(delta.Config.SetupCommand) != "" {
+		state.SetupCommand = eff.SetupCommand
+	}
+	if strings.TrimSpace(state.VerifyCommand) == "" && strings.TrimSpace(delta.Config.VerifyCommand) != "" {
+		state.VerifyCommand = eff.VerifyCommand
+	}
+	if strings.TrimSpace(state.FastVerifyCommand) == "" && strings.TrimSpace(delta.Config.FastVerifyCommand) != "" {
+		state.FastVerifyCommand = eff.FastVerifyCommand
+	}
+	if state.UIDesign.Enabled || HasExplicitUIDesign(state.UIDesign) {
+		state.UIDesign = eff.UIDesign
+	}
+	return nil
+}
+
 // RenderStagePrompt renders stage using data enriched with the 3-part PackContext
 // resolved from rt's effective pack loader for platform and delta.
 func (rt Runtime) RenderStagePrompt(
@@ -443,9 +501,6 @@ func (s DevFlowState) StagePackContextWithRuntime(rt Runtime, stage prompts.Name
 }
 
 func (s DevFlowState) promptPackContext(stage prompts.Name) prompts.PackContext {
-	if strings.TrimSpace(s.Platform) == "" && !s.HasProjectDelta() {
-		return prompts.PackContext{}
-	}
 	return s.StagePackContext(stage)
 }
 

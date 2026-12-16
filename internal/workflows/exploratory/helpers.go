@@ -127,14 +127,6 @@ func exploratorySeverityLabel(severity string) string {
 	}
 }
 
-func isIOSAppExplorationProject(cfg linear.ProjectConfig) bool {
-	if !strings.EqualFold(strings.TrimSpace(cfg.CodeRunner), "macos") {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(cfg.UIDesign.Platform), "ios") ||
-		strings.TrimSpace(cfg.UIDesign.ScreensPath) != ""
-}
-
 type exploratoryReport struct {
 	Summary     string                    `json:"summary"`
 	AreasTested []string                  `json:"areas_tested"`
@@ -740,24 +732,26 @@ func bugSeverityRank(severity string) int {
 func buildProjectBugTriggerPayload(cfg linear.ProjectConfig, issue linear.Issue) linear.TriggerPayload {
 	issueID := cmp.Or(strings.TrimSpace(issue.Identifier), strings.TrimSpace(issue.ID))
 	return linear.TriggerPayload{
-		IssueID:        issueID,
-		Title:          strings.TrimSpace(issue.Title),
-		GitProvider:    cfg.GitProvider,
-		GitRemote:      cfg.GitRemote,
-		VMGitRemote:    cfg.VMGitRemote,
-		Repo:           cfg.Repo,
-		BaseBranch:     cmp.Or(strings.TrimSpace(cfg.BaseBranch), "main"),
-		BotUsername:    cfg.BotUsername,
-		GitAuthorName:  cfg.GitAuthor.Name,
-		GitAuthorEmail: cfg.GitAuthor.Email,
-		WaitForHuman:   true,
-		AutoMerge:      new(true),
-		CodeRunner:     cfg.CodeRunner,
-		CIMode:         cfg.CIMode,
-		SetupCommand:   cfg.SetupCommand,
-		VerifyCommand:  cfg.VerifyCommand,
-		DeveloperDir:   cfg.DeveloperDir,
-		Dockerfile:     cfg.Dockerfile,
+		IssueID:           issueID,
+		Title:             strings.TrimSpace(issue.Title),
+		Platform:          cfg.EffectivePlatform(),
+		GitProvider:       cfg.GitProvider,
+		GitRemote:         cfg.GitRemote,
+		VMGitRemote:       cfg.VMGitRemote,
+		Repo:              cfg.Repo,
+		BaseBranch:        cmp.Or(strings.TrimSpace(cfg.BaseBranch), "main"),
+		BotUsername:       cfg.BotUsername,
+		GitAuthorName:     cfg.GitAuthor.Name,
+		GitAuthorEmail:    cfg.GitAuthor.Email,
+		WaitForHuman:      true,
+		AutoMerge:         new(true),
+		CodeRunner:        cfg.CodeRunner,
+		CIMode:            cfg.CIMode,
+		SetupCommand:      cfg.SetupCommand,
+		VerifyCommand:     cfg.VerifyCommand,
+		FastVerifyCommand: cfg.FastVerifyCommand,
+		DeveloperDir:      cfg.DeveloperDir,
+		Dockerfile:        cfg.Dockerfile,
 	}
 }
 

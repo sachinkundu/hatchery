@@ -31,6 +31,7 @@ import (
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
+	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 	"hatchery/internal/workflowrt/flowtest"
 )
@@ -1525,4 +1526,98 @@ func buildSingleHeaderTarGz(t *testing.T, hdr *tar.Header, body []byte) string {
 	_ = tw.Close()
 	_ = gz.Close()
 	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+type fakeFeedbackRepoFileReader map[string][]byte
+
+func (m fakeFeedbackRepoFileReader) ReadRepoFile(_ context.Context, _, _, filePath string) ([]byte, bool, error) {
+	data, ok := m[filePath]
+	return data, ok, nil
+}
+
+type recordingFeedbackPromptStore struct {
+	base     prompts.Store
+	rendered map[prompts.Name]string
+}
+
+func (r *recordingFeedbackPromptStore) Render(name prompts.Name, data any) (string, error) {
+	out, err := r.base.Render(name, data)
+	if err == nil {
+		r.rendered[name] = out
+	}
+	return out, err
+}
+
+func TestFeedbackTriagerIOSPlatformPackAndProjectDeltaComposition(t *testing.T) {
+	reader := fakeFeedbackRepoFileReader{
+		".hatchery/config.yaml":  []byte("ui_design:\n  design_system_path: docs/design/ds.md\n  screens_path: docs/design/screens.md\n"),
+		".hatchery/agents/qa.md": []byte("FEEDBACK_REPO_QA_DELTA"),
+	}
+	promptStore := &recordingFeedbackPromptStore{
+		base:     flowtest.MustTestPrompts(t),
+		rendered: make(map[prompts.Name]string),
+	}
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			if call.Stage != "feedback-triage" {
+				t.Fatalf("unexpected stage %q", call.Stage)
+			}
+			return microvm.Result{
+				ID:    "fc-triage-1",
+				State: "completed",
+				Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{
+					Status:   "SUCCESS",
+					Response: `{"disposition":"new_bug","category":"bug","title":"Button clipped","severity":"medium","summary":"Clipped at XXL"}`,
+				}),
+			}, nil
+		},
+	}
+	rt := workflowrt.Runtime{
+		Sandbox:   sb,
+		Prompts:   promptStore,
+		RepoFiles: func(_, _ string) (workflowrt.RepoFileReader, error) { return reader, nil },
+	}
+	cfg := linear.ProjectConfig{
+		Repo:       "sachin/polestr",
+		GitRemote:  "https://forgejo.local/sachin/polestr.git",
+		BaseBranch: "main",
+		Platform:   linear.PlatformIOS,
+		CodeRunner: "macos",
+	}
+	state := feedbackFlowState{
+		Project:      "polestr",
+		Repo:         cfg.Repo,
+		BaseBranch:   "main",
+		HeadSHA:      "11112222",
+		Source:       "testflight",
+		SubmissionID: "sub-554",
+		Kind:         feedback.KindReport,
+	}
+	_, err := executeIsolatedFeedbackTriageStep(
+		&flowtest.FakeDurableContext{},
+		rt,
+		cfg,
+		models.ResolvedModel{Provider: models.ProviderUltra, ID: "gemini-4-neon-high"},
+		"ws-1",
+		"",
+		"[]",
+		feedbackArchiveManifest{},
+		&state,
+	)
+	if err != nil {
+		t.Fatalf("executeIsolatedFeedbackTriageStep: %v", err)
+	}
+
+	got := promptStore.rendered[prompts.FeedbackTriager]
+	for _, want := range []string{
+		"## Platform Pack Guidance (platform: ios)",
+		"iOS Platform Pack — QA Guide",
+		"docs/design/ds.md",
+		"docs/design/screens.md",
+		"<project_delta>\nFEEDBACK_REPO_QA_DELTA\n</project_delta>",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("iOS feedback_triager prompt missing %q", want)
+		}
+	}
 }

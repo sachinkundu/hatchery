@@ -22,17 +22,6 @@ func (p PackContext) packContext() PackContext {
 	return p
 }
 
-type uiDesignNormalizer interface {
-	withNormalizedUIDesign() any
-}
-
-func normalizePromptData(data any) any {
-	if n, ok := data.(uiDesignNormalizer); ok {
-		return n.withNormalizedUIDesign()
-	}
-	return data
-}
-
 var projectDeltaCloseTagRe = regexp.MustCompile(`(?i)<\s*/\s*project_delta\s*>`)
 
 func escapeProjectDeltaFence(delta string) string {

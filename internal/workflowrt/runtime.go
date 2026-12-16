@@ -837,11 +837,6 @@ func (s DevFlowState) HasMobbinUIDesign() bool {
 	return s.UIDesign.HasMobbinUIDesignForPlatform(s.EffectivePlatform())
 }
 
-// Deprecated: transitional delegate to HasMobbinUIDesign; removed in SAC-554.
-func (s DevFlowState) HasIOSMobbinUIDesign() bool {
-	return s.HasMobbinUIDesign()
-}
-
 // EffectiveDemoMode returns the active proof tier for this run.
 // Regular dev-flow runs default to "full"; fast-track runs default to "none" if unset.
 func (s DevFlowState) EffectiveDemoMode() string {

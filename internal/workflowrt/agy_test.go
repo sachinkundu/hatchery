@@ -1025,8 +1025,8 @@ func TestPromptDataBuilders_PackContextCIModeAndUIDesign(t *testing.T) {
 		if specData.CIMode != "forge" || specData.FastVerifyCommand != "make check-fast" {
 			t.Fatalf("SpecTasksData CI fields = (mode=%q, fast=%q), want (forge, make check-fast)", specData.CIMode, specData.FastVerifyCommand)
 		}
-		if !specData.UIDesignEnabled || !specData.IOSUIDesignEnabled {
-			t.Fatalf("SpecTasksData UI design flags = (ui=%v, ios=%v), want (true, true)", specData.UIDesignEnabled, specData.IOSUIDesignEnabled)
+		if !specData.UIDesignEnabled {
+			t.Fatalf("SpecTasksData.UIDesignEnabled = %v, want true", specData.UIDesignEnabled)
 		}
 		if specData.Platform != "ios" || !strings.Contains(specData.PackGuidance, "iOS Platform Pack — Architect Guide") || specData.ProjectDelta != "REPO_ARCH_DELTA" {
 			t.Fatalf("unexpected SpecTasksData.PackContext: %+v", specData.PackContext)
@@ -1073,19 +1073,19 @@ func TestPromptDataBuilders_PackContextCIModeAndUIDesign(t *testing.T) {
 		if arch.PackGuidance != "" || arch.ProjectDelta != "" {
 			t.Errorf("archiver is hat-neutral, expected empty guidance/delta, got %+v", arch.PackContext)
 		}
-		for name, flags := range map[string][2]bool{
-			"proposer":            {prop.UIDesignEnabled, prop.IOSUIDesignEnabled},
-			"proposal_reviewer":   {propRev.UIDesignEnabled, propRev.IOSUIDesignEnabled},
-			"designer":            {des.UIDesignEnabled, des.IOSUIDesignEnabled},
-			"design_reviewer":     {desRev.UIDesignEnabled, desRev.IOSUIDesignEnabled},
-			"spec_tasks_reviewer": {specRev.UIDesignEnabled, specRev.IOSUIDesignEnabled},
-			"demo_planner":        {demoPlan.UIDesignEnabled, demoPlan.IOSUIDesignEnabled},
-			"demo_verifier":       {demoVer.UIDesignEnabled, demoVer.IOSUIDesignEnabled},
-			"implementer":         {impl.UIDesignEnabled, impl.IOSUIDesignEnabled},
-			"pr_feedback":         {prFB.UIDesignEnabled, prFB.IOSUIDesignEnabled},
+		for name, enabled := range map[string]bool{
+			"proposer":            prop.UIDesignEnabled,
+			"proposal_reviewer":   propRev.UIDesignEnabled,
+			"designer":            des.UIDesignEnabled,
+			"design_reviewer":     desRev.UIDesignEnabled,
+			"spec_tasks_reviewer": specRev.UIDesignEnabled,
+			"demo_planner":        demoPlan.UIDesignEnabled,
+			"demo_verifier":       demoVer.UIDesignEnabled,
+			"implementer":         impl.UIDesignEnabled,
+			"pr_feedback":         prFB.UIDesignEnabled,
 		} {
-			if !flags[0] || !flags[1] {
-				t.Errorf("%s expected UIDesignEnabled & IOSUIDesignEnabled true, got %v", name, flags)
+			if !enabled {
+				t.Errorf("%s expected UIDesignEnabled true, got false", name)
 			}
 		}
 	})

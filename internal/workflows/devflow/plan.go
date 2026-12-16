@@ -651,14 +651,14 @@ func publishArtifactDesignBundle(
 }
 
 func maybeSnapshotApprovedDesign(ctx hatchet.Context, rt workflowrt.Runtime, state *workflowrt.DevFlowState, cfg artifactStageConfig) error {
-	if cfg.kind != "design" || !state.HasIOSMobbinUIDesign() {
+	if cfg.kind != "design" || !state.HasMobbinUIDesign() {
 		return nil
 	}
 	return snapshotApprovedDesignBundle(ctx, rt, state)
 }
 
 func snapshotApprovedDesignBundle(ctx hatchet.Context, rt workflowrt.Runtime, state *workflowrt.DevFlowState) error {
-	if !state.HasIOSMobbinUIDesign() || strings.TrimSpace(state.WorkspaceJobID) == "" || rt.Sandbox == nil {
+	if !state.HasMobbinUIDesign() || strings.TrimSpace(state.WorkspaceJobID) == "" || rt.Sandbox == nil {
 		return nil
 	}
 	if !slices.Contains(state.Trace, "design-pr:visuals-published") {

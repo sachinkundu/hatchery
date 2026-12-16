@@ -200,15 +200,26 @@ func runSandboxedBugVerification(
 	issuesJSON string,
 	projState *exploratoryProjectState,
 ) (bugVerifyBatch, error) {
-	promptText, err := codeRT.RenderPrompt(prompts.BugVerifier, prompts.BugVerifierData{
-		Repo:           sel.Config.Repo,
-		BaseBranch:     projState.BaseBranch,
-		HeadSHA:        projState.HeadSHA,
-		SetupCommand:   sel.Config.SetupCommand,
-		VerifyCommand:  sel.Config.VerifyCommand,
-		ExploreCommand: sel.Config.Exploratory.ExploreCommand,
-		IssuesJSON:     issuesJSON,
-	})
+	projDelta, err := codeRT.LoadRepoProjectDeltaForRemote(ctx, sel.Config.GitProvider, sel.Config.GitRemote, sel.Config.Repo, projState.BaseBranch)
+	if err != nil {
+		return bugVerifyBatch{}, fmt.Errorf("verify-testing %s: load repo .hatchery/ delta: %w", sel.Name, err)
+	}
+	promptText, err := codeRT.RenderStagePrompt(
+		prompts.BugVerifier,
+		prompts.BugVerifierData{
+			Repo:              sel.Config.Repo,
+			BaseBranch:        projState.BaseBranch,
+			HeadSHA:           projState.HeadSHA,
+			SetupCommand:      cmp.Or(strings.TrimSpace(sel.Config.SetupCommand), strings.TrimSpace(projDelta.Config.SetupCommand)),
+			CIMode:            strings.ToLower(strings.TrimSpace(sel.Config.CIMode)),
+			VerifyCommand:     cmp.Or(strings.TrimSpace(sel.Config.VerifyCommand), strings.TrimSpace(projDelta.Config.VerifyCommand)),
+			FastVerifyCommand: cmp.Or(strings.TrimSpace(sel.Config.FastVerifyCommand), strings.TrimSpace(projDelta.Config.FastVerifyCommand)),
+			ExploreCommand:    cmp.Or(strings.TrimSpace(sel.Config.Exploratory.ExploreCommand), strings.TrimSpace(projDelta.Config.ExploreCommand)),
+			IssuesJSON:        issuesJSON,
+		},
+		sel.Config.EffectivePlatform(),
+		projDelta,
+	)
 	if err != nil {
 		return bugVerifyBatch{}, err
 	}
@@ -437,24 +448,33 @@ func runSandboxedExploration(
 	delta exploratoryCommitDelta,
 	projState *exploratoryProjectState,
 ) (exploratoryReport, error) {
-	promptText, err := codeRT.RenderPrompt(prompts.ExploratoryTester, prompts.ExploratoryTesterData{
-		Repo:                 sel.Config.Repo,
-		BaseBranch:           projState.BaseBranch,
-		HeadSHA:              projState.HeadSHA,
-		SinceSHA:             delta.SinceSHA,
-		RecentChangesSummary: delta.ChangesSummary,
-		CapabilitiesPath:     exploratoryCapabilitiesFile,
-		CodeRunner:           strings.TrimSpace(sel.Config.CodeRunner),
-		IOSAppExploration:    isIOSAppExplorationProject(sel.Config),
-		ScreensPath:          strings.TrimSpace(sel.Config.UIDesign.ScreensPath),
-		DesignSystemPath:     strings.TrimSpace(sel.Config.UIDesign.DesignSystemPath),
-		SetupCommand:         sel.Config.SetupCommand,
-		VerifyCommand:        sel.Config.VerifyCommand,
-		ExploreCommand:       sel.Config.Exploratory.ExploreCommand,
-		FocusHints:           sel.Config.Exploratory.FocusHints,
-		MaxBugs:              maxBugs,
-		ExistingIssuesJSON:   existingJSON,
-	})
+	projDelta, err := codeRT.LoadRepoProjectDeltaForRemote(ctx, sel.Config.GitProvider, sel.Config.GitRemote, sel.Config.Repo, projState.BaseBranch)
+	if err != nil {
+		return exploratoryReport{}, fmt.Errorf("explore-and-file %s: load repo .hatchery/ delta: %w", sel.Name, err)
+	}
+	focusHints := cmp.Or(strings.TrimSpace(sel.Config.Exploratory.FocusHints), strings.Join(projDelta.Config.FocusHints, "\n"))
+	promptText, err := codeRT.RenderStagePrompt(
+		prompts.ExploratoryTester,
+		prompts.ExploratoryTesterData{
+			Repo:                 sel.Config.Repo,
+			BaseBranch:           projState.BaseBranch,
+			HeadSHA:              projState.HeadSHA,
+			SinceSHA:             delta.SinceSHA,
+			RecentChangesSummary: delta.ChangesSummary,
+			CapabilitiesPath:     exploratoryCapabilitiesFile,
+			CodeRunner:           strings.TrimSpace(sel.Config.CodeRunner),
+			ScreensPath:          cmp.Or(strings.TrimSpace(sel.Config.UIDesign.ScreensPath), strings.TrimSpace(projDelta.Config.UIDesign.ScreensPath)),
+			DesignSystemPath:     cmp.Or(strings.TrimSpace(sel.Config.UIDesign.DesignSystemPath), strings.TrimSpace(projDelta.Config.UIDesign.DesignSystemPath)),
+			SetupCommand:         cmp.Or(strings.TrimSpace(sel.Config.SetupCommand), strings.TrimSpace(projDelta.Config.SetupCommand)),
+			VerifyCommand:        cmp.Or(strings.TrimSpace(sel.Config.VerifyCommand), strings.TrimSpace(projDelta.Config.VerifyCommand)),
+			ExploreCommand:       cmp.Or(strings.TrimSpace(sel.Config.Exploratory.ExploreCommand), strings.TrimSpace(projDelta.Config.ExploreCommand)),
+			FocusHints:           focusHints,
+			MaxBugs:              maxBugs,
+			ExistingIssuesJSON:   existingJSON,
+		},
+		sel.Config.EffectivePlatform(),
+		projDelta,
+	)
 	if err != nil {
 		return exploratoryReport{}, err
 	}
