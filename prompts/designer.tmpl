@@ -17,10 +17,6 @@ Related Linear issues:
 
 Repository: {{ .Repo }} (branch: {{ .DesignBranch }}, base: {{ .BaseBranch }}{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}{{- if .VerifyCommand }}, verify command: `{{ .VerifyCommand }}`{{- end }}).
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
-{{- if eq .CodeRunner "macos" }}
-
-Execution environment note: OpenSpec planning runs inside a Linux planning container, while downstream `apply-change`, `demo-run`, `demo-verify`, and verification execute natively on the macOS iOS worker with Xcode (`xcodebuild`, `xcodegen`), Swift (`swift`), iOS Simulator (`xcrun simctl`), `sips`, and `termshot`.
-{{- end }}
 {{- if .Feedback }}
 
 Feedback to address:
@@ -34,29 +30,29 @@ Generate or revise the technical design artifact `{{ .ChangeDir }}/design.md`:
 2. Run `openspec instructions design --change {{ .ChangeID }} --json` (if `openspec` is installed) to load project context and design rules.
 3. Write or update `{{ .ChangeDir }}/design.md` covering **Context**, **Goals / Non-Goals**, **Decisions** (with rationale and alternatives considered), **Risks / Trade-offs**, and **Migration Plan** (if applicable). Resolve design choices concretely against the codebase rather than leaving blocking open questions.
 4. Do NOT modify `proposal.md`, create `specs/` or `tasks.md`, or edit application source code in this step. Summarize your key architectural decisions.
-{{- if .IOSUIDesignEnabled }}
+{{- if .UIDesignEnabled }}
 
-iOS UI/UX Design, Mockups & SwiftUI Motion/Delight Specification:
-Check `ui_impact` in `{{ .ChangeDir }}/.openspec.yaml` first. If `ui_impact: false` (pure SwiftData/persistence, networking, parser, or headless Swift domain logic), skip Mobbin MCP calls, mockup rendering, and UI/UX delight sections completely with zero overhead and do NOT create `$HATCHERY_SCRATCH_DIR/design/design/`.
+UI/UX Design, Mockups & Motion/Interaction Specification:
+Check `ui_impact` in `{{ .ChangeDir }}/.openspec.yaml` first. If `ui_impact: false` (pure persistence, networking, parser, or headless domain logic), skip UI research, mockup rendering, and UI/UX interaction sections completely with zero overhead and do NOT create `$HATCHERY_SCRATCH_DIR/design/design/`.
 
-If `ui_impact` is not `false`, execute the full iOS UI/UX design & motion workflow:
-1. Lock and honor the approved direction in `{{ .ChangeDir }}/proposal.md`{{- if .ProposalHumanNotes }} AND the human proposal approval notes below{{- end }}. Read {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system guide{{ end }}{{- if .ScreensPath }} and `{{ .ScreensPath }}`{{- end }} first to freeze semantic color, typography, spacing, corner-radius, elevation tokens, shared SwiftUI components, and baseline screens.
+If `ui_impact` is not `false`, execute the UI/UX design & visual mockup workflow:
+1. Lock and honor the approved direction in `{{ .ChangeDir }}/proposal.md`{{- if .ProposalHumanNotes }} AND the human proposal approval notes below{{- end }}. Read {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system guide{{ end }}{{- if .ScreensPath }} and `{{ .ScreensPath }}`{{- end }} first to freeze semantic color, typography, spacing, corner-radius, elevation tokens, shared UI components, appearance policy, and baseline screens.
 {{- if .ProposalHumanNotes }}
 
    Human proposal approval notes to honor:
    {{ .ProposalHumanNotes }}
 {{- end }}
-2. Run targeted **iOS-filtered** Mobbin lookups for micro-states (empty state, skeleton/loading, error recovery, progressive disclosure, sheets/transitions): read the Mobbin `best-practices` and `search` skills first, inspect curated iOS Mobbin collections first via `list_collections` and `get_collection_contents`{{- if .MobbinCollections }} (configured collections: `{{ .MobbinCollections }}`){{- end }}, then run iOS-filtered `search_flows` and `search_screens` queries (never desktop web `search_sections`).
-3. Render high-fidelity iPhone design-token boards strictly in the repo's {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}design-system{{ end }} tokens using offline HTML/CSS (zero external `http://`/`https://` imports) and `/usr/share/hatchery/mockup-kit/` helpers (`iphone-frame.css`, `sf-icons.svg`) into `$HATCHERY_SCRATCH_DIR/design/design/assets/` via `hatchery-mockup render --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`:
-   - **Complete iOS Screen States:** Default, Active/Focused/Expanded, inviting & actionable Empty State (never a bare placeholder), Loading/Skeleton choreography, Error/Offline recovery, and Dark/Light semantic appearance parity (skip Dark Mode states/boards when the project's design system or `openspec/config.yaml` declares a light-only or single-appearance palette) (e.g. `hatchery-mockup render --in <board.html> --out "$HATCHERY_SCRATCH_DIR/design/design/assets/<slug>.png" --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`).
-   - **Animated Spring Motion Storyboard:** At least one looping animated `.webp` (`*-motion.webp`, e.g. `hatchery-mockup render --in <motion.html> --out "$HATCHERY_SCRATCH_DIR/design/design/assets/<slug>-motion.webp" --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }} --duration-ms 2400 --fps 24`) previewing the signature SwiftUI transition, sheet detent, or micro-interaction.
+2. Consult platform pack UX research guidance for targeted interaction micro-states when helpful{{- if .MobbinCollections }} (configured reference collections: `{{ .MobbinCollections }}`){{- end }}.
+3. Render high-fidelity design-token boards strictly in the repo's {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}design-system{{ end }} tokens using offline HTML/CSS (zero external `http://`/`https://` imports) into `$HATCHERY_SCRATCH_DIR/design/design/assets/` via `hatchery-mockup render --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`:
+   - **Change-Scoped Screen States:** Cover ONLY the screen states genuinely affected by the change and supported by the project's design system (never inventing synthetic loading skeletons, artificial storage-failure hacks, or unsupported appearance modes) (e.g. `hatchery-mockup render --in <board.html> --out "$HATCHERY_SCRATCH_DIR/design/design/assets/<slug>.png" --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`).
+   - **Animated Motion Storyboard (when transitions or motion change):** Render a looping animated `.webp` (`*-motion.webp`, e.g. `hatchery-mockup render --in <motion.html> --out "$HATCHERY_SCRATCH_DIR/design/design/assets/<slug>-motion.webp" --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }} --duration-ms 2400 --fps 24`) previewing the signature transition or micro-interaction.
    - Validate all generated boards, motion previews, and relative links before finishing: `hatchery-mockup validate --dir "$HATCHERY_SCRATCH_DIR/design/design"`.
-4. Write `$HATCHERY_SCRATCH_DIR/design/design/walkthrough.md` for inline `[Design]` PR presentation (embedding static `.png` boards and looping `*-motion.webp` previews via relative `![Caption](assets/...)` links). Keep each board caption to 1–2 short sentences describing user-visible behavior (keep exact Swift/SwiftUI types, animation parameters, hex tokens, and architecture details inside `{{ .ChangeDir }}/design.md`, NOT in `walkthrough.md`). Follow this style for `walkthrough.md`:
+4. Write `$HATCHERY_SCRATCH_DIR/design/design/walkthrough.md` for inline `[Design]` PR presentation (embedding static `.png` boards and any looping `*-motion.webp` previews via relative `![Caption](assets/...)` links). Keep each board caption to 1–2 short sentences describing user-visible behavior (keep exact UI types, animation parameters, hex tokens, and architecture details inside `{{ .ChangeDir }}/design.md`, NOT in `walkthrough.md`). Follow this style for `walkthrough.md`:
 {{ humanWritingStyle }}
    Remember: `$HATCHERY_SCRATCH_DIR` is out-of-repo persistent runtime scratch — keep binary mockup files and HTML sources under `$HATCHERY_SCRATCH_DIR/design/design/` and NEVER commit them into the Git repository.
-5. Include a dedicated `## iOS UI/UX, SwiftUI Motion & Tactile Delight Specification` section in `{{ .ChangeDir }}/design.md` covering:
-   - **Design-Token Mapping:** Exact semantic color, typography, spacing, corner-radius, and elevation tokens from {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system guide{{ end }} (forbidding raw ad-hoc hex values or magic spacing numbers).
-   - **SwiftUI Motion & Transition Choreography:** Exact SwiftUI springs (`.snappy(duration: 0.28, extraBounce: 0.08)`, `.smooth`, `.interactiveSpring`), shared-element / hero transitions (`matchedGeometryEffect`, `.navigationTransition(.zoom(...))`), `.contentTransition(.numericText())`, `.symbolEffect(...)`, `.presentationDetents` + `.presentationCornerRadius`, and staggered list reveals — kept crisp (`150–320ms`) and never blocking user input.
-   - **Tactile & iOS HIG Craft:** Press-scale `ButtonStyle` feedback, iOS haptics (`sensoryFeedback(.impact/.selection/.success, trigger:)`), keyboard & safe-area choreography, Dynamic Type / long-text truncation rules, and `@Environment(\.accessibilityReduceMotion)` + VoiceOver graceful fallback.
-   - **Grounded Precedent Table:** Named iOS products + `mobbin_url` references backing each UX and motion move (no vague puffery).
+5. Include a dedicated `## UI/UX, Motion & Interaction Specification` section in `{{ .ChangeDir }}/design.md` covering:
+   - **Design-Token Mapping:** Exact semantic color, typography, spacing, corner-radius, and elevation tokens from {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system guide{{ end }} (forbidding raw ad-hoc hex values or magic spacing numbers).
+   - **Motion & Transition Choreography:** Crisp, non-blocking transition choreography and timing grounded in the platform pack and design system.
+   - **Tactile, Accessibility & Layout Craft:** Interactive feedback, keyboard and safe-area behavior, text-scaling / long-text truncation rules, screen-reader labels, and reduced-motion graceful fallback.
+   - **Grounded Precedent Table:** Concrete named product references backing UX and motion decisions (no vague puffery).
 {{- end }}

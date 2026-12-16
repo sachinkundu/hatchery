@@ -57,12 +57,12 @@ Address every human review comment, inline diff comment, and change request care
 5. When inline diff comments above include `[#<ID>]`, end your response with a fenced ```` ```comment-replies ```` JSON array (`[{"comment_id": 123, "status": "fixed"|"wont_fix"|"acknowledged", "body": "..."}]`) with one short reply per inline comment ID: state concisely what was fixed (`"fixed"`), explain clearly why if you did not change it (`"wont_fix"`), or acknowledge/answer (`"acknowledged"`). Never resolve review threads — leave resolution to the reviewer.
 {{- if .HasApprovedDesignMockups }}
 
-iOS Approved Design & Token Guardrails:
-- When revising SwiftUI UI code, re-check `$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md`, `$HATCHERY_SCRATCH_DIR/design/approved/assets/*` (via `read_file`), and {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system guide{{ end }} so semantic design tokens, shared components, SwiftUI springs/transitions, `sensoryFeedback` haptics, Dynamic Type rules, and `@Environment(\.accessibilityReduceMotion)` fallbacks remain intact (unless the human reviewer explicitly requested departing from the approved mockup).
-- When refreshing `$HATCHERY_SCRATCH_DIR/demo/run.sh`, regenerate both keyframe `.png` states and inline animated `.webp` clips so `$HATCHERY_SCRATCH_DIR/demo/demo.md` visually proves the updated UI and motion. {{ iosSimMotionCaptureRules }}
+Approved Design & Token Guardrails:
+- When revising UI code, re-check `$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md`, `$HATCHERY_SCRATCH_DIR/design/approved/assets/*` (via `read_file`), and {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system guide{{ end }} so semantic design tokens, shared components, transitions/motion, tactile feedback, responsive layout rules, and accessibility/reduced-motion fallbacks remain intact (unless the human reviewer explicitly requested departing from the approved mockup).
+- When refreshing `$HATCHERY_SCRATCH_DIR/demo/run.sh`, regenerate any affected keyframe `.png` states and planned inline animated `.webp` clips following the platform pack's capture commands so `$HATCHERY_SCRATCH_DIR/demo/demo.md` visually proves the updated UI and motion.
 {{- end }}
-{{- if .IOSUIDesignEnabled }}
+{{- if .UIDesignEnabled }}
 
-iOS Mobbin Pattern Research (Optional on UI Polish Feedback):
-- When human Code PR feedback asks for an alternate iOS UX pattern, layout variation, or micro-interaction polish, you may consult iOS Mobbin MCP tools (read the Mobbin `best-practices` and `search` skills first): inspect curated iOS Mobbin collections via `list_collections` and `get_collection_contents`{{- if .MobbinCollections }} (configured collections: `{{ .MobbinCollections }}`){{- end }}, then run **iOS-filtered** `search_flows` and `search_screens` queries (never desktop web `search_sections`). Apply any adopted pattern strictly using {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's iOS design-system{{ end }} tokens.
+UI Pattern Research (Optional on UI Polish Feedback):
+- When human Code PR feedback asks for an alternate UX pattern, layout variation, or micro-interaction polish, you may consult configured UI reference tools following platform pack guidance{{- if .MobbinCollections }} (configured reference collections: `{{ .MobbinCollections }}`){{- end }}. Apply any adopted pattern strictly using {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system{{ end }} tokens.
 {{- end }}
