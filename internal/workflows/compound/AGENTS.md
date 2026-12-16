@@ -9,6 +9,6 @@ Implements the 5-node `compound-flow` Hatchet DAG (`mine-traces` -> `propose-com
 - `ci.go`: shared `ci-and-fix` verification/fix loop (Forge CI webhook + poll or local `verify_command`, docs-only skip, allowlisted CI fix + Harbor re-gate, and approval CI check)
 
 ## Boundaries & Invariants
-- Proposals are strictly allowlist-gated (instructions, skills, linters, `scripts/check-*.sh`, and iOS `DesignSystemPath` when configured) and must pass `RunLocalHarborCompare` before pushing.
+- Proposals are strictly allowlist-gated (instructions, `.hatchery/agents/{architect,builder,reviewer,qa}.md` plain-Markdown hat deltas with no Go template syntax or symlinks, skills, linters, `scripts/check-*.sh`, and validated `DesignSystemPath` when UI design is enabled) and must pass `RunLocalHarborCompare` before pushing.
 - PRs stay Draft (and reviewers are NOT requested) until `ci-and-fix` confirms CI passes (or skips cleanly for docs-only diffs); unfixable/exhausted CI failures keep the PR out of ready-for-review, post a diagnostic comment, and fail the run.
 - `compound-revise` auto-merge on human approval waits for pending CI and blocks merge if CI is failing.

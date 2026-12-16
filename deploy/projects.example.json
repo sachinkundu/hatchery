@@ -20,6 +20,7 @@
       "host": "local-forgejo",
       "repo": "sachin/hatchery-test",
       "env": "staging",
+      "platform": "default",
       "base_branch": "main",
       "trigger_states": ["Ready", "Todo"],
       "exploratory": {
@@ -32,6 +33,7 @@
       "host": "local-forgejo",
       "repo": "sachin/hatchery-ios-test",
       "env": "staging",
+      "platform": "ios",
       "base_branch": "main",
       "trigger_states": ["Ready", "Todo"],
       "code_runner": "macos",
@@ -50,6 +52,7 @@
       "host": "local-forgejo",
       "repo": "sachin/polestr",
       "env": "prod",
+      "platform": "ios",
       "base_branch": "main",
       "trigger_states": ["Ready", "Todo"],
       "code_runner": "macos",

@@ -770,8 +770,11 @@ func TestProposerAndReviewerPromptData_IOSUIDesign(t *testing.T) {
 		}
 
 		propData := state.ProposerPromptData("Check empty state")
-		if !propData.IOSUIDesignEnabled {
-			t.Fatal("ProposerData.IOSUIDesignEnabled = false, want true")
+		if !propData.UIDesignEnabled {
+			t.Fatal("ProposerData.UIDesignEnabled = false, want true")
+		}
+		if propData.Platform != "ios" || !strings.Contains(propData.PackGuidance, "iOS Platform Pack — Architect Guide") {
+			t.Fatalf("unexpected ProposerData.PackContext: %+v", propData.PackContext)
 		}
 		if propData.DesignSystemPath != "docs/design-system.md" || propData.ScreensPath != "docs/screens.md" || propData.MockupViewport != "402x874" {
 			t.Fatalf("unexpected ProposerData UI fields: %+v", propData)
@@ -785,8 +788,11 @@ func TestProposerAndReviewerPromptData_IOSUIDesign(t *testing.T) {
 		}
 
 		revData := state.ProposalReviewerPromptData()
-		if !revData.IOSUIDesignEnabled {
-			t.Fatal("ProposalReviewerData.IOSUIDesignEnabled = false, want true")
+		if !revData.UIDesignEnabled {
+			t.Fatal("ProposalReviewerData.UIDesignEnabled = false, want true")
+		}
+		if revData.Platform != "ios" || !strings.Contains(revData.PackGuidance, "iOS Platform Pack — Reviewer Guide") {
+			t.Fatalf("unexpected ProposalReviewerData.PackContext: %+v", revData.PackContext)
 		}
 		if revData.DesignSystemPath != "docs/design-system.md" || revData.ScreensPath != "docs/screens.md" || revData.MockupViewport != "402x874" {
 			t.Fatalf("unexpected ProposalReviewerData UI fields: %+v", revData)
@@ -800,7 +806,7 @@ func TestProposerAndReviewerPromptData_IOSUIDesign(t *testing.T) {
 		}
 	})
 
-	t.Run("non-iOS disabled keeps IOSUIDesignEnabled false with default viewport", func(t *testing.T) {
+	t.Run("non-iOS disabled keeps UIDesignEnabled false with default viewport", func(t *testing.T) {
 		state := workflowrt.DevFlowState{
 			IssueID:    "SAC-413",
 			Title:      "Go service slice",
@@ -809,8 +815,11 @@ func TestProposerAndReviewerPromptData_IOSUIDesign(t *testing.T) {
 		}
 		propData := state.ProposerPromptData("")
 		revData := state.ProposalReviewerPromptData()
-		if propData.IOSUIDesignEnabled || revData.IOSUIDesignEnabled {
-			t.Fatalf("expected IOSUIDesignEnabled=false, got prop=%v rev=%v", propData.IOSUIDesignEnabled, revData.IOSUIDesignEnabled)
+		if propData.UIDesignEnabled || revData.UIDesignEnabled {
+			t.Fatalf("expected UIDesignEnabled=false, got prop=%v rev=%v", propData.UIDesignEnabled, revData.UIDesignEnabled)
+		}
+		if propData.Platform != "default" || revData.Platform != "default" {
+			t.Fatalf("expected default PackContext platform, got prop=%q rev=%q", propData.Platform, revData.Platform)
 		}
 		if propData.MockupViewport != linear.DefaultMockupViewport || revData.MockupViewport != linear.DefaultMockupViewport {
 			t.Fatalf("expected default viewport %q, got prop=%q rev=%q", linear.DefaultMockupViewport, propData.MockupViewport, revData.MockupViewport)

@@ -344,15 +344,31 @@ func executeIsolatedEpicPlannerStep(
 	state *epicLaunchState,
 ) (epic.PlannerOutput, error) {
 	rootNode := subtree.Nodes[subtree.RootID]
-	promptText, err := rt.RenderPrompt(prompts.EpicPlanner, prompts.EpicPlannerData{
-		EpicID:          state.EpicID,
-		EpicTitle:       cmp.Or(rootNode.Title, state.Title),
-		EpicDescription: rootNode.Description,
-		Repo:            state.Repo,
-		BaseBranch:      state.BaseBranch,
-		SubtreeSummary:  epic.FormatSubtreeSummary(subtree),
-		ContextDir:      microvm.GuestScratchDir + "/" + microvm.ScratchSubpathLinear,
-	})
+	projDelta, err := rt.LoadRepoProjectDeltaForRemote(
+		ctx,
+		state.TriggerTemplate.GitProvider,
+		state.TriggerTemplate.GitRemote,
+		state.Repo,
+		state.BaseBranch,
+	)
+	if err != nil {
+		return epic.PlannerOutput{}, fmt.Errorf("plan-epic-dag: load repo .hatchery/ delta: %w", err)
+	}
+	platform := resolveEpicPlatform(state.TriggerTemplate)
+	promptText, err := rt.RenderStagePrompt(
+		prompts.EpicPlanner,
+		prompts.EpicPlannerData{
+			EpicID:          state.EpicID,
+			EpicTitle:       cmp.Or(rootNode.Title, state.Title),
+			EpicDescription: rootNode.Description,
+			Repo:            state.Repo,
+			BaseBranch:      state.BaseBranch,
+			SubtreeSummary:  epic.FormatSubtreeSummary(subtree),
+			ContextDir:      microvm.GuestScratchDir + "/" + microvm.ScratchSubpathLinear,
+		},
+		platform,
+		projDelta,
+	)
 	if err != nil {
 		return epic.PlannerOutput{}, fmt.Errorf("plan-epic-dag: %w", err)
 	}
@@ -394,6 +410,15 @@ func parseAgyEpicPlannerOutput(out workflowrt.AgyJSONOutput) (epic.PlannerOutput
 		}
 	}
 	return epic.ParsePlannerOutput([]byte(out.Response))
+}
+
+func resolveEpicPlatform(trig linear.TriggerPayload) string {
+	cfg := linear.ProjectConfig{
+		Platform:   trig.Platform,
+		CodeRunner: trig.CodeRunner,
+		UIDesign:   trig.UIDesign,
+	}
+	return cfg.EffectivePlatform()
 }
 
 func resolveEpicFirecrackerCloneURL(epicID string, trig linear.TriggerPayload) (string, error) {

@@ -587,7 +587,7 @@ func TestClassifyIssueEvent_UIDesignPropagation(t *testing.T) {
 	if devRes.Kind != ActionTriggerFlow || devRes.Trigger == nil {
 		t.Fatalf("got %+v, want ActionTriggerFlow", devRes)
 	}
-	if !devRes.Trigger.UIDesign.HasIOSMobbinUIDesign() ||
+	if !devRes.Trigger.UIDesign.HasMobbinUIDesign() ||
 		devRes.Trigger.UIDesign.DesignSystemPath != "docs/design-system.md" ||
 		devRes.Trigger.UIDesign.ScreensPath != "docs/screens.md" ||
 		devRes.Trigger.UIDesign.MockupViewport != DefaultMockupViewport ||
@@ -606,7 +606,7 @@ func TestClassifyIssueEvent_UIDesignPropagation(t *testing.T) {
 	if nonIOSRes.Kind != ActionTriggerFlow || nonIOSRes.Trigger == nil {
 		t.Fatalf("got %+v, want ActionTriggerFlow", nonIOSRes)
 	}
-	if nonIOSRes.Trigger.UIDesign.HasIOSMobbinUIDesign() {
+	if nonIOSRes.Trigger.UIDesign.HasMobbinUIDesign() {
 		t.Fatalf("non-iOS Trigger.UIDesign unexpectedly enabled: %+v", nonIOSRes.Trigger.UIDesign)
 	}
 	encodedNonIOS, err := json.Marshal(nonIOSRes.Trigger)
@@ -1098,4 +1098,124 @@ func TestClassifyIssueEvent_ImprovementFastTrackAndDemoModeLabels(t *testing.T) 
 			}
 		}
 	})
+}
+
+func TestClassifyIssueEvent_PlatformPropagation(t *testing.T) {
+	cfg := RouterConfig{
+		AppActorID:    "app-1",
+		TriggerStates: []string{"Todo"},
+		Projects: map[string]ProjectConfig{
+			"explicit-ios": {
+				Repo:     "sachin/polestr",
+				Platform: PlatformIOS,
+			},
+			"explicit-default": {
+				Repo:       "sachin/hatchery-test",
+				Platform:   PlatformDefault,
+				CodeRunner: "macos",
+			},
+			"inferred-macos": {
+				Repo:       "sachin/ios-legacy",
+				CodeRunner: "macos",
+			},
+			"inferred-ui-ios": {
+				Repo:     "sachin/ios-ui-only",
+				UIDesign: UIDesignConfig{Enabled: true, Platform: UIPlatformIOS},
+			},
+			"omitted": {
+				Repo: "sachin/default-app",
+			},
+		},
+	}
+
+	ev := WebhookEvent{
+		Action:      "update",
+		Type:        "Issue",
+		Actor:       &WebhookActor{ID: "human-1", Type: "user"},
+		UpdatedFrom: map[string]any{"stateId": "st-backlog"},
+	}
+
+	cases := []struct {
+		project      string
+		wantPlatform string
+	}{
+		{project: "explicit-ios", wantPlatform: PlatformIOS},
+		{project: "explicit-default", wantPlatform: PlatformDefault},
+		{project: "inferred-macos", wantPlatform: PlatformIOS},
+		{project: "inferred-ui-ios", wantPlatform: PlatformIOS},
+		{project: "omitted", wantPlatform: PlatformDefault},
+	}
+
+	for _, tc := range cases {
+		devIssue := WebhookIssueData{
+			ID:         "uuid-plat-dev",
+			Identifier: "SAC-547",
+			Title:      "Platform routing",
+			State:      &WorkflowState{ID: "st-todo", Name: "Todo"},
+			Project:    &Project{ID: "p-1", Name: tc.project},
+		}
+		devRes := ClassifyIssueEvent(ev, devIssue, cfg)
+		if devRes.Kind != ActionTriggerFlow || devRes.Trigger == nil {
+			t.Fatalf("project=%s dev-flow = %+v, want ActionTriggerFlow", tc.project, devRes)
+		}
+		if devRes.Trigger.Platform != tc.wantPlatform {
+			t.Fatalf("project=%s dev-flow Platform = %q, want %q", tc.project, devRes.Trigger.Platform, tc.wantPlatform)
+		}
+
+		bugIssue := devIssue
+		bugIssue.Labels = []IssueLabel{{ID: "l-bug", Name: "Bug"}}
+		bugRes := ClassifyIssueEvent(ev, bugIssue, cfg)
+		if bugRes.Kind != ActionTriggerBugFlow || bugRes.Trigger == nil {
+			t.Fatalf("project=%s bug-flow = %+v, want ActionTriggerBugFlow", tc.project, bugRes)
+		}
+		if bugRes.Trigger.Platform != tc.wantPlatform {
+			t.Fatalf("project=%s bug-flow Platform = %q, want %q", tc.project, bugRes.Trigger.Platform, tc.wantPlatform)
+		}
+
+		epicIssue := devIssue
+		epicIssue.Title = "[Epic] Platform wave"
+		epicIssue.Labels = []IssueLabel{{ID: "l-epic", Name: "Epic"}}
+		epicRes := ClassifyIssueEvent(ev, epicIssue, cfg)
+		if epicRes.Kind != ActionTriggerEpicLaunch || epicRes.Trigger == nil {
+			t.Fatalf("project=%s epic-launch = %+v, want ActionTriggerEpicLaunch", tc.project, epicRes)
+		}
+		if epicRes.Trigger.Platform != tc.wantPlatform {
+			t.Fatalf("project=%s epic-launch Platform = %q, want %q", tc.project, epicRes.Trigger.Platform, tc.wantPlatform)
+		}
+	}
+
+	// Legacy ProjectNames-only config without project entry defaults TriggerPayload.Platform to "default".
+	legacyCfg := RouterConfig{
+		AppActorID:    "app-1",
+		TriggerStates: []string{"Todo"},
+		ProjectNames:  []string{"legacy-proj"},
+		DefaultRepo:   "sachin/legacy",
+	}
+	legacyIssue := WebhookIssueData{
+		ID:         "uuid-legacy-plat",
+		Identifier: "SAC-548",
+		Title:      "Legacy trigger",
+		State:      &WorkflowState{ID: "st-todo", Name: "Todo"},
+		Project:    &Project{ID: "p-legacy", Name: "legacy-proj"},
+	}
+	legacyRes := ClassifyIssueEvent(ev, legacyIssue, legacyCfg)
+	if legacyRes.Kind != ActionTriggerFlow || legacyRes.Trigger == nil || legacyRes.Trigger.Platform != PlatformDefault {
+		t.Fatalf("legacy trigger = %+v (trigger=%+v), want Platform=%q", legacyRes, legacyRes.Trigger, PlatformDefault)
+	}
+
+	// Verify JSON serialization carries "platform" and omits it when empty.
+	raw, err := json.Marshal(legacyRes.Trigger)
+	if err != nil {
+		t.Fatalf("marshal TriggerPayload: %v", err)
+	}
+	if !strings.Contains(string(raw), `"platform":"default"`) {
+		t.Fatalf("expected JSON to include platform field, got %s", raw)
+	}
+	emptyRaw, err := json.Marshal(TriggerPayload{IssueID: "SAC-1", Title: "T"})
+	if err != nil {
+		t.Fatalf("marshal empty TriggerPayload: %v", err)
+	}
+	if strings.Contains(string(emptyRaw), `"platform"`) {
+		t.Fatalf("expected empty Platform to be omitted, got %s", emptyRaw)
+	}
 }

@@ -1099,3 +1099,101 @@ func TestVerifyStagingE2EFailuresAndFailClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestRollbackStagingPacksRestoreAndStaleRemoval(t *testing.T) {
+	t.Run("restores packs from snapshot and removes newer packs files", func(t *testing.T) {
+		tmp := t.TempDir()
+		stagingDir := filepath.Join(tmp, "opt-hatchery-staging")
+		prevDir := filepath.Join(tmp, "opt-hatchery-staging-prev")
+		lockFile := filepath.Join(tmp, "deploy.lock")
+		systemctlStub := writeSystemctlStub(t, tmp, filepath.Join(tmp, "systemctl.log"), 0)
+
+		goodSHA := "1111111111111111111111111111111111111111"
+		badSHA := "2222222222222222222222222222222222222222"
+
+		writeBinaryFile(t, filepath.Join(stagingDir, "hatchery"), []byte("bad-bin\n"), 0o755)
+		writeBinaryFile(t, filepath.Join(stagingDir, "hatchery-linear"), []byte("bad-linear\n"), 0o755)
+		writeBinaryFile(t, filepath.Join(stagingDir, "VERSION"), []byte(badSHA+" 2026-12-10T09:00:00Z\n"), 0o644)
+		writeRepoFile(t, stagingDir, "prompts/hello.tmpl", "bad prompt\n")
+		writeRepoFile(t, stagingDir, "packs/ios/pack.yaml", "name: ios\nversion: v2\n")
+		writeRepoFile(t, stagingDir, "packs/ios/new-only.tmpl", "v2 only\n")
+
+		writeBinaryFile(t, filepath.Join(prevDir, "hatchery"), []byte("good-bin\n"), 0o755)
+		writeBinaryFile(t, filepath.Join(prevDir, "hatchery-linear"), []byte("good-linear\n"), 0o755)
+		writeBinaryFile(t, filepath.Join(prevDir, "VERSION"), []byte(goodSHA+" 2026-12-10T08:00:00Z\n"), 0o644)
+		writeRepoFile(t, prevDir, "prompts/hello.tmpl", "good prompt\n")
+		writeRepoFile(t, prevDir, "packs/ios/pack.yaml", "name: ios\nversion: v1\n")
+		writeRepoFile(t, prevDir, "packs/legacy.yaml", "v1 legacy\n")
+
+		env := map[string]string{
+			"HATCHERY_STAGING_DIR":      stagingDir,
+			"HATCHERY_STAGING_PREV_DIR": prevDir,
+			"HATCHERY_SYSTEMCTL":        systemctlStub,
+			"HATCHERY_LOCK_FILE":        lockFile,
+			"HATCHERY_SETTLE_SECONDS":   "0",
+		}
+
+		dryOut, dryErr, err := runScript(t, rollbackStagingScriptPath(t), env, "--dry-run")
+		if err != nil {
+			t.Fatalf("rollback-staging --dry-run failed: %v\nstdout:\n%s\nstderr:\n%s", err, dryOut, dryErr)
+		}
+		if !strings.Contains(dryOut, "packs_sync:") || !strings.Contains(dryOut, filepath.Join(stagingDir, "packs/")) {
+			t.Errorf("--dry-run stdout missing packs_sync plan:\n%s", dryOut)
+		}
+
+		stdout, stderr, err := runScript(t, rollbackStagingScriptPath(t), env)
+		if err != nil {
+			t.Fatalf("rollback-staging failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if got, err := os.ReadFile(filepath.Join(stagingDir, "packs", "ios", "pack.yaml")); err != nil || string(got) != "name: ios\nversion: v1\n" {
+			t.Errorf("rolled-back staging/packs/ios/pack.yaml = %q (err=%v), want v1", string(got), err)
+		}
+		if got, err := os.ReadFile(filepath.Join(stagingDir, "packs", "legacy.yaml")); err != nil || string(got) != "v1 legacy\n" {
+			t.Errorf("rolled-back staging/packs/legacy.yaml = %q (err=%v), want v1 legacy", string(got), err)
+		}
+		if _, err := os.Stat(filepath.Join(stagingDir, "packs", "ios", "new-only.tmpl")); !os.IsNotExist(err) {
+			t.Errorf("expected v2-only packs/ios/new-only.tmpl removed after rollback, stat err=%v", err)
+		}
+	})
+
+	t.Run("removes stale staging packs when snapshot has no packs directory", func(t *testing.T) {
+		tmp := t.TempDir()
+		stagingDir := filepath.Join(tmp, "opt-hatchery-staging")
+		prevDir := filepath.Join(tmp, "opt-hatchery-staging-prev")
+		lockFile := filepath.Join(tmp, "deploy.lock")
+		systemctlStub := writeSystemctlStub(t, tmp, filepath.Join(tmp, "systemctl.log"), 0)
+
+		writeBinaryFile(t, filepath.Join(stagingDir, "hatchery"), []byte("bad-bin\n"), 0o755)
+		writeBinaryFile(t, filepath.Join(stagingDir, "hatchery-linear"), []byte("bad-linear\n"), 0o755)
+		writeRepoFile(t, stagingDir, "prompts/hello.tmpl", "bad prompt\n")
+		writeRepoFile(t, stagingDir, "packs/ios/pack.yaml", "name: ios\nversion: v2\n")
+
+		writeBinaryFile(t, filepath.Join(prevDir, "hatchery"), []byte("good-bin\n"), 0o755)
+		writeBinaryFile(t, filepath.Join(prevDir, "hatchery-linear"), []byte("good-linear\n"), 0o755)
+		writeRepoFile(t, prevDir, "prompts/hello.tmpl", "good prompt\n")
+
+		env := map[string]string{
+			"HATCHERY_STAGING_DIR":      stagingDir,
+			"HATCHERY_STAGING_PREV_DIR": prevDir,
+			"HATCHERY_SYSTEMCTL":        systemctlStub,
+			"HATCHERY_LOCK_FILE":        lockFile,
+			"HATCHERY_SETTLE_SECONDS":   "0",
+		}
+
+		dryOut, dryErr, err := runScript(t, rollbackStagingScriptPath(t), env, "--dry-run")
+		if err != nil {
+			t.Fatalf("rollback-staging --dry-run failed: %v\nstdout:\n%s\nstderr:\n%s", err, dryOut, dryErr)
+		}
+		if !strings.Contains(dryOut, "remove "+filepath.Join(stagingDir, "packs")) {
+			t.Errorf("--dry-run stdout missing stale packs removal plan:\n%s", dryOut)
+		}
+
+		stdout, stderr, err := runScript(t, rollbackStagingScriptPath(t), env)
+		if err != nil {
+			t.Fatalf("rollback-staging failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if _, err := os.Stat(filepath.Join(stagingDir, "packs")); !os.IsNotExist(err) {
+			t.Errorf("expected stale staging/packs removed when snapshot lacks packs/, stat err=%v", err)
+		}
+	})
+}

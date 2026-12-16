@@ -321,7 +321,7 @@ func attemptCompoundCIFix(
 		MaxNetAgentsMDLines: opts.Input.MaxNetAgentsMDLines,
 		HasEvalsDir:         hasEvalsDir,
 		IsHatcheryRepo:      isHatcheryRepo,
-		IOSUIDesignEnabled:  cfg.UIDesign.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:     cfg.UIDesign.IsEnabled(),
 		DesignSystemPath:    designSystemPath,
 		PRNumber:            cmp.Or(opts.PRNumber, target.PRNumber),
 		PRFeedback:          opts.PRFeedback,
@@ -501,7 +501,7 @@ func inspectAndValidateCompoundCIFix(
 	}
 
 	changedFiles, netDelta, baselineTar, candidateTar := parseCompoundInspectOutput(stdout)
-	if err := validateCompoundChangesForProjectWithEvalDir(changedFiles, netDelta, in.MaxNetAgentsMDLines, cfg.UIDesign, evalTasksDir); err != nil {
+	if err := validateCompoundInspection(changedFiles, netDelta, in.MaxNetAgentsMDLines, cfg.UIDesign, evalTasksDir, candidateTar); err != nil {
 		return false, fmt.Errorf("ci-and-fix %s: %w", target.Repo, err)
 	}
 	target.ChangedFiles = changedFiles

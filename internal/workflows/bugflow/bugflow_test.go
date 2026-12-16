@@ -1,6 +1,7 @@
 package bugflow
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
+	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 	"hatchery/internal/workflowrt/flowtest"
 )
@@ -1629,5 +1631,179 @@ func TestBugReviewOpenCodeDispatchAndBuilderAgy(t *testing.T) {
 	}
 	if !strings.Contains(revCall.Req.Command, "--agent reviewer") || !strings.Contains(revCall.Req.Command, `opencode "$@"`) {
 		t.Fatalf("bug-review should run opencode reviewer:\n%s", revCall.Req.Command)
+	}
+}
+
+type fakeBugRepoFileReader map[string][]byte
+
+func (m fakeBugRepoFileReader) ReadRepoFile(_ context.Context, _, _, filePath string) ([]byte, bool, error) {
+	data, ok := m[filePath]
+	return data, ok, nil
+}
+
+type recordingPromptStore struct {
+	base     prompts.Store
+	rendered map[prompts.Name]string
+}
+
+func (r *recordingPromptStore) Render(name prompts.Name, data any) (string, error) {
+	out, err := r.base.Render(name, data)
+	if err == nil {
+		r.rendered[name] = out
+	}
+	return out, err
+}
+
+func TestBugFlowIOSPlatformPackAndProjectDeltaComposition(t *testing.T) {
+	reader := fakeBugRepoFileReader{
+		".hatchery/config.yaml":        []byte("fast_verify_command: make check-fast\n"),
+		".hatchery/agents/qa.md":       []byte("BUG_REPO_QA_DELTA"),
+		".hatchery/agents/builder.md":  []byte("BUG_REPO_BUILDER_DELTA"),
+		".hatchery/agents/reviewer.md": []byte("BUG_REPO_REVIEWER_DELTA"),
+	}
+
+	promptStore := &recordingPromptStore{
+		base:     flowtest.MustTestPrompts(t),
+		rendered: make(map[prompts.Name]string),
+	}
+	macSB := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			switch call.Stage {
+			case "intake":
+				return microvm.Result{ID: "mac-intake-1", State: "completed", Stdout: "HEAD_SHA=aaaa1111\n"}, nil
+			case "reproduce":
+				return microvm.Result{
+					ID:    "mac-repro-1",
+					State: "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{
+						Status: "SUCCESS",
+						Response: flowtest.MustJSON(t, bugReproVerdict{
+							Status:        "reproduced",
+							Summary:       "Reproduced crash",
+							RootCause:     "Nil view model",
+							ReproTestPath: "Tests/CrashTests.swift",
+							ReproCommand:  "make check-fast",
+						}),
+					}),
+				}, nil
+			case "fix-bug":
+				return microvm.Result{
+					ID:     "mac-fix-1",
+					State:  "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: "Fixed crash"}),
+				}, nil
+			case "open-pr":
+				return microvm.Result{ID: "mac-push-1", State: "completed", Stdout: "HEAD_SHA=bbbb2222\n"}, nil
+			case "code-review":
+				return microvm.Result{
+					ID:    "mac-review-1",
+					State: "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{
+						Status:   "SUCCESS",
+						Response: `{"verdict":"approve","summary":"Looks clean"}`,
+					}),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.Stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := workflowrt.Runtime{
+		MacOSSandbox: macSB,
+		Forge:        func(_, _ string) (forge.Provider, error) { return &flowtest.FakeForgeProvider{}, nil },
+		Prompts:      promptStore,
+		RepoFiles:    func(_, _ string) (workflowrt.RepoFileReader, error) { return reader, nil },
+		Projects: map[string]linear.ProjectConfig{
+			"polestr": {
+				Repo:       "sachin/polestr",
+				Platform:   linear.PlatformIOS,
+				CodeRunner: "macos",
+				CIMode:     "forge",
+			},
+		},
+	}
+	in := workflowrt.DevFlowInput{
+		IssueID:       "SAC-554-IOS",
+		Title:         "Fix iOS sheet crash",
+		Repo:          "sachin/polestr",
+		GitRemote:     "https://forgejo.local/sachin/polestr.git",
+		CodeRunner:    "macos",
+		CIMode:        "forge",
+		VerifyCommand: "make check",
+		SkipLinear:    true,
+	}
+
+	ctx := &flowtest.FakeDurableContext{}
+	state, err := handleBugIntake(ctx, in, rt)
+	if err != nil {
+		t.Fatalf("handleBugIntake: %v", err)
+	}
+	if state.Platform != linear.PlatformIOS {
+		t.Fatalf("state.Platform = %q, want ios", state.Platform)
+	}
+	if state.FastVerifyCommand != "make check-fast" {
+		t.Fatalf("state.FastVerifyCommand = %q, want make check-fast", state.FastVerifyCommand)
+	}
+
+	ctx.ParentState = state
+	state, err = handleBugReproduce(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleBugReproduce: %v", err)
+	}
+	ctx.ParentState = state
+	state, err = handleFixBug(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleFixBug: %v", err)
+	}
+	ctx.ParentState = state
+	state, err = handleBugOpenPR(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleBugOpenPR: %v", err)
+	}
+	ctx.ParentState = state
+	if _, err := handleBugCodeReview(ctx, in, nil, rt); err != nil {
+		t.Fatalf("handleBugCodeReview: %v", err)
+	}
+
+	// Verify bug_fixer received packs/ios/builder.md (axe + fail-fast xcodebuild timeouts),
+	// testingPolicy, and .hatchery/agents/builder.md delta.
+	fixPrompt := promptStore.rendered[prompts.BugFixer]
+	for _, want := range []string{
+		"## Platform Pack Guidance (platform: ios)",
+		"iOS Platform Pack — Builder Guide",
+		"axe",
+		"-test-timeouts-enabled YES -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 90",
+		"testing pyramid",
+		"<project_delta>\nBUG_REPO_BUILDER_DELTA\n</project_delta>",
+	} {
+		if !strings.Contains(fixPrompt, want) {
+			t.Errorf("iOS bug_fixer prompt missing %q", want)
+		}
+	}
+
+	// Verify bug_reproducer received packs/ios/qa.md and .hatchery/agents/qa.md delta.
+	reproPrompt := promptStore.rendered[prompts.BugReproducer]
+	for _, want := range []string{
+		"## Platform Pack Guidance (platform: ios)",
+		"iOS Platform Pack — QA Guide",
+		"<project_delta>\nBUG_REPO_QA_DELTA\n</project_delta>",
+	} {
+		if !strings.Contains(reproPrompt, want) {
+			t.Errorf("iOS bug_reproducer prompt missing %q", want)
+		}
+	}
+
+	// Verify bug_reviewer received packs/ios/reviewer.md and .hatchery/agents/reviewer.md delta.
+	revPrompt := promptStore.rendered[prompts.BugReviewer]
+	for _, want := range []string{
+		"## Platform Pack Guidance (platform: ios)",
+		"iOS Platform Pack — Reviewer Guide",
+		"<project_delta>\nBUG_REPO_REVIEWER_DELTA\n</project_delta>",
+	} {
+		if !strings.Contains(revPrompt, want) {
+			t.Errorf("iOS bug_reviewer prompt missing %q", want)
+		}
 	}
 }

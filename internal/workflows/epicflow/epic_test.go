@@ -20,6 +20,7 @@ import (
 	"hatchery/internal/epic"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 	"hatchery/internal/workflowrt/flowtest"
 )
@@ -1219,4 +1220,218 @@ func TestEpicHelperEdgeAndErrorPaths(t *testing.T) {
 		Linear:                 &fakeEpicLinearClient{epicRoots: map[string]*linear.Issue{"SAC-1": &noProjEpic}},
 		TriggerExploratoryFlow: func(_ context.Context, _ workflowrt.ExploratoryFlowInput) (string, error) { return "", nil },
 	}, "SAC-1", "sachin/unmapped-repo")
+}
+
+type fakeEpicRepoFileReader map[string][]byte
+
+func (m fakeEpicRepoFileReader) ReadRepoFile(_ context.Context, _, _, filePath string) ([]byte, bool, error) {
+	data, ok := m[filePath]
+	return data, ok, nil
+}
+
+type recordingEpicPromptStore struct {
+	base     prompts.Store
+	rendered map[prompts.Name]string
+}
+
+func (r *recordingEpicPromptStore) Render(name prompts.Name, data any) (string, error) {
+	out, err := r.base.Render(name, data)
+	if err == nil {
+		r.rendered[name] = out
+	}
+	return out, err
+}
+
+func TestEpicFlowPlatformForwardingAndIOSPlannerPackComposition(t *testing.T) {
+	projCfg := linear.ProjectConfig{
+		GitProvider:       "forgejo",
+		GitRemote:         "https://forgejo.local/sachin/polestr.git",
+		Repo:              "sachin/polestr",
+		BaseBranch:        "main",
+		Platform:          linear.PlatformIOS,
+		CodeRunner:        "macos",
+		CIMode:            "forge",
+		FastVerifyCommand: "make check-fast",
+	}
+
+	// 1. Verify template & leaf payload platform forwarding for both dev-flow and bug-flow.
+	tpl := buildProjectTriggerTemplate("sachin/polestr", projCfg, true)
+	if tpl.Platform != linear.PlatformIOS {
+		t.Fatalf("buildProjectTriggerTemplate Platform = %q, want ios", tpl.Platform)
+	}
+	merged := mergeEpicTriggerTemplate(linear.TriggerPayload{IssueID: "SAC-900", Repo: "sachin/polestr"}, projCfg, true)
+	if merged.Platform != linear.PlatformIOS {
+		t.Fatalf("mergeEpicTriggerTemplate Platform = %q, want ios", merged.Platform)
+	}
+	explicitOverride := mergeEpicTriggerTemplate(linear.TriggerPayload{IssueID: "SAC-900", Platform: "DEFAULT"}, projCfg, true)
+	if explicitOverride.Platform != linear.PlatformDefault {
+		t.Fatalf("mergeEpicTriggerTemplate explicit Platform = %q, want default", explicitOverride.Platform)
+	}
+	devLeaf := buildEpicLeafTriggerPayload(merged, epic.IssueNode{Identifier: "SAC-901", Title: "Slice"}, epic.ReconcileAction{IssueID: "SAC-901"}, false)
+	bugLeaf := buildEpicLeafTriggerPayload(merged, epic.IssueNode{Identifier: "SAC-902", Title: "Bug"}, epic.ReconcileAction{IssueID: "SAC-902"}, true)
+	if devLeaf.Platform != linear.PlatformIOS || bugLeaf.Platform != linear.PlatformIOS {
+		t.Fatalf("leaf trigger Platforms = (dev=%q, bug=%q), want (ios, ios)", devLeaf.Platform, bugLeaf.Platform)
+	}
+
+	// 2. End-to-end plan-epic-dag + sync-and-dispatch + reconcile: verify epic_planner gets iOS architect pack + repo delta
+	// and dispatched dev-flow & bug-flow triggers carry Platform: "ios".
+	rootIssue := linear.Issue{
+		ID:         "uuid-e",
+		Identifier: "SAC-990",
+		Title:      "[Epic] iOS Platform Packs",
+		State:      linear.WorkflowState{Name: "In Progress", Type: "started"},
+		Project:    &linear.Project{Name: "polestr"},
+		ChildCount: 2,
+	}
+	devChild := linear.Issue{
+		ID:         "uuid-d",
+		Identifier: "SAC-991",
+		Title:      "Implement SwiftUI flow",
+		State:      linear.WorkflowState{Name: "Todo", Type: "unstarted"},
+	}
+	bugChild := linear.Issue{
+		ID:         "uuid-b",
+		Identifier: "SAC-992",
+		Title:      "Fix iOS crash",
+		State:      linear.WorkflowState{Name: "Todo", Type: "unstarted"},
+		Labels:     []linear.IssueLabel{{Name: "Bug"}},
+	}
+	lin := &fakeEpicLinearClient{
+		subtrees: map[string]linear.EpicSubtree{
+			"SAC-990": {
+				Root: linear.EpicSubtreeNode{Issue: rootIssue, ChildIDs: []string{"SAC-991", "SAC-992"}, ChildCount: 2},
+				Nodes: map[string]linear.EpicSubtreeNode{
+					"SAC-990": {Issue: rootIssue, ChildIDs: []string{"SAC-991", "SAC-992"}, ChildCount: 2},
+					"SAC-991": {Issue: devChild, ParentID: "SAC-990"},
+					"SAC-992": {Issue: bugChild, ParentID: "SAC-990"},
+				},
+				Order: []string{"SAC-990", "SAC-991", "SAC-992"},
+			},
+		},
+	}
+
+	promptStore := &recordingEpicPromptStore{
+		base:     flowtest.MustTestPrompts(t),
+		rendered: make(map[prompts.Name]string),
+	}
+	reader := fakeEpicRepoFileReader{
+		".hatchery/agents/architect.md": []byte("EPIC_REPO_ARCH_DELTA"),
+	}
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			switch call.Stage {
+			case "epic-checkout":
+				return microvm.Result{ID: "fc-epic-co", State: "completed", Stdout: "HEAD_SHA=cafe1234\n"}, nil
+			case "materialize-epic-context":
+				return microvm.Result{ID: "fc-epic-ctx", State: "completed"}, nil
+			case "plan-epic-dag":
+				return microvm.Result{
+					ID:    "fc-epic-plan",
+					State: "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{
+						Status:   "SUCCESS",
+						Response: `{"summary":"Parallel wave 1","new_relations":[],"leaves":[{"issue_id":"SAC-991","mode":"dev_flow"},{"issue_id":"SAC-992","mode":"bug_flow"}]}`,
+					}),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.Stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	var devTriggers, bugTriggers []linear.TriggerPayload
+	rt := workflowrt.Runtime{
+		Linear:    lin,
+		Sandbox:   sb,
+		Prompts:   promptStore,
+		RepoFiles: func(_, _ string) (workflowrt.RepoFileReader, error) { return reader, nil },
+		Projects:  map[string]linear.ProjectConfig{"polestr": projCfg},
+		TriggerDevFlow: func(_ context.Context, p linear.TriggerPayload) (string, error) {
+			devTriggers = append(devTriggers, p)
+			return "run-dev-1", nil
+		},
+		TriggerBugFlow: func(_ context.Context, p linear.TriggerPayload) (string, error) {
+			bugTriggers = append(bugTriggers, p)
+			return "run-bug-1", nil
+		},
+	}
+
+	planState, err := handlePlanEpicDAG(&flowtest.FakeDurableContext{}, linear.TriggerPayload{IssueID: "SAC-990"}, rt)
+	if err != nil {
+		t.Fatalf("handlePlanEpicDAG: %v", err)
+	}
+	plannerPrompt := promptStore.rendered[prompts.EpicPlanner]
+	for _, want := range []string{
+		"## Platform Pack Guidance (platform: ios)",
+		"iOS Platform Pack — Architect Guide",
+		"<project_delta>\nEPIC_REPO_ARCH_DELTA\n</project_delta>",
+	} {
+		if !strings.Contains(plannerPrompt, want) {
+			t.Errorf("iOS epic_planner prompt missing %q", want)
+		}
+	}
+
+	syncCtx := &flowtest.FakeDurableContext{ParentQueue: []any{planState}}
+	if _, err := handleSyncAndDispatchEpic(syncCtx, linear.TriggerPayload{IssueID: "SAC-990"}, nil, rt); err != nil {
+		t.Fatalf("handleSyncAndDispatchEpic: %v", err)
+	}
+	if len(devTriggers) != 1 || devTriggers[0].Platform != linear.PlatformIOS {
+		t.Fatalf("expected 1 dev-flow trigger with platform=ios, got %+v", devTriggers)
+	}
+
+	// Verify handleEpicReconcile also forwards Platform: "ios" on both dev-flow and bug-flow child triggers.
+	bugOnlyRoot := linear.Issue{
+		ID:         "uuid-eb",
+		Identifier: "SAC-995",
+		Title:      "[Epic] iOS Bug Wave",
+		State:      linear.WorkflowState{Name: "In Progress", Type: "started"},
+		Project:    &linear.Project{Name: "polestr"},
+		ChildCount: 1,
+	}
+	bugOnlyLeaf := linear.Issue{
+		ID:         "uuid-bl",
+		Identifier: "SAC-996",
+		Title:      "Fix iOS crash",
+		State:      linear.WorkflowState{Name: "Todo", Type: "unstarted"},
+		Labels:     []linear.IssueLabel{{Name: "Bug"}},
+	}
+	lin.subtrees["SAC-995"] = linear.EpicSubtree{
+		Root: linear.EpicSubtreeNode{Issue: bugOnlyRoot, ChildIDs: []string{"SAC-996"}, ChildCount: 1},
+		Nodes: map[string]linear.EpicSubtreeNode{
+			"SAC-995": {Issue: bugOnlyRoot, ChildIDs: []string{"SAC-996"}, ChildCount: 1},
+			"SAC-996": {Issue: bugOnlyLeaf, ParentID: "SAC-995"},
+		},
+		Order: []string{"SAC-995", "SAC-996"},
+	}
+
+	devTriggers = nil
+	bugTriggers = nil
+	recRT := workflowrt.Runtime{
+		Linear:   lin,
+		Projects: map[string]linear.ProjectConfig{"polestr": projCfg},
+		TriggerDevFlow: func(_ context.Context, p linear.TriggerPayload) (string, error) {
+			devTriggers = append(devTriggers, p)
+			return "run-rec-dev-1", nil
+		},
+		TriggerBugFlow: func(_ context.Context, p linear.TriggerPayload) (string, error) {
+			bugTriggers = append(bugTriggers, p)
+			return "run-rec-bug-1", nil
+		},
+		TriggerExploratoryFlow: func(_ context.Context, _ workflowrt.ExploratoryFlowInput) (string, error) {
+			return "run-rec-exp-1", nil
+		},
+	}
+	if _, err := handleEpicReconcile(&flowtest.FakeDurableContext{}, linear.EpicReconcilePayload{EpicID: planState.EpicID, Project: "polestr"}, recRT); err != nil {
+		t.Fatalf("handleEpicReconcile (dev): %v", err)
+	}
+	if _, err := handleEpicReconcile(&flowtest.FakeDurableContext{}, linear.EpicReconcilePayload{EpicID: "SAC-995", Project: "polestr"}, recRT); err != nil {
+		t.Fatalf("handleEpicReconcile (bug): %v", err)
+	}
+	if len(devTriggers) != 1 || devTriggers[0].Platform != linear.PlatformIOS {
+		t.Fatalf("expected reconcile dev-flow trigger with platform=ios, got %+v", devTriggers)
+	}
+	if len(bugTriggers) != 1 || bugTriggers[0].Platform != linear.PlatformIOS {
+		t.Fatalf("expected reconcile bug-flow trigger with platform=ios, got %+v", bugTriggers)
+	}
 }

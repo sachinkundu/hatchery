@@ -14,11 +14,11 @@ usage() {
   cat <<'EOF'
 Usage: rollback-staging.sh [--dry-run] [-h|--help]
 
-Atomically restore hatchery, hatchery-linear, prompts/, optional evals/, and
-VERSION from HATCHERY_STAGING_PREV_DIR into HATCHERY_STAGING_DIR via .next +
-atomic mv, pin the rolled-back bad SHA in HATCHERY_STAGING_DIR/.rolled-back-sha
-so background auto-CD does not redeploy it, restart hatchery-staging.service,
-and verify the unit is active.
+Atomically restore hatchery, hatchery-linear, prompts/, optional packs/,
+optional evals/, and VERSION from HATCHERY_STAGING_PREV_DIR into
+HATCHERY_STAGING_DIR via .next + atomic mv, pin the rolled-back bad SHA in
+HATCHERY_STAGING_DIR/.rolled-back-sha so background auto-CD does not redeploy
+it, restart hatchery-staging.service, and verify the unit is active.
 
 Options:
   --dry-run   Validate rollback snapshot and print planned actions without
@@ -238,7 +238,7 @@ sync_dir() {
 
   if command -v rsync >/dev/null 2>&1; then
     mkdir -p "$dst" || return 1
-    local -a rsync_args=(-a --delete)
+    local -a rsync_args=(-a -c --delete)
     local excl
     for excl in "$@"; do
       rsync_args+=("--exclude=${excl}")
@@ -342,6 +342,12 @@ if [[ "$BAD_SHA" =~ ^[0-9a-f]{40}$ && "$BAD_SHA" != "$RESTORED_SHA" ]]; then
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
+  packs_plan="remove ${STAGING_DIR}/packs (absent in snapshot)"
+  if [[ -d "${STAGING_PREV_DIR}/packs" ]]; then
+    packs_plan="${STAGING_PREV_DIR}/packs/ -> ${STAGING_DIR}/packs/"
+  elif [[ ! -e "${STAGING_DIR}/packs" ]]; then
+    packs_plan="skipped (absent in snapshot and staging)"
+  fi
   evals_plan="skipped (absent in snapshot)"
   if [[ -d "${STAGING_PREV_DIR}/evals" ]]; then
     evals_plan="${STAGING_PREV_DIR}/evals/ -> ${STAGING_DIR}/evals/ (preserving runtime caches)"
@@ -361,6 +367,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   staging_dir:      ${STAGING_DIR}
   rolled_back_pin:  ${pin_plan}
   prompts_sync:     ${STAGING_PREV_DIR}/prompts/ -> ${STAGING_DIR}/prompts/
+  packs_sync:       ${packs_plan}
   evals_sync:       ${evals_plan}
   hatchery:         ${STAGING_PREV_DIR}/hatchery -> ${STAGING_DIR}/hatchery.next -> ${STAGING_DIR}/hatchery
   hatchery-linear:  ${STAGING_PREV_DIR}/hatchery-linear -> ${STAGING_DIR}/hatchery-linear.next -> ${STAGING_DIR}/hatchery-linear
@@ -376,6 +383,14 @@ STAGING_TOUCHED=1
 
 printf 'Restoring prompts/ from %s to %s...\n' "$STAGING_PREV_DIR" "$STAGING_DIR"
 sync_dir "${STAGING_PREV_DIR}/prompts" "${STAGING_DIR}/prompts"
+
+if [[ -d "${STAGING_PREV_DIR}/packs" ]]; then
+  printf 'Restoring packs/ from %s to %s...\n' "$STAGING_PREV_DIR" "$STAGING_DIR"
+  sync_dir "${STAGING_PREV_DIR}/packs" "${STAGING_DIR}/packs"
+elif [[ -e "${STAGING_DIR}/packs" ]]; then
+  printf 'Removing %s/packs/ (absent in snapshot)...\n' "$STAGING_DIR"
+  rm -rf "${STAGING_DIR}/packs"
+fi
 
 if [[ -d "${STAGING_PREV_DIR}/evals" ]]; then
   printf 'Restoring evals/ from %s to %s...\n' "$STAGING_PREV_DIR" "$STAGING_DIR"

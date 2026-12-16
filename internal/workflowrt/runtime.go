@@ -21,6 +21,7 @@ import (
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
+	"hatchery/internal/packs"
 	"hatchery/internal/prompts"
 )
 
@@ -101,7 +102,9 @@ type Runtime struct {
 	MacOSSandbox           SandboxRunner
 	Linear                 LinearClient
 	Forge                  ForgeFactory
+	RepoFiles              RepoFileReaderFactory
 	Prompts                prompts.Store
+	Packs                  *packs.Loader
 	Tracer                 trace.Tracer
 	Cockpit                CockpitEventPublisher
 	Langfuse               ScorePoster
@@ -353,6 +356,13 @@ func buildResolvedDevFlowModels(resolved map[string]models.ResolvedModel, conclu
 
 func (rt Runtime) ResolveDevFlowInput(raw DevFlowInput, repoOverride string) (DevFlowInput, error) {
 	in := raw.WithBaseDefaults()
+	targetRepo := strings.TrimSpace(repoOverride)
+	if targetRepo == "" {
+		targetRepo = strings.TrimSpace(in.Repo)
+	}
+	if plat := rt.ResolveProjectPlatform(targetRepo, in.Platform); plat != "" {
+		in.Platform = plat
+	}
 	resolvedModels, _, err := rt.ResolveDevFlowModels(in, repoOverride)
 	if err != nil {
 		return DevFlowInput{}, err
@@ -381,6 +391,7 @@ func WithBugFlowBranchDefault(in DevFlowInput) DevFlowInput {
 func (rt Runtime) ResolveDevFlowInputForState(raw DevFlowInput, state DevFlowState) (DevFlowInput, error) {
 	if state.ResolvedModels != (DevFlowModels{}) {
 		in := raw.WithBaseDefaults()
+		in.Platform = rt.resolveStateInputPlatform(in.Platform, state.Platform, cmp.Or(strings.TrimSpace(state.Repo), strings.TrimSpace(in.Repo)))
 		in.Models = state.ResolvedModels
 		return in, nil
 	}
@@ -390,10 +401,33 @@ func (rt Runtime) ResolveDevFlowInputForState(raw DevFlowInput, state DevFlowSta
 func (rt Runtime) ResolveBugFlowInputForState(raw DevFlowInput, state DevFlowState) (DevFlowInput, error) {
 	if state.ResolvedModels != (DevFlowModels{}) {
 		in := raw.WithBaseDefaults()
+		in.Platform = rt.resolveStateInputPlatform(in.Platform, state.Platform, cmp.Or(strings.TrimSpace(state.Repo), strings.TrimSpace(in.Repo)))
 		in.Models = state.ResolvedModels
 		return WithBugFlowBranchDefault(in), nil
 	}
 	return rt.ResolveBugFlowInput(raw, state.Repo)
+}
+
+func (rt Runtime) resolveStateInputPlatform(inputPlatform, statePlatform, repo string) string {
+	if plat := strings.ToLower(strings.TrimSpace(inputPlatform)); plat != "" {
+		return plat
+	}
+	if plat := strings.ToLower(strings.TrimSpace(statePlatform)); plat != "" {
+		return plat
+	}
+	return rt.ResolveProjectPlatform(repo, "")
+}
+
+// ResolveProjectPlatform returns the normalized platform for repo, preferring explicit
+// input over the project registry entry's EffectivePlatform().
+func (rt Runtime) ResolveProjectPlatform(repo, explicit string) string {
+	if plat := strings.ToLower(strings.TrimSpace(explicit)); plat != "" {
+		return plat
+	}
+	if _, projCfg, ok := rt.LookupProjectForRepo(repo); ok {
+		return projCfg.EffectivePlatform()
+	}
+	return ""
 }
 
 func (rt Runtime) Now() time.Time {
@@ -630,6 +664,7 @@ type DevFlowInput struct {
 	SimulateImplRevisions   int                   `json:"simulate_impl_revisions,omitempty"`
 	SimulateCIFailures      int                   `json:"simulate_ci_failures,omitempty"`
 	Models                  DevFlowModels         `json:"models,omitzero"`
+	Platform                string                `json:"platform,omitempty"`
 	CodeRunner              string                `json:"code_runner,omitempty"`
 	CIMode                  string                `json:"ci_mode,omitempty"`
 	SetupCommand            string                `json:"setup_command,omitempty"`
@@ -661,6 +696,8 @@ type DevFlowState struct {
 	ChangeID                   string                `json:"change_id,omitempty"`
 	ChangeDir                  string                `json:"change_dir,omitempty"`
 	ArchivedChangeDir          string                `json:"archived_change_dir,omitempty"`
+	Platform                   string                `json:"platform,omitempty"`
+	ProjectDelta               packs.ProjectDelta    `json:"project_delta,omitzero"`
 	CodeRunner                 string                `json:"code_runner,omitempty"`
 	CIMode                     string                `json:"ci_mode,omitempty"`
 	SetupCommand               string                `json:"setup_command,omitempty"`
@@ -771,8 +808,33 @@ func (s DevFlowState) UsesMacOSCodeRunner() bool {
 	return strings.EqualFold(strings.TrimSpace(s.CodeRunner), "macos")
 }
 
-func (s DevFlowState) HasIOSMobbinUIDesign() bool {
-	return s.UIDesign.HasIOSMobbinUIDesign()
+// EffectivePlatform returns the normalized platform identifier for s.
+// Explicit Platform takes precedence; otherwise "ios" is inferred when CodeRunner
+// is "macos" or UIDesign.Platform is "ios", falling back to "default".
+func (s DevFlowState) EffectivePlatform() string {
+	if plat := strings.ToLower(strings.TrimSpace(s.Platform)); plat != "" {
+		return plat
+	}
+	if s.UsesMacOSCodeRunner() || strings.EqualFold(strings.TrimSpace(s.UIDesign.Platform), linear.UIPlatformIOS) {
+		return linear.PlatformIOS
+	}
+	return linear.PlatformDefault
+}
+
+// HasProjectDelta reports whether s carries any target-repo .hatchery/ config or agent deltas.
+func (s DevFlowState) HasProjectDelta() bool {
+	return s.ProjectDelta.HasConfig || len(s.ProjectDelta.Agents) > 0
+}
+
+// HasUIDesign reports whether UI design is enabled on this state.
+func (s DevFlowState) HasUIDesign() bool {
+	return s.UIDesign.IsEnabled()
+}
+
+// HasMobbinUIDesign reports whether UI design is enabled with the Mobbin provider
+// when resolved against this state's effective platform.
+func (s DevFlowState) HasMobbinUIDesign() bool {
+	return s.UIDesign.HasMobbinUIDesignForPlatform(s.EffectivePlatform())
 }
 
 // EffectiveDemoMode returns the active proof tier for this run.
@@ -803,7 +865,7 @@ func (s DevFlowState) PlanningRootfsImage() string {
 	if img := s.EffectiveRootfsImage(); img != "" {
 		return img
 	}
-	if s.HasIOSMobbinUIDesign() {
+	if s.HasMobbinUIDesign() {
 		return cmp.Or(strings.TrimSpace(os.Getenv("HATCHERY_IOS_PLANNING_IMAGE")), DefaultIOSPlanningImage)
 	}
 	return ""
@@ -1136,6 +1198,7 @@ func ProjectDevFlowState(cfg linear.ProjectConfig) DevFlowState {
 		Repo:              cfg.Repo,
 		BaseBranch:        cmp.Or(strings.TrimSpace(cfg.BaseBranch), "main"),
 		BotUsername:       cfg.BotUsername,
+		Platform:          cfg.EffectivePlatform(),
 		CodeRunner:        strings.ToLower(strings.TrimSpace(cfg.CodeRunner)),
 		CIMode:            strings.ToLower(strings.TrimSpace(cfg.CIMode)),
 		SetupCommand:      strings.TrimSpace(cfg.SetupCommand),

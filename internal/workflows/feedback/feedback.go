@@ -354,7 +354,19 @@ func executeIsolatedFeedbackTriageStep(
 	manifest feedbackArchiveManifest,
 	state *feedbackFlowState,
 ) (feedbackTriageVerdict, error) {
-	promptText, err := rt.RenderPrompt(prompts.FeedbackTriager, buildFeedbackTriagerPromptData(*state, cfg, manifest, existingJSON))
+	projDelta, err := rt.LoadRepoProjectDeltaForRemote(ctx, cfg.GitProvider, cfg.GitRemote, cfg.Repo, state.BaseBranch)
+	if err != nil {
+		return feedbackTriageVerdict{}, fmt.Errorf("triage-submission: load repo .hatchery/ delta: %w", err)
+	}
+	promptData := buildFeedbackTriagerPromptData(*state, cfg, manifest, existingJSON)
+	promptData.DesignSystemPath = cmp.Or(strings.TrimSpace(promptData.DesignSystemPath), strings.TrimSpace(projDelta.Config.UIDesign.DesignSystemPath))
+	promptData.ScreensPath = cmp.Or(strings.TrimSpace(promptData.ScreensPath), strings.TrimSpace(projDelta.Config.UIDesign.ScreensPath))
+	promptText, err := rt.RenderStagePrompt(
+		prompts.FeedbackTriager,
+		promptData,
+		cfg.EffectivePlatform(),
+		projDelta,
+	)
 	if err != nil {
 		return feedbackTriageVerdict{}, fmt.Errorf("triage-submission: %w", err)
 	}

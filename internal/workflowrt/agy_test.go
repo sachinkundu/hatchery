@@ -15,6 +15,8 @@ import (
 
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/packs"
+	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt/flowtest"
 )
 
@@ -989,4 +991,129 @@ func TestBuildAgentCommands_ResolveScratchPathsForReadFile(t *testing.T) {
 	if plainDelivered != plainPrompt {
 		t.Errorf("plain prompt unexpectedly modified:\ngot:  %q\nwant: %q", plainDelivered, plainPrompt)
 	}
+}
+
+func TestPromptDataBuilders_PackContextCIModeAndUIDesign(t *testing.T) {
+	store := flowtest.MustTestPrompts(t)
+	state := DevFlowState{
+		IssueID:           "SAC-551",
+		Title:             "Pack prompt wiring",
+		Repo:              "sachin/polestr",
+		BaseBranch:        "main",
+		Branch:            "hatchery/sac-551",
+		Platform:          "ios",
+		CodeRunner:        "macos",
+		CIMode:            "forge",
+		VerifyCommand:     "make check",
+		FastVerifyCommand: "make check-fast",
+		UIDesign: linear.UIDesignConfig{
+			Enabled:          true,
+			DesignSystemPath: "docs/design/design-system.md",
+			ScreensPath:      "docs/design/ui-design-and-interactions.md",
+		},
+		ProjectDelta: packs.ProjectDelta{
+			Agents: map[packs.Hat]string{
+				packs.HatArchitect: "REPO_ARCH_DELTA",
+				packs.HatBuilder:   "REPO_BUILDER_DELTA",
+				packs.HatReviewer:  "REPO_REVIEWER_DELTA",
+			},
+		},
+	}
+
+	t.Run("SpecTasksPromptData and CodeReviewerPromptData populate CIMode, FastVerifyCommand, and PackContext", func(t *testing.T) {
+		specData := state.SpecTasksPromptData("tighten specs")
+		if specData.CIMode != "forge" || specData.FastVerifyCommand != "make check-fast" {
+			t.Fatalf("SpecTasksData CI fields = (mode=%q, fast=%q), want (forge, make check-fast)", specData.CIMode, specData.FastVerifyCommand)
+		}
+		if !specData.UIDesignEnabled {
+			t.Fatalf("SpecTasksData.UIDesignEnabled = %v, want true", specData.UIDesignEnabled)
+		}
+		if specData.Platform != "ios" || !strings.Contains(specData.PackGuidance, "iOS Platform Pack — Architect Guide") || specData.ProjectDelta != "REPO_ARCH_DELTA" {
+			t.Fatalf("unexpected SpecTasksData.PackContext: %+v", specData.PackContext)
+		}
+
+		crData := state.CodeReviewerPromptData(2)
+		if crData.CIMode != "forge" || crData.FastVerifyCommand != "make check-fast" {
+			t.Fatalf("CodeReviewerData CI fields = (mode=%q, fast=%q), want (forge, make check-fast)", crData.CIMode, crData.FastVerifyCommand)
+		}
+		if crData.Platform != "ios" || !strings.Contains(crData.PackGuidance, "iOS Platform Pack — Reviewer Guide") || crData.ProjectDelta != "REPO_REVIEWER_DELTA" {
+			t.Fatalf("unexpected CodeReviewerData.PackContext: %+v", crData.PackContext)
+		}
+	})
+
+	t.Run("all DevFlowState prompt builders populate PackContext and UI design flags", func(t *testing.T) {
+		prop := state.ProposerPromptData("")
+		propRev := state.ProposalReviewerPromptData()
+		des := state.DesignerPromptData("")
+		desRev := state.DesignReviewerPromptData()
+		specRev := state.SpecTasksReviewerPromptData()
+		demoPlan := state.DemoPlannerPromptData("")
+		demoVer := state.DemoVerifierPromptData(1)
+		impl := state.ImplementerPromptData("")
+		arch := state.ArchiverPromptData()
+		ciFix := state.CIFixerPromptData("fail", "logs", "")
+		prFB := state.PRFeedbackPromptData("fb", "", "")
+
+		for name, pc := range map[string]prompts.PackContext{
+			"proposer":            prop.PackContext,
+			"proposal_reviewer":   propRev.PackContext,
+			"designer":            des.PackContext,
+			"design_reviewer":     desRev.PackContext,
+			"spec_tasks_reviewer": specRev.PackContext,
+			"demo_planner":        demoPlan.PackContext,
+			"demo_verifier":       demoVer.PackContext,
+			"implementer":         impl.PackContext,
+			"ci_fixer":            ciFix.PackContext,
+			"pr_feedback":         prFB.PackContext,
+		} {
+			if pc.Platform != "ios" || strings.TrimSpace(pc.PackGuidance) == "" || strings.TrimSpace(pc.ProjectDelta) == "" {
+				t.Errorf("%s PackContext incomplete: %+v", name, pc)
+			}
+		}
+		if arch.PackGuidance != "" || arch.ProjectDelta != "" {
+			t.Errorf("archiver is hat-neutral, expected empty guidance/delta, got %+v", arch.PackContext)
+		}
+		for name, enabled := range map[string]bool{
+			"proposer":            prop.UIDesignEnabled,
+			"proposal_reviewer":   propRev.UIDesignEnabled,
+			"designer":            des.UIDesignEnabled,
+			"design_reviewer":     desRev.UIDesignEnabled,
+			"spec_tasks_reviewer": specRev.UIDesignEnabled,
+			"demo_planner":        demoPlan.UIDesignEnabled,
+			"demo_verifier":       demoVer.UIDesignEnabled,
+			"implementer":         impl.UIDesignEnabled,
+			"pr_feedback":         prFB.UIDesignEnabled,
+		} {
+			if !enabled {
+				t.Errorf("%s expected UIDesignEnabled true, got false", name)
+			}
+		}
+	})
+
+	t.Run("Runtime.RenderPrompt honors custom rt.Packs while preserving ProjectDelta", func(t *testing.T) {
+		customDir := t.TempDir()
+		writeCustomPackDir(t, customDir, "default", "firecracker", "local", "OVERRIDE_DEFAULT_ARCH")
+		writeCustomPackDir(t, customDir, "ios", "macos", "forge", "OVERRIDE_IOS_ARCH")
+		loader, err := packs.NewLoader(customDir)
+		if err != nil {
+			t.Fatalf("packs.NewLoader: %v", err)
+		}
+
+		rt := Runtime{Prompts: store, Packs: loader}
+		rendered, err := rt.RenderPrompt(prompts.Proposer, state.ProposerPromptData(""))
+		if err != nil {
+			t.Fatalf("RenderPrompt(Proposer): %v", err)
+		}
+		if !strings.Contains(rendered, "OVERRIDE_IOS_ARCH") {
+			t.Fatalf("expected custom rt.Packs guidance in RenderPrompt output:\n%s", rendered)
+		}
+		if !strings.Contains(rendered, "<project_delta>\nREPO_ARCH_DELTA\n</project_delta>") {
+			t.Fatalf("expected ProjectDelta preserved in RenderPrompt output:\n%s", rendered)
+		}
+
+		rtPC := state.StagePackContextWithRuntime(rt, prompts.Proposer)
+		if !strings.Contains(rtPC.PackGuidance, "OVERRIDE_IOS_ARCH") || rtPC.ProjectDelta != "REPO_ARCH_DELTA" {
+			t.Fatalf("unexpected StagePackContextWithRuntime: %+v", rtPC)
+		}
+	})
 }

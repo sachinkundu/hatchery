@@ -20,6 +20,7 @@ import (
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
+	"hatchery/internal/packs"
 	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 	"hatchery/internal/workflowrt/flowtest"
@@ -3577,8 +3578,11 @@ func TestDevFlowIntake_UIDesignWiring(t *testing.T) {
 		if err != nil {
 			t.Fatalf("handleIntake: %v", err)
 		}
-		if !st.HasIOSMobbinUIDesign() {
-			t.Fatalf("expected st.HasIOSMobbinUIDesign() == true, got state.UIDesign=%+v", st.UIDesign)
+		if !st.HasMobbinUIDesign() {
+			t.Fatalf("expected st.HasMobbinUIDesign() == true, got state.UIDesign=%+v", st.UIDesign)
+		}
+		if st.Platform != linear.PlatformIOS {
+			t.Fatalf("expected st.Platform == ios, got %q", st.Platform)
 		}
 		if st.UIDesign.DesignSystemPath != "docs/design-system.md" ||
 			st.UIDesign.ScreensPath != "docs/screens.md" ||
@@ -3604,7 +3608,7 @@ func TestDevFlowIntake_UIDesignWiring(t *testing.T) {
 		if err != nil {
 			t.Fatalf("handleIntake: %v", err)
 		}
-		if st.HasIOSMobbinUIDesign() || st.UIDesign.Provider != linear.UIProviderNone {
+		if st.HasMobbinUIDesign() || st.UIDesign.Provider != linear.UIProviderNone {
 			t.Fatalf("expected explicit provider=none override, got %+v", st.UIDesign)
 		}
 
@@ -3624,7 +3628,7 @@ func TestDevFlowIntake_UIDesignWiring(t *testing.T) {
 		if err != nil {
 			t.Fatalf("handleIntake custom: %v", err)
 		}
-		if !stCustom.HasIOSMobbinUIDesign() || stCustom.UIDesign.EffectiveViewport() != "430x932" {
+		if !stCustom.HasMobbinUIDesign() || stCustom.UIDesign.EffectiveViewport() != "430x932" {
 			t.Fatalf("unexpected custom state.UIDesign: %+v", stCustom.UIDesign)
 		}
 	})
@@ -3640,8 +3644,11 @@ func TestDevFlowIntake_UIDesignWiring(t *testing.T) {
 		if err != nil {
 			t.Fatalf("handleIntake: %v", err)
 		}
-		if st.HasIOSMobbinUIDesign() {
-			t.Fatalf("expected non-iOS HasIOSMobbinUIDesign() == false, got %+v", st.UIDesign)
+		if st.HasMobbinUIDesign() {
+			t.Fatalf("expected non-iOS HasMobbinUIDesign() == false, got %+v", st.UIDesign)
+		}
+		if st.Platform != linear.PlatformDefault {
+			t.Fatalf("expected non-iOS st.Platform == default, got %q", st.Platform)
 		}
 		rawState, err := json.Marshal(st)
 		if err != nil {
@@ -4624,4 +4631,72 @@ func TestHandlePRReview_HonestMaxImplCyclesHandoffBody(t *testing.T) {
 			t.Fatalf("trace missing pr:handoff-max-cycles: %v", prState.Trace)
 		}
 	})
+}
+
+type fakeRepoFileReader map[string][]byte
+
+func (m fakeRepoFileReader) ReadRepoFile(_ context.Context, _, _, filePath string) ([]byte, bool, error) {
+	data, ok := m[filePath]
+	return data, ok, nil
+}
+
+func TestDevFlowIntake_PlatformPackAndProjectDeltaLoading(t *testing.T) {
+	reader := fakeRepoFileReader{
+		".hatchery/config.yaml":         []byte("setup_command: make repo-generate\nfast_verify_command: make repo-fast\nverify_command: make repo-check\nui_design:\n  design_system_path: docs/design/custom-ds.md\n  mockup_viewport: 402x874\n"),
+		".hatchery/agents/architect.md": []byte("REPO_DEVFLOW_ARCH_DELTA"),
+		".hatchery/agents/builder.md":   []byte("REPO_DEVFLOW_BUILDER_DELTA"),
+	}
+	rt := workflowrt.Runtime{
+		Sandbox:   &flowtest.FakeSandboxRunner{},
+		Prompts:   flowtest.MustTestPrompts(t),
+		RepoFiles: func(_, _ string) (workflowrt.RepoFileReader, error) { return reader, nil },
+		Projects: map[string]linear.ProjectConfig{
+			"polestr": {
+				Repo:          "sachin/polestr",
+				Platform:      linear.PlatformIOS,
+				CodeRunner:    "macos",
+				CIMode:        "forge",
+				VerifyCommand: "make operator-check",
+				UIDesign:      linear.UIDesignConfig{Enabled: true},
+			},
+		},
+	}
+
+	st, err := handleIntake(&flowtest.FakeDurableContext{}, workflowrt.DevFlowInput{
+		IssueID:       "SAC-554",
+		Title:         "Wire platform packs into devflow intake",
+		Repo:          "sachin/polestr",
+		GitRemote:     "https://forgejo.local/sachin/polestr.git",
+		VerifyCommand: "make operator-check",
+		SkipLinear:    true,
+	}, rt)
+	if err != nil {
+		t.Fatalf("handleIntake: %v", err)
+	}
+	if st.Platform != linear.PlatformIOS {
+		t.Fatalf("Platform = %q, want ios", st.Platform)
+	}
+	if st.SetupCommand != "make repo-generate" || st.FastVerifyCommand != "make repo-fast" || st.VerifyCommand != "make operator-check" {
+		t.Fatalf("merged commands = (setup=%q, fast=%q, verify=%q)", st.SetupCommand, st.FastVerifyCommand, st.VerifyCommand)
+	}
+	if !st.HasMobbinUIDesign() || st.UIDesign.DesignSystemPath != "docs/design/custom-ds.md" || st.UIDesign.MockupViewport != "402x874" {
+		t.Fatalf("merged UIDesign = %+v", st.UIDesign)
+	}
+	if st.ProjectDelta.AgentGuidance(packs.HatArchitect) != "REPO_DEVFLOW_ARCH_DELTA" {
+		t.Fatalf("architect delta = %q", st.ProjectDelta.AgentGuidance(packs.HatArchitect))
+	}
+
+	rendered, err := rt.RenderPrompt(prompts.Implementer, st.ImplementerPromptData(""))
+	if err != nil {
+		t.Fatalf("RenderPrompt(Implementer): %v", err)
+	}
+	for _, want := range []string{
+		"## Platform Pack Guidance (platform: ios)",
+		"axe",
+		"<project_delta>\nREPO_DEVFLOW_BUILDER_DELTA\n</project_delta>",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("rendered Implementer prompt missing %q:\n%s", want, rendered)
+		}
+	}
 }

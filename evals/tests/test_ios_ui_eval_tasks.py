@@ -308,10 +308,10 @@ def test_tier_a_negative_non_ios_and_non_ui_fastpath_verifier(tmp_path: Path) ->
     task_dir = TASKS_DIR / "tier-a-negative-non-ios-and-non-ui-fastpath"
     verifier = _load_module("tier_a_outputs", task_dir / "tests" / "test_outputs.py")
 
-    # Part (1): Real repo prompts/proposer.tmpl with IOSUIDesignEnabled=False omits all Mobbin/mockup content.
+    # Part (1): Real repo prompts/proposer.tmpl with UIDesignEnabled=False omits all Mobbin/mockup content.
     assert verifier.verify_non_ios_prompt_omission(REPO_ROOT / "prompts" / "proposer.tmpl") == []
 
-    # Tampered template leaking Mobbin when IOSUIDesignEnabled=False fails.
+    # Tampered template leaking Mobbin when UIDesignEnabled=False fails.
     bad_tmpl = tmp_path / "bad_proposer.tmpl"
     bad_tmpl.write_text("Always call Mobbin search_screens for {{ .IssueID }}", encoding="utf-8")
     errs_non_ios = verifier.verify_non_ios_prompt_omission(bad_tmpl)

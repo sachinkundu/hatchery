@@ -83,8 +83,12 @@ func handleBugIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workfl
 		return workflowrt.DevFlowState{}, fmt.Errorf("intake: %w", err)
 	}
 	state := NewBugFlowState(in)
+	state.Platform = cmp.Or(rt.ResolveProjectPlatform(state.Repo, state.Platform), state.EffectivePlatform())
 	state.Dockerfile = rt.ResolveProjectDockerfile(state.Repo, state.Dockerfile)
 	state.StagingCD = state.StagingCD || rt.ResolveProjectStagingCD(state.Repo)
+	if err := rt.LoadAndApplyProjectDelta(ctx, &state); err != nil {
+		return workflowrt.DevFlowState{}, fmt.Errorf("intake: %w", err)
+	}
 
 	codeRT, err := rt.WithCodeRunner(state)
 	if err != nil {
@@ -169,7 +173,12 @@ func handleBugReproduce(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput,
 
 	var humanGuidance string
 	for attempt := 1; ; attempt++ {
-		promptText, err := codeRT.RenderPrompt(prompts.BugReproducer, bugReproducerPromptData(state, humanGuidance))
+		promptText, err := codeRT.RenderStagePrompt(
+			prompts.BugReproducer,
+			bugReproducerPromptData(state, humanGuidance),
+			state.EffectivePlatform(),
+			state.ProjectDelta,
+		)
 		if err != nil {
 			return state, err
 		}
@@ -302,7 +311,12 @@ func runSingleBugFixCycle(
 	feedback string,
 ) error {
 	state.ImplCycles++
-	fixPrompt, err := codeRT.RenderPrompt(prompts.BugFixer, bugFixerPromptData(*state, feedback))
+	fixPrompt, err := codeRT.RenderStagePrompt(
+		prompts.BugFixer,
+		bugFixerPromptData(*state, feedback),
+		state.EffectivePlatform(),
+		state.ProjectDelta,
+	)
 	if err != nil {
 		return err
 	}
@@ -461,7 +475,12 @@ func runSandboxedBugReview(
 	state *workflowrt.DevFlowState,
 	reviewCycle int,
 ) (workflowrt.ReviewVerdict, error) {
-	promptText, err := codeRT.RenderPrompt(prompts.BugReviewer, bugReviewerPromptData(*state, reviewCycle))
+	promptText, err := codeRT.RenderStagePrompt(
+		prompts.BugReviewer,
+		bugReviewerPromptData(*state, reviewCycle),
+		state.EffectivePlatform(),
+		state.ProjectDelta,
+	)
 	if err != nil {
 		return workflowrt.ReviewVerdict{}, err
 	}

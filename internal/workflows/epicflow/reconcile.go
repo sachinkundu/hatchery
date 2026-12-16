@@ -724,6 +724,7 @@ func buildProjectTriggerTemplate(
 	ui := projCfg.UIDesign
 	ui.MobbinCollections = slices.Clone(projCfg.UIDesign.MobbinCollections)
 	return linear.TriggerPayload{
+		Platform:          projCfg.EffectivePlatform(),
 		GitProvider:       projCfg.GitProvider,
 		GitRemote:         projCfg.GitRemote,
 		VMGitRemote:       projCfg.VMGitRemote,
@@ -753,6 +754,7 @@ func mergeEpicTriggerTemplate(
 ) linear.TriggerPayload {
 	base := buildProjectTriggerTemplate(in.Repo, projCfg, hasProjCfg)
 	out := in
+	out.Platform = cmp.Or(strings.ToLower(strings.TrimSpace(in.Platform)), base.Platform)
 	out.GitProvider = cmp.Or(strings.TrimSpace(in.GitProvider), base.GitProvider)
 	out.GitRemote = cmp.Or(strings.TrimSpace(in.GitRemote), base.GitRemote)
 	out.VMGitRemote = cmp.Or(strings.TrimSpace(in.VMGitRemote), base.VMGitRemote)

@@ -828,34 +828,37 @@ func TestDevFlowPromptDataPropagatesIOSUIDesignAndApprovedMockups(t *testing.T) 
 		st.UIDesign.MobbinCollections[0] = "MUTATED"
 		wantCols := []string{"Polestr UI & Motion References", "iOS Motion"}
 
-		if !dp.IOSUIDesignEnabled || dp.DesignSystemPath != "docs/design-system.md" || !slices.Equal(dp.MobbinCollections, wantCols) || !dp.HasApprovedDesignMockups {
+		if !dp.UIDesignEnabled || dp.DesignSystemPath != "docs/design-system.md" || !slices.Equal(dp.MobbinCollections, wantCols) || !dp.HasApprovedDesignMockups {
 			t.Fatalf("unexpected DemoPlannerData UI design fields: %+v", dp)
 		}
-		if !impl.IOSUIDesignEnabled || impl.DesignSystemPath != "docs/design-system.md" || !slices.Equal(impl.MobbinCollections, wantCols) || !impl.HasApprovedDesignMockups {
+		if !impl.UIDesignEnabled || impl.DesignSystemPath != "docs/design-system.md" || !slices.Equal(impl.MobbinCollections, wantCols) || !impl.HasApprovedDesignMockups {
 			t.Fatalf("unexpected ImplementerData UI design fields: %+v", impl)
 		}
-		if !fb.IOSUIDesignEnabled || fb.DesignSystemPath != "docs/design-system.md" || !slices.Equal(fb.MobbinCollections, wantCols) || !fb.HasApprovedDesignMockups {
+		if !fb.UIDesignEnabled || fb.DesignSystemPath != "docs/design-system.md" || !slices.Equal(fb.MobbinCollections, wantCols) || !fb.HasApprovedDesignMockups {
 			t.Fatalf("unexpected PRFeedbackData UI design fields: %+v", fb)
 		}
-		if !dv.IOSUIDesignEnabled || dv.DesignSystemPath != "docs/design-system.md" || !slices.Equal(dv.MobbinCollections, wantCols) || !dv.HasApprovedDesignMockups {
+		if !dv.UIDesignEnabled || dv.DesignSystemPath != "docs/design-system.md" || !slices.Equal(dv.MobbinCollections, wantCols) || !dv.HasApprovedDesignMockups {
 			t.Fatalf("unexpected DemoVerifierData UI design fields: %+v", dv)
+		}
+		if dp.Platform != "ios" || impl.Platform != "ios" || fb.Platform != "ios" || dv.Platform != "ios" {
+			t.Fatalf("expected iOS PackContext platform across all 4 prompt structs: dp=%q impl=%q fb=%q dv=%q", dp.Platform, impl.Platform, fb.Platform, dv.Platform)
 		}
 
 		// Render all 4 templates end-to-end with populated workflowrt.DevFlowState data.
 		dpOut, err := renderer.Render(prompts.DemoPlanner, dp)
-		if err != nil || !strings.Contains(dpOut, "/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock") || !strings.Contains(dpOut, "$HATCHERY_SCRATCH_DIR/design/approved/") {
+		if err != nil || !strings.Contains(dpOut, "$HATCHERY_SCRATCH_DIR/demo/") || !strings.Contains(dpOut, "$HATCHERY_SCRATCH_DIR/design/approved/") || !strings.Contains(dpOut, "## Platform Pack Guidance (platform: ios)") {
 			t.Fatalf("Render(DemoPlanner) = (%q, %v)", dpOut, err)
 		}
 		implOut, err := renderer.Render(prompts.Implementer, impl)
-		if err != nil || !strings.Contains(implOut, "$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md") || !strings.Contains(implOut, "`docs/design-system.md`") {
+		if err != nil || !strings.Contains(implOut, "$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md") || !strings.Contains(implOut, "`docs/design-system.md`") || !strings.Contains(implOut, "## Platform Pack Guidance (platform: ios)") {
 			t.Fatalf("Render(Implementer) = (%q, %v)", implOut, err)
 		}
 		fbOut, err := renderer.Render(prompts.PRFeedback, fb)
-		if err != nil || !strings.Contains(fbOut, "$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md") || !strings.Contains(fbOut, "Polestr UI & Motion References") {
+		if err != nil || !strings.Contains(fbOut, "$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md") || !strings.Contains(fbOut, "Polestr UI & Motion References") || !strings.Contains(fbOut, "## Platform Pack Guidance (platform: ios)") {
 			t.Fatalf("Render(PRFeedback) = (%q, %v)", fbOut, err)
 		}
 		dvOut, err := renderer.Render(prompts.DemoVerifier, dv)
-		if err != nil || !strings.Contains(dvOut, "Criterion 5 — iOS Design Fidelity, Motion Smoothness & Craft") || !strings.Contains(dvOut, "$HATCHERY_SCRATCH_DIR/design/approved/assets/*") {
+		if err != nil || !strings.Contains(dvOut, "Criterion 5 — Design Fidelity, Motion Smoothness & Craft") || !strings.Contains(dvOut, "$HATCHERY_SCRATCH_DIR/design/approved/assets/*") || !strings.Contains(dvOut, "## Platform Pack Guidance (platform: ios)") {
 			t.Fatalf("Render(DemoVerifier) = (%q, %v)", dvOut, err)
 		}
 	})
@@ -882,20 +885,27 @@ func TestDevFlowPromptDataPropagatesIOSUIDesignAndApprovedMockups(t *testing.T) 
 		fb := st.PRFeedbackPromptData("looks good", "", "")
 		dv := st.DemoVerifierPromptData(1)
 
-		if !dp.IOSUIDesignEnabled || dp.HasApprovedDesignMockups ||
-			!impl.IOSUIDesignEnabled || impl.HasApprovedDesignMockups ||
-			!fb.IOSUIDesignEnabled || fb.HasApprovedDesignMockups ||
-			!dv.IOSUIDesignEnabled || dv.HasApprovedDesignMockups {
-			t.Fatalf("expected IOSUIDesignEnabled=true and HasApprovedDesignMockups=false across all 4 prompt structs")
+		if !dp.UIDesignEnabled || dp.HasApprovedDesignMockups ||
+			!impl.UIDesignEnabled || impl.HasApprovedDesignMockups ||
+			!fb.UIDesignEnabled || fb.HasApprovedDesignMockups ||
+			!dv.UIDesignEnabled || dv.HasApprovedDesignMockups {
+			t.Fatalf("expected UIDesignEnabled=true and HasApprovedDesignMockups=false across all 4 prompt structs")
 		}
 
 		dvOut, err := renderer.Render(prompts.DemoVerifier, dv)
-		if err != nil || strings.Contains(dvOut, "Criterion 5") || strings.Contains(dvOut, ".hatchery/design/approved") {
-			t.Fatalf("ui_impact=false DemoVerifier should omit Criterion 5 and approved mockups, got err=%v:\n%s", err, dvOut)
+		if err != nil {
+			t.Fatalf("Render(DemoVerifier ui_impact=false) error: %v", err)
+		}
+		contractPart, packPart, hasPack := strings.Cut(dvOut, "\n\n---\n## Platform Pack Guidance")
+		if !hasPack || !strings.Contains(packPart, "(platform: ios)") {
+			t.Fatalf("expected iOS Platform Pack Guidance section in DemoVerifier output:\n%s", dvOut)
+		}
+		if strings.Contains(contractPart, "Criterion 5") || strings.Contains(contractPart, ".hatchery/design/approved") || strings.Contains(contractPart, "$HATCHERY_SCRATCH_DIR/design/approved") {
+			t.Fatalf("ui_impact=false DemoVerifier factory contract should omit Criterion 5 and approved mockups:\n%s", contractPart)
 		}
 	})
 
-	t.Run("non-iOS disabled leaves IOSUIDesignEnabled and HasApprovedDesignMockups false", func(t *testing.T) {
+	t.Run("non-iOS disabled leaves UIDesignEnabled and HasApprovedDesignMockups false", func(t *testing.T) {
 		st := workflowrt.DevFlowState{
 			IssueID:    "SAC-415",
 			Title:      "Backend queue worker",
@@ -918,11 +928,11 @@ func TestDevFlowPromptDataPropagatesIOSUIDesignAndApprovedMockups(t *testing.T) 
 		fb := st.PRFeedbackPromptData("rename flag", "", "")
 		dv := st.DemoVerifierPromptData(1)
 
-		if dp.IOSUIDesignEnabled || dp.HasApprovedDesignMockups ||
-			impl.IOSUIDesignEnabled || impl.HasApprovedDesignMockups ||
-			fb.IOSUIDesignEnabled || fb.HasApprovedDesignMockups ||
-			dv.IOSUIDesignEnabled || dv.HasApprovedDesignMockups {
-			t.Fatalf("expected non-iOS prompt structs to have IOSUIDesignEnabled=false and HasApprovedDesignMockups=false")
+		if dp.UIDesignEnabled || dp.HasApprovedDesignMockups ||
+			impl.UIDesignEnabled || impl.HasApprovedDesignMockups ||
+			fb.UIDesignEnabled || fb.HasApprovedDesignMockups ||
+			dv.UIDesignEnabled || dv.HasApprovedDesignMockups {
+			t.Fatalf("expected non-iOS prompt structs to have UIDesignEnabled=false and HasApprovedDesignMockups=false")
 		}
 
 		for _, tc := range []struct {
@@ -937,6 +947,9 @@ func TestDevFlowPromptDataPropagatesIOSUIDesignAndApprovedMockups(t *testing.T) 
 			out, err := renderer.Render(tc.name, tc.data)
 			if err != nil {
 				t.Fatalf("Render(%s non-iOS): %v", tc.name, err)
+			}
+			if !strings.Contains(out, "## Platform Pack Guidance (platform: default)") {
+				t.Errorf("non-iOS %s missing default platform pack guidance:\n%s", tc.name, out)
 			}
 			for _, forbidden := range []string{"/usr/bin/lockf", "recordVideo", "libwebp", ".hatchery/design/approved", "Criterion 5", "Should Not Appear", "Mobbin"} {
 				if strings.Contains(out, forbidden) {

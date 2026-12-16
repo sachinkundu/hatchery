@@ -30,6 +30,7 @@ import (
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
+	"hatchery/internal/packs"
 	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 )
@@ -45,6 +46,9 @@ const (
 	compoundDigestSandboxPath  = "${TMPDIR:-/tmp}/hatchery-friction-digest.json"
 	defaultEvalsDir            = "/opt/hatchery/evals"
 	defaultEvalsJobsDir        = "/var/lib/hatchery-evals/jobs"
+	compoundProjectHatcheryDir = ".hatchery"
+	compoundProjectAgentsDir   = ".hatchery/agents"
+	maxCompoundAgentDeltaBytes = 64 << 10
 )
 
 var harborDockerInspectFn = defaultHarborDockerInspect
@@ -400,7 +404,7 @@ func proposeCompoundForTarget(
 		DigestPath:          compoundDigestSandboxPath,
 		DigestJSON:          string(digestBytes),
 		EvalFeedback:        evalFeedback,
-		IOSUIDesignEnabled:  cfg.UIDesign.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:     cfg.UIDesign.IsEnabled(),
 		DesignSystemPath:    designSystemPath,
 	})
 	if err != nil {
@@ -539,7 +543,7 @@ func inspectAndValidateCompoundChanges(
 	stdout, _ := workflowrt.ReadFullStepLogs(ctx, codeRT.Sandbox, res)
 
 	changedFiles, netDelta, baselineTar, candidateTar := parseCompoundInspectOutput(stdout)
-	if err := validateCompoundChangesForProjectWithEvalDir(changedFiles, netDelta, in.MaxNetAgentsMDLines, cfg.UIDesign, evalTasksDir); err != nil {
+	if err := validateCompoundInspection(changedFiles, netDelta, in.MaxNetAgentsMDLines, cfg.UIDesign, evalTasksDir, candidateTar); err != nil {
 		return fmt.Errorf("propose-compound %s: %w", target.Repo, err)
 	}
 
@@ -612,6 +616,7 @@ func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int,
 		".golangci.yml",
 		".forgejo/workflows",
 	}
+	archivePaths = append(archivePaths, canonicalCompoundAgentPaths()...)
 	seen := make(map[string]bool, len(archivePaths)+len(extraPaths))
 	for _, p := range archivePaths {
 		seen[p] = true
@@ -628,6 +633,13 @@ func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int,
 	}
 	pathArgs := strings.Join(quotedPaths, " ")
 
+	agentSymlinkChecks := append([]string{compoundProjectHatcheryDir, compoundProjectAgentsDir}, canonicalCompoundAgentPaths()...)
+	quotedSymlinkChecks := make([]string, 0, len(agentSymlinkChecks))
+	for _, p := range agentSymlinkChecks {
+		quotedSymlinkChecks = append(quotedSymlinkChecks, workflowrt.ShellQuote(p))
+	}
+	symlinkCheckArgs := strings.Join(quotedSymlinkChecks, " ")
+
 	lines := []string{
 		"set -eu",
 		workflowrt.GitControllerLine(gitctrl.CommitPushArgs(gitctrl.CommitPushOptions{
@@ -636,15 +648,16 @@ func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int,
 			NoPush:  true,
 		})...),
 		`echo "CHANGED_FILES_START"`,
-		fmt.Sprintf(`git diff --name-only %s..HEAD`, workflowrt.ShellQuote(baseRef)),
+		fmt.Sprintf(`git diff --no-renames --name-only %s..HEAD`, workflowrt.ShellQuote(baseRef)),
 		`echo "CHANGED_FILES_END"`,
-		fmt.Sprintf(`net_delta=$(git diff --numstat %s..HEAD -- AGENTS.md | awk '{print ($1 == "-" ? 0 : $1) - ($2 == "-" ? 0 : $2)}')`, workflowrt.ShellQuote(baseRef)),
+		fmt.Sprintf(`net_delta=$(git diff --no-renames --numstat %s..HEAD -- AGENTS.md | awk '{print ($1 == "-" ? 0 : $1) - ($2 == "-" ? 0 : $2)}')`, workflowrt.ShellQuote(baseRef)),
 		`printf 'AGENTS_MD_NET_DELTA=%s\n' "${net_delta:-0}"`,
+		fmt.Sprintf(`for p in %s; do if [ -L "$p" ]; then echo "guardrail rejected symlink $p" >&2; exit 1; fi; done`, symlinkCheckArgs),
 		`base_dir="${TMPDIR:-/tmp}/compound-base" && cand_dir="${TMPDIR:-/tmp}/compound-cand"`,
 		`rm -rf "$base_dir" "$cand_dir" && mkdir -p "$base_dir" "$cand_dir"`,
 		fmt.Sprintf(`base_files=$(git ls-tree -r --name-only %s -- %s 2>/dev/null || true)`, workflowrt.ShellQuote(baseRef), pathArgs),
 		`if [ -n "$base_files" ]; then printf '%s\n' "$base_files" | tr '\n' '\0' | xargs -0 git archive ` + workflowrt.ShellQuote(baseRef) + ` -- | tar -x -C "$base_dir"; fi`,
-		fmt.Sprintf(`for p in %s; do if [ -e "$p" ]; then mkdir -p "$cand_dir/$(dirname "$p")" && cp -a "$p" "$cand_dir/$p"; fi; done`, pathArgs),
+		fmt.Sprintf(`for p in %s; do if [ -e "$p" ] || [ -L "$p" ]; then mkdir -p "$cand_dir/$(dirname "$p")" && cp -a "$p" "$cand_dir/$p"; fi; done`, pathArgs),
 		`printf 'BASELINE_TAR_B64=%s\n' "$(tar -czf - -C "$base_dir" . | base64 | tr -d '\n')"`,
 		`printf 'CANDIDATE_TAR_B64=%s\n' "$(tar -czf - -C "$cand_dir" . | base64 | tr -d '\n')"`,
 		`rm -rf "$base_dir" "$cand_dir"`,
@@ -687,9 +700,21 @@ func validateCompoundChanges(changedFiles []string, agentsMDNetDelta, maxNetAgen
 }
 
 // validateCompoundChangesForProject enforces compound-flow's path allowlist (including
-// an iOS project's validated design_system_path when enabled) and AGENTS.md net line budget.
+// a project's validated design_system_path when UI design is enabled) and AGENTS.md net line budget.
 func validateCompoundChangesForProject(changedFiles []string, agentsMDNetDelta, maxNetAgentsMDLines int, uiDesign linear.UIDesignConfig) error {
 	return validateCompoundChangesForProjectWithEvalDir(changedFiles, agentsMDNetDelta, maxNetAgentsMDLines, uiDesign, linear.DefaultCompoundEvalTasksDir)
+}
+
+func validateCompoundInspection(
+	changedFiles []string,
+	agentsMDNetDelta, maxNetAgentsMDLines int,
+	uiDesign linear.UIDesignConfig,
+	evalTasksDir, candidateTarB64 string,
+) error {
+	if err := validateCompoundChangesForProjectWithEvalDir(changedFiles, agentsMDNetDelta, maxNetAgentsMDLines, uiDesign, evalTasksDir); err != nil {
+		return err
+	}
+	return validateCompoundCandidateArchive(candidateTarB64, changedFiles)
 }
 
 func validateCompoundChangesForProjectWithEvalDir(changedFiles []string, agentsMDNetDelta, maxNetAgentsMDLines int, uiDesign linear.UIDesignConfig, evalTasksDir string) error {
@@ -718,12 +743,138 @@ func validateCompoundChangesForProjectWithEvalDir(changedFiles []string, agentsM
 }
 
 // allowedDesignSystemCompoundPath returns the cleaned relative DesignSystemPath when
-// iOS Mobbin UI/UX design compounding is enabled and the path passes fail-closed safety checks.
+// UI/UX design compounding is enabled and the path passes fail-closed safety checks.
 func allowedDesignSystemCompoundPath(uiDesign linear.UIDesignConfig) (string, bool) {
-	if !uiDesign.HasIOSMobbinUIDesign() {
+	if !uiDesign.IsEnabled() {
 		return "", false
 	}
 	return sanitizeCompoundExtraPath(uiDesign.DesignSystemPath)
+}
+
+func canonicalCompoundAgentPaths() []string {
+	hats := packs.AllHats()
+	out := make([]string, 0, len(hats))
+	for _, hat := range hats {
+		if fn := hat.Filename(); fn != "" {
+			out = append(out, path.Join(compoundProjectAgentsDir, fn))
+		}
+	}
+	return out
+}
+
+func isAllowedCompoundAgentPath(cleaned string) bool {
+	return slices.Contains(canonicalCompoundAgentPaths(), cleaned)
+}
+
+func collectChangedCompoundAgentPaths(changedFiles []string) map[string]bool {
+	var out map[string]bool
+	for _, raw := range changedFiles {
+		cleaned := path.Clean(strings.TrimSpace(raw))
+		if isAllowedCompoundAgentPath(cleaned) {
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[cleaned] = true
+		}
+	}
+	return out
+}
+
+func validateCompoundCandidateArchive(candidateTarB64 string, changedFiles []string) error {
+	changedAgents := collectChangedCompoundAgentPaths(changedFiles)
+	trimmed := strings.TrimSpace(candidateTarB64)
+	if trimmed == "" {
+		if len(changedAgents) > 0 {
+			return errors.New("guardrail rejected .hatchery/agents/*.md change: missing candidate archive for content validation")
+		}
+		return nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		return fmt.Errorf("guardrail rejected candidate archive: decode base64: %w", err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("guardrail rejected candidate archive: open gzip: %w", err)
+	}
+	defer func() { _ = gz.Close() }()
+
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("guardrail rejected candidate archive: read tar: %w", err)
+		}
+		if err := validateCompoundCandidateTarEntry(tr, hdr, changedAgents); err != nil {
+			return err
+		}
+	}
+}
+
+func validateCompoundCandidateTarEntry(tr *tar.Reader, hdr *tar.Header, changedAgents map[string]bool) error {
+	cleaned, skip, err := cleanCandidateTarEntryPath(hdr.Name)
+	if err != nil || skip {
+		return err
+	}
+	isLink := hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink
+	if cleaned == compoundProjectHatcheryDir || cleaned == compoundProjectAgentsDir {
+		if isLink {
+			return fmt.Errorf("guardrail rejected symlink %q", cleaned)
+		}
+		return nil
+	}
+	if !strings.HasPrefix(cleaned, compoundProjectAgentsDir+"/") {
+		return nil
+	}
+	return validateCompoundAgentTarFile(tr, hdr, cleaned, isLink, changedAgents[cleaned])
+}
+
+func cleanCandidateTarEntryPath(rawHeaderName string) (string, bool, error) {
+	rawName := strings.TrimSpace(rawHeaderName)
+	if rawName == "" || rawName == "." || rawName == "./" {
+		return "", true, nil
+	}
+	if strings.ContainsAny(rawName, "\\\x00") || slices.Contains(strings.Split(rawName, "/"), "..") {
+		return "", false, fmt.Errorf("guardrail rejected unsafe candidate archive entry %q", rawHeaderName)
+	}
+	cleaned := path.Clean(strings.TrimPrefix(rawName, "./"))
+	if cleaned == "." {
+		return "", true, nil
+	}
+	return cleaned, false, nil
+}
+
+func validateCompoundAgentTarFile(tr *tar.Reader, hdr *tar.Header, cleaned string, isLink, isChanged bool) error {
+	if isLink {
+		return fmt.Errorf("guardrail rejected symlink %q", cleaned)
+	}
+	if !isAllowedCompoundAgentPath(cleaned) {
+		return fmt.Errorf("guardrail rejected disallowed file path(s): %s", cleaned)
+	}
+	if hdr.Typeflag != tar.TypeReg {
+		return fmt.Errorf("guardrail rejected non-regular file %q", cleaned)
+	}
+	if !isChanged {
+		return nil
+	}
+	content, err := io.ReadAll(io.LimitReader(tr, maxCompoundAgentDeltaBytes+1))
+	if err != nil {
+		return fmt.Errorf("guardrail rejected %s: read content: %w", cleaned, err)
+	}
+	if len(content) > maxCompoundAgentDeltaBytes {
+		return fmt.Errorf("guardrail rejected %s: exceeds maximum size of %d bytes", cleaned, maxCompoundAgentDeltaBytes)
+	}
+	return validateCompoundAgentMarkdownContent(cleaned, string(content))
+}
+
+func validateCompoundAgentMarkdownContent(relPath, content string) error {
+	if strings.Contains(content, "{{") || strings.Contains(content, "}}") {
+		return fmt.Errorf("guardrail rejected %s: plain Markdown agent delta must not contain Go template delimiters ({{ or }})", relPath)
+	}
+	return nil
 }
 
 func sanitizeCompoundExtraPath(rawPath string) (string, bool) {
@@ -744,8 +895,8 @@ func sanitizeCompoundExtraPath(rawPath string) (string, bool) {
 func isProtectedCompoundMetaPath(cleaned string) bool {
 	return cleaned == ".git" ||
 		strings.HasPrefix(cleaned, ".git/") ||
-		cleaned == ".hatchery" ||
-		strings.HasPrefix(cleaned, ".hatchery/")
+		cleaned == compoundProjectHatcheryDir ||
+		strings.HasPrefix(cleaned, compoundProjectHatcheryDir+"/")
 }
 
 func isAllowedCompoundPathWithExtras(rawPath, extraAllowed, evalTasksDir string) bool {
@@ -766,15 +917,19 @@ func isAllowedCompoundPathWithExtras(rawPath, extraAllowed, evalTasksDir string)
 }
 
 func isAllowedCompoundPath(rawPath string) bool {
-	trimmed := strings.TrimSpace(strings.ReplaceAll(rawPath, `\`, "/"))
-	if trimmed == "" || strings.HasPrefix(trimmed, "/") || slices.Contains(strings.Split(trimmed, "/"), "..") {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.HasSuffix(trimmed, "/") || strings.ContainsAny(trimmed, "\\\x00") {
+		return false
+	}
+	if slices.Contains(strings.Split(trimmed, "/"), "..") {
 		return false
 	}
 	cleaned := path.Clean(trimmed)
-	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+	if cleaned == "." || !fs.ValidPath(cleaned) {
 		return false
 	}
 	return isAllowedExactOrDirCompoundPath(cleaned) ||
+		isAllowedCompoundAgentPath(cleaned) ||
 		isAllowedSingleLevelCompoundFile(cleaned, "prompts/", "", ".tmpl") ||
 		isAllowedSingleLevelCompoundFile(cleaned, "scripts/", "check-", ".sh")
 }

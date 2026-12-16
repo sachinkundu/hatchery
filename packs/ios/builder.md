@@ -1,0 +1,22 @@
+## iOS Platform Pack — Builder Guide (macOS / Xcode / Simulator)
+
+- **Unit-first CI pyramid (`ci_mode: forge`):**
+  - Cover domain logic, persistence, validation, navigation state, and view-model/rendering behavior with fast deterministic unit tests. Do NOT add or maintain flaky XCUITest suites unless the repository's `AGENTS.md` and CI explicitly require them.
+  - Run `make generate` when project files need regeneration, iterate with `make check-fast` plus targeted unit classes (`-only-testing:<Target>/<TestClass>`), and do NOT run the full repo-wide `make check` locally when `ci_mode: forge` (Forge CI runs the full authoritative suite in `ci-and-fix`).
+- **Warm `DerivedData` reuse:**
+  - Always pass `-derivedDataPath "${HATCHERY_IOS_DERIVED_DATA_DIR:-${HATCHERY_CACHE_DIR:-$TMPDIR}/DerivedData}" CODE_SIGNING_ALLOWED=NO` to `xcodebuild` builds and tests so incremental compiles stay warm and `xcuserdata/` stays out of Git (`git status --porcelain` remains clean).
+- **Single-Simulator locking & UDID resolution:**
+  - Wrap every Simulator build/boot/install/launch/capture flow in `/usr/bin/lockf -k -t 1800 "${HATCHERY_IOS_SIM_LOCK:-/tmp/hatchery-ios-sim.lock}"` so `com.hatchery.ios-worker` and Forgejo macOS runners serialize cleanly onto the single Simulator.
+  - Honor `"$HATCHERY_IOS_SIM_UDID"` when set; otherwise pick an already-booted or available iPhone Simulator UDID and boot it with `xcrun simctl boot "$UDID" 2>/dev/null || true && xcrun simctl bootstatus "$UDID" -b`.
+- **Live interactive Simulator probing with `axe`:**
+  - Prefer `axe` (`axe describe-ui`, `axe tap`, `axe swipe`, `axe touch` / long-press, `axe type`) alongside `xcrun simctl` to inspect the live accessibility tree and drive real UI interactions in `<1s` without creating throwaway XCUITest targets or projects.
+- **Visual demo harness (`$HATCHERY_SCRATCH_DIR/demo/run.sh`):**
+  - Keep `$HATCHERY_SCRATCH_DIR/demo/run.sh` POSIX `sh`-compatible (`sh -n`), double-quote all paths, and honor `$HATCHERY_IOS_SIM_LOCK`, `$HATCHERY_IOS_DERIVED_DATA_DIR`, and `$HATCHERY_IOS_SIM_UDID`. Never copy scratch artifacts into the Git repository.
+  - Capture change-scoped `.png` stills via `xcrun simctl io "$UDID" screenshot "$HATCHERY_SCRATCH_DIR/demo/assets/<slug>.png"` and downscale Retina 3x images with `sips -Z 1280 "$HATCHERY_SCRATCH_DIR/demo/assets/<slug>.png" >/dev/null`.
+  - For planned SwiftUI motion clips, record via `xcrun simctl io "$UDID" recordVideo` and transcode into `"$HATCHERY_SCRATCH_DIR/demo/assets/<slug>-motion.webp"` (`<= 8 MiB`, embedded as `![Caption](assets/<slug>-motion.webp)` in `$HATCHERY_SCRATCH_DIR/demo/demo.md`):
+    - Use `ffmpeg -vcodec libwebp -loop 0 -r 24 -q:v 75 -an` when `ffmpeg -hide_banner -encoders` supports `libwebp`.
+    - Otherwise extract scaled PNG frames with `ffmpeg` (`-vf "fps=24,scale=590:-2"`) and assemble with `img2webp -loop 0 -d 42 -lossy -q 75`.
+    - Keep SwiftUI/UIKit animations enabled when recording motion clips (opt out of any UI-test `UIView.setAnimationsEnabled(false)` shortcut via the repo's keep-animations env flag or by launching the app directly).
+- **Fail-fast guardrails for scratch `xcodebuild test` fallbacks:**
+  - Avoid throwaway XCUITest harnesses — use `axe` + `xcrun simctl` first.
+  - If you ever fall back to a temporary scratch `xcodebuild test` command, you **MUST** pass `-test-timeouts-enabled YES -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 90` and strictly bound all scroll, wait, and retry loops (never write unbounded `while` loops waiting on UI elements). Export or prefix any `TEST_RUNNER_*` env vars *before* `xcodebuild` (never as CLI arguments after `xcodebuild`).

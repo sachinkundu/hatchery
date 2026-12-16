@@ -40,7 +40,7 @@ Review feedback to address:
 {{- verifyCommandsBlock .CIMode .FastVerifyCommand .VerifyCommand }}
 
 Starting from the workspace on branch `{{ .Branch }}` containing the failing regression test, implement the minimal root-cause fix:
-1. **Minimal root-cause fix (TDD Green Phase):** Read `AGENTS.md` and `architecture.md` (if present) to follow repository conventions. Implement the **smallest, cleanest root-cause fix** that resolves the underlying defect{{ if .Feedback }} and addresses every item in the review feedback{{ end }}. Do **NOT** mask symptoms, swallow errors, hardcode test-only special cases, or skip, weaken, or delete the regression test{{ if .ReproTestPath }} (`{{ .ReproTestPath }}`){{ end }} or existing tests.
+1. **Minimal root-cause fix (TDD Green Phase):** Read `AGENTS.md` and `architecture.md` (if present) to follow repository conventions. Implement the **smallest, cleanest root-cause fix** that resolves the underlying defect{{ if .Feedback }} and addresses every item in the review feedback{{ end }}. {{ testingPolicy }} Do **NOT** mask symptoms, swallow errors, hardcode test-only special cases, or skip, weaken, or delete the regression test{{ if .ReproTestPath }} (`{{ .ReproTestPath }}`){{ end }} or existing tests.
 2. **OpenSpec spec awareness (no `openspec/changes/` ceremony):**
    - Do **NOT** create `openspec/changes/<id>/` (`proposal.md`, `design.md`, or `tasks.md`).
    - If `openspec/specs/` exists in the repository and this bug exposed an underspecified edge case or missing invariant, update the relevant `openspec/specs/<capability>/spec.md` in-place with a `Scenario:` covering the behavior and verify `openspec validate --all --strict` passes.

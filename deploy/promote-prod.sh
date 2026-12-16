@@ -21,7 +21,7 @@ Usage: promote-prod.sh [options]
 Verify Production has zero active Hatchet workflow runs and zero active
 Firecracker microVMs, snapshot current Production into HATCHERY_PREV_DIR,
 atomically swap exact Staging bytes (hatchery, hatchery-linear, prompts/,
-optional evals/, VERSION) into HATCHERY_PROD_DIR without recompiling, restart
+optional packs/, optional evals/, VERSION) into HATCHERY_PROD_DIR without recompiling, restart
 hatchery.service and hatchery-linear.service, and verify /healthz.
 
 Options:
@@ -488,7 +488,7 @@ sync_dir() {
 
   if command -v rsync >/dev/null 2>&1; then
     mkdir -p "$dst"
-    local -a rsync_args=(-a --delete)
+    local -a rsync_args=(-a -c --delete)
     local excl
     for excl in "$@"; do
       rsync_args+=("--exclude=${excl}")
@@ -969,6 +969,10 @@ validate_staging_artifacts
 STAGING_VERSION="$(head -n 1 "${STAGING_DIR}/VERSION" | tr -d '\r\n')"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
+  packs_plan="skipped (absent in staging)"
+  if [[ -d "${STAGING_DIR}/packs" ]]; then
+    packs_plan="${STAGING_DIR}/packs/ -> ${PROD_DIR}/packs/"
+  fi
   evals_plan="skipped (absent in staging)"
   if [[ -d "${STAGING_DIR}/evals" ]]; then
     evals_plan="${STAGING_DIR}/evals/ -> ${PROD_DIR}/evals/ (preserving runtime caches)"
@@ -979,8 +983,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   staging_version: ${STAGING_VERSION}
   prod_dir:        ${PROD_DIR}
   prev_dir:        ${PREV_DIR}
-  snapshot:        ${PROD_DIR}/{hatchery,hatchery-linear,prompts,VERSION} -> ${PREV_DIR}/
+  snapshot:        ${PROD_DIR}/{hatchery,hatchery-linear,prompts,packs,VERSION} -> ${PREV_DIR}/
   prompts_sync:    ${STAGING_DIR}/prompts/ -> ${PROD_DIR}/prompts/
+  packs_sync:      ${packs_plan}
   evals_sync:      ${evals_plan}
   hatchery:        ${STAGING_DIR}/hatchery -> ${PROD_DIR}/hatchery.next -> ${PROD_DIR}/hatchery
   hatchery-linear: ${STAGING_DIR}/hatchery-linear -> ${PROD_DIR}/hatchery-linear.next -> ${PROD_DIR}/hatchery-linear
@@ -1028,6 +1033,9 @@ if [[ "$SKIP_SNAPSHOT" -eq 0 ]]; then
   if [[ -d "${PROD_DIR}/prompts" ]]; then
     sync_dir "${PROD_DIR}/prompts" "${PREV_STAGE_NEXT}/prompts"
   fi
+  if [[ -d "${PROD_DIR}/packs" ]]; then
+    sync_dir "${PROD_DIR}/packs" "${PREV_STAGE_NEXT}/packs"
+  fi
   if [[ -d "${PROD_DIR}/evals" ]]; then
     sync_dir "${PROD_DIR}/evals" "${PREV_STAGE_NEXT}/evals" \
       "/.venv/" \
@@ -1073,6 +1081,11 @@ fi
 
 printf 'Syncing prompts/ from %s to %s...\n' "$STAGING_DIR" "$PROD_DIR"
 sync_dir "${STAGING_DIR}/prompts" "${PROD_DIR}/prompts" || die_post_swap "failed to sync prompts/"
+
+if [[ -d "${STAGING_DIR}/packs" ]]; then
+  printf 'Syncing packs/ from %s to %s...\n' "$STAGING_DIR" "$PROD_DIR"
+  sync_dir "${STAGING_DIR}/packs" "${PROD_DIR}/packs" || die_post_swap "failed to sync packs/"
+fi
 
 if [[ -d "${STAGING_DIR}/evals" ]]; then
   printf 'Syncing evals/ from %s to %s...\n' "$STAGING_DIR" "$PROD_DIR"

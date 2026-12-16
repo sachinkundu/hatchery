@@ -521,7 +521,7 @@ func reviseCompoundTarget(
 		HasEvalsDir:         hasEvalsDir,
 		IsHatcheryRepo:      isHatcheryRepo,
 		EvalFeedback:        evalFeedback,
-		IOSUIDesignEnabled:  cfg.UIDesign.HasIOSMobbinUIDesign(),
+		UIDesignEnabled:     cfg.UIDesign.IsEnabled(),
 		DesignSystemPath:    designSystemPath,
 		PRNumber:            state.PRNumber,
 		PRFeedback:          state.Feedback,
@@ -636,7 +636,7 @@ func buildCompoundReviseCheckoutCommand(cloneURL, baseBranch, compoundBranch, au
 		fmt.Sprintf(`if [ -d %s ] && find %s -maxdepth 2 -name task.toml -type f 2>/dev/null | grep -q .; then echo "HAS_EVALS_DIR=true"; else echo "HAS_EVALS_DIR=false"; fi`, workflowrt.ShellQuote(tasksDir), workflowrt.ShellQuote(tasksDir)),
 		`if [ -d prompts ] && [ -d internal/prompts ]; then echo "IS_HATCHERY_REPO=true"; else echo "IS_HATCHERY_REPO=false"; fi`,
 		`echo "COMPOUND_DIFF_START"`,
-		fmt.Sprintf(`git diff %s..HEAD | head -c 24000`, workflowrt.ShellQuote(baseRef)),
+		fmt.Sprintf(`git diff --no-renames %s..HEAD | head -c 24000`, workflowrt.ShellQuote(baseRef)),
 		`echo ""`,
 		`echo "COMPOUND_DIFF_END"`,
 	}
@@ -712,7 +712,7 @@ func inspectReviseCompoundChanges(
 	}
 
 	changedFiles, netDelta, baselineTar, candidateTar := parseCompoundInspectOutput(stdout)
-	if err := validateCompoundChangesForProjectWithEvalDir(changedFiles, netDelta, in.MaxNetAgentsMDLines, cfg.UIDesign, evalTasksDir); err != nil {
+	if err := validateCompoundInspection(changedFiles, netDelta, in.MaxNetAgentsMDLines, cfg.UIDesign, evalTasksDir, candidateTar); err != nil {
 		return fmt.Errorf("revise-compound %s: %w", target.Repo, err)
 	}
 	state.ReplyOnly = false

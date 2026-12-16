@@ -103,45 +103,48 @@ func (n Name) Filename() string {
 
 // ProposerData holds variables for proposer.tmpl (explore & write proposal.md).
 type ProposerData struct {
-	IssueID            string
-	Title              string
-	IssueDescription   string
-	IssueComments      string
-	IssueLinks         string
-	Repo               string
-	BaseBranch         string
-	ProposalBranch     string
-	ChangeID           string
-	ChangeDir          string
-	CodeRunner         string
-	VerifyCommand      string
-	Feedback           string
-	IOSUIDesignEnabled bool
-	DesignSystemPath   string
-	ScreensPath        string
-	MobbinCollections  []string
-	MockupViewport     string
+	PackContext
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	IssueComments     string
+	IssueLinks        string
+	Repo              string
+	BaseBranch        string
+	ProposalBranch    string
+	ChangeID          string
+	ChangeDir         string
+	CodeRunner        string
+	VerifyCommand     string
+	Feedback          string
+	UIDesignEnabled   bool
+	DesignSystemPath  string
+	ScreensPath       string
+	MobbinCollections []string
+	MockupViewport    string
 }
 
 // ProposalReviewerData holds variables for proposal_reviewer.tmpl.
 type ProposalReviewerData struct {
-	IssueID            string
-	Title              string
-	IssueDescription   string
-	IssueComments      string
-	IssueLinks         string
-	BaseBranch         string
-	ChangeID           string
-	ChangeDir          string
-	IOSUIDesignEnabled bool
-	DesignSystemPath   string
-	ScreensPath        string
-	MobbinCollections  []string
-	MockupViewport     string
+	PackContext
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	IssueComments     string
+	IssueLinks        string
+	BaseBranch        string
+	ChangeID          string
+	ChangeDir         string
+	UIDesignEnabled   bool
+	DesignSystemPath  string
+	ScreensPath       string
+	MobbinCollections []string
+	MockupViewport    string
 }
 
 // DesignerData holds variables for designer.tmpl (write design.md from repo architecture).
 type DesignerData struct {
+	PackContext
 	IssueID            string
 	Title              string
 	IssueDescription   string
@@ -155,7 +158,7 @@ type DesignerData struct {
 	CodeRunner         string
 	VerifyCommand      string
 	Feedback           string
-	IOSUIDesignEnabled bool
+	UIDesignEnabled    bool
 	DesignSystemPath   string
 	ScreensPath        string
 	MobbinCollections  []string
@@ -165,6 +168,7 @@ type DesignerData struct {
 
 // DesignReviewerData holds variables for design_reviewer.tmpl.
 type DesignReviewerData struct {
+	PackContext
 	IssueID            string
 	Title              string
 	IssueDescription   string
@@ -173,7 +177,7 @@ type DesignReviewerData struct {
 	BaseBranch         string
 	ChangeID           string
 	ChangeDir          string
-	IOSUIDesignEnabled bool
+	UIDesignEnabled    bool
 	DesignSystemPath   string
 	ScreensPath        string
 	MobbinCollections  []string
@@ -183,6 +187,7 @@ type DesignReviewerData struct {
 
 // SpecTasksData holds variables for spec_tasks.tmpl (write specs/** and tasks.md).
 type SpecTasksData struct {
+	PackContext
 	IssueID            string
 	Title              string
 	IssueDescription   string
@@ -193,9 +198,11 @@ type SpecTasksData struct {
 	ChangeID           string
 	ChangeDir          string
 	CodeRunner         string
+	CIMode             string
 	VerifyCommand      string
+	FastVerifyCommand  string
 	Feedback           string
-	IOSUIDesignEnabled bool
+	UIDesignEnabled    bool
 	DesignSystemPath   string
 	ScreensPath        string
 	MobbinCollections  []string
@@ -205,6 +212,7 @@ type SpecTasksData struct {
 
 // SpecTasksReviewerData holds variables for spec_tasks_reviewer.tmpl.
 type SpecTasksReviewerData struct {
+	PackContext
 	IssueID            string
 	Title              string
 	IssueDescription   string
@@ -213,7 +221,7 @@ type SpecTasksReviewerData struct {
 	BaseBranch         string
 	ChangeID           string
 	ChangeDir          string
-	IOSUIDesignEnabled bool
+	UIDesignEnabled    bool
 	DesignSystemPath   string
 	ScreensPath        string
 	MobbinCollections  []string
@@ -223,6 +231,7 @@ type SpecTasksReviewerData struct {
 
 // DemoPlannerData holds variables for demo_planner.tmpl (independent end-user demo plan).
 type DemoPlannerData struct {
+	PackContext
 	IssueID                  string
 	Title                    string
 	IssueDescription         string
@@ -234,7 +243,7 @@ type DemoPlannerData struct {
 	ChangeDir                string
 	CodeRunner               string
 	Feedback                 string
-	IOSUIDesignEnabled       bool
+	UIDesignEnabled          bool
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
@@ -245,6 +254,7 @@ type DemoPlannerData struct {
 
 // ImplementerData holds variables for implementer.tmpl (apply-change over tasks.md + demo-plan.md).
 type ImplementerData struct {
+	PackContext
 	IssueID                  string
 	Title                    string
 	IssueDescription         string
@@ -260,7 +270,7 @@ type ImplementerData struct {
 	FastVerifyCommand        string
 	Branch                   string
 	BaseBranch               string
-	IOSUIDesignEnabled       bool
+	UIDesignEnabled          bool
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
@@ -272,25 +282,29 @@ type ImplementerData struct {
 
 // CodeReviewerData holds variables for code_reviewer.tmpl (multi-agent review subsystem over PR patch).
 type CodeReviewerData struct {
-	IssueID          string
-	Title            string
-	IssueDescription string
-	IssueComments    string
-	IssueLinks       string
-	Repo             string
-	PRNumber         int
-	PRURL            string
-	HeadSHA          string
-	ChangeID         string
-	ChangeDir        string
-	Branch           string
-	BaseBranch       string
-	Cycle            int
-	FastTrack        bool
+	PackContext
+	IssueID           string
+	Title             string
+	IssueDescription  string
+	IssueComments     string
+	IssueLinks        string
+	Repo              string
+	PRNumber          int
+	PRURL             string
+	HeadSHA           string
+	ChangeID          string
+	ChangeDir         string
+	Branch            string
+	BaseBranch        string
+	CIMode            string
+	FastVerifyCommand string
+	Cycle             int
+	FastTrack         bool
 }
 
 // DemoVerifierData holds variables for demo_verifier.tmpl (multimodal clean-slate demo verifier).
 type DemoVerifierData struct {
+	PackContext
 	IssueID                  string
 	Title                    string
 	IssueDescription         string
@@ -303,7 +317,7 @@ type DemoVerifierData struct {
 	ChangeDir                string
 	CodeRunner               string
 	Cycle                    int
-	IOSUIDesignEnabled       bool
+	UIDesignEnabled          bool
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
@@ -314,6 +328,7 @@ type DemoVerifierData struct {
 
 // ArchiverData holds variables for archiver.tmpl (post-PR-approval openspec archive-change on BaseBranch).
 type ArchiverData struct {
+	PackContext
 	IssueID    string
 	Title      string
 	Repo       string
@@ -325,6 +340,7 @@ type ArchiverData struct {
 
 // CIFixerData holds variables for ci_fixer.tmpl.
 type CIFixerData struct {
+	PackContext
 	IssueID           string
 	Title             string
 	ChangeID          string
@@ -342,6 +358,7 @@ type CIFixerData struct {
 
 // PRFeedbackData holds variables for pr_feedback.tmpl.
 type PRFeedbackData struct {
+	PackContext
 	IssueID                  string
 	Title                    string
 	IssueDescription         string
@@ -360,7 +377,7 @@ type PRFeedbackData struct {
 	CIMode                   string
 	VerifyCommand            string
 	FastVerifyCommand        string
-	IOSUIDesignEnabled       bool
+	UIDesignEnabled          bool
 	DesignSystemPath         string
 	MobbinCollections        []string
 	HasApprovedDesignMockups bool
@@ -371,6 +388,7 @@ type PRFeedbackData struct {
 
 // BugReproducerData holds variables for bug_reproducer.tmpl (OpenSpec-aware TDD red phase).
 type BugReproducerData struct {
+	PackContext
 	IssueID          string
 	Title            string
 	IssueDescription string
@@ -385,6 +403,7 @@ type BugReproducerData struct {
 
 // BugFixerData holds variables for bug_fixer.tmpl (minimal root-cause green phase).
 type BugFixerData struct {
+	PackContext
 	IssueID           string
 	Title             string
 	IssueDescription  string
@@ -405,6 +424,7 @@ type BugFixerData struct {
 
 // BugReviewerData holds variables for bug_reviewer.tmpl (multi-agent bug PR review orchestrator).
 type BugReviewerData struct {
+	PackContext
 	IssueID          string
 	Title            string
 	IssueDescription string
@@ -424,17 +444,21 @@ type BugReviewerData struct {
 
 // BugVerifierData holds variables for bug_verifier.tmpl (exploratory-flow Phase 1 Testing verification).
 type BugVerifierData struct {
-	Repo           string
-	BaseBranch     string
-	HeadSHA        string
-	SetupCommand   string
-	VerifyCommand  string
-	ExploreCommand string
-	IssuesJSON     string
+	PackContext
+	Repo              string
+	BaseBranch        string
+	HeadSHA           string
+	SetupCommand      string
+	CIMode            string
+	VerifyCommand     string
+	FastVerifyCommand string
+	ExploreCommand    string
+	IssuesJSON        string
 }
 
 // ExploratoryTesterData holds variables for exploratory_tester.tmpl (exploratory-flow Phase 2 adversarial QA).
 type ExploratoryTesterData struct {
+	PackContext
 	Repo                 string
 	BaseBranch           string
 	HeadSHA              string
@@ -442,7 +466,6 @@ type ExploratoryTesterData struct {
 	RecentChangesSummary string
 	CapabilitiesPath     string
 	CodeRunner           string
-	IOSAppExploration    bool
 	ScreensPath          string
 	DesignSystemPath     string
 	SetupCommand         string
@@ -456,6 +479,7 @@ type ExploratoryTesterData struct {
 // CompounderData holds variables for compounder.tmpl (compound-flow trace-driven repository compounding
 // and compound-revise human PR review iterations).
 type CompounderData struct {
+	PackContext
 	Repo                string
 	BaseBranch          string
 	CompoundBranch      string
@@ -466,7 +490,7 @@ type CompounderData struct {
 	DigestPath          string
 	DigestJSON          string
 	EvalFeedback        string
-	IOSUIDesignEnabled  bool
+	UIDesignEnabled     bool
 	DesignSystemPath    string
 	PRNumber            int
 	PRFeedback          string
@@ -476,6 +500,7 @@ type CompounderData struct {
 
 // FeedbackTriagerData holds variables for feedback_triager.tmpl (feedback-flow multimodal user feedback triage).
 type FeedbackTriagerData struct {
+	PackContext
 	Project            string
 	Repo               string
 	BaseBranch         string
@@ -501,6 +526,7 @@ type FeedbackTriagerData struct {
 
 // EpicPlannerData holds variables for epic_planner.tmpl (epic-launch read-only DAG & cross-slice scope planner).
 type EpicPlannerData struct {
+	PackContext
 	EpicID          string
 	EpicTitle       string
 	EpicDescription string
@@ -580,13 +606,12 @@ func NewRenderer(loader Loader) (*Renderer, error) {
 	return &Renderer{
 		loader: loader,
 		funcs: template.FuncMap{
-			"truncate":                 truncateText,
-			"humanWritingStyle":        humanWritingStyle,
-			"reviewSummaryStyle":       reviewSummaryStyle,
-			"testingPolicy":            testingPolicy,
-			"verifyCommandsBlock":      verifyCommandsBlock,
-			"localVerifyPolicy":        localVerifyPolicy,
-			"iosSimMotionCaptureRules": iosSimMotionCaptureRules,
+			"truncate":            truncateText,
+			"humanWritingStyle":   humanWritingStyle,
+			"reviewSummaryStyle":  reviewSummaryStyle,
+			"testingPolicy":       testingPolicy,
+			"verifyCommandsBlock": verifyCommandsBlock,
+			"localVerifyPolicy":   localVerifyPolicy,
 		},
 	}, nil
 }
@@ -642,7 +667,11 @@ func (r *Renderer) Render(name Name, data any) (string, error) {
 	if err := tmpl.Execute(&buf, data); err != nil {
 		return "", fmt.Errorf("render prompt template %q: %w", name, err)
 	}
-	return strings.TrimSpace(buf.String()), nil
+	rendered := strings.TrimSpace(buf.String())
+	if provider, ok := data.(packContextProvider); ok {
+		return composePrompt(rendered, provider.packContext()), nil
+	}
+	return rendered, nil
 }
 
 // TemplateSHA256 returns the lowercase hex SHA-256 digest of the raw named prompt template.

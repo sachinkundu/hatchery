@@ -23,6 +23,17 @@ const (
 	EnvStaging = "staging"
 )
 
+// Project platform pack identifiers used for platform-aware prompt, runner, and capability routing.
+const (
+	PlatformDefault = "default"
+	PlatformIOS     = "ios"
+)
+
+// ValidPlatforms returns the supported project platform identifiers in canonical order.
+func ValidPlatforms() []string {
+	return []string{PlatformDefault, PlatformIOS}
+}
+
 // UI/UX design configuration constants for platform/provider routing and mockup rendering.
 const (
 	UIPlatformIOS         = "ios"
@@ -153,23 +164,43 @@ type UIDesignConfig struct {
 	MockupViewport    string   `json:"mockup_viewport,omitempty"`
 }
 
+// IsEnabled reports whether UI design is enabled and not explicitly disabled via provider "none".
+func (u UIDesignConfig) IsEnabled() bool {
+	return u.Enabled && strings.ToLower(strings.TrimSpace(u.Provider)) != UIProviderNone
+}
+
 // EffectiveProvider returns the normalized UI design provider, defaulting to "mobbin"
 // when enabled for iOS or "none" otherwise.
 func (u UIDesignConfig) EffectiveProvider() string {
+	return u.EffectiveProviderForPlatform(u.Platform)
+}
+
+// EffectiveProviderForPlatform returns the normalized UI design provider for the given
+// project platform, defaulting to "mobbin" when enabled on iOS or "none" otherwise.
+// When u.Platform is set, it takes precedence over projectPlatform.
+func (u UIDesignConfig) EffectiveProviderForPlatform(projectPlatform string) string {
 	if provider := strings.ToLower(strings.TrimSpace(u.Provider)); provider != "" {
 		return provider
 	}
-	if u.Enabled && strings.EqualFold(strings.TrimSpace(u.Platform), UIPlatformIOS) {
+	platform := strings.ToLower(strings.TrimSpace(u.Platform))
+	if platform == "" {
+		platform = strings.ToLower(strings.TrimSpace(projectPlatform))
+	}
+	if u.Enabled && platform == UIPlatformIOS {
 		return UIProviderMobbin
 	}
 	return UIProviderNone
 }
 
-// HasIOSMobbinUIDesign reports whether the iOS Mobbin UI/UX designer flow is enabled.
-func (u UIDesignConfig) HasIOSMobbinUIDesign() bool {
-	return u.Enabled &&
-		strings.EqualFold(strings.TrimSpace(u.Platform), UIPlatformIOS) &&
-		u.EffectiveProvider() == UIProviderMobbin
+// HasMobbinUIDesign reports whether UI design is enabled with the Mobbin provider.
+func (u UIDesignConfig) HasMobbinUIDesign() bool {
+	return u.Enabled && u.EffectiveProvider() == UIProviderMobbin
+}
+
+// HasMobbinUIDesignForPlatform reports whether UI design is enabled with the Mobbin
+// provider when resolved against projectPlatform.
+func (u UIDesignConfig) HasMobbinUIDesignForPlatform(projectPlatform string) bool {
+	return u.Enabled && u.EffectiveProviderForPlatform(projectPlatform) == UIProviderMobbin
 }
 
 // EffectiveViewport returns the configured mockup viewport or DefaultMockupViewport ("393x852").
@@ -272,6 +303,7 @@ type ProjectConfig struct {
 	Models            map[string]string `json:"models,omitempty"`
 	BotUsername       string            `json:"bot_username,omitempty"`
 	GitAuthor         GitAuthorConfig   `json:"git_author,omitzero"`
+	Platform          string            `json:"platform,omitempty"`            // "default" (default) or "ios"
 	CodeRunner        string            `json:"code_runner,omitempty"`         // "firecracker" (default) or "macos"
 	CIMode            string            `json:"ci_mode,omitempty"`             // "forge" (default) or "local"
 	Env               string            `json:"env,omitempty"`                 // "prod" (default) or "staging"
@@ -293,6 +325,21 @@ func (p ProjectConfig) EffectiveEnv() string {
 		return EnvStaging
 	}
 	return EnvProd
+}
+
+// EffectivePlatform returns the normalized platform identifier for a project.
+// Explicit ProjectConfig.Platform takes precedence; otherwise it infers "ios"
+// when code_runner is "macos" or ui_design.platform is "ios", falling back to
+// PlatformDefault ("default").
+func (p ProjectConfig) EffectivePlatform() string {
+	if plat := strings.ToLower(strings.TrimSpace(p.Platform)); plat != "" {
+		return plat
+	}
+	if strings.EqualFold(strings.TrimSpace(p.CodeRunner), "macos") ||
+		strings.EqualFold(strings.TrimSpace(p.UIDesign.Platform), UIPlatformIOS) {
+		return PlatformIOS
+	}
+	return PlatformDefault
 }
 
 type projectRegistryFile struct {
@@ -373,7 +420,7 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 		return ProjectConfig{}, err
 	}
 	cfg.Compound = compoundCfg
-	uiDesign, err := resolveUIDesignConfig(name, cfg.UIDesign)
+	uiDesign, err := resolveUIDesignConfig(name, cfg.EffectivePlatform(), cfg.UIDesign)
 	if err != nil {
 		return ProjectConfig{}, err
 	}
@@ -387,6 +434,10 @@ func resolveProjectConfig(name string, cfg ProjectConfig, hosts map[string]GitHo
 }
 
 func resolveProjectRunnerFields(name string, cfg *ProjectConfig) error {
+	cfg.Platform = strings.ToLower(strings.TrimSpace(cfg.Platform))
+	if cfg.Platform != "" && !slices.Contains(ValidPlatforms(), cfg.Platform) {
+		return fmt.Errorf("linear: project %q has unsupported platform %q (valid: %s)", name, cfg.Platform, strings.Join(ValidPlatforms(), ", "))
+	}
 	cfg.CodeRunner = strings.ToLower(strings.TrimSpace(cfg.CodeRunner))
 	if cfg.CodeRunner != "" && cfg.CodeRunner != "firecracker" && cfg.CodeRunner != "macos" {
 		return fmt.Errorf("linear: project %q has unsupported code_runner %q", name, cfg.CodeRunner)
@@ -472,21 +523,9 @@ func resolveExploratoryConfig(name string, exp ExploratoryConfig) (ExploratoryCo
 	return exp, nil
 }
 
-func resolveUIDesignConfig(name string, ui UIDesignConfig) (UIDesignConfig, error) {
-	ui.Platform = strings.ToLower(strings.TrimSpace(ui.Platform))
-	ui.Provider = strings.ToLower(strings.TrimSpace(ui.Provider))
-
-	if err := validateUIPlatform(name, ui.Platform); err != nil {
+func resolveUIDesignConfig(name, projectPlatform string, ui UIDesignConfig) (UIDesignConfig, error) {
+	if err := resolveUIDesignPlatformAndProvider(name, projectPlatform, &ui); err != nil {
 		return UIDesignConfig{}, err
-	}
-	if err := validateUIProvider(name, ui.Provider); err != nil {
-		return UIDesignConfig{}, err
-	}
-	if ui.Provider == UIProviderMobbin && ui.Platform != UIPlatformIOS {
-		return UIDesignConfig{}, fmt.Errorf("linear: project %q ui_design provider %q is only supported for platform %q", name, UIProviderMobbin, UIPlatformIOS)
-	}
-	if ui.Enabled && ui.Platform != UIPlatformIOS && ui.Provider != UIProviderNone {
-		return UIDesignConfig{}, fmt.Errorf("linear: project %q ui_design provider %q is only supported for platform %q", name, UIProviderMobbin, UIPlatformIOS)
 	}
 
 	designSystemPath, err := validateRelativeRepoPath(name, "design_system_path", ui.DesignSystemPath)
@@ -510,6 +549,37 @@ func resolveUIDesignConfig(name string, ui UIDesignConfig) (UIDesignConfig, erro
 	ui.MockupViewport = viewport
 
 	return ui, nil
+}
+
+func resolveUIDesignPlatformAndProvider(name, projectPlatform string, ui *UIDesignConfig) error {
+	ui.Platform = strings.ToLower(strings.TrimSpace(ui.Platform))
+	ui.Provider = strings.ToLower(strings.TrimSpace(ui.Provider))
+
+	if err := validateUIPlatform(name, ui.Platform); err != nil {
+		return err
+	}
+	if err := validateUIProvider(name, ui.Provider); err != nil {
+		return err
+	}
+	effectivePlatform := ui.Platform
+	if effectivePlatform == "" {
+		effectivePlatform = projectPlatform
+	}
+	if ui.Provider == UIProviderMobbin && effectivePlatform != UIPlatformIOS {
+		return fmt.Errorf("linear: project %q ui_design provider %q is only supported for platform %q", name, UIProviderMobbin, UIPlatformIOS)
+	}
+	if ui.Enabled && effectivePlatform != UIPlatformIOS && ui.Provider != UIProviderNone {
+		return fmt.Errorf("linear: project %q ui_design provider %q is only supported for platform %q", name, UIProviderMobbin, UIPlatformIOS)
+	}
+	if ui.Enabled {
+		if ui.Platform == "" && effectivePlatform != "" && validateUIPlatform(name, effectivePlatform) == nil {
+			ui.Platform = effectivePlatform
+		}
+		if ui.Provider == "" {
+			ui.Provider = ui.EffectiveProviderForPlatform(effectivePlatform)
+		}
+	}
+	return nil
 }
 
 func validateUIPlatform(name, platform string) error {

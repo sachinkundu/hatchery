@@ -11,7 +11,7 @@
   "ChangeDir": "openspec/changes/habit-streak-sheet",
   "CodeRunner": "macos",
   "Cycle": 1,
-  "IOSUIDesignEnabled": true,
+  "UIDesignEnabled": true,
   "DesignSystemPath": "docs/design-system.md",
   "MobbinCollections": ["Polestr UI & Motion References"],
   "HasApprovedDesignMockups": true

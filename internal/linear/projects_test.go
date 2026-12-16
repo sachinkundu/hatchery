@@ -401,8 +401,8 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 	if zero.EffectiveProvider() != UIProviderNone {
 		t.Fatalf("zero EffectiveProvider() = %q, want %q", zero.EffectiveProvider(), UIProviderNone)
 	}
-	if zero.HasIOSMobbinUIDesign() {
-		t.Fatal("zero HasIOSMobbinUIDesign() = true, want false")
+	if zero.HasMobbinUIDesign() {
+		t.Fatal("zero HasMobbinUIDesign() = true, want false")
 	}
 	if zero.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("zero EffectiveViewport() = %q, want %q", zero.EffectiveViewport(), DefaultMockupViewport)
@@ -413,8 +413,8 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 	if got := (UIDesignConfig{Enabled: true, Platform: "  IOS  "}).EffectiveProvider(); got != UIProviderMobbin {
 		t.Fatalf("ios defaulted EffectiveProvider() = %q, want %q", got, UIProviderMobbin)
 	}
-	if !(UIDesignConfig{Enabled: true, Platform: "  IOS  "}).HasIOSMobbinUIDesign() {
-		t.Fatal("expected enabled iOS config with omitted provider to have HasIOSMobbinUIDesign() == true")
+	if !(UIDesignConfig{Enabled: true, Platform: "  IOS  "}).HasMobbinUIDesign() {
+		t.Fatal("expected enabled iOS config with omitted provider to have HasMobbinUIDesign() == true")
 	}
 
 	raw := `{
@@ -497,12 +497,12 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 	}
 
 	omitted := projects["omitted"].UIDesign
-	if omitted.HasIOSMobbinUIDesign() || omitted.EffectiveProvider() != UIProviderNone || omitted.EffectiveViewport() != DefaultMockupViewport {
+	if omitted.HasMobbinUIDesign() || omitted.EffectiveProvider() != UIProviderNone || omitted.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("unexpected omitted ui_design: %+v", omitted)
 	}
 
 	iosFull := projects["ios-full"].UIDesign
-	if !iosFull.HasIOSMobbinUIDesign() || iosFull.Platform != UIPlatformIOS || iosFull.Provider != UIProviderMobbin {
+	if !iosFull.HasMobbinUIDesign() || iosFull.Platform != UIPlatformIOS || iosFull.Provider != UIProviderMobbin {
 		t.Fatalf("unexpected ios-full ui_design: %+v", iosFull)
 	}
 	if iosFull.DesignSystemPath != "docs/design-system.md" || iosFull.ScreensPath != "docs/screens.md" {
@@ -517,7 +517,7 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 	}
 
 	iosDef := projects["ios-default-provider"].UIDesign
-	if !iosDef.HasIOSMobbinUIDesign() || iosDef.EffectiveProvider() != UIProviderMobbin || iosDef.EffectiveViewport() != DefaultMockupViewport {
+	if !iosDef.HasMobbinUIDesign() || iosDef.EffectiveProvider() != UIProviderMobbin || iosDef.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("unexpected ios-default-provider ui_design: %+v", iosDef)
 	}
 	if iosDef.MobbinCollections != nil {
@@ -525,8 +525,8 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 	}
 
 	for _, name := range []string{"ios-provider-none", "ios-disabled", "web-disabled", "android-skip", "desktop-skip"} {
-		if projects[name].UIDesign.HasIOSMobbinUIDesign() {
-			t.Fatalf("project %q unexpectedly has HasIOSMobbinUIDesign() == true: %+v", name, projects[name].UIDesign)
+		if projects[name].UIDesign.HasMobbinUIDesign() {
+			t.Fatalf("project %q unexpectedly has HasMobbinUIDesign() == true: %+v", name, projects[name].UIDesign)
 		}
 	}
 	if projects["web-disabled"].UIDesign.Platform != "web" || projects["web-disabled"].UIDesign.EffectiveProvider() != UIProviderNone {
@@ -542,15 +542,15 @@ func TestProjectConfig_UIDesignValidationAndDefaults(t *testing.T) {
 		t.Fatalf("LoadProjectRegistry(deploy/projects.example.json): %v", err)
 	}
 	htUI := exampleProjects["hatchery-test"].UIDesign
-	if htUI.Enabled || htUI.Platform != "" || htUI.Provider != "" || htUI.HasIOSMobbinUIDesign() {
+	if htUI.Enabled || htUI.Platform != "" || htUI.Provider != "" || htUI.HasMobbinUIDesign() {
 		t.Fatalf("hatchery-test must remain without ui_design, got %+v", htUI)
 	}
 	iosTestUI := exampleProjects["hatchery-ios-test"].UIDesign
-	if !iosTestUI.HasIOSMobbinUIDesign() || iosTestUI.DesignSystemPath != "docs/design-system.md" || iosTestUI.ScreensPath != "docs/screens.md" || iosTestUI.EffectiveViewport() != DefaultMockupViewport {
+	if !iosTestUI.HasMobbinUIDesign() || iosTestUI.DesignSystemPath != "docs/design-system.md" || iosTestUI.ScreensPath != "docs/screens.md" || iosTestUI.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("unexpected hatchery-ios-test ui_design: %+v", iosTestUI)
 	}
 	polestrUI := exampleProjects["polestr"].UIDesign
-	if !polestrUI.HasIOSMobbinUIDesign() || polestrUI.DesignSystemPath != "docs/design/design-system.md" || polestrUI.ScreensPath != "docs/design/ui-design-and-interactions.md" || polestrUI.EffectiveViewport() != DefaultMockupViewport {
+	if !polestrUI.HasMobbinUIDesign() || polestrUI.DesignSystemPath != "docs/design/design-system.md" || polestrUI.ScreensPath != "docs/design/ui-design-and-interactions.md" || polestrUI.EffectiveViewport() != DefaultMockupViewport {
 		t.Fatalf("unexpected polestr ui_design: %+v", polestrUI)
 	}
 	if !slices.Equal(polestrUI.MobbinCollections, []string{"Polestr UI & Motion References"}) {
@@ -1097,6 +1097,292 @@ func TestCompoundConfig_ParseDefaultsAndValidation(t *testing.T) {
 			_, err := ParseProjectRegistry([]byte(`{"projects":{"p":` + tc.projectJSON + `}}`))
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestProjectConfig_PlatformValidationAndInference(t *testing.T) {
+	if got := ValidPlatforms(); !slices.Equal(got, []string{PlatformDefault, PlatformIOS}) {
+		t.Fatalf("ValidPlatforms() = %#v, want [%q %q]", got, PlatformDefault, PlatformIOS)
+	}
+	// Mutating the returned slice must not affect subsequent calls.
+	vp := ValidPlatforms()
+	vp[0] = "mutated"
+	if got := ValidPlatforms(); !slices.Equal(got, []string{PlatformDefault, PlatformIOS}) {
+		t.Fatalf("ValidPlatforms() mutated to %#v", got)
+	}
+
+	effectiveCases := []struct {
+		name string
+		cfg  ProjectConfig
+		want string
+	}{
+		{name: "zero config defaults to default", cfg: ProjectConfig{}, want: PlatformDefault},
+		{name: "explicit default", cfg: ProjectConfig{Platform: "default"}, want: PlatformDefault},
+		{name: "explicit ios normalized", cfg: ProjectConfig{Platform: "  IOS  "}, want: PlatformIOS},
+		{name: "explicit default overrides macos runner", cfg: ProjectConfig{Platform: "default", CodeRunner: "macos"}, want: PlatformDefault},
+		{name: "inferred ios from macos code_runner", cfg: ProjectConfig{CodeRunner: "macos"}, want: PlatformIOS},
+		{name: "inferred ios from mixed-case macos code_runner", cfg: ProjectConfig{CodeRunner: " MacOS "}, want: PlatformIOS},
+		{name: "inferred ios from ui_design platform", cfg: ProjectConfig{UIDesign: UIDesignConfig{Platform: "  ios "}}, want: PlatformIOS},
+		{name: "firecracker runner defaults to default", cfg: ProjectConfig{CodeRunner: "firecracker"}, want: PlatformDefault},
+	}
+	for _, tc := range effectiveCases {
+		if got := tc.cfg.EffectivePlatform(); got != tc.want {
+			t.Fatalf("%s: EffectivePlatform() = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	raw := `{
+		"projects": {
+			"omitted": {
+				"repo": "sachin/omitted",
+				"git_remote": "https://forgejo.local/sachin/omitted.git"
+			},
+			"explicit-default": {
+				"repo": "sachin/explicit-default",
+				"git_remote": "https://forgejo.local/sachin/explicit-default.git",
+				"platform": "  DEFAULT  "
+			},
+			"explicit-ios": {
+				"repo": "sachin/explicit-ios",
+				"git_remote": "https://forgejo.local/sachin/explicit-ios.git",
+				"platform": "  IOS  "
+			},
+			"inferred-macos": {
+				"repo": "sachin/inferred-macos",
+				"git_remote": "https://forgejo.local/sachin/inferred-macos.git",
+				"code_runner": "macos"
+			},
+			"inferred-ui-ios": {
+				"repo": "sachin/inferred-ui-ios",
+				"git_remote": "https://forgejo.local/sachin/inferred-ui-ios.git",
+				"ui_design": {
+					"enabled": true,
+					"platform": "ios"
+				}
+			},
+			"ios-project-minimal-ui": {
+				"repo": "sachin/ios-minimal-ui",
+				"git_remote": "https://forgejo.local/sachin/ios-minimal-ui.git",
+				"platform": "ios",
+				"ui_design": {
+					"enabled": true
+				}
+			}
+		}
+	}`
+	projects, err := ParseProjectRegistry([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseProjectRegistry: %v", err)
+	}
+
+	wantParsed := map[string]struct {
+		platform  string
+		effective string
+	}{
+		"omitted":                {platform: "", effective: PlatformDefault},
+		"explicit-default":       {platform: PlatformDefault, effective: PlatformDefault},
+		"explicit-ios":           {platform: PlatformIOS, effective: PlatformIOS},
+		"inferred-macos":         {platform: "", effective: PlatformIOS},
+		"inferred-ui-ios":        {platform: "", effective: PlatformIOS},
+		"ios-project-minimal-ui": {platform: PlatformIOS, effective: PlatformIOS},
+	}
+	for name, want := range wantParsed {
+		got, ok := projects[name]
+		if !ok {
+			t.Fatalf("missing parsed project %q", name)
+		}
+		if got.Platform != want.platform {
+			t.Fatalf("project %q Platform = %q, want %q", name, got.Platform, want.platform)
+		}
+		if got.EffectivePlatform() != want.effective {
+			t.Fatalf("project %q EffectivePlatform() = %q, want %q", name, got.EffectivePlatform(), want.effective)
+		}
+	}
+
+	// Project with platform: "ios" and ui_design: {"enabled": true} (without repeating ui_design.platform)
+	// persists resolved platform/provider so runtime helpers work without extra context.
+	minUI := projects["ios-project-minimal-ui"]
+	if !minUI.UIDesign.IsEnabled() {
+		t.Fatalf("ios-project-minimal-ui UIDesign.IsEnabled() = false, want true")
+	}
+	if minUI.UIDesign.Platform != UIPlatformIOS || minUI.UIDesign.Provider != UIProviderMobbin {
+		t.Fatalf("ios-project-minimal-ui UIDesign = (platform=%q, provider=%q), want (%q, %q)",
+			minUI.UIDesign.Platform, minUI.UIDesign.Provider, UIPlatformIOS, UIProviderMobbin)
+	}
+	if !minUI.UIDesign.HasMobbinUIDesign() {
+		t.Fatal("ios-project-minimal-ui HasMobbinUIDesign() = false, want true")
+	}
+	if got := minUI.UIDesign.EffectiveProviderForPlatform(minUI.EffectivePlatform()); got != UIProviderMobbin {
+		t.Fatalf("ios-project-minimal-ui EffectiveProviderForPlatform = %q, want %q", got, UIProviderMobbin)
+	}
+	if !minUI.UIDesign.HasMobbinUIDesignForPlatform(minUI.EffectivePlatform()) {
+		t.Fatal("ios-project-minimal-ui HasMobbinUIDesignForPlatform = false, want true")
+	}
+
+	// Fail-closed rejection of invalid platform values.
+	for _, bad := range []string{"web", "android", "macos", "  tvos  "} {
+		badRaw := `{"projects":{"p":{"repo":"a/b","git_remote":"https://x/a/b.git","platform":"` + bad + `"}}}`
+		_, err := ParseProjectRegistry([]byte(badRaw))
+		if err == nil {
+			t.Fatalf("expected validation error for platform %q", bad)
+		}
+		if !strings.Contains(err.Error(), "has unsupported platform") {
+			t.Fatalf("unexpected error for platform %q: %v", bad, err)
+		}
+	}
+
+	// Fail-closed rejection when explicit platform: "default" enables ui_design without provider: "none",
+	// or when platform: "ios" explicitly conflicts with ui_design.platform: "web".
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "default platform with enabled ui_design",
+			raw:  `{"projects":{"p":{"repo":"a/b","git_remote":"https://x/a/b.git","platform":"default","ui_design":{"enabled":true}}}}`,
+		},
+		{
+			name: "ios platform with web ui_design",
+			raw:  `{"projects":{"p":{"repo":"a/b","git_remote":"https://x/a/b.git","platform":"ios","ui_design":{"enabled":true,"platform":"web"}}}}`,
+		},
+	} {
+		if _, err := ParseProjectRegistry([]byte(tc.raw)); err == nil || !strings.Contains(err.Error(), `ui_design provider "mobbin" is only supported for platform "ios"`) {
+			t.Fatalf("%s: expected fail-closed ui_design error, got %v", tc.name, err)
+		}
+	}
+
+	// Verify deploy/projects.example.json sets explicit platforms.
+	exampleProjects, err := LoadProjectRegistry(filepath.Join("..", "..", "deploy", "projects.example.json"))
+	if err != nil {
+		t.Fatalf("LoadProjectRegistry(deploy/projects.example.json): %v", err)
+	}
+	exampleWant := map[string]string{
+		"hatchery-test":     PlatformDefault,
+		"hatchery-ios-test": PlatformIOS,
+		"polestr":           PlatformIOS,
+	}
+	for name, want := range exampleWant {
+		cfg, ok := exampleProjects[name]
+		if !ok {
+			t.Fatalf("deploy/projects.example.json missing project %q", name)
+		}
+		if cfg.Platform != want || cfg.EffectivePlatform() != want {
+			t.Fatalf("deploy/projects.example.json project %q platform=%q effective=%q, want %q", name, cfg.Platform, cfg.EffectivePlatform(), want)
+		}
+	}
+}
+
+func TestUIDesignConfig_GenericCapabilityHelpers(t *testing.T) {
+	cases := []struct {
+		name               string
+		ui                 UIDesignConfig
+		projectPlatform    string
+		wantEnabled        bool
+		wantProvider       string
+		wantProviderForPlt string
+		wantMobbin         bool
+		wantMobbinForPlt   bool
+	}{
+		{
+			name:               "zero config",
+			ui:                 UIDesignConfig{},
+			projectPlatform:    PlatformIOS,
+			wantEnabled:        false,
+			wantProvider:       UIProviderNone,
+			wantProviderForPlt: UIProviderNone,
+			wantMobbin:         false,
+			wantMobbinForPlt:   false,
+		},
+		{
+			name:               "enabled with ios project platform only",
+			ui:                 UIDesignConfig{Enabled: true},
+			projectPlatform:    "  IOS  ",
+			wantEnabled:        true,
+			wantProvider:       UIProviderNone,
+			wantProviderForPlt: UIProviderMobbin,
+			wantMobbin:         false,
+			wantMobbinForPlt:   true,
+		},
+		{
+			name:               "enabled with default project platform only",
+			ui:                 UIDesignConfig{Enabled: true},
+			projectPlatform:    PlatformDefault,
+			wantEnabled:        true,
+			wantProvider:       UIProviderNone,
+			wantProviderForPlt: UIProviderNone,
+			wantMobbin:         false,
+			wantMobbinForPlt:   false,
+		},
+		{
+			name:               "enabled with provider none overrides ios project platform",
+			ui:                 UIDesignConfig{Enabled: true, Provider: "  NONE  "},
+			projectPlatform:    PlatformIOS,
+			wantEnabled:        false,
+			wantProvider:       UIProviderNone,
+			wantProviderForPlt: UIProviderNone,
+			wantMobbin:         false,
+			wantMobbinForPlt:   false,
+		},
+		{
+			name:               "enabled with explicit mobbin provider",
+			ui:                 UIDesignConfig{Enabled: true, Provider: "mobbin"},
+			projectPlatform:    PlatformIOS,
+			wantEnabled:        true,
+			wantProvider:       UIProviderMobbin,
+			wantProviderForPlt: UIProviderMobbin,
+			wantMobbin:         true,
+			wantMobbinForPlt:   true,
+		},
+		{
+			name:               "enabled with ui_design.platform ios",
+			ui:                 UIDesignConfig{Enabled: true, Platform: UIPlatformIOS},
+			projectPlatform:    PlatformDefault,
+			wantEnabled:        true,
+			wantProvider:       UIProviderMobbin,
+			wantProviderForPlt: UIProviderMobbin,
+			wantMobbin:         true,
+			wantMobbinForPlt:   true,
+		},
+		{
+			name:               "disabled with explicit mobbin provider",
+			ui:                 UIDesignConfig{Enabled: false, Platform: UIPlatformIOS, Provider: UIProviderMobbin},
+			projectPlatform:    PlatformIOS,
+			wantEnabled:        false,
+			wantProvider:       UIProviderMobbin,
+			wantProviderForPlt: UIProviderMobbin,
+			wantMobbin:         false,
+			wantMobbinForPlt:   false,
+		},
+		{
+			name:               "ui_design.platform web overrides ios projectPlatform",
+			ui:                 UIDesignConfig{Enabled: true, Platform: "web"},
+			projectPlatform:    PlatformIOS,
+			wantEnabled:        true,
+			wantProvider:       UIProviderNone,
+			wantProviderForPlt: UIProviderNone,
+			wantMobbin:         false,
+			wantMobbinForPlt:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.ui.IsEnabled(); got != tc.wantEnabled {
+				t.Errorf("IsEnabled() = %v, want %v", got, tc.wantEnabled)
+			}
+			if got := tc.ui.EffectiveProvider(); got != tc.wantProvider {
+				t.Errorf("EffectiveProvider() = %q, want %q", got, tc.wantProvider)
+			}
+			if got := tc.ui.EffectiveProviderForPlatform(tc.projectPlatform); got != tc.wantProviderForPlt {
+				t.Errorf("EffectiveProviderForPlatform(%q) = %q, want %q", tc.projectPlatform, got, tc.wantProviderForPlt)
+			}
+			if got := tc.ui.HasMobbinUIDesign(); got != tc.wantMobbin {
+				t.Errorf("HasMobbinUIDesign() = %v, want %v", got, tc.wantMobbin)
+			}
+			if got := tc.ui.HasMobbinUIDesignForPlatform(tc.projectPlatform); got != tc.wantMobbinForPlt {
+				t.Errorf("HasMobbinUIDesignForPlatform(%q) = %v, want %v", tc.projectPlatform, got, tc.wantMobbinForPlt)
 			}
 		})
 	}
