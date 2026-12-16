@@ -99,33 +99,41 @@ func compoundReviseConcurrency() hatchet.Concurrency {
 // RegisterRevise registers the event-driven compound-revise workflow that responds
 // to human reviews/comments and auto-merges approved rolling [Compound] PRs.
 func RegisterRevise(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBase {
+	return New(rt).RegisterRevise(client)
+}
+
+// RegisterRevise registers the event-driven compound-revise workflow using f's BaseFlow policies.
+func (f Flow) RegisterRevise(client *hatchet.Client) hatchet.WorkflowBase {
+	rt := f.Runtime
 	wf := client.NewWorkflow(
 		forge.CompoundReviseWorkflowName,
 		hatchet.WithWorkflowConcurrency(compoundReviseConcurrency()),
 	)
 
-	triage := wf.NewDurableTask("triage-compound-pr", func(ctx hatchet.DurableContext, raw ReviseInput) (compoundReviseState, error) {
-		return handleTriageCompoundPR(ctx, raw, rt)
-	}, workflowrt.SandboxTaskOpts()...)
+	triage := wf.NewDurableTask("triage-compound-pr", f.handleTriageCompoundPR, f.SandboxTaskOpts()...)
 
 	revise := wf.NewDurableTask("revise-compound", func(ctx hatchet.DurableContext, raw ReviseInput) (compoundReviseState, error) {
 		return handleReviseCompound(ctx, raw, triage, rt)
-	}, workflowrt.SandboxTaskOpts(triage)...)
+	}, f.SandboxTaskOpts(triage)...)
 
 	evalAndUpdate := wf.NewDurableTask("eval-and-update-pr", func(ctx hatchet.DurableContext, raw ReviseInput) (compoundReviseState, error) {
 		return handleEvalAndUpdateCompoundPR(ctx, raw, revise, rt)
-	}, workflowrt.SandboxTaskOpts(revise)...)
+	}, f.SandboxTaskOpts(revise)...)
 
 	wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw ReviseInput) (compoundReviseState, error) {
-		return handleCompoundReviseCIAndFix(ctx, raw, evalAndUpdate, rt)
-	}, workflowrt.SandboxTaskOpts(evalAndUpdate)...)
+		return f.handleCompoundReviseCIAndFix(ctx, raw, evalAndUpdate)
+	}, f.SandboxTaskOpts(evalAndUpdate)...)
 
 	return wf
 }
 
 func handleTriageCompoundPR(ctx hatchet.DurableContext, raw ReviseInput, rt workflowrt.Runtime) (compoundReviseState, error) {
+	return New(rt).handleTriageCompoundPR(ctx, raw)
+}
+
+func (f Flow) handleTriageCompoundPR(ctx hatchet.DurableContext, raw ReviseInput) (compoundReviseState, error) {
 	in := raw.withDefaults()
-	runDate := rt.Now().UTC().Format("2006-01-02")
+	runDate := f.Now().UTC().Format("2006-01-02")
 	state := compoundReviseState{
 		RunDate:  runDate,
 		Repo:     in.Repo,
@@ -136,16 +144,16 @@ func handleTriageCompoundPR(ctx hatchet.DurableContext, raw ReviseInput, rt work
 	if in.Repo == "" || in.PRNumber <= 0 {
 		return state, errors.New("triage-compound-pr: repo and positive pr_number are required")
 	}
-	if rt.Forge == nil {
+	if f.Forge == nil {
 		return state, errors.New("triage-compound-pr: forge provider is not configured")
 	}
 
-	binding, ok := lookupCompoundBindingByRepo(rt.Projects, in.Repo)
+	binding, ok := lookupCompoundBindingByRepo(f.Projects, in.Repo)
 	if !ok {
 		state.Trace = append(state.Trace, "triage:untracked-or-disabled")
 		return state, nil
 	}
-	provider, err := rt.Forge(binding.Config.GitProvider, binding.Config.GitRemote)
+	provider, err := f.Forge(binding.Config.GitProvider, binding.Config.GitRemote)
 	if err != nil {
 		return state, fmt.Errorf("triage-compound-pr: init forge provider: %w", err)
 	}
@@ -167,7 +175,7 @@ func handleTriageCompoundPR(ctx hatchet.DurableContext, raw ReviseInput, rt work
 	}
 
 	if approver, approved := compoundLatestApprovalWins(reviews, comments); approved {
-		return handleCompoundApprovalMerge(ctx, rt, binding.Config, provider, in, activity.PR.HeadSHA, approver, state)
+		return f.handleCompoundApprovalMerge(ctx, binding.Config, provider, in, activity.PR.HeadSHA, approver, state)
 	}
 
 	feedback := formatCompoundPRFeedback(reviews, comments)
@@ -197,9 +205,8 @@ func handleTriageCompoundPR(ctx hatchet.DurableContext, raw ReviseInput, rt work
 	return state, nil
 }
 
-func handleCompoundApprovalMerge(
+func (f Flow) handleCompoundApprovalMerge(
 	ctx hatchet.DurableContext,
-	rt workflowrt.Runtime,
 	cfg linear.ProjectConfig,
 	provider forge.Provider,
 	in ReviseInput,
@@ -212,7 +219,7 @@ func handleCompoundApprovalMerge(
 		state.Trace = append(state.Trace, "triage:approved-dry-run")
 		return state, nil
 	}
-	ciOK, ciSummary, err := checkApprovalCIStatus(ctx, rt, cfg, provider, in.Repo, headSHA)
+	ciOK, ciSummary, err := f.checkApprovalCIStatus(ctx, cfg, provider, in.Repo, headSHA)
 	if err != nil {
 		return state, fmt.Errorf("triage-compound-pr: check CI before auto-merge %s#%d: %w", in.Repo, in.PRNumber, err)
 	}
@@ -885,6 +892,10 @@ func finishCompoundRevisePublished(
 }
 
 func handleCompoundReviseCIAndFix(ctx hatchet.DurableContext, raw ReviseInput, parent *hatchet.Task, rt workflowrt.Runtime) (compoundReviseState, error) {
+	return New(rt).handleCompoundReviseCIAndFix(ctx, raw, parent)
+}
+
+func (f Flow) handleCompoundReviseCIAndFix(ctx hatchet.DurableContext, raw ReviseInput, parent *hatchet.Task) (compoundReviseState, error) {
 	state, err := readCompoundReviseParentState(ctx, parent)
 	if err != nil {
 		return compoundReviseState{}, err
@@ -894,14 +905,14 @@ func handleCompoundReviseCIAndFix(ctx hatchet.DurableContext, raw ReviseInput, p
 		state.Trace = append(state.Trace, "ci-and-fix:skipped")
 		return state, nil
 	}
-	cfg, ok := rt.Projects[state.Target.Project]
+	cfg, ok := f.Projects[state.Target.Project]
 	if !ok {
 		return state, fmt.Errorf("ci-and-fix: unknown project %q", state.Target.Project)
 	}
-	if rt.Forge == nil {
+	if f.Forge == nil {
 		return state, errors.New("ci-and-fix: forge provider is not configured")
 	}
-	provider, err := rt.Forge(cfg.GitProvider, cfg.GitRemote)
+	provider, err := f.Forge(cfg.GitProvider, cfg.GitRemote)
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: init forge provider: %w", err)
 	}
@@ -915,7 +926,7 @@ func handleCompoundReviseCIAndFix(ctx hatchet.DurableContext, raw ReviseInput, p
 		PRFeedback:   state.Feedback,
 		CurrentDiff:  state.CurrentDiff,
 	}
-	if err := runCompoundCIAndFix(ctx, rt, cfg, provider, opts, &state.Target, &state.Trace); err != nil {
+	if err := f.runCompoundCIAndFix(ctx, cfg, provider, opts, &state.Target, &state.Trace); err != nil {
 		return state, fmt.Errorf("ci-and-fix %s#%d: %w", state.Repo, state.PRNumber, err)
 	}
 	if state.Target.CIPassed {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path"
 	"strings"
-	"time"
 
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
@@ -20,18 +19,8 @@ import (
 )
 
 const (
-	defaultMaxCompoundCICycles      = 2
-	compoundCIWebhookSafetyInterval = 20 * time.Second
+	defaultMaxCompoundCICycles = 2
 )
-
-var (
-	compoundNoChecksGrace = 2 * time.Minute
-	compoundCISafetyWait  = compoundCIWebhookSafetyInterval
-)
-
-type compoundForgeEventWaiter interface {
-	WaitForForgeEvent(eventKey, expr string, out any) error
-}
 
 type compoundCIRunOptions struct {
 	WorkflowName string
@@ -74,71 +63,17 @@ func shortCompoundSHA(sha string) string {
 	return s
 }
 
-func waitCompoundForgeCIEvent(ctx hatchet.DurableContext, repo, sha string) (forge.CIWebhookEvent, error) {
-	expr := fmt.Sprintf("input.repo == '%s' && input.sha == '%s' && input.state != 'pending'", repo, sha)
-	if waiter, ok := ctx.(compoundForgeEventWaiter); ok {
-		workflowrt.SafeLog(ctx, fmt.Sprintf("[wait:%s] waiting for Hatchet event (%s) with %s safety recheck", forge.CIStatusEventKey, expr, compoundCISafetyWait))
-		var evt forge.CIWebhookEvent
-		if err := waiter.WaitForForgeEvent(forge.CIStatusEventKey, expr, &evt); err != nil {
-			return forge.CIWebhookEvent{}, err
-		}
-		return evt, nil
-	}
-	workflowrt.SafeLog(ctx, fmt.Sprintf("[wait:%s] waiting for Hatchet event (%s) with %s safety recheck", forge.CIStatusEventKey, expr, compoundCISafetyWait))
-	res, err := ctx.WaitFor(hatchet.OrCondition(
-		hatchet.UserEventCondition(forge.CIStatusEventKey, expr),
-		hatchet.SleepCondition(compoundCISafetyWait),
-	))
-	if err != nil {
-		return forge.CIWebhookEvent{}, err
-	}
-	var evt forge.CIWebhookEvent
-	for _, key := range res.Keys() {
-		if unmarshalErr := res.Unmarshal(key, &evt); unmarshalErr == nil && evt.State != "" {
-			return evt, nil
-		}
-	}
-	return evt, nil
-}
-
-func waitForCompoundPendingCI(
+func (f Flow) observeCompoundCI(
 	ctx hatchet.DurableContext,
-	rt workflowrt.Runtime,
-	provider forge.Provider,
-	repo, sha string,
-	status forge.CIStatus,
-) (forge.CIStatus, error, error) {
-	var statusErr error
-	start := rt.Now()
-	for statusErr == nil && status.State == forge.CIStatePending {
-		if len(status.Jobs) == 0 && status.Summary == "no checks reported" && rt.Now().Sub(start) > compoundNoChecksGrace {
-			return status, nil, fmt.Errorf("no CI checks reported for %s after %s", shortCompoundSHA(sha), compoundNoChecksGrace)
-		}
-		evt, waitErr := waitCompoundForgeCIEvent(ctx, repo, sha)
-		if waitErr != nil {
-			return status, fmt.Errorf("wait for CI webhook on %s: %w", shortCompoundSHA(sha), waitErr), nil
-		}
-		status, statusErr = provider.GetCIStatus(ctx, repo, sha)
-		if statusErr == nil && status.State == forge.CIStatePending && len(status.Jobs) == 0 && evt.State != "" {
-			status.State = forge.CIState(evt.State)
-			status.Summary = "reported via webhook: " + evt.State
-		}
-	}
-	return status, nil, statusErr
-}
-
-func observeCompoundCI(
-	ctx hatchet.DurableContext,
-	rt workflowrt.Runtime,
 	cfg linear.ProjectConfig,
 	provider forge.Provider,
 	target *compoundTargetState,
 	cycle int,
 ) (compoundCIObservation, error) {
 	if strings.EqualFold(strings.TrimSpace(cfg.CIMode), "local") {
-		return observeCompoundLocalCI(ctx, rt, cfg, target, cycle)
+		return observeCompoundLocalCI(ctx, f.Runtime, cfg, target, cycle)
 	}
-	return observeCompoundForgeCI(ctx, rt, provider, target)
+	return f.observeCompoundForgeCI(ctx, provider, target)
 }
 
 func observeCompoundLocalCI(
@@ -179,9 +114,8 @@ func observeCompoundLocalCI(
 	}, nil
 }
 
-func observeCompoundForgeCI(
+func (f Flow) observeCompoundForgeCI(
 	ctx hatchet.DurableContext,
-	rt workflowrt.Runtime,
 	provider forge.Provider,
 	target *compoundTargetState,
 ) (compoundCIObservation, error) {
@@ -199,11 +133,17 @@ func observeCompoundForgeCI(
 		}, nil
 	}
 	if err == nil && status.State == forge.CIStatePending {
-		var waitErr error
-		status, waitErr, err = waitForCompoundPendingCI(ctx, rt, provider, target.Repo, sha, status)
+		waitRes, waitErr := f.WaitForCI(ctx, workflowrt.CIWaitRequest{
+			Provider:      provider,
+			Repo:          target.Repo,
+			SHA:           sha,
+			InitialStatus: status,
+		})
 		if waitErr != nil {
 			return compoundCIObservation{}, waitErr
 		}
+		status = waitRes.Status
+		err = waitRes.StatusErr
 	}
 	if err == nil && status.State == forge.CIStateSuccess {
 		return compoundCIObservation{
@@ -279,22 +219,22 @@ func buildCompoundCIFeedback(summary, logs string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func runCompoundCIAndFix(
+func (f Flow) runCompoundCIAndFix(
 	ctx hatchet.DurableContext,
-	rt workflowrt.Runtime,
 	cfg linear.ProjectConfig,
 	provider forge.Provider,
 	opts compoundCIRunOptions,
 	target *compoundTargetState,
 	trace *[]string,
 ) error {
+	rt := f.Runtime
 	maxFixAttempts := opts.Input.MaxCICycles
 	if maxFixAttempts <= 0 {
 		maxFixAttempts = defaultMaxCompoundCICycles
 	}
 	for cycle := 1; ; cycle++ {
 		target.CICycles = cycle
-		obs, err := observeCompoundCI(ctx, rt, cfg, provider, target, cycle)
+		obs, err := f.observeCompoundCI(ctx, cfg, provider, target, cycle)
 		if err != nil {
 			return err
 		}
@@ -642,9 +582,8 @@ func formatCompoundCIFailureComment(prefix string, target compoundTargetState) s
 	return strings.TrimSpace(b.String())
 }
 
-func checkApprovalCIStatus(
+func (f Flow) checkApprovalCIStatus(
 	ctx hatchet.DurableContext,
-	rt workflowrt.Runtime,
 	cfg linear.ProjectConfig,
 	provider forge.Provider,
 	repo, sha string,
@@ -657,14 +596,19 @@ func checkApprovalCIStatus(
 		return false, "", fmt.Errorf("check CI status on %s: %w", shortCompoundSHA(sha), err)
 	}
 	if status.State == forge.CIStatePending && len(status.Jobs) > 0 {
-		var waitErr error
-		status, waitErr, err = waitForCompoundPendingCI(ctx, rt, provider, repo, sha, status)
+		waitRes, waitErr := f.WaitForCI(ctx, workflowrt.CIWaitRequest{
+			Provider:      provider,
+			Repo:          repo,
+			SHA:           sha,
+			InitialStatus: status,
+		})
 		if waitErr != nil {
 			return false, "", waitErr
 		}
-		if err != nil {
-			return false, "", fmt.Errorf("wait for CI status on %s: %w", shortCompoundSHA(sha), err)
+		if waitRes.StatusErr != nil {
+			return false, "", fmt.Errorf("wait for CI status on %s: %w", shortCompoundSHA(sha), waitRes.StatusErr)
 		}
+		status = waitRes.Status
 	}
 	if status.State == forge.CIStateSuccess {
 		return true, status.Summary, nil

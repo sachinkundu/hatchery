@@ -26,40 +26,53 @@ func bugFlowConcurrency() hatchet.Concurrency {
 	}
 }
 
+type Flow struct {
+	workflowrt.BaseFlow
+}
+
+func New(rt workflowrt.Runtime, opts ...workflowrt.BaseFlowOption) Flow {
+	return Flow{BaseFlow: workflowrt.NewBaseFlow(rt, opts...)}
+}
+
 func Register(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBase {
+	return New(rt).Register(client)
+}
+
+func (f Flow) Register(client *hatchet.Client) hatchet.WorkflowBase {
+	rt := f.Runtime
 	wf := client.NewWorkflow("bug-flow", hatchet.WithWorkflowConcurrency(bugFlowConcurrency()))
 
 	intake := wf.NewTask("intake", func(ctx hatchet.Context, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handleBugIntake(ctx, raw, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts()...)
+	}, f.SandboxTaskOpts()...)
 
 	reproduce := wf.NewDurableTask("reproduce", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handleBugReproduce(ctx, raw, intake, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(intake)...)
+	}, f.SandboxTaskOpts(intake)...)
 
 	fixBug := wf.NewDurableTask("fix-bug", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handleFixBug(ctx, raw, reproduce, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(reproduce)...)
+	}, f.SandboxTaskOpts(reproduce)...)
 
 	openPR := wf.NewTask("open-pr", func(ctx hatchet.Context, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handleBugOpenPR(ctx, raw, fixBug, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(fixBug)...)
+	}, f.SandboxTaskOpts(fixBug)...)
 
 	codeReview := wf.NewDurableTask("code-review", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handleBugCodeReview(ctx, raw, openPR, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(openPR)...)
+	}, f.SandboxTaskOpts(openPR)...)
 
 	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
-		return handleBugCIAndFix(ctx, raw, codeReview, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(codeReview)...)
+		return Flow{BaseFlow: f.WithLinearFor(raw.SkipLinear)}.handleBugCIAndFix(ctx, raw, codeReview)
+	}, f.SandboxTaskOpts(codeReview)...)
 
 	mergePR := wf.NewDurableTask("merge-pr", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handleBugMergePR(ctx, raw, ciAndFix, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(ciAndFix)...)
+	}, f.SandboxTaskOpts(ciAndFix)...)
 
 	wf.NewTask("conclude", func(ctx hatchet.Context, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return HandleBugConclude(ctx, raw, mergePR, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(mergePR)...)
+	}, f.SandboxTaskOpts(mergePR)...)
 
 	return wf
 }
@@ -506,7 +519,12 @@ func pushBugReviewPatch(ctx hatchet.Context, codeRT workflowrt.Runtime, state *w
 	return nil
 }
 
+//nolint:unparam // preserves task handler signature for package unit tests
 func handleBugCIAndFix(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	return New(rt).handleBugCIAndFix(ctx, raw, parent)
+}
+
+func (f Flow) handleBugCIAndFix(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task) (workflowrt.DevFlowState, error) {
 	state, err := workflowrt.ReadParentState(ctx, parent)
 	if err != nil {
 		return workflowrt.DevFlowState{}, err
@@ -514,12 +532,12 @@ func handleBugCIAndFix(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, 
 	if state.ShortCircuited {
 		return state, nil
 	}
-	in, err := rt.ResolveBugFlowInputForState(raw, state)
+	in, err := f.ResolveBugFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: %w", err)
 	}
-	rt.EmitPhaseTransition(ctx, state.IssueID, "ci_and_merge", "running", "Running CI checks", "ci-and-fix", "")
-	return devflow.RunCIAndFix(ctx, in, state, rt)
+	f.EmitPhaseTransition(ctx, state.IssueID, "ci_and_merge", "running", "Running CI checks", "ci-and-fix", "")
+	return devflow.Flow{BaseFlow: f.BaseFlow}.RunCIAndFix(ctx, in, state)
 }
 
 func handleBugMergePR(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {

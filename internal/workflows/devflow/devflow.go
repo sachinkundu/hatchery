@@ -32,8 +32,20 @@ func archiveChangeTaskOpts(parents ...*hatchet.Task) []hatchet.TaskOption {
 	return append(workflowrt.SandboxTaskOpts(parents...), hatchet.WithConcurrency(archiveChangeConcurrency()))
 }
 
+type Flow struct {
+	workflowrt.BaseFlow
+}
+
+func New(rt workflowrt.Runtime, opts ...workflowrt.BaseFlowOption) Flow {
+	return Flow{BaseFlow: workflowrt.NewBaseFlow(rt, opts...)}
+}
+
 func Register(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBase {
-	wf, _ := buildDevFlow(client, rt)
+	return New(rt).Register(client)
+}
+
+func (f Flow) Register(client *hatchet.Client) hatchet.WorkflowBase {
+	wf, _ := f.buildDevFlow(client)
 	return wf
 }
 
@@ -58,37 +70,42 @@ func WrapResolvedDurableTask(
 }
 
 func buildDevFlow(client *hatchet.Client, rt workflowrt.Runtime) (hatchet.WorkflowBase, []*hatchet.Task) {
+	return New(rt).buildDevFlow(client)
+}
+
+func (f Flow) buildDevFlow(client *hatchet.Client) (hatchet.WorkflowBase, []*hatchet.Task) {
+	rt := f.Runtime
 	wf := client.NewWorkflow("dev-flow")
 
 	intake := wf.NewTask("intake", func(ctx hatchet.Context, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handleIntake(ctx, raw, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts()...)
+	}, f.SandboxTaskOpts()...)
 
-	proposeAndReview := wf.NewDurableTask("propose-and-review", WrapResolvedDurableTask(rt, intake, handleProposeAndReview), workflowrt.SandboxTaskOpts(intake)...)
+	proposeAndReview := wf.NewDurableTask("propose-and-review", WrapResolvedDurableTask(rt, intake, handleProposeAndReview), f.SandboxTaskOpts(intake)...)
 
-	designAndReview := wf.NewDurableTask("design-and-review", WrapResolvedDurableTask(rt, proposeAndReview, handleDesignAndReview), workflowrt.SandboxTaskOpts(proposeAndReview)...)
+	designAndReview := wf.NewDurableTask("design-and-review", WrapResolvedDurableTask(rt, proposeAndReview, handleDesignAndReview), f.SandboxTaskOpts(proposeAndReview)...)
 
-	specsAndTasks := wf.NewDurableTask("specs-and-tasks", WrapResolvedDurableTask(rt, designAndReview, handleSpecsAndTasks), workflowrt.SandboxTaskOpts(designAndReview)...)
+	specsAndTasks := wf.NewDurableTask("specs-and-tasks", WrapResolvedDurableTask(rt, designAndReview, handleSpecsAndTasks), f.SandboxTaskOpts(designAndReview)...)
 
 	planDemo := wf.NewDurableTask("plan-demo", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handlePlanDemo(ctx, raw, specsAndTasks, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(specsAndTasks)...)
+	}, f.SandboxTaskOpts(specsAndTasks)...)
 
 	openWIPPR := wf.NewTask(workflowrt.DevFlowOpenWIPPRNode, func(ctx hatchet.Context, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handleOpenWIPPR(ctx, raw, planDemo, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(planDemo)...)
+	}, f.SandboxTaskOpts(planDemo)...)
 
-	applyChange := wf.NewDurableTask("apply-change", WrapResolvedDurableTask(rt, openWIPPR, handleApplyChange), workflowrt.SandboxTaskOpts(openWIPPR)...)
+	applyChange := wf.NewDurableTask("apply-change", WrapResolvedDurableTask(rt, openWIPPR, handleApplyChange), f.SandboxTaskOpts(openWIPPR)...)
 
 	ciAndFix := wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
-		return handleCIAndFix(ctx, raw, applyChange, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(applyChange)...)
+		return Flow{BaseFlow: f.WithLinearFor(raw.SkipLinear)}.handleCIAndFix(ctx, raw, applyChange)
+	}, f.SandboxTaskOpts(applyChange)...)
 
-	codeReview := wf.NewDurableTask("code-review", WrapResolvedDurableTask(rt, ciAndFix, handleCodeReview), workflowrt.SandboxTaskOpts(ciAndFix)...)
+	codeReview := wf.NewDurableTask("code-review", WrapResolvedDurableTask(rt, ciAndFix, handleCodeReview), f.SandboxTaskOpts(ciAndFix)...)
 
 	prReview := wf.NewDurableTask("pr-review", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handlePRReview(ctx, raw, codeReview, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(codeReview)...)
+	}, f.SandboxTaskOpts(codeReview)...)
 
 	archiveChange := wf.NewDurableTask("archive-change", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return handleArchiveChange(ctx, raw, prReview, rt.WithLinearFor(raw.SkipLinear))
@@ -96,7 +113,7 @@ func buildDevFlow(client *hatchet.Client, rt workflowrt.Runtime) (hatchet.Workfl
 
 	conclude := wf.NewDurableTask("conclude", func(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput) (workflowrt.DevFlowState, error) {
 		return HandleConclude(ctx, raw, archiveChange, rt.WithLinearFor(raw.SkipLinear))
-	}, workflowrt.SandboxTaskOpts(archiveChange)...)
+	}, f.SandboxTaskOpts(archiveChange)...)
 
 	return wf, []*hatchet.Task{
 		intake,
@@ -560,29 +577,39 @@ func ResolveBotUsername(in workflowrt.DevFlowInput, state workflowrt.DevFlowStat
 }
 
 func handleCIAndFix(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	return New(rt).handleCIAndFix(ctx, raw, parent)
+}
+
+func (f Flow) handleCIAndFix(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, parent *hatchet.Task) (workflowrt.DevFlowState, error) {
 	if state, skipped, err := skipDevFlowStageIfNeeded(ctx, raw, parent, "ci-and-fix"); err != nil || skipped {
 		return state, err
 	}
-	if rt.Forge == nil {
+	if f.Forge == nil {
 		return workflowrt.DevFlowState{}, errors.New("ci-and-fix: forge provider is not configured")
 	}
 	state, err := workflowrt.ReadParentState(ctx, parent)
 	if err != nil {
 		return workflowrt.DevFlowState{}, err
 	}
-	in, err := rt.ResolveDevFlowInputForState(raw, state)
+	in, err := f.ResolveDevFlowInputForState(raw, state)
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: %w", err)
 	}
-	return RunCIAndFix(ctx, in, state, rt)
+	return f.RunCIAndFix(ctx, in, state)
 }
 
 func RunCIAndFix(ctx hatchet.DurableContext, in workflowrt.DevFlowInput, state workflowrt.DevFlowState, rt workflowrt.Runtime) (workflowrt.DevFlowState, error) {
+	return New(rt).RunCIAndFix(ctx, in, state)
+}
+
+func (f Flow) RunCIAndFix(ctx hatchet.DurableContext, in workflowrt.DevFlowInput, state workflowrt.DevFlowState) (workflowrt.DevFlowState, error) {
 	state.SkipLinear = state.SkipLinear || in.SkipLinear
-	codeRT, err := rt.WithCodeRunner(state)
+	codeBase, err := f.WithCodeRunner(state)
 	if err != nil {
 		return state, fmt.Errorf("ci-and-fix: %w", err)
 	}
+	codeFlow := Flow{BaseFlow: codeBase}
+	codeRT := codeFlow.Runtime
 
 	var provider forge.Provider
 	if codeRT.Forge != nil {
@@ -610,7 +637,7 @@ func RunCIAndFix(ctx hatchet.DurableContext, in workflowrt.DevFlowInput, state w
 		Title:  "CI verification",
 		State:  "running",
 	})
-	if err := ensureCIGreen(ctx, codeRT, in, provider, &state, "CI & Fixing"); err != nil {
+	if err := codeFlow.ensureCIGreen(ctx, in, provider, &state, "CI & Fixing"); err != nil {
 		codeRT.EmitLedgerStep(ctx, state.IssueID, cockpit.LedgerStepPayload{
 			Phase:    ciPhase,
 			StepID:   "ci-and-fix",
@@ -638,11 +665,28 @@ func ensureCIGreen(
 	state *workflowrt.DevFlowState,
 	restoreState string,
 ) error {
-	rt = rt.WithLinearForFlow(in, *state)
+	return New(rt).ensureCIGreen(ctx, in, provider, state, restoreState)
+}
+
+func (f Flow) ensureCIGreen(
+	ctx hatchet.DurableContext,
+	in workflowrt.DevFlowInput,
+	provider forge.Provider,
+	state *workflowrt.DevFlowState,
+	restoreState string,
+) error {
+	flow := Flow{BaseFlow: f.WithLinearForFlow(in, *state)}
 	var humanGuidance string
 	for {
-		passed, lastSummary, lastLogs, err := runCIWindow(ctx, rt, in, provider, state, restoreState, humanGuidance)
+		passed, lastSummary, lastLogs, err := flow.runCIWindow(ctx, in, provider, state, restoreState, humanGuidance)
 		if err != nil {
+			if workflowrt.IsCIWaitBoundError(err) && in.WaitForHuman {
+				humanGuidance, err = escalateCIFailure(ctx, flow.Runtime, in, provider, state, restoreState, err.Error(), "")
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			return err
 		}
 		if passed {
@@ -652,7 +696,7 @@ func ensureCIGreen(
 		if !in.WaitForHuman {
 			return fmt.Errorf("ci-and-fix: CI failed after %d cycle(s) on %s (HEAD %s): %s", in.MaxCICycles, state.Branch, state.HeadSHA, lastSummary)
 		}
-		humanGuidance, err = escalateCIFailure(ctx, rt, in, provider, state, restoreState, lastSummary, lastLogs)
+		humanGuidance, err = escalateCIFailure(ctx, flow.Runtime, in, provider, state, restoreState, lastSummary, lastLogs)
 		if err != nil {
 			return err
 		}
@@ -694,9 +738,8 @@ func escalateCIFailure(
 	return gate.Feedback, nil
 }
 
-func runCIWindow(
+func (f Flow) runCIWindow(
 	ctx hatchet.DurableContext,
-	rt workflowrt.Runtime,
 	in workflowrt.DevFlowInput,
 	provider forge.Provider,
 	state *workflowrt.DevFlowState,
@@ -713,9 +756,9 @@ func runCIWindow(
 			err     error
 		)
 		if state.UsesLocalCI() {
-			passed, summary, logs, err = observeLocalCIOnce(ctx, rt, state)
+			passed, summary, logs, err = observeLocalCIOnce(ctx, f.Runtime, state)
 		} else {
-			passed, summary, logs, err = observeCIOnce(ctx, rt, state, provider, state.Repo, state.HeadSHA, restoreState)
+			passed, summary, logs, err = f.observeCIOnce(ctx, state, provider, state.Repo, state.HeadSHA, restoreState)
 		}
 		if err != nil {
 			return false, lastSummary, lastLogs, err
@@ -727,10 +770,10 @@ func runCIWindow(
 		lastSummary, lastLogs = summary, logs
 		state.Trace = append(state.Trace, fmt.Sprintf("observe-ci:%d:passed=false", state.CICycles))
 
-		if err := runCIFixStep(ctx, rt, in, state, restoreState, summary, logs, humanGuidance); err != nil {
+		if err := runCIFixStep(ctx, f.Runtime, in, state, restoreState, summary, logs, humanGuidance); err != nil {
 			return false, lastSummary, lastLogs, err
 		}
-		rt = rt.WithProjectImage(state.EffectiveRootfsImage())
+		f.BaseFlow = f.WithProjectImage(state.EffectiveRootfsImage())
 		humanGuidance = ""
 	}
 	return false, lastSummary, lastLogs, nil
@@ -747,36 +790,24 @@ func emitCIWaitHeartbeat(ctx hatchet.DurableContext, rt workflowrt.Runtime, stat
 	rt.EmitActionHeartbeat(ctx, state.IssueID, ciPhase, "Waiting on CI", trajectory.ActionKindCIWait, cockpit.HeartbeatThinking)
 }
 
-func waitForPendingCI(ctx hatchet.DurableContext, rt workflowrt.Runtime, state *workflowrt.DevFlowState, provider forge.Provider, repo, sha, restoreState string, status forge.CIStatus) (forge.CIStatus, error, error) {
-	var statusErr error
-	emittedWait := false
-	nonDurable := strings.EqualFold(strings.TrimSpace(restoreState), "PR Review")
-	for statusErr == nil && status.State == forge.CIStatePending {
-		if !emittedWait {
-			emitCIWaitHeartbeat(ctx, rt, state)
-			emittedWait = true
-		}
-		evt, waitErr := waitForgeCIEvent(ctx, repo, sha, nonDurable)
-		if waitErr != nil {
-			return status, fmt.Errorf("wait for CI webhook on %s: %w", sha, waitErr), nil
-		}
-		status, statusErr = provider.GetCIStatus(ctx, repo, sha)
-		if statusErr == nil && status.State == forge.CIStatePending && len(status.Jobs) == 0 && evt.State != "" {
-			status.State = forge.CIState(evt.State)
-			status.Summary = "reported via webhook: " + evt.State
-		}
-	}
-	return status, nil, statusErr
-}
-
-func observeCIOnce(ctx hatchet.DurableContext, rt workflowrt.Runtime, state *workflowrt.DevFlowState, provider forge.Provider, repo, sha, restoreState string) (bool, string, string, error) {
+func (f Flow) observeCIOnce(ctx hatchet.DurableContext, state *workflowrt.DevFlowState, provider forge.Provider, repo, sha, restoreState string) (bool, string, string, error) {
 	status, err := provider.GetCIStatus(ctx, repo, sha)
 	if err == nil && status.State == forge.CIStatePending {
-		var waitErr error
-		status, waitErr, err = waitForPendingCI(ctx, rt, state, provider, repo, sha, restoreState, status)
+		waitRes, waitErr := f.WaitForCI(ctx, workflowrt.CIWaitRequest{
+			Provider:      provider,
+			Repo:          repo,
+			SHA:           sha,
+			InitialStatus: status,
+			NonDurable:    strings.EqualFold(strings.TrimSpace(restoreState), "PR Review"),
+			OnWaitStart: func() {
+				emitCIWaitHeartbeat(ctx, f.Runtime, state)
+			},
+		})
 		if waitErr != nil {
 			return false, "", "", waitErr
 		}
+		status = waitRes.Status
+		err = waitRes.StatusErr
 	}
 	if err == nil && status.State == forge.CIStateSuccess {
 		return true, status.Summary, "", nil

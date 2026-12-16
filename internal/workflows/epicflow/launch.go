@@ -87,7 +87,20 @@ func epicLaunchConcurrency() hatchet.Concurrency {
 	}
 }
 
+type Flow struct {
+	workflowrt.BaseFlow
+}
+
+func New(rt workflowrt.Runtime, opts ...workflowrt.BaseFlowOption) Flow {
+	return Flow{BaseFlow: workflowrt.NewBaseFlow(rt, opts...)}
+}
+
 func RegisterLaunch(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBase {
+	return New(rt).RegisterLaunch(client)
+}
+
+func (f Flow) RegisterLaunch(client *hatchet.Client) hatchet.WorkflowBase {
+	rt := f.Runtime
 	wf := client.NewWorkflow(
 		epicLaunchWorkflowName,
 		hatchet.WithWorkflowConcurrency(epicLaunchConcurrency()),
@@ -95,11 +108,11 @@ func RegisterLaunch(client *hatchet.Client, rt workflowrt.Runtime) hatchet.Workf
 
 	planTask := wf.NewDurableTask("plan-epic-dag", func(ctx hatchet.DurableContext, in linear.TriggerPayload) (epicLaunchState, error) {
 		return handlePlanEpicDAG(ctx, in, rt)
-	}, workflowrt.SandboxTaskOpts()...)
+	}, f.SandboxTaskOpts()...)
 
 	wf.NewDurableTask("sync-and-dispatch", func(ctx hatchet.DurableContext, in linear.TriggerPayload) (epicLaunchState, error) {
 		return handleSyncAndDispatchEpic(ctx, in, planTask, rt)
-	}, workflowrt.SandboxTaskOpts(planTask)...)
+	}, f.SandboxTaskOpts(planTask)...)
 
 	return wf
 }

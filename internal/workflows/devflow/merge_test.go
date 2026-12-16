@@ -1036,13 +1036,10 @@ func (c *forbidWaitForDurableContext) WaitFor(_ hatchet.Condition) (*hatchet.Wai
 }
 
 func TestWaitForPendingCI_PRReviewUsesNonDurablePolling(t *testing.T) {
-	orig := ciNonDurablePollInterval
-	ciNonDurablePollInterval = 5 * time.Millisecond
-	t.Cleanup(func() { ciNonDurablePollInterval = orig })
-
 	fg := &flowtest.FakeForgeProvider{
 		CiResponses: []forge.CIStatus{
-			{State: forge.CIStatePending, Summary: "still running"},
+			{State: forge.CIStatePending, Summary: "still running", Jobs: []forge.CheckJob{{Name: "ios", Status: "running"}}},
+			{State: forge.CIStatePending, Summary: "still running", Jobs: []forge.CheckJob{{Name: "ios", Status: "running"}}},
 			{State: forge.CIStateSuccess, Summary: "all checks green"},
 		},
 	}
@@ -1051,12 +1048,16 @@ func TestWaitForPendingCI_PRReviewUsesNonDurablePolling(t *testing.T) {
 		waitErr: errors.New("forbidden durable WaitFor called during PR Review CI poll"),
 	}
 	st := &workflowrt.DevFlowState{IssueID: "SAC-522", Repo: "sachin/polestr"}
+	flow := New(
+		workflowrt.Runtime{},
+		workflowrt.WithCIWaitPolicy(workflowrt.CIWaitPolicy{SafetyInterval: 5 * time.Millisecond}),
+	)
 
-	status, waitErr, statusErr := waitForPendingCI(dctx, workflowrt.Runtime{}, st, fg, "sachin/polestr", "sha123", "PR Review", forge.CIStatus{State: forge.CIStatePending})
-	if waitErr != nil || statusErr != nil {
-		t.Fatalf("waitForPendingCI(PR Review) = (%+v, waitErr=%v, statusErr=%v), want clean non-durable poll success", status, waitErr, statusErr)
+	passed, summary, _, err := flow.observeCIOnce(dctx, st, fg, "sachin/polestr", "sha123", "PR Review")
+	if err != nil {
+		t.Fatalf("observeCIOnce(PR Review) error = %v, want clean non-durable poll success", err)
 	}
-	if status.State != forge.CIStateSuccess {
-		t.Fatalf("status.State = %q, want %q", status.State, forge.CIStateSuccess)
+	if !passed || summary != "all checks green" {
+		t.Fatalf("observeCIOnce(PR Review) = (passed=%t, summary=%q), want (true, all checks green)", passed, summary)
 	}
 }

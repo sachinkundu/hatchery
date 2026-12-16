@@ -4343,3 +4343,108 @@ func TestDevFlowStartFromPassesStateThroughSkippedNodes(t *testing.T) {
 		cur = next
 	}
 }
+
+func TestDevFlowBoundedCIWaitEscalatesAndFailsFast(t *testing.T) {
+	t.Run("MaxWait timeout escalates cleanly to Needs Human when WaitForHuman=true", func(t *testing.T) {
+		tick := 0
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		lin := &flowtest.FakeLinearClient{}
+		fg := &flowtest.FakeForgeProvider{
+			CiResponses: []forge.CIStatus{
+				{State: forge.CIStatePending, Summary: "hung runner", Jobs: []forge.CheckJob{{Name: "quality", Status: "running"}}},
+				{State: forge.CIStatePending, Summary: "hung runner", Jobs: []forge.CheckJob{{Name: "quality", Status: "running"}}},
+				{State: forge.CIStateSuccess, Summary: "all checks green"},
+			},
+		}
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				t.Fatalf("unexpected sandbox call %q during CI wait timeout escalation", call.Stage)
+				return microvm.Result{}, nil
+			},
+		}
+		rt := workflowrt.Runtime{
+			Sandbox: sb,
+			Linear:  lin,
+			Forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			Prompts: flowtest.MustTestPrompts(t),
+			NowFn: func() time.Time {
+				cur := baseTime.Add(time.Duration(tick) * 5 * time.Minute)
+				tick++
+				return cur
+			},
+		}
+		flow := New(rt, workflowrt.WithCIWaitPolicy(workflowrt.CIWaitPolicy{MaxWait: 10 * time.Minute}))
+		ctx := &flowtest.FakeDurableContext{
+			ParentState: workflowrt.DevFlowState{
+				IssueID:        "SAC-533",
+				Title:          "Bounded CI wait escalation",
+				GitProvider:    "forgejo",
+				GitRemote:      "https://forgejo.local/sachin/hatchery-test.git",
+				Repo:           "sachin/hatchery-test",
+				BaseBranch:     "main",
+				Branch:         "hatchery/sac-533",
+				WorkspaceJobID: "job-1",
+				HeadSHA:        "deadbeef1234",
+				PRNumber:       19,
+			},
+			WaitResults: []any{workflowrt.HumanGateResponse{IssueID: "SAC-533", Gate: "ci-escalation", Action: "resume", Feedback: "restarted runner"}},
+		}
+
+		st, err := flow.handleCIAndFix(ctx, workflowrt.DevFlowInput{IssueID: "SAC-533", MaxCICycles: 2, WaitForHuman: true}, nil)
+		if err != nil {
+			t.Fatalf("flow.handleCIAndFix: %v", err)
+		}
+		if !st.CIPassed {
+			t.Fatalf("expected CIPassed=true after human resume, got %+v", st)
+		}
+		if !slices.Contains(st.Trace, "linear:Needs Human") {
+			t.Fatalf("expected Needs Human escalation in trace, got %v", st.Trace)
+		}
+		foundTimeoutComment := false
+		for _, m := range lin.Moves {
+			if m.State == "Needs Human" && strings.Contains(m.Comment.Body, "CI wait timed out") {
+				foundTimeoutComment = true
+			}
+		}
+		if !foundTimeoutComment {
+			t.Fatalf("expected Needs Human comment mentioning CI wait timeout, got %+v", lin.Moves)
+		}
+	})
+
+	t.Run("NoChecksGrace timeout returns clear error when WaitForHuman=false", func(t *testing.T) {
+		tick := 0
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		fg := &flowtest.FakeForgeProvider{
+			CiResponses: []forge.CIStatus{
+				{State: forge.CIStatePending, Summary: "no checks reported"},
+			},
+		}
+		rt := workflowrt.Runtime{
+			Sandbox: &flowtest.FakeSandboxRunner{},
+			Forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+			Prompts: flowtest.MustTestPrompts(t),
+			NowFn: func() time.Time {
+				cur := baseTime.Add(time.Duration(tick) * 2 * time.Minute)
+				tick++
+				return cur
+			},
+		}
+		flow := New(rt, workflowrt.WithCIWaitPolicy(workflowrt.CIWaitPolicy{NoChecksGrace: 2 * time.Minute}))
+		ctx := &flowtest.FakeDurableContext{
+			ParentState: workflowrt.DevFlowState{
+				IssueID:        "SAC-533",
+				GitProvider:    "forgejo",
+				GitRemote:      "https://forgejo.local/sachin/hatchery-test.git",
+				Repo:           "sachin/hatchery-test",
+				BaseBranch:     "main",
+				Branch:         "hatchery/sac-533",
+				WorkspaceJobID: "job-1",
+				HeadSHA:        "cafebabe1234",
+			},
+		}
+		_, err := flow.handleCIAndFix(ctx, workflowrt.DevFlowInput{IssueID: "SAC-533", MaxCICycles: 2, WaitForHuman: false}, nil)
+		if !errors.Is(err, workflowrt.ErrCINoChecksReported) {
+			t.Fatalf("expected ErrCINoChecksReported, got %v", err)
+		}
+	})
+}

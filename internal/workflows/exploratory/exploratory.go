@@ -86,7 +86,20 @@ func resolveExploratoryCron(raw string) (string, bool) {
 	return trimmed, true
 }
 
+type Flow struct {
+	workflowrt.BaseFlow
+}
+
+func New(rt workflowrt.Runtime, opts ...workflowrt.BaseFlowOption) Flow {
+	return Flow{BaseFlow: workflowrt.NewBaseFlow(rt, opts...)}
+}
+
 func Register(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBase {
+	return New(rt).Register(client)
+}
+
+func (f Flow) Register(client *hatchet.Client) hatchet.WorkflowBase {
+	rt := f.Runtime
 	opts := []hatchet.WorkflowOption{
 		hatchet.WithWorkflowConcurrency(exploratoryFlowConcurrency()),
 	}
@@ -97,11 +110,11 @@ func Register(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBas
 
 	verifyTesting := wf.NewDurableTask("verify-testing", func(ctx hatchet.DurableContext, raw workflowrt.ExploratoryFlowInput) (exploratoryFlowState, error) {
 		return handleVerifyTesting(ctx, raw, rt)
-	}, workflowrt.SandboxTaskOpts()...)
+	}, f.SandboxTaskOpts()...)
 
 	wf.NewDurableTask("explore-and-file", func(ctx hatchet.DurableContext, raw workflowrt.ExploratoryFlowInput) (exploratoryFlowState, error) {
 		return handleExploreAndFile(ctx, raw, verifyTesting, rt)
-	}, workflowrt.SandboxTaskOpts(verifyTesting)...)
+	}, f.SandboxTaskOpts(verifyTesting)...)
 
 	return wf
 }

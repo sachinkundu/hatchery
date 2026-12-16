@@ -88,7 +88,20 @@ func feedbackFlowConcurrency() hatchet.Concurrency {
 	}
 }
 
+type Flow struct {
+	workflowrt.BaseFlow
+}
+
+func New(rt workflowrt.Runtime, opts ...workflowrt.BaseFlowOption) Flow {
+	return Flow{BaseFlow: workflowrt.NewBaseFlow(rt, opts...)}
+}
+
 func Register(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBase {
+	return New(rt).Register(client)
+}
+
+func (f Flow) Register(client *hatchet.Client) hatchet.WorkflowBase {
+	rt := f.Runtime
 	wf := client.NewWorkflow(
 		feedback.WorkflowName,
 		hatchet.WithWorkflowConcurrency(feedbackFlowConcurrency()),
@@ -96,15 +109,15 @@ func Register(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBas
 
 	ingestTask := wf.NewDurableTask("ingest-and-persist", func(ctx hatchet.DurableContext, raw feedback.TriggerPayload) (feedbackFlowState, error) {
 		return handleFeedbackIngest(ctx, raw, rt)
-	}, workflowrt.SandboxTaskOpts()...)
+	}, f.SandboxTaskOpts()...)
 
 	triageTask := wf.NewDurableTask("triage-submission", func(ctx hatchet.DurableContext, raw feedback.TriggerPayload) (feedbackFlowState, error) {
 		return handleFeedbackTriage(ctx, raw, ingestTask, rt)
-	}, workflowrt.SandboxTaskOpts(ingestTask)...)
+	}, f.SandboxTaskOpts(ingestTask)...)
 
 	wf.NewDurableTask("record-triage", func(ctx hatchet.DurableContext, raw feedback.TriggerPayload) (feedbackFlowState, error) {
 		return handleFeedbackRecord(ctx, raw, triageTask, rt)
-	}, workflowrt.SandboxTaskOpts(triageTask)...)
+	}, f.SandboxTaskOpts(triageTask)...)
 
 	return wf
 }
