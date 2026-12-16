@@ -337,3 +337,78 @@ func TestValidateShellScriptWithDeps(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildShellCheckScriptExprCommand(t *testing.T) {
+	t.Parallel()
+
+	emptyCmd := BuildShellCheckScriptExprCommand("   ")
+	if out, err := exec.Command("/bin/sh", "-c", emptyCmd).CombinedOutput(); err == nil || !strings.Contains(string(out), "script path is empty") {
+		t.Fatalf("expected empty expr diagnostic, got err=%v out=%s", err, out)
+	}
+
+	baseTmp := t.TempDir()
+	scratchDir := filepath.Join(baseTmp, "it's scratch dir")
+	demoDir := filepath.Join(scratchDir, "demo")
+	if err := os.MkdirAll(demoDir, 0o755); err != nil {
+		t.Fatalf("mkdir demo dir: %v", err)
+	}
+	scriptPath := filepath.Join(demoDir, "run.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\nset -eu\nprintf 'demo ok\\n'\n"), 0o755); err != nil {
+		t.Fatalf("write run.sh: %v", err)
+	}
+
+	argsFile := filepath.Join(baseTmp, "expr-args.txt")
+	stubDir := t.TempDir()
+	writeTempExecutable(t, stubDir, "shellcheck", "#!/bin/sh\nprintf '%s\n' \"$@\" > "+ShellQuote(argsFile)+"\nexit 0\n")
+
+	exprCmd := "set -eu\n" + BuildShellCheckScriptExprCommand(ScratchShellPath("demo/run.sh"))
+	cmd := exec.Command("/bin/sh", "-c", exprCmd)
+	cmd.Env = []string{
+		"PATH=" + stubDir + string(os.PathListSeparator) + "/usr/bin:/bin",
+		EnvScratchDir + "=" + scratchDir,
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("BuildShellCheckScriptExprCommand pass failed: %v\n%s", err, out)
+	}
+
+	gotArgsBytes, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read recorded args: %v", err)
+	}
+	gotArgs := strings.Split(strings.TrimSpace(string(gotArgsBytes)), "\n")
+	wantArgs := []string{"-S", "warning", "--", scriptPath}
+	if strings.Join(gotArgs, "\x00") != strings.Join(wantArgs, "\x00") {
+		t.Fatalf("shellcheck expr args = %q, want %q", gotArgs, wantArgs)
+	}
+
+	// Failing stub shellcheck must surface diagnostics and fail non-zero.
+	failDir := t.TempDir()
+	writeTempExecutable(t, failDir, "shellcheck", "#!/bin/sh\nprintf 'SC2086: Double quote to prevent globbing\\n'\nexit 1\n")
+	failCmd := exec.Command("/bin/sh", "-c", exprCmd)
+	failCmd.Env = []string{
+		"PATH=" + failDir + string(os.PathListSeparator) + "/usr/bin:/bin",
+		EnvScratchDir + "=" + scratchDir,
+	}
+	out, err := failCmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected failure when stub shellcheck exits 1, got success: %s", out)
+	}
+	if !strings.Contains(string(out), "SC2086: Double quote to prevent globbing") || !strings.Contains(string(out), "shellcheck validation failed") {
+		t.Fatalf("expected actionable shellcheck expr diagnostics, got: %s", out)
+	}
+
+	// Fallback to sh -n when shellcheck is absent works with expanded scratch path.
+	shOnlyDir := makeShellsOnlyPathDir(t, "sh")
+	fallbackCmd := exec.Command("/bin/sh", "-c", exprCmd)
+	fallbackCmd.Env = []string{
+		"PATH=" + shOnlyDir,
+		EnvScratchDir + "=" + scratchDir,
+	}
+	out, err = fallbackCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected sh -n fallback pass on expr path, got %v: %s", err, out)
+	}
+	if !strings.Contains(string(out), "running syntax-only check (sh -n)") {
+		t.Fatalf("expected sh -n fallback notice, got: %s", out)
+	}
+}

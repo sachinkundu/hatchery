@@ -250,6 +250,7 @@ func TestCodeReviewLoopMixedSeverities(t *testing.T) {
 								Summary: "Mixed findings",
 								Findings: []workflowrt.ReviewFinding{
 									{Severity: "major", Path: "api.go", Line: 42, Message: "BLOCKING_MAJOR_BUG"},
+									{Severity: "medium", Path: "api.go", Line: 70, Message: "OPTIONAL_MEDIUM_REFACTOR"},
 									{Severity: "suggestion", Path: "api.go", Line: 99, Message: "OPTIONAL_SUGGESTION"},
 								},
 							}),
@@ -317,8 +318,8 @@ func TestCodeReviewLoopMixedSeverities(t *testing.T) {
 	if !strings.Contains(p, "Required Fixes (Blocking Findings)") || !strings.Contains(p, "BLOCKING_MAJOR_BUG") {
 		t.Fatalf("expected blocking section in prompt:\n%s", p)
 	}
-	if !strings.Contains(p, "Optional / Non-Blocking Notes (May Be Skipped)") || !strings.Contains(p, "OPTIONAL_SUGGESTION") {
-		t.Fatalf("expected optional minor section in prompt:\n%s", p)
+	if !strings.Contains(p, "Optional / Non-Blocking Notes (May Be Skipped)") || !strings.Contains(p, "OPTIONAL_SUGGESTION") || !strings.Contains(p, "OPTIONAL_MEDIUM_REFACTOR") {
+		t.Fatalf("expected optional medium/minor section in prompt:\n%s", p)
 	}
 	if !slices.Contains(state.Trace, "minor-triage:code-review:1:mixed-blocking") {
 		t.Fatalf("trace missing mixed-blocking: %v", state.Trace)
@@ -387,5 +388,83 @@ func TestProposalReviewLoopMinorOnlyAuthorIgnored(t *testing.T) {
 	}
 	if !slices.Contains(state.Trace, "minor-triage:proposal-review:1:auto-approved") || !slices.Contains(state.Trace, "proposal-review:1:approve") {
 		t.Fatalf("unexpected trace: %v", state.Trace)
+	}
+}
+
+func TestCodeReviewLoopMediumOnlyAuthorIgnored(t *testing.T) {
+	t.Parallel()
+
+	var stages []string
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			stages = append(stages, call.Stage)
+			switch call.Stage {
+			case "code-review":
+				return microvm.Result{
+					ID:    "cr-med-1",
+					State: "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{
+						Status: "SUCCESS",
+						Response: flowtest.MustJSON(t, workflowrt.ReviewVerdict{
+							Verdict: "revise",
+							Summary: "Medium maintainability suggestion",
+							Findings: []workflowrt.ReviewFinding{
+								{Severity: "medium", Path: "handler.go", Line: 88, Message: "Split helper function"},
+							},
+						}),
+					}),
+				}, nil
+			case "code-review-minor-triage":
+				return microvm.Result{
+					ID:    "triage-med-1",
+					State: "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{
+						Status: "SUCCESS",
+						Response: flowtest.MustJSON(t, workflowrt.MinorTriageVerdict{
+							Decisions: []workflowrt.MinorTriageDecision{
+								{Index: 1, Decision: "ignore", Rationale: "No correctness or user-facing impact"},
+							},
+						}),
+					}),
+				}, nil
+			case "demo-run":
+				return microvm.Result{ID: "demo-run-1", State: "completed"}, nil
+			case "demo-verify":
+				return microvm.Result{
+					ID:     "demo-verify-1",
+					State:  "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Demo verified"}`}),
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q (medium-only should not force rework without triage)", call.Stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	rt := workflowrt.Runtime{Sandbox: sb, Prompts: flowtest.MustTestPrompts(t)}
+	in := workflowrt.DevFlowInput{IssueID: "SAC-537", Title: "Medium triage test", MaxImplCycles: 3}.WithDefaults()
+	state := &workflowrt.DevFlowState{
+		IssueID:        "SAC-537",
+		Title:          "Medium triage test",
+		Repo:           "sachin/hatchery-test",
+		Branch:         "hatchery/sac-537",
+		HeadSHA:        "abc1234",
+		ImplCycles:     1,
+		WorkspaceJobID: "impl-1",
+	}
+
+	if err := runCodeReviewAndReviseLoop(&flowtest.FakeDurableContext{}, rt, in, state); err != nil {
+		t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+	}
+	wantStages := []string{"code-review", "code-review-minor-triage", "demo-run", "demo-verify"}
+	if !slices.Equal(stages, wantStages) {
+		t.Fatalf("stages = %v, want %v", stages, wantStages)
+	}
+	if state.ReviewVerdict != "approve" {
+		t.Fatalf("ReviewVerdict = %q, want approve", state.ReviewVerdict)
+	}
+	if !slices.Contains(state.Trace, "minor-triage:code-review:1:auto-approved") {
+		t.Fatalf("trace missing minor-triage auto-approved: %v", state.Trace)
 	}
 }

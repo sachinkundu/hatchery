@@ -442,7 +442,18 @@ func extractVisualBundle(
 }
 
 func publishDemoToPR(ctx hatchet.Context, codeRT workflowrt.Runtime, provider forge.Provider, state *workflowrt.DevFlowState) (bool, error) {
-	if provider == nil || codeRT.Sandbox == nil || state.PRNumber <= 0 {
+	if provider == nil || state.PRNumber <= 0 {
+		return false, nil
+	}
+	if needsMaxImplCyclesHandoffBody(*state) {
+		prBody := formatMaxImplCyclesHandoffPRBody(*state)
+		if _, err := provider.UpdatePRBody(ctx, state.Repo, state.PRNumber, prBody); err != nil {
+			return false, fmt.Errorf("publish-demo: update PR #%d handoff body: %w", state.PRNumber, err)
+		}
+		state.Trace = append(state.Trace, "pr:handoff-max-cycles")
+		return false, nil
+	}
+	if codeRT.Sandbox == nil {
 		return false, nil
 	}
 	cycle := max(state.PRFeedbackCycles+1, 1)
@@ -699,6 +710,14 @@ func formatDemoPRBody(state workflowrt.DevFlowState, demoMarkdown string) string
 		}
 	}
 
+	if footer := formatPRReferenceFooter(state); footer != "" {
+		b.WriteString("\n\n---\n")
+		b.WriteString(footer)
+	}
+	return b.String()
+}
+
+func formatPRReferenceFooter(state workflowrt.DevFlowState) string {
 	var refs []string
 	if state.IssueURL != "" {
 		refs = append(refs, fmt.Sprintf("[Linear %s](%s)", state.IssueID, state.IssueURL))
@@ -711,11 +730,7 @@ func formatDemoPRBody(state workflowrt.DevFlowState, demoMarkdown string) string
 	if state.DesignPRURL != "" {
 		refs = append(refs, fmt.Sprintf("[Design PR](%s)", state.DesignPRURL))
 	}
-	if len(refs) > 0 {
-		b.WriteString("\n\n---\n")
-		b.WriteString(strings.Join(refs, " · "))
-	}
-	return b.String()
+	return strings.Join(refs, " · ")
 }
 
 func parsePrefixedMarker(stdout, prefix string) string {
@@ -755,6 +770,7 @@ func buildDemoReplayCommandWithMode(cleanSlate bool) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf(`if [ ! -s %s ]; then echo "missing or empty %s" >&2; exit 1; fi`, scriptShell, demoScriptDisplayPath),
+		workflowrt.BuildShellCheckScriptExprCommand(scriptShell),
 		`pre_status=$(git status --porcelain)`,
 	}
 	if cleanSlate {

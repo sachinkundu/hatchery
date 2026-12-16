@@ -34,13 +34,16 @@ type MinorTriageSpec struct {
 
 // TriageReviewVerdictIfNeeded applies severity-based triage to a reviewer verdict:
 //   - If verdict is "approve", returns it unchanged.
-//   - Case A: If verdict is "revise" with only non-blocking findings (minor/low/info/nit/suggestion)
-//     and no blocking findings or unstructured issues, runs a read-only confirmation turn with
-//     the stage's author role. If all items are confirmed "ignore", overrides verdict to "approve"
-//     with resolution metadata; if any are "must_fix", narrows feedback to those items only; if
+//   - Case A: If verdict is "revise" with only non-blocking findings
+//     (medium/minor/low/info/nit/suggestion by default, or the flow's configured
+//     ReviewPolicy) and no blocking findings or unstructured issues, runs a
+//     read-only confirmation turn with the stage's author role. If all items are
+//     confirmed "ignore", overrides verdict to "approve" with resolution
+//     metadata; if any are "must_fix", narrows feedback to those items only; if
 //     the confirmation step or parsing fails, fails closed to blocking revision.
-//   - Case B: If verdict has blocking findings alongside minor/info findings, formats feedback so
-//     blocking findings are required and minor/info findings are explicitly optional.
+//   - Case B: If verdict has blocking findings alongside non-blocking findings,
+//     formats feedback so blocking findings are required and non-blocking
+//     findings are explicitly optional.
 func TriageReviewVerdictIfNeeded(
 	ctx hatchet.DurableContext,
 	rt Runtime,
@@ -49,11 +52,24 @@ func TriageReviewVerdictIfNeeded(
 	spec MinorTriageSpec,
 	verdict ReviewVerdict,
 ) (ReviewVerdict, float64) {
+	return NewBaseFlow(rt).TriageReviewVerdictIfNeeded(ctx, in, state, spec, verdict)
+}
+
+// TriageReviewVerdictIfNeeded applies this BaseFlow's ReviewPolicy to triage a
+// reviewer verdict.
+func (b BaseFlow) TriageReviewVerdictIfNeeded(
+	ctx hatchet.DurableContext,
+	in DevFlowInput,
+	state *DevFlowState,
+	spec MinorTriageSpec,
+	verdict ReviewVerdict,
+) (ReviewVerdict, float64) {
+	rt := b.Runtime
 	if verdict.Verdict != "revise" {
 		return verdict, 0
 	}
 
-	classified := ClassifyReviewFindings(verdict)
+	classified := b.ClassifyReviewFindings(verdict)
 	if len(classified.Blocking) > 0 {
 		if len(classified.NonBlocking) > 0 {
 			verdict.Feedback = FormatMixedSeverityFeedback(classified)
@@ -204,7 +220,7 @@ func parseMinorTriageVerdict(raw string, expectedCount int) ([]MinorTriageDecisi
 func buildMinorTriagePrompt(state *DevFlowState, spec MinorTriageSpec, findings []ReviewFinding) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are the `%s` author for issue %s (%s).\n", spec.AuthorRole, strings.TrimSpace(state.IssueID), strings.TrimSpace(state.Title))
-	fmt.Fprintf(&b, "The `%s` reviewer (cycle %d) returned `revise` with ONLY non-blocking minor/info/nit/suggestion findings.\n\n", spec.Stage, spec.Cycle)
+	fmt.Fprintf(&b, "The `%s` reviewer (cycle %d) returned `revise` with ONLY non-blocking medium/minor/low/info/nit/suggestion findings.\n\n", spec.Stage, spec.Cycle)
 	b.WriteString("This is a READ-ONLY confirmation step. Do NOT edit files or push commits.\n")
 	b.WriteString("Evaluate each numbered finding below and decide whether it:\n")
 	b.WriteString("- `ignore`: Does NOT affect the delivered user-facing outcome, specification compliance, security, or correctness, and is safe to skip as minor polish/nit/nice-to-have.\n")
@@ -239,7 +255,7 @@ func FormatMixedSeverityFeedback(classified ClassifiedReviewFindings) string {
 	}
 	if len(classified.NonBlocking) > 0 {
 		b.WriteString("\n### Optional / Non-Blocking Notes (May Be Skipped)\n\n")
-		b.WriteString("The following minor/info findings are non-blocking; you may skip them unless trivial to address alongside the required fixes:\n\n")
+		b.WriteString("The following medium/minor/info findings are non-blocking; you may skip them unless trivial to address alongside the required fixes:\n\n")
 		for _, f := range classified.NonBlocking {
 			fmt.Fprintf(&b, "- %s\n", FormatSingleFindingMarkdown(f))
 		}
