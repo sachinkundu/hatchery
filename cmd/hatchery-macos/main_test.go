@@ -91,18 +91,31 @@ func TestPrepareWorkspaceAndResumeFrom(t *testing.T) {
 	base := t.TempDir()
 	job1 := "11111111-2222-3333-4444-555555555555"
 	job2 := "11111111-2222-3333-4444-555555555555-implement-1"
+	job3 := "11111111-2222-3333-4444-555555555555-review-1"
 
-	ws1, err := prepareWorkspace(base, job1, "", "")
+	ws1, scratch1, err := prepareWorkspace(base, job1, "", "")
 	if err != nil {
 		t.Fatalf("prepareWorkspace(job1) error = %v", err)
+	}
+	if wantScratch1 := filepath.Join(base, job1, "scratch"); scratch1 != wantScratch1 {
+		t.Fatalf("scratch1 = %q, want %q", scratch1, wantScratch1)
 	}
 	if err := os.WriteFile(filepath.Join(ws1, "hello.txt"), []byte("v1"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(scratch1, microvm.ScratchSubpathDemo), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scratch1, microvm.ScratchSubpathDemo, "run.sh"), []byte("#!/bin/sh\necho v1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
 
-	ws2, err := prepareWorkspace(base, job2, job1, "")
+	ws2, scratch2, err := prepareWorkspace(base, job2, job1, "")
 	if err != nil {
 		t.Fatalf("prepareWorkspace(job2 resume) error = %v", err)
+	}
+	if wantScratch2 := filepath.Join(base, job2, "scratch"); scratch2 != wantScratch2 {
+		t.Fatalf("scratch2 = %q, want %q", scratch2, wantScratch2)
 	}
 	got, err := os.ReadFile(filepath.Join(ws2, "hello.txt"))
 	if err != nil {
@@ -111,7 +124,17 @@ func TestPrepareWorkspaceAndResumeFrom(t *testing.T) {
 	if string(got) != "v1" {
 		t.Fatalf("cloned content = %q, want v1", got)
 	}
+	gotScratch, err := os.ReadFile(filepath.Join(scratch2, microvm.ScratchSubpathDemo, "run.sh"))
+	if err != nil {
+		t.Fatalf("read cloned scratch file: %v", err)
+	}
+	if string(gotScratch) != "#!/bin/sh\necho v1\n" {
+		t.Fatalf("cloned scratch content = %q, want #!/bin/sh\\necho v1\\n", gotScratch)
+	}
 	if err := os.WriteFile(filepath.Join(ws2, "hello.txt"), []byte("v2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scratch2, microvm.ScratchSubpathDemo, "run.sh"), []byte("#!/bin/sh\necho v2\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	orig, err := os.ReadFile(filepath.Join(ws1, "hello.txt"))
@@ -120,6 +143,28 @@ func TestPrepareWorkspaceAndResumeFrom(t *testing.T) {
 	}
 	if string(orig) != "v1" {
 		t.Fatalf("modifying cloned workspace mutated original: %q", orig)
+	}
+	origScratch, err := os.ReadFile(filepath.Join(scratch1, microvm.ScratchSubpathDemo, "run.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(origScratch) != "#!/bin/sh\necho v1\n" {
+		t.Fatalf("modifying cloned scratch mutated original: %q", origScratch)
+	}
+
+	// Backward compatibility: resuming from an older job dir that has workspace/ but no scratch/.
+	if err := os.RemoveAll(scratch2); err != nil {
+		t.Fatal(err)
+	}
+	ws3, scratch3, err := prepareWorkspace(base, job3, job2, "")
+	if err != nil {
+		t.Fatalf("prepareWorkspace(job3 legacy resume without scratch) error = %v", err)
+	}
+	if got3, err := os.ReadFile(filepath.Join(ws3, "hello.txt")); err != nil || string(got3) != "v2" {
+		t.Fatalf("ws3 hello.txt = (%q, %v), want v2", got3, err)
+	}
+	if info, err := os.Stat(scratch3); err != nil || !info.IsDir() {
+		t.Fatalf("scratch3 missing or not dir: info=%v err=%v", info, err)
 	}
 }
 
@@ -213,11 +258,12 @@ func TestPrepareJobEnvAndCredentials(t *testing.T) {
 
 	cacheDir := t.TempDir()
 	runtimeDir := t.TempDir()
+	scratchDir := t.TempDir()
 	env, redact, err := prepareJobEnv(microvm.StepInput{
 		Command:     "echo hi",
 		Model:       "gemini-4-neon-medium",
 		Credentials: []string{microvm.CredentialAgy, microvm.CredentialForgejo},
-	}, cacheDir, runtimeDir)
+	}, cacheDir, runtimeDir, scratchDir)
 	if err != nil {
 		t.Fatalf("prepareJobEnv error = %v", err)
 	}
@@ -227,12 +273,16 @@ func TestPrepareJobEnvAndCredentials(t *testing.T) {
 	hasModel := false
 	hasAskPass := false
 	hasCache := false
+	hasScratch := false
 	for _, kv := range env {
 		if kv == "HATCHERY_MODEL=gemini-4-neon-medium" {
 			hasModel = true
 		}
 		if kv == "HATCHERY_CACHE_DIR="+cacheDir {
 			hasCache = true
+		}
+		if kv == microvm.EnvScratchDir+"="+scratchDir {
+			hasScratch = true
 		}
 		if val, ok := strings.CutPrefix(kv, "GIT_ASKPASS="); ok {
 			hasAskPass = true
@@ -241,8 +291,8 @@ func TestPrepareJobEnvAndCredentials(t *testing.T) {
 			}
 		}
 	}
-	if !hasModel || !hasAskPass || !hasCache {
-		t.Fatalf("missing expected env vars: model=%v askpass=%v cache=%v", hasModel, hasAskPass, hasCache)
+	if !hasModel || !hasAskPass || !hasCache || !hasScratch {
+		t.Fatalf("missing expected env vars: model=%v askpass=%v cache=%v scratch=%v", hasModel, hasAskPass, hasCache, hasScratch)
 	}
 }
 
@@ -276,7 +326,7 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 			Command:     "opencode run --standalone hi",
 			Model:       "melious/glm-5.3-flash",
 			Credentials: []string{microvm.CredentialMelious},
-		}, t.TempDir(), runtimeDir)
+		}, t.TempDir(), runtimeDir, t.TempDir())
 		if err != nil {
 			t.Fatalf("prepareJobEnv: %v", err)
 		}
@@ -322,7 +372,7 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 		env, redact, err := prepareJobEnv(microvm.StepInput{
 			Command:     "echo ok",
 			Credentials: []string{microvm.CredentialMelious},
-		}, t.TempDir(), t.TempDir())
+		}, t.TempDir(), t.TempDir(), t.TempDir())
 		if err != nil {
 			t.Fatalf("prepareJobEnv user keychain: %v", err)
 		}
@@ -341,7 +391,7 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 		env, redact, err = prepareJobEnv(microvm.StepInput{
 			Command:     "echo ok",
 			Credentials: []string{microvm.CredentialMelious},
-		}, t.TempDir(), t.TempDir())
+		}, t.TempDir(), t.TempDir(), t.TempDir())
 		if err != nil {
 			t.Fatalf("prepareJobEnv fallback keychain: %v", err)
 		}
@@ -356,7 +406,7 @@ func TestPrepareJobEnvMeliousAndPath(t *testing.T) {
 		if _, _, err := prepareJobEnv(microvm.StepInput{
 			Command:     "echo ok",
 			Credentials: []string{microvm.CredentialMelious},
-		}, t.TempDir(), t.TempDir()); err == nil {
+		}, t.TempDir(), t.TempDir(), t.TempDir()); err == nil {
 			t.Fatal("expected error when melious credential is missing")
 		}
 	})
@@ -408,7 +458,7 @@ func TestPrepareJobEnvMobbinCredential(t *testing.T) {
 		_, redact, err := prepareJobEnv(microvm.StepInput{
 			Command:     "echo ok",
 			Credentials: []string{microvm.CredentialMobbin},
-		}, t.TempDir(), t.TempDir())
+		}, t.TempDir(), t.TempDir(), t.TempDir())
 		if err != nil {
 			t.Fatalf("prepareJobEnv: %v", err)
 		}
@@ -431,7 +481,7 @@ func TestPrepareJobEnvMobbinCredential(t *testing.T) {
 		_, redact, err := prepareJobEnv(microvm.StepInput{
 			Command:     "echo ok",
 			Credentials: []string{microvm.CredentialMobbin},
-		}, t.TempDir(), t.TempDir())
+		}, t.TempDir(), t.TempDir(), t.TempDir())
 		if err != nil {
 			t.Fatalf("prepareJobEnv user keychain: %v", err)
 		}
@@ -448,7 +498,7 @@ func TestPrepareJobEnvMobbinCredential(t *testing.T) {
 		_, redact, err = prepareJobEnv(microvm.StepInput{
 			Command:     "echo ok",
 			Credentials: []string{microvm.CredentialMobbin},
-		}, t.TempDir(), t.TempDir())
+		}, t.TempDir(), t.TempDir(), t.TempDir())
 		if err != nil {
 			t.Fatalf("prepareJobEnv fallback keychain: %v", err)
 		}
@@ -480,7 +530,7 @@ func TestPrepareJobEnvMobbinCredential(t *testing.T) {
 		_, redact, err := prepareJobEnv(microvm.StepInput{
 			Command:     "echo ok",
 			Credentials: []string{microvm.CredentialMobbin},
-		}, t.TempDir(), t.TempDir())
+		}, t.TempDir(), t.TempDir(), t.TempDir())
 		if err != nil {
 			t.Fatalf("prepareJobEnv antigravity scoped: %v", err)
 		}
@@ -501,7 +551,7 @@ func TestPrepareJobEnvMobbinCredential(t *testing.T) {
 		_, redact, err = prepareJobEnv(microvm.StepInput{
 			Command:     "echo ok",
 			Credentials: []string{microvm.CredentialMobbin},
-		}, t.TempDir(), t.TempDir())
+		}, t.TempDir(), t.TempDir(), t.TempDir())
 		if err != nil {
 			t.Fatalf("prepareJobEnv antigravity unscoped: %v", err)
 		}
@@ -517,7 +567,7 @@ func TestPrepareJobEnvMobbinCredential(t *testing.T) {
 		_, _, err := prepareJobEnv(microvm.StepInput{
 			Command:     "echo ok",
 			Credentials: []string{microvm.CredentialMobbin},
-		}, t.TempDir(), t.TempDir())
+		}, t.TempDir(), t.TempDir(), t.TempDir())
 		if err == nil {
 			t.Fatal("expected error when mobbin credential is missing")
 		}
@@ -536,7 +586,7 @@ func TestPrepareJobEnvMobbinCredential(t *testing.T) {
 		_, _, err := prepareJobEnv(microvm.StepInput{
 			Command:     "echo ok",
 			Credentials: []string{microvm.CredentialMobbin},
-		}, t.TempDir(), t.TempDir())
+		}, t.TempDir(), t.TempDir(), t.TempDir())
 		if err != nil {
 			t.Fatalf("expected cloud tier to skip missing mobbin credential gracefully, got %v", err)
 		}
@@ -872,7 +922,7 @@ func TestApplyHeadlessAgyCredential(t *testing.T) {
 		env, redact, err := prepareJobEnv(microvm.StepInput{
 			Command:     "echo hi",
 			Credentials: []string{microvm.CredentialAgy},
-		}, t.TempDir(), runtimeDir)
+		}, t.TempDir(), runtimeDir, t.TempDir())
 		if err != nil {
 			t.Fatalf("prepareJobEnv error = %v", err)
 		}
@@ -925,7 +975,7 @@ func TestApplyHeadlessAgyCredential(t *testing.T) {
 		env, redact, err := prepareJobEnv(microvm.StepInput{
 			Command:     "echo hi",
 			Credentials: []string{microvm.CredentialAgy},
-		}, t.TempDir(), runtimeDir)
+		}, t.TempDir(), runtimeDir, t.TempDir())
 		if err != nil {
 			t.Fatalf("prepareJobEnv error = %v", err)
 		}
@@ -959,7 +1009,7 @@ func TestApplyHeadlessAgyCredential(t *testing.T) {
 		if _, _, err := prepareJobEnv(microvm.StepInput{
 			Command:     "echo hi",
 			Credentials: []string{microvm.CredentialAgy},
-		}, t.TempDir(), t.TempDir()); err != nil {
+		}, t.TempDir(), t.TempDir(), t.TempDir()); err != nil {
 			t.Fatalf("second prepareJobEnv error = %v", err)
 		}
 		if upsertCalls != 0 {
@@ -1039,9 +1089,12 @@ func TestPrepareStepWorkspaceGitFallback(t *testing.T) {
 			GitCredential: microvm.CredentialForgejo,
 			Credentials:   []string{microvm.CredentialAgy}, // read-only stage: no git credential!
 		}
-		workDir, err := prepareStepWorkspace(context.Background(), base, "33333333-3333-4444-5555-666666666666-review-1", input)
+		workDir, scratchDir, err := prepareStepWorkspace(context.Background(), base, "33333333-3333-4444-5555-666666666666-review-1", input)
 		if err != nil {
 			t.Fatalf("prepareStepWorkspace error = %v", err)
+		}
+		if info, statErr := os.Stat(scratchDir); statErr != nil || !info.IsDir() {
+			t.Fatalf("fallback scratchDir missing: info=%v err=%v", info, statErr)
 		}
 		data, err := os.ReadFile(filepath.Join(workDir, "state.txt"))
 		if err != nil {
@@ -1054,7 +1107,7 @@ func TestPrepareStepWorkspaceGitFallback(t *testing.T) {
 		// Verify read-only job env does NOT leak GIT_TOKEN or FORGEJO_TOKEN.
 		t.Setenv("HATCHERY_AGY_OAUTH_TOKEN", "")
 		t.Setenv("HATCHERY_AGY_OAUTH_TOKEN_FILE", "")
-		jobEnv, _, err := prepareJobEnv(input, t.TempDir(), t.TempDir())
+		jobEnv, _, err := prepareJobEnv(input, t.TempDir(), t.TempDir(), scratchDir)
 		if err != nil {
 			t.Fatalf("prepareJobEnv error = %v", err)
 		}
@@ -1075,7 +1128,7 @@ func TestPrepareStepWorkspaceGitFallback(t *testing.T) {
 			GitBaseBranch: "main",
 			GitCredential: microvm.CredentialForgejo,
 		}
-		workDir, err := prepareStepWorkspace(context.Background(), base, "44444444-3333-4444-5555-666666666666-implement-1", input)
+		workDir, _, err := prepareStepWorkspace(context.Background(), base, "44444444-3333-4444-5555-666666666666-implement-1", input)
 		if err != nil {
 			t.Fatalf("prepareStepWorkspace fallback error = %v", err)
 		}
@@ -1093,7 +1146,7 @@ func TestPrepareStepWorkspaceGitFallback(t *testing.T) {
 	})
 
 	t.Run("returns missing workspace error when GitRemote omitted", func(t *testing.T) {
-		_, err := prepareStepWorkspace(context.Background(), t.TempDir(), "55555555-3333-4444-5555-666666666666", microvm.StepInput{
+		_, _, err := prepareStepWorkspace(context.Background(), t.TempDir(), "55555555-3333-4444-5555-666666666666", microvm.StepInput{
 			Command:    "echo ok",
 			ResumeFrom: missingJob,
 		})
@@ -1144,8 +1197,8 @@ func TestMacLiveStreamTap_ActiveToolAndKeepaliveHeartbeats(t *testing.T) {
 		t.Fatalf("initial heartbeat = (%+v, %v), want live LLM thinking", env, ok)
 	}
 
-	// 2. Agent launches `sh .hatchery/demo/run.sh` (ACTIVE) -> immediate heartbeat transition to Running demo.
-	tap.acc.Feed([]byte(`{"event":"step_update","step_update":{"step_index":416,"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"sh .hatchery/demo/run.sh"}}}}` + "\n"))
+	// 2. Agent launches `sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"` (ACTIVE) -> immediate heartbeat transition to Running demo.
+	tap.acc.Feed([]byte(`{"event":"step_update","step_update":{"step_index":416,"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"sh \"$HATCHERY_SCRATCH_DIR/demo/run.sh\""}}}}` + "\n"))
 	env, ok = tap.nextHeartbeatLocked(true, t0.Add(2*time.Second))
 	if !ok || env.Heartbeat == nil || env.Heartbeat.State != cockpit.HeartbeatLive || env.Heartbeat.Action != "Running demo" || env.Heartbeat.ActionKind != trajectory.ActionKindToolCommand {
 		t.Fatalf("demo active heartbeat = (%+v, %v), want live Running demo", env, ok)

@@ -94,7 +94,6 @@ func buildBugCloneCommand(cloneURL, baseBranch, branch, authorName, authorEmail,
 		fmt.Sprintf("git clone --branch %s %s .", workflowrt.ShellQuote(baseBranch), workflowrt.ShellQuote(cloneURL)),
 		"git fetch origin",
 		fmt.Sprintf("git checkout -B %s %s", workflowrt.ShellQuote(branch), workflowrt.ShellQuote(baseRef)),
-		workflowrt.ExcludeHatcheryDirLine(),
 	}
 	if strings.TrimSpace(authorName) != "" {
 		lines = append(lines, fmt.Sprintf("git config user.name %s", workflowrt.ShellQuote(strings.TrimSpace(authorName))))
@@ -125,9 +124,7 @@ func buildBugOpenPRPushCommand(branch, baseBranch, issueID, title string) string
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", workflowrt.ShellQuote(branch)),
-		workflowrt.ExcludeHatcheryDirLine(),
-		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, workflowrt.ShellQuote(msg)),
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, workflowrt.ShellQuote(msg)),
 		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then echo "bug-flow fix-bug produced zero commits ahead of %s" >&2; exit 1; fi`,
 			workflowrt.ShellQuote(baseRef), baseRef),
 		fmt.Sprintf("git push --force-with-lease -u origin %s", workflowrt.ShellQuote(branch)),
@@ -141,9 +138,7 @@ func buildBugReviewFixPushCommand(branch, issueID string, cycle int) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", workflowrt.ShellQuote(branch)),
-		workflowrt.ExcludeHatcheryDirLine(),
-		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, workflowrt.ShellQuote(msg)),
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, workflowrt.ShellQuote(msg)),
 		fmt.Sprintf("git push origin %s", workflowrt.ShellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}

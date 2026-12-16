@@ -83,35 +83,43 @@ func sanitizeCacheKey(raw string) string {
 	return out
 }
 
-func prepareWorkspace(baseDir, jobID, resumeFrom, workingDir string) (string, error) {
+func prepareWorkspace(baseDir, jobID, resumeFrom, workingDir string) (workDir, scratchDir string, err error) {
 	return prepareStepWorkspace(context.Background(), baseDir, jobID, microvm.StepInput{
 		ResumeFrom: resumeFrom,
 		WorkingDir: workingDir,
 	})
 }
 
-func prepareStepWorkspace(ctx context.Context, baseDir, jobID string, input microvm.StepInput) (string, error) {
+func prepareStepWorkspace(ctx context.Context, baseDir, jobID string, input microvm.StepInput) (workDir, scratchDir string, err error) {
 	if input.ResumeFrom != "" && input.WorkingDir != "" {
-		return "", errors.New("resume_from and working_dir are mutually exclusive")
+		return "", "", errors.New("resume_from and working_dir are mutually exclusive")
 	}
 	jobDir := filepath.Join(baseDir, jobID)
-	workDir := filepath.Join(jobDir, "workspace")
+	workDir = filepath.Join(jobDir, "workspace")
+	scratchDir = filepath.Join(jobDir, "scratch")
 	if err := os.MkdirAll(workDir, 0750); err != nil {
-		return "", err
+		return "", "", err
+	}
+	if err := os.MkdirAll(scratchDir, 0750); err != nil {
+		return "", "", err
 	}
 	if input.ResumeFrom != "" {
-		if err := resumeOrFallbackWorkspace(ctx, baseDir, workDir, input); err != nil {
-			return "", err
+		if err := resumeOrFallbackWorkspace(ctx, baseDir, workDir, scratchDir, input); err != nil {
+			return "", "", err
 		}
-		return workDir, nil
+		return workDir, scratchDir, nil
 	}
 	if input.WorkingDir != "" {
-		return validateWorkingDir(input.WorkingDir)
+		validated, err := validateWorkingDir(input.WorkingDir)
+		if err != nil {
+			return "", "", err
+		}
+		return validated, scratchDir, nil
 	}
-	return workDir, nil
+	return workDir, scratchDir, nil
 }
 
-func resumeOrFallbackWorkspace(ctx context.Context, baseDir, workDir string, input microvm.StepInput) error {
+func resumeOrFallbackWorkspace(ctx context.Context, baseDir, workDir, scratchDir string, input microvm.StepInput) error {
 	if !microvm.ValidJobID(input.ResumeFrom) {
 		return fmt.Errorf("invalid resume_from job ID %q", input.ResumeFrom)
 	}
@@ -120,12 +128,32 @@ func resumeOrFallbackWorkspace(ctx context.Context, baseDir, workDir string, inp
 		if err := cloneDirectory(src, workDir); err != nil {
 			return fmt.Errorf("clone workspace from %s: %w", input.ResumeFrom, err)
 		}
+		if err := cloneOptionalScratchDir(filepath.Join(baseDir, input.ResumeFrom, "scratch"), scratchDir, input.ResumeFrom); err != nil {
+			return err
+		}
 		return nil
 	}
 	if strings.TrimSpace(input.GitRemote) == "" {
 		return fmt.Errorf("resume_from workspace not found for job %s", input.ResumeFrom)
 	}
 	return cloneFallbackWorkspace(ctx, workDir, input)
+}
+
+func cloneOptionalScratchDir(srcScratch, dstScratch, resumeFrom string) error {
+	info, err := os.Stat(srcScratch)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // backward compatibility with older job dirs lacking scratch/
+		}
+		return fmt.Errorf("stat scratch from %s: %w", resumeFrom, err)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	if err := cloneDirectory(srcScratch, dstScratch); err != nil {
+		return fmt.Errorf("clone scratch from %s: %w", resumeFrom, err)
+	}
+	return nil
 }
 
 type gitFallbackSpec struct {

@@ -90,10 +90,13 @@ func validateStepInput(input microvm.StepInput) error {
 	return microvm.ValidateStreamBundles(input.StreamBundles)
 }
 
-func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir string) ([]string, []string, error) {
+func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir, scratchDir string) ([]string, []string, error) {
 	env := ensureLocalBinPath(os.Environ())
 	env = setEnvVar(env, "HATCHERY_CACHE_DIR", cacheDir)
 	env = setEnvVar(env, "TMPDIR", runtimeDir)
+	if trimmedScratch := strings.TrimSpace(scratchDir); trimmedScratch != "" {
+		env = setEnvVar(env, microvm.EnvScratchDir, trimmedScratch)
+	}
 	env = setEnvVar(env, "OPENSPEC_TELEMETRY", "0")
 	env = setEnvVar(env, "OPENSPEC_NO_COMPLETIONS", "1")
 	env = setEnvVar(env, "OPENSPEC_NO_UPDATE_CHECK", "1")
@@ -227,7 +230,7 @@ func applyMobbinCredential(env []string, secrets map[string]string) ([]string, e
 	if err != nil {
 		if strings.EqualFold(strings.TrimSpace(os.Getenv("HATCHERY_IOS_WORKER_TIER")), workerTierCloud) {
 			// Cloud failover workers do not share hatchery-runner's single-use rotating
-			// Mobbin refresh token; pr-feedback uses materialized .hatchery/design/approved/.
+			// Mobbin refresh token; pr-feedback uses materialized $HATCHERY_SCRATCH_DIR/design/approved/.
 			return env, nil
 		}
 		return nil, err

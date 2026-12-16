@@ -406,7 +406,6 @@ func buildEpicCheckoutCommand(cloneURL, baseBranch string) string {
 		"set -eu",
 		fmt.Sprintf("git clone --branch %s %s .", workflowrt.ShellQuote(branch), workflowrt.ShellQuote(cloneURL)),
 		"git config --unset-all http.extraheader >/dev/null 2>&1 || true",
-		workflowrt.ExcludeHatcheryDirLine(),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}, "\n")
 }

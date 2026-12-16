@@ -720,12 +720,14 @@ func TestMergeCommandsRealGitExecution(t *testing.T) {
 		flowtest.WriteRepoFile(t, seedDir, "pkg/routes.go", "package pkg\n\nfunc Routes() []string {\n\treturn []string{\"health\"}\n}\n")
 		flowtest.RunTestShell(t, seedDir, "git add -A && git commit -m 'seed' && git push -u origin main")
 
-		// Slice B opens PR branch hatchery/sac-475 touching pkg/routes.go.
+		// Slice B opens PR branch hatchery/sac-475 touching pkg/routes.go, with out-of-repo scratch demo script.
+		scratchDir := filepath.Join(tmp, "scratch")
+		t.Setenv(microvm.EnvScratchDir, scratchDir)
 		flowtest.RunTestShell(t, tmp, "git clone --branch main "+workflowrt.ShellQuote(bareDir)+" "+workflowrt.ShellQuote(sliceBDir))
 		flowtest.RunTestShell(t, sliceBDir, "git checkout -B hatchery/sac-475")
 		flowtest.WriteRepoFile(t, sliceBDir, "pkg/routes.go", "package pkg\n\nfunc Routes() []string {\n\treturn []string{\"health\", \"metrics\"}\n}\n")
-		flowtest.WriteRepoFile(t, sliceBDir, ".hatchery/demo/run.sh", "#!/bin/sh\nmkdir -p .hatchery/demo/assets\nprintf '# Demo\\n![ok](assets/ok.png)\\n' > .hatchery/demo/demo.md\nprintf 'png' > .hatchery/demo/assets/ok.png\n")
-		flowtest.RunTestShell(t, sliceBDir, workflowrt.ExcludeHatcheryDirLine()+" && git add pkg/routes.go && git commit -m 'feat(SAC-475): metrics route' && git push -u origin hatchery/sac-475")
+		flowtest.WriteRepoFile(t, scratchDir, "demo/run.sh", "#!/bin/sh\nmkdir -p \"$HATCHERY_SCRATCH_DIR/demo/assets\"\nprintf '# Demo\\n![ok](assets/ok.png)\\n' > \"$HATCHERY_SCRATCH_DIR/demo/demo.md\"\nprintf 'png' > \"$HATCHERY_SCRATCH_DIR/demo/assets/ok.png\"\n")
+		flowtest.RunTestShell(t, sliceBDir, "git add pkg/routes.go && git commit -m 'feat(SAC-475): metrics route' && git push -u origin hatchery/sac-475")
 		origPRSHA := strings.TrimSpace(flowtest.RunTestShell(t, sliceBDir, "git rev-parse HEAD"))
 
 		// Sibling Slice A lands a conflicting edit to pkg/routes.go on origin/main.
@@ -734,7 +736,7 @@ func TestMergeCommandsRealGitExecution(t *testing.T) {
 		flowtest.RunTestShell(t, sliceADir, "git add -A && git commit -m 'feat(SAC-474): epic route' && git push origin main")
 		mainSHA := strings.TrimSpace(flowtest.RunTestShell(t, sliceADir, "git rev-parse HEAD"))
 
-		// 1. buildMergeBaseIntoBranchCommand detects conflict and lists pkg/routes.go while preserving .hatchery/.
+		// 1. buildMergeBaseIntoBranchCommand detects conflict and lists pkg/routes.go while scratch stays out-of-repo.
 		syncOut := flowtest.RunTestShell(t, sliceBDir, buildMergeBaseIntoBranchCommand("main", "hatchery/sac-475", "Hatchery Bot", "bot@example.com"))
 		parsed := parseMergeSyncOutcome(syncOut)
 		if parsed.status != mergeStatusConflict || !slices.Equal(parsed.conflictFiles, []string{"pkg/routes.go"}) {
@@ -764,7 +766,7 @@ func TestMergeCommandsRealGitExecution(t *testing.T) {
 		flowtest.RunTestShell(t, sliceBDir, fmt.Sprintf("git merge-base --is-ancestor %s %s && git merge-base --is-ancestor %s %s",
 			workflowrt.ShellQuote(origPRSHA), workflowrt.ShellQuote(mergedSHA), workflowrt.ShellQuote(mainSHA), workflowrt.ShellQuote(mergedSHA)))
 
-		// 4. Post-merge demo replay runs preserved .hatchery/demo/run.sh and emits DEMO_REPLAYED=true.
+		// 4. Post-merge demo replay runs preserved $HATCHERY_SCRATCH_DIR/demo/run.sh and emits DEMO_REPLAYED=true.
 		demoOut := flowtest.RunTestShell(t, sliceBDir, buildPostMergeDemoReplayCommand())
 		if !workflowrt.ParseBoolMarker(demoOut, postMergeDemoReplayedMarker) {
 			t.Fatalf("expected DEMO_REPLAYED=true, got:\n%s", demoOut)

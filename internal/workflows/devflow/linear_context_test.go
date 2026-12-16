@@ -125,7 +125,7 @@ func TestHandleIntake_HydratesCommentsAndMaterializesLinearContext(t *testing.T)
 	if !strings.Contains(state.IssueComments, "exponential backoff") || !strings.Contains(state.IssueComments, "Hatchery (bot)") {
 		t.Fatalf("expected own issue comments on state, got %q", state.IssueComments)
 	}
-	if !strings.Contains(state.IssueLinks, "SAC-400") || !strings.Contains(state.IssueLinks, "SAC-502") || !strings.Contains(state.IssueLinks, ".hatchery/linear/SAC-400.md") {
+	if !strings.Contains(state.IssueLinks, "SAC-400") || !strings.Contains(state.IssueLinks, "SAC-502") || !strings.Contains(state.IssueLinks, "$HATCHERY_SCRATCH_DIR/linear/SAC-400.md") {
 		t.Fatalf("expected related links on state, got %q", state.IssueLinks)
 	}
 	if !state.HasLinearContextFiles || state.LinearContextBundleKey == "" || state.LinearContextBundleB64 != "" {
@@ -139,8 +139,8 @@ func TestHandleIntake_HydratesCommentsAndMaterializesLinearContext(t *testing.T)
 	if len(sandbox.Calls) != 2 || sandbox.Calls[0].Stage != "intake" || sandbox.Calls[1].Stage != "materialize-linear-context" {
 		t.Fatalf("expected [intake, materialize-linear-context], got %+v", sandbox.Calls)
 	}
-	if !strings.Contains(sandbox.Calls[1].Req.Command, ".hatchery/linear") {
-		t.Fatalf("expected materialize command to target .hatchery/linear, got: %s", sandbox.Calls[1].Req.Command)
+	if !strings.Contains(sandbox.Calls[1].Req.Command, workflowrt.ScratchShellPath(workflowrt.ScratchSubpathLinear)) {
+		t.Fatalf("expected materialize command to target %s, got: %s", workflowrt.ScratchShellPath(workflowrt.ScratchSubpathLinear), sandbox.Calls[1].Req.Command)
 	}
 
 	// Verify proposer prompt includes comments + links
@@ -148,7 +148,7 @@ func TestHandleIntake_HydratesCommentsAndMaterializesLinearContext(t *testing.T)
 	if err != nil {
 		t.Fatalf("render proposer prompt: %v", err)
 	}
-	for _, want := range []string{"Issue comments:", "exponential backoff", "Related Linear issues:", ".hatchery/linear/SAC-400.md", "Blocks (unblocked when this issue is done)"} {
+	for _, want := range []string{"Issue comments:", "exponential backoff", "Related Linear issues:", "$HATCHERY_SCRATCH_DIR/linear/SAC-400.md", "Blocks (unblocked when this issue is done)"} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("proposer prompt missing %q\n%s", want, rendered)
 		}

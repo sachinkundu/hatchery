@@ -35,8 +35,7 @@ import (
 )
 
 const (
-	feedbackDirPath                  = ".hatchery/feedback"
-	feedbackPartFile                 = feedbackDirPath + "/.bundle.b64.part"
+	feedbackDirPath                  = "$" + microvm.EnvScratchDir + "/" + microvm.ScratchSubpathFeedback
 	feedbackBundlesSubdir            = "feedback-bundles"
 	feedbackSubmissionJSONName       = "submission.json"
 	feedbackCrashLogName             = "crash.log"
@@ -45,7 +44,12 @@ const (
 	maxFeedbackInlineBundleBytes     = 2 << 20
 	maxFeedbackUncompressedBytes     = 96 << 20
 	maxFeedbackArchiveFiles          = 16
-	crashStateTruncationNoticeSuffix = "\n...[truncated in workflow state; full crash log in .hatchery/feedback/crash.log]"
+	crashStateTruncationNoticeSuffix = "\n...[truncated in workflow state; full crash log in $" + microvm.EnvScratchDir + "/feedback/crash.log]"
+)
+
+var (
+	feedbackDirShellExpr  = workflowrt.ScratchShellPath(microvm.ScratchSubpathFeedback)
+	feedbackPartShellExpr = workflowrt.ScratchShellPath(microvm.ScratchSubpathFeedback, ".bundle.b64.part")
 )
 
 type linearFileUploader interface {
@@ -642,18 +646,17 @@ func runMaterializeFeedbackSteps(
 }
 
 func buildMaterializeFeedbackCommand(rawB64 string) string {
-	qDir := workflowrt.ShellQuote(feedbackDirPath)
 	lines := []string{
 		"set -eu",
-		workflowrt.ExcludeHatcheryDirLine(),
+		`: ` + workflowrt.ScratchShellPath(),
 		`pre_status=$(git status --porcelain)`,
 		`tmp_tar="${TMPDIR:-/tmp}/hatchery-feedback-$$.tar.gz"`,
 		`trap 'rm -f "$tmp_tar"' EXIT`,
-		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, qDir, qDir),
+		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, feedbackDirShellExpr, feedbackDirShellExpr),
 		`base64 -d <<'HATCHERY_FEEDBACK_EOF' > "$tmp_tar"`,
 		strings.TrimSpace(rawB64),
 		`HATCHERY_FEEDBACK_EOF`,
-		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, qDir),
+		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, feedbackDirShellExpr),
 		`post_status=$(git status --porcelain)`,
 		`if [ "$pre_status" != "$post_status" ]; then echo "feedback materialization modified tracked git status" >&2; exit 1; fi`,
 	}
@@ -661,16 +664,13 @@ func buildMaterializeFeedbackCommand(rawB64 string) string {
 }
 
 func buildMaterializeFeedbackChunkCommand(chunks []string, idx int) string {
-	qDir := workflowrt.ShellQuote(feedbackDirPath)
-	qPart := workflowrt.ShellQuote(feedbackPartFile)
 	switch idx {
 	case 0:
 		return strings.Join([]string{
 			"set -eu",
-			workflowrt.ExcludeHatcheryDirLine(),
 			`pre_status=$(git status --porcelain)`,
-			fmt.Sprintf(`rm -rf %s && mkdir -p %s`, qDir, qDir),
-			fmt.Sprintf(`cat <<'HATCHERY_FEEDBACK_EOF' > %s`, qPart),
+			fmt.Sprintf(`rm -rf %s && mkdir -p %s`, feedbackDirShellExpr, feedbackDirShellExpr),
+			fmt.Sprintf(`cat <<'HATCHERY_FEEDBACK_EOF' > %s`, feedbackPartShellExpr),
 			chunks[idx],
 			`HATCHERY_FEEDBACK_EOF`,
 			`post_status=$(git status --porcelain)`,
@@ -679,23 +679,24 @@ func buildMaterializeFeedbackChunkCommand(chunks []string, idx int) string {
 	case len(chunks) - 1:
 		return strings.Join([]string{
 			"set -eu",
+			`: ` + workflowrt.ScratchShellPath(),
 			`pre_status=$(git status --porcelain)`,
 			`tmp_tar="${TMPDIR:-/tmp}/hatchery-feedback-$$.tar.gz"`,
-			fmt.Sprintf(`part_file=%s`, qPart),
+			fmt.Sprintf(`part_file=%s`, feedbackPartShellExpr),
 			`trap 'rm -f "$tmp_tar" "$part_file"' EXIT`,
-			fmt.Sprintf(`cat <<'HATCHERY_FEEDBACK_EOF' >> %s`, qPart),
+			fmt.Sprintf(`cat <<'HATCHERY_FEEDBACK_EOF' >> %s`, feedbackPartShellExpr),
 			chunks[idx],
 			`HATCHERY_FEEDBACK_EOF`,
-			fmt.Sprintf(`tr -d '\r\n' < %s | base64 -d > "$tmp_tar"`, qPart),
-			fmt.Sprintf(`rm -f %s`, qPart),
-			fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, qDir),
+			fmt.Sprintf(`tr -d '\r\n' < %s | base64 -d > "$tmp_tar"`, feedbackPartShellExpr),
+			fmt.Sprintf(`rm -f %s`, feedbackPartShellExpr),
+			fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, feedbackDirShellExpr),
 			`post_status=$(git status --porcelain)`,
 			`if [ "$pre_status" != "$post_status" ]; then echo "feedback materialization modified tracked git status" >&2; exit 1; fi`,
 		}, "\n")
 	default:
 		return strings.Join([]string{
 			"set -eu",
-			fmt.Sprintf(`cat <<'HATCHERY_FEEDBACK_EOF' >> %s`, qPart),
+			fmt.Sprintf(`cat <<'HATCHERY_FEEDBACK_EOF' >> %s`, feedbackPartShellExpr),
 			chunks[idx],
 			`HATCHERY_FEEDBACK_EOF`,
 		}, "\n")
@@ -718,7 +719,6 @@ func buildFeedbackCheckoutCommand(cloneURL, baseBranch string) string {
 		"set -eu",
 		fmt.Sprintf("git clone --branch %s %s .", workflowrt.ShellQuote(branch), workflowrt.ShellQuote(cloneURL)),
 		"git fetch --tags origin >/dev/null 2>&1 || true",
-		workflowrt.ExcludeHatcheryDirLine(),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 		`printf 'HEAD_COMMIT_COUNT=%s\n' "$(git rev-list --count HEAD)"`,
 	}

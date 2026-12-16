@@ -120,7 +120,12 @@ func initTestGitRepo(t *testing.T, dir string) {
 func TestMaterializeMacStreamBundles_DesignAndLinearRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	workDir := t.TempDir()
+	jobDir := t.TempDir()
+	workDir := filepath.Join(jobDir, "workspace")
+	scratchDir := filepath.Join(jobDir, "scratch")
+	if err := os.MkdirAll(workDir, 0750); err != nil {
+		t.Fatal(err)
+	}
 	initTestGitRepo(t, workDir)
 
 	tr := newFakeMacStreamTransport()
@@ -147,27 +152,36 @@ func TestMaterializeMacStreamBundles_DesignAndLinearRoundTrip(t *testing.T) {
 		{Kind: microvm.StreamBundleKindLinear, Topic: linearTopic, TargetDir: microvm.StreamBundleTargetLinear},
 		{Kind: microvm.StreamBundleKindDesign, Topic: designTopic, TargetDir: microvm.StreamBundleTargetDesign},
 	}
-	if err := materializeMacStreamBundles(context.Background(), tr, workDir, bundles); err != nil {
+	if err := materializeMacStreamBundles(context.Background(), tr, scratchDir, bundles); err != nil {
 		t.Fatalf("materializeMacStreamBundles: %v", err)
 	}
 
-	gotDesign, err := os.ReadFile(filepath.Join(workDir, ".hatchery/design/approved", microvm.StreamBundleDesignWalkthroughFile))
+	gotDesign, err := os.ReadFile(filepath.Join(scratchDir, microvm.StreamBundleTargetDesign, microvm.StreamBundleDesignWalkthroughFile))
 	if err != nil || string(gotDesign) != "# Approved Design\n" {
 		t.Fatalf("%s = %q, err=%v", microvm.StreamBundleDesignWalkthroughFile, gotDesign, err)
 	}
-	gotAsset, err := os.ReadFile(filepath.Join(workDir, ".hatchery/design/approved/assets/screen-1.png"))
+	gotAsset, err := os.ReadFile(filepath.Join(scratchDir, microvm.StreamBundleTargetDesign, "assets/screen-1.png"))
 	if err != nil || string(gotAsset) != "png-bytes" {
 		t.Fatalf("asset = %q, err=%v", gotAsset, err)
 	}
-	gotLinear, err := os.ReadFile(filepath.Join(workDir, ".hatchery/linear/SAC-349.md"))
+	gotLinear, err := os.ReadFile(filepath.Join(scratchDir, microvm.StreamBundleTargetLinear, "SAC-349.md"))
 	if err != nil || string(gotLinear) != "# Linear Context\n" {
 		t.Fatalf("linear = %q, err=%v", gotLinear, err)
 	}
 
-	// Verify .hatchery/ is excluded from git status so tracked status remains clean.
-	status, hasGit, err := macGitStatusPorcelain(context.Background(), workDir)
-	if err != nil || !hasGit || strings.TrimSpace(status) != "" {
-		t.Fatalf("git status = %q (hasGit=%v, err=%v), want clean", status, hasGit, err)
+	// Verify the git workspace has zero .hatchery/ pollution and no .git/info/exclude hack.
+	if _, err := os.Stat(filepath.Join(workDir, ".hatchery")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected .hatchery directory inside git workspace: err=%v", err)
+	}
+	excludeData, _ := os.ReadFile(filepath.Join(workDir, ".git", "info", "exclude"))
+	if strings.Contains(string(excludeData), ".hatchery/") {
+		t.Fatalf("unexpected .hatchery/ entry in .git/info/exclude: %q", string(excludeData))
+	}
+	statusCmd := exec.Command("git", "status", "--porcelain")
+	statusCmd.Dir = workDir
+	statusOut, err := statusCmd.Output()
+	if err != nil || strings.TrimSpace(string(statusOut)) != "" {
+		t.Fatalf("git status = %q (err=%v), want clean", string(statusOut), err)
 	}
 	if len(tr.resetLog) != 2 {
 		t.Fatalf("expected 2 reset topics, got %+v", tr.resetLog)

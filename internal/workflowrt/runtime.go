@@ -42,7 +42,22 @@ const (
 	DemoModeNone     = "none"
 	DemoModeSnapshot = "snapshot"
 	DemoModeMotion   = "motion"
+
+	// Out-of-repo persistent runtime scratch constants (re-exported from microvm).
+	EnvScratchDir          = microvm.EnvScratchDir
+	GuestScratchDir        = microvm.GuestScratchDir
+	ScratchSubpathDemo     = microvm.ScratchSubpathDemo
+	ScratchSubpathDesign   = microvm.ScratchSubpathDesign
+	ScratchSubpathLinear   = microvm.ScratchSubpathLinear
+	ScratchSubpathHooks    = microvm.ScratchSubpathHooks
+	ScratchSubpathFeedback = microvm.ScratchSubpathFeedback
 )
+
+// ScratchShellPath returns a double-quoted POSIX shell expression rooted at
+// $HATCHERY_SCRATCH_DIR (failing closed if unset).
+func ScratchShellPath(elems ...string) string {
+	return microvm.ScratchShellPath(elems...)
+}
 
 // NormalizeDemoMode canonicalizes a requested demo proof tier ("full", "none", "snapshot", "motion").
 // Unknown or empty values return "".

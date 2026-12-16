@@ -698,7 +698,10 @@ func buildAgyCommand(prompt, mode, jsonSchema string) string {
 	var parts []string
 	parts = append(parts, "set -eu")
 	promptB64 := base64.StdEncoding.EncodeToString([]byte(prompt))
-	parts = append(parts, `prompt_file="${TMPDIR:-/work/.hatchery}/hatchery-prompt.txt"`)
+	parts = append(parts,
+		`prompt_file="${HATCHERY_SCRATCH_DIR:-${TMPDIR:-/tmp}}/hatchery-prompt.txt"`,
+		`mkdir -p "$(dirname "$prompt_file")"`,
+	)
 	parts = append(parts, fmt.Sprintf(`printf '%%s' %s | base64 -d > "$prompt_file"`, ShellQuote(promptB64)))
 	parts = append(parts, `set -- -p "$(cat "$prompt_file")" --output-format stream-json --dangerously-skip-permissions`)
 	if strings.TrimSpace(mode) != "" {
@@ -707,7 +710,7 @@ func buildAgyCommand(prompt, mode, jsonSchema string) string {
 	parts = append(parts, `if [ -n "${HATCHERY_MODEL:-}" ]; then set -- "$@" --model "$HATCHERY_MODEL"; fi`)
 	if strings.TrimSpace(jsonSchema) != "" {
 		schemaB64 := base64.StdEncoding.EncodeToString([]byte(jsonSchema))
-		parts = append(parts, `schema_file="${TMPDIR:-/work/.hatchery}/hatchery-schema.json"`)
+		parts = append(parts, `schema_file="${HATCHERY_SCRATCH_DIR:-${TMPDIR:-/tmp}}/hatchery-schema.json"`)
 		parts = append(parts, fmt.Sprintf(`printf '%%s' %s | base64 -d > "$schema_file"`, ShellQuote(schemaB64)))
 		parts = append(parts, `set -- "$@" --json-schema "$schema_file"`)
 	}
@@ -735,14 +738,14 @@ func BuildOpenCodeCommand(prompt, mode, jsonSchema string) string {
 
 	parts := []string{
 		"set -eu",
-		`prompt_file="${TMPDIR:-/work/.hatchery}/hatchery-prompt.txt"`,
+		`prompt_file="${HATCHERY_SCRATCH_DIR:-${TMPDIR:-/tmp}}/hatchery-prompt.txt"`,
 		`mkdir -p "$(dirname "$prompt_file")"`,
 		fmt.Sprintf(`printf '%%s' %s | base64 -d > "$prompt_file"`, ShellQuote(promptB64)),
 	}
 	if isReadOnly {
 		parts = append(parts,
 			`hatchery_ro_before=""`,
-			`if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then hatchery_ro_before="$(git diff HEAD -- . ':!.hatchery' 2>/dev/null | git hash-object --stdin || true)"; fi`,
+			`if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then hatchery_ro_before="$(git diff HEAD -- . 2>/dev/null | git hash-object --stdin || true)"; fi`,
 		)
 	}
 	parts = append(parts, `set -- run --standalone --format json --auto --archived`)
@@ -755,7 +758,7 @@ func BuildOpenCodeCommand(prompt, mode, jsonSchema string) string {
 	)
 	if isReadOnly {
 		parts = append(parts,
-			`if [ -n "$hatchery_ro_before" ]; then hatchery_ro_after="$(git diff HEAD -- . ':!.hatchery' 2>/dev/null | git hash-object --stdin || true)"; if [ "$hatchery_ro_after" != "$hatchery_ro_before" ]; then echo "read-only reviewer step mutated tracked workspace files" >&2; exit 1; fi; fi`,
+			`if [ -n "$hatchery_ro_before" ]; then hatchery_ro_after="$(git diff HEAD -- . 2>/dev/null | git hash-object --stdin || true)"; if [ "$hatchery_ro_after" != "$hatchery_ro_before" ]; then echo "read-only reviewer step mutated tracked workspace files" >&2; exit 1; fi; fi`,
 		)
 	}
 	return strings.Join(parts, "\n")
@@ -820,16 +823,11 @@ func mergeStepCredentials(primary string, extra []string) []string {
 	return creds
 }
 
-func ExcludeHatcheryDirLine() string {
-	return `mkdir -p .git/info && (grep -qxF '.hatchery/' .git/info/exclude 2>/dev/null || printf '.hatchery/\n' >> .git/info/exclude)`
-}
-
 func BuildCloneCommand(cloneURL, baseBranch, branch, authorName, authorEmail string) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git clone --branch %s %s .", ShellQuote(baseBranch), ShellQuote(cloneURL)),
 		fmt.Sprintf("git checkout -B %s", ShellQuote(branch)),
-		ExcludeHatcheryDirLine(),
 	}
 	if strings.TrimSpace(authorName) != "" {
 		lines = append(lines, fmt.Sprintf("git config user.name %s", ShellQuote(strings.TrimSpace(authorName))))
@@ -845,7 +843,6 @@ func BuildCodeCheckoutCommand(cloneURL, branch, authorName, authorEmail, setupCm
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git clone --branch %s %s .", ShellQuote(branch), ShellQuote(cloneURL)),
-		ExcludeHatcheryDirLine(),
 	}
 	if strings.TrimSpace(authorName) != "" {
 		lines = append(lines, fmt.Sprintf("git config user.name %s", ShellQuote(strings.TrimSpace(authorName))))
@@ -860,26 +857,27 @@ func BuildCodeCheckoutCommand(cloneURL, branch, authorName, authorEmail, setupCm
 	return strings.Join(lines, "\n")
 }
 
-const (
-	approvedDesignDirPath  = ".hatchery/design/approved"
-	approvedDesignPartFile = approvedDesignDirPath + "/.bundle.b64.part"
+var (
+	approvedDesignDirShellExpr       = ScratchShellPath(ScratchSubpathDesign, "approved")
+	approvedDesignPartShellExpr      = ScratchShellPath(ScratchSubpathDesign, "approved", ".bundle.b64.part")
+	approvedDesignWalkthroughExpr    = ScratchShellPath(ScratchSubpathDesign, "approved", microvm.StreamBundleDesignWalkthroughFile)
+	approvedDesignWalkthroughDisplay = "$" + EnvScratchDir + "/" + ScratchSubpathDesign + "/approved/" + microvm.StreamBundleDesignWalkthroughFile
 )
 
 func BuildMaterializeApprovedDesignCommand(cleanBundleB64 string) string {
 	trimmedB64 := strings.TrimSpace(cleanBundleB64)
-	walkthroughPath := approvedDesignDirPath + "/" + microvm.StreamBundleDesignWalkthroughFile
 	lines := []string{
 		"set -eu",
-		ExcludeHatcheryDirLine(),
+		`: ` + ScratchShellPath(),
 		`pre_status=$(git status --porcelain)`,
 		`tmp_tar="${TMPDIR:-/tmp}/hatchery-approved-design-$$.tar.gz"`,
 		`trap 'rm -f "$tmp_tar"' EXIT`,
-		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, ShellQuote(approvedDesignDirPath), ShellQuote(approvedDesignDirPath)),
+		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, approvedDesignDirShellExpr, approvedDesignDirShellExpr),
 		`base64 -d <<'HATCHERY_APPROVED_DESIGN_EOF' > "$tmp_tar"`,
 		trimmedB64,
 		`HATCHERY_APPROVED_DESIGN_EOF`,
-		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, ShellQuote(approvedDesignDirPath)),
-		fmt.Sprintf(`if [ ! -s %s ]; then echo "approved design materialization missing %s" >&2; exit 1; fi`, ShellQuote(walkthroughPath), walkthroughPath),
+		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, approvedDesignDirShellExpr),
+		fmt.Sprintf(`if [ ! -s %s ]; then echo "approved design materialization missing %s" >&2; exit 1; fi`, approvedDesignWalkthroughExpr, approvedDesignWalkthroughDisplay),
 		`post_status=$(git status --porcelain)`,
 		`if [ "$pre_status" != "$post_status" ]; then echo "approved design materialization modified tracked git status:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
 	}
@@ -889,10 +887,9 @@ func BuildMaterializeApprovedDesignCommand(cleanBundleB64 string) string {
 func buildMaterializeApprovedDesignChunkStartCommand(chunk string) string {
 	lines := []string{
 		"set -eu",
-		ExcludeHatcheryDirLine(),
 		`pre_status=$(git status --porcelain)`,
-		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, ShellQuote(approvedDesignDirPath), ShellQuote(approvedDesignDirPath)),
-		fmt.Sprintf(`cat <<'HATCHERY_APPROVED_DESIGN_EOF' > %s`, ShellQuote(approvedDesignPartFile)),
+		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, approvedDesignDirShellExpr, approvedDesignDirShellExpr),
+		fmt.Sprintf(`cat <<'HATCHERY_APPROVED_DESIGN_EOF' > %s`, approvedDesignPartShellExpr),
 		chunk,
 		`HATCHERY_APPROVED_DESIGN_EOF`,
 		`post_status=$(git status --porcelain)`,
@@ -904,7 +901,7 @@ func buildMaterializeApprovedDesignChunkStartCommand(chunk string) string {
 func buildMaterializeApprovedDesignChunkAppendCommand(chunk string) string {
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf(`cat <<'HATCHERY_APPROVED_DESIGN_EOF' >> %s`, ShellQuote(approvedDesignPartFile)),
+		fmt.Sprintf(`cat <<'HATCHERY_APPROVED_DESIGN_EOF' >> %s`, approvedDesignPartShellExpr),
 		chunk,
 		`HATCHERY_APPROVED_DESIGN_EOF`,
 	}
@@ -912,20 +909,20 @@ func buildMaterializeApprovedDesignChunkAppendCommand(chunk string) string {
 }
 
 func buildMaterializeApprovedDesignChunkFinishCommand(chunk string) string {
-	walkthroughPath := approvedDesignDirPath + "/" + microvm.StreamBundleDesignWalkthroughFile
 	lines := []string{
 		"set -eu",
+		`: ` + ScratchShellPath(),
 		`pre_status=$(git status --porcelain)`,
 		`tmp_tar="${TMPDIR:-/tmp}/hatchery-approved-design-$$.tar.gz"`,
-		fmt.Sprintf(`part_file=%s`, ShellQuote(approvedDesignPartFile)),
+		fmt.Sprintf(`part_file=%s`, approvedDesignPartShellExpr),
 		`trap 'rm -f "$tmp_tar" "$part_file"' EXIT`,
-		fmt.Sprintf(`cat <<'HATCHERY_APPROVED_DESIGN_EOF' >> %s`, ShellQuote(approvedDesignPartFile)),
+		fmt.Sprintf(`cat <<'HATCHERY_APPROVED_DESIGN_EOF' >> %s`, approvedDesignPartShellExpr),
 		chunk,
 		`HATCHERY_APPROVED_DESIGN_EOF`,
-		fmt.Sprintf(`tr -d '\r\n' < %s | base64 -d > "$tmp_tar"`, ShellQuote(approvedDesignPartFile)),
-		fmt.Sprintf(`rm -f %s`, ShellQuote(approvedDesignPartFile)),
-		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, ShellQuote(approvedDesignDirPath)),
-		fmt.Sprintf(`if [ ! -s %s ]; then echo "approved design materialization missing %s" >&2; exit 1; fi`, ShellQuote(walkthroughPath), walkthroughPath),
+		fmt.Sprintf(`tr -d '\r\n' < %s | base64 -d > "$tmp_tar"`, approvedDesignPartShellExpr),
+		fmt.Sprintf(`rm -f %s`, approvedDesignPartShellExpr),
+		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, approvedDesignDirShellExpr),
+		fmt.Sprintf(`if [ ! -s %s ]; then echo "approved design materialization missing %s" >&2; exit 1; fi`, approvedDesignWalkthroughExpr, approvedDesignWalkthroughDisplay),
 		`post_status=$(git status --porcelain)`,
 		`if [ "$pre_status" != "$post_status" ]; then echo "approved design materialization modified tracked git status:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
 	}
@@ -986,7 +983,7 @@ func scopedOpenSpecChangeDir(changeID, fallbackIssueID string) (string, bool) {
 	return OpenSpecChangeDir(id), true
 }
 
-func scopedOpenSpecSyncLines(baseBranch, targetBranch, changeDir string, hasChangeDir, excludeHatchery bool) []string {
+func scopedOpenSpecSyncLines(baseBranch, targetBranch, changeDir string, hasChangeDir bool) []string {
 	lines := []string{
 		"set -eu",
 		`carry_dir="${TMPDIR:-/tmp}/hatchery-openspec-carry-$$"`,
@@ -1007,9 +1004,6 @@ func scopedOpenSpecSyncLines(baseBranch, targetBranch, changeDir string, hasChan
 		"git clean -fd",
 		fmt.Sprintf("git checkout -B %s %s", ShellQuote(targetBranch), ShellQuote("origin/"+baseBranch)),
 	)
-	if excludeHatchery {
-		lines = append(lines, ExcludeHatcheryDirLine())
-	}
 	if hasChangeDir {
 		lines = append(lines,
 			fmt.Sprintf(`if [ -d "$carry_dir" ]; then mkdir -p %s && cp -a "$carry_dir/." %s && rm -rf "$carry_dir"; fi`,
@@ -1025,7 +1019,7 @@ func scopedOpenSpecSyncLines(baseBranch, targetBranch, changeDir string, hasChan
 
 func BuildSyncOpenSpecBranchCommand(baseBranch, nextBranch, changeID string) string {
 	changeDir, hasChangeDir := scopedOpenSpecChangeDir(changeID, "")
-	lines := scopedOpenSpecSyncLines(baseBranch, nextBranch, changeDir, hasChangeDir, false)
+	lines := scopedOpenSpecSyncLines(baseBranch, nextBranch, changeDir, hasChangeDir)
 	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
 	return strings.Join(lines, "\n")
 }
@@ -1076,7 +1070,7 @@ func BuildValidateOpenSpecCommand(changeID, changeDir string) string {
 func BuildOpenPRPushCommand(baseBranch, branch, issueID, title, changeID string) string {
 	msg := fmt.Sprintf("chore(%s): add OpenSpec specs and tasks for %s", issueID, title)
 	changeDir, hasChangeDir := scopedOpenSpecChangeDir(changeID, issueID)
-	lines := scopedOpenSpecSyncLines(baseBranch, branch, changeDir, hasChangeDir, true)
+	lines := scopedOpenSpecSyncLines(baseBranch, branch, changeDir, hasChangeDir)
 	if hasChangeDir {
 		quotedDir := ShellQuote(changeDir)
 		lines = append(lines, fmt.Sprintf(`if [ -d %s ]; then git add -- %s; fi`, quotedDir, quotedDir))
@@ -1100,7 +1094,6 @@ func BuildFastTrackOpenWIPPRPushCommand(baseBranch, branch, issueID, title strin
 		"set -eu",
 		fmt.Sprintf("git fetch origin %s", ShellQuote(baseBranch)),
 		fmt.Sprintf("git checkout -B %s %s", ShellQuote(branch), ShellQuote("origin/"+baseBranch)),
-		ExcludeHatcheryDirLine(),
 		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then git commit --allow-empty -m %s; fi`,
 			ShellQuote("origin/"+baseBranch), ShellQuote(msg)),
 		fmt.Sprintf("git push -u origin %s", ShellQuote(branch)),
@@ -1114,10 +1107,8 @@ func BuildPushPRCommand(branch, issueID, title string) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", ShellQuote(branch)),
-		ExcludeHatcheryDirLine(),
-		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
 		`prev_sha=$(git rev-parse HEAD)`,
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, ShellQuote(msg)),
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, ShellQuote(msg)),
 		fmt.Sprintf("git push origin %s", ShellQuote(branch)),
 		`new_sha=$(git rev-parse HEAD)`,
 		`printf 'HEAD_SHA=%s\n' "$new_sha"`,
@@ -1131,10 +1122,8 @@ func BuildPushCIFixCommand(branch, issueID string, cycle int) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", ShellQuote(branch)),
-		ExcludeHatcheryDirLine(),
-		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
 		`prev_sha=$(git rev-parse HEAD)`,
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, ShellQuote(msg)),
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, ShellQuote(msg)),
 		fmt.Sprintf("git push origin %s", ShellQuote(branch)),
 		`new_sha=$(git rev-parse HEAD)`,
 		`printf 'HEAD_SHA=%s\n' "$new_sha"`,
@@ -1148,9 +1137,7 @@ func BuildPushPRFeedbackCommand(branch, issueID string, cycle int) string {
 	lines := []string{
 		"set -eu",
 		fmt.Sprintf("git checkout %s", ShellQuote(branch)),
-		ExcludeHatcheryDirLine(),
-		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, ShellQuote(msg)),
+		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A && git commit -m %s; fi`, ShellQuote(msg)),
 		fmt.Sprintf("git push origin %s", ShellQuote(branch)),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}

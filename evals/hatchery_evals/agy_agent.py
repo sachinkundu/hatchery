@@ -258,8 +258,8 @@ def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> st
             '"${HATCHERY_IOS_DERIVED_DATA_DIR:-${HATCHERY_CACHE_DIR:-$TMPDIR}/DerivedData}" '
             "CODE_SIGNING_ALLOWED=NO`, downscale `.png` captures with `sips -Z 1280`, and record "
             'deterministic SwiftUI transitions via `xcrun simctl io "$UDID" recordVideo` transcoded '
-            "into `.hatchery/demo/assets/<slug>-motion.webp` (`<= 8 MiB`, embedded inline via "
-            "`![Caption](assets/<slug>-motion.webp)` in `.hatchery/demo/demo.md`) using "
+            "into `$HATCHERY_SCRATCH_DIR/demo/assets/<slug>-motion.webp` (`<= 8 MiB`, embedded inline via "
+            "`![Caption](assets/<slug>-motion.webp)` in `$HATCHERY_SCRATCH_DIR/demo/demo.md`) using "
             "`ffmpeg -vcodec libwebp -loop 0 -r 24 -q:v 75 -an` when `ffmpeg -hide_banner -encoders` "
             'supports `libwebp` or `ffmpeg` scaled PNG frame extraction (`-vf "fps=24,scale=590:-2"`) '
             "+ `img2webp -loop 0 -d 42 -lossy -q 75` when Homebrew `ffmpeg` omits `libwebp`. When "

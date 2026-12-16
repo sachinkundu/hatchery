@@ -843,3 +843,49 @@ func TestScopedOpenSpecBranchSyncAndPushCarryOver(t *testing.T) {
 		}
 	})
 }
+
+func TestOutOfRepoScratchCommandsHaveNoGitExclusionHacks(t *testing.T) {
+	commands := map[string]string{
+		"agy-cmd":            buildAgyCommand("implement feature", AgyModeAuto, ReviewVerdictSchema),
+		"opencode-plan-cmd":  BuildOpenCodeCommand("review diff", AgyModePlan, ReviewVerdictSchema),
+		"clone":              BuildCloneCommand("https://git.local/r.git", "main", "hatchery/sac-534", "Bot", "bot@local"),
+		"code-checkout":      BuildCodeCheckoutCommand("https://git.local/r.git", "hatchery/sac-534", "Bot", "bot@local", ""),
+		"open-pr-push":       BuildOpenPRPushCommand("main", "hatchery/sac-534", "SAC-534", "Scratch dir", "sac-534"),
+		"fast-track-open-pr": BuildFastTrackOpenWIPPRPushCommand("main", "hatchery/sac-534", "SAC-534", "Scratch dir"),
+		"push-pr":            BuildPushPRCommand("hatchery/sac-534", "SAC-534", "Scratch dir"),
+		"push-ci-fix":        BuildPushCIFixCommand("hatchery/sac-534", "SAC-534", 1),
+		"push-pr-feedback":   BuildPushPRFeedbackCommand("hatchery/sac-534", "SAC-534", 1),
+		"materialize-design": BuildMaterializeApprovedDesignCommand("YWJj"),
+		"materialize-linear": BuildMaterializeLinearContextCommand("YWJj"),
+	}
+
+	forbidden := []string{
+		".git/info/exclude",
+		":!.hatchery",
+		"git rm -rf --cached",
+		"/work/.hatchery",
+		".hatchery/",
+	}
+	for name, cmd := range commands {
+		for _, hack := range forbidden {
+			if strings.Contains(cmd, hack) {
+				t.Errorf("%s command still contains forbidden workaround %q:\n%s", name, hack, cmd)
+			}
+		}
+	}
+
+	for _, key := range []string{"agy-cmd", "opencode-plan-cmd"} {
+		if !strings.Contains(commands[key], `${HATCHERY_SCRATCH_DIR:-${TMPDIR:-/tmp}}/hatchery-prompt.txt`) {
+			t.Errorf("%s missing HATCHERY_SCRATCH_DIR prompt temp path:\n%s", key, commands[key])
+		}
+	}
+	if !strings.Contains(commands["agy-cmd"], `${HATCHERY_SCRATCH_DIR:-${TMPDIR:-/tmp}}/hatchery-schema.json`) {
+		t.Errorf("agy-cmd missing HATCHERY_SCRATCH_DIR schema temp path:\n%s", commands["agy-cmd"])
+	}
+	if !strings.Contains(commands["materialize-design"], ScratchShellPath(ScratchSubpathDesign, "approved")) {
+		t.Errorf("materialize-design missing scratch target:\n%s", commands["materialize-design"])
+	}
+	if !strings.Contains(commands["materialize-linear"], ScratchShellPath(ScratchSubpathLinear)) {
+		t.Errorf("materialize-linear missing scratch target:\n%s", commands["materialize-linear"])
+	}
+}

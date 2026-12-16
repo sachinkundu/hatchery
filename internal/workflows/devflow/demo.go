@@ -23,17 +23,20 @@ import (
 )
 
 const (
-	demoDirPath            = ".hatchery/demo"
-	demoScriptPath         = ".hatchery/demo/run.sh"
-	demoMarkdownPath       = ".hatchery/demo/demo.md"
-	demoAssetsDirPath      = ".hatchery/demo/assets"
-	designBundleBaseDir    = ".hatchery/design"
-	demoBundleMarkerPrefix = "DEMO_BUNDLE_B64="
-	visualBundleMarker     = "VISUAL_BUNDLE_B64="
-	maxDemoBundleBytes     = 32 << 20
-	maxDemoAssetBytes      = 8 << 20
-	maxDemoMarkdownBytes   = 512 << 10
-	maxDemoAssets          = 32
+	demoSubdir              = microvm.ScratchSubpathDemo
+	demoScriptSubpath       = demoSubdir + "/run.sh"
+	demoMarkdownSubpath     = demoSubdir + "/demo.md"
+	demoAssetsSubpath       = demoSubdir + "/assets"
+	designBundleBaseSubdir  = microvm.ScratchSubpathDesign
+	demoScriptDisplayPath   = "$" + microvm.EnvScratchDir + "/" + demoScriptSubpath
+	demoMarkdownDisplayPath = "$" + microvm.EnvScratchDir + "/" + demoMarkdownSubpath
+	demoAssetsDisplayPath   = "$" + microvm.EnvScratchDir + "/" + demoAssetsSubpath
+	demoBundleMarkerPrefix  = "DEMO_BUNDLE_B64="
+	visualBundleMarker      = "VISUAL_BUNDLE_B64="
+	maxDemoBundleBytes      = 32 << 20
+	maxDemoAssetBytes       = 8 << 20
+	maxDemoMarkdownBytes    = 512 << 10
+	maxDemoAssets           = 32
 )
 
 var (
@@ -192,8 +195,8 @@ func runSandboxedDemoVerifyWithMode(
 		})
 		return workflowrt.ReviewVerdict{
 			Verdict:  "revise",
-			Summary:  "Demo script (.hatchery/demo/run.sh) failed clean-slate replay",
-			Feedback: fmt.Sprintf("Clean-slate execution of `%s` failed:\n```\n%s\n```", demoScriptPath, workflowrt.TruncateText(detail, 3000)),
+			Summary:  fmt.Sprintf("Demo script (%s) failed clean-slate replay", demoScriptDisplayPath),
+			Feedback: fmt.Sprintf("Clean-slate execution of `%s` failed:\n```\n%s\n```", demoScriptDisplayPath, workflowrt.TruncateText(detail, 3000)),
 		}, nil
 	}
 	state.Trace = append(state.Trace, fmt.Sprintf("demo-run:%d:pass", cycle))
@@ -354,7 +357,7 @@ type demoBundle struct {
 
 type visualBundleSpec struct {
 	StageName    string // e.g. "demo-bundle", "proposal-design-bundle", "design-design-bundle"
-	BundleDir    string // ".hatchery/demo", ".hatchery/design/proposal", ".hatchery/design/design"
+	BundleDir    string // scratch-relative: "demo", "design/proposal", "design/design"
 	MarkdownFile string // "demo.md" or "walkthrough.md"
 	MarkerPrefix string // "DEMO_BUNDLE_B64=" or "VISUAL_BUNDLE_B64="
 }
@@ -362,7 +365,7 @@ type visualBundleSpec struct {
 func demoVisualBundleSpec() visualBundleSpec {
 	return visualBundleSpec{
 		StageName:    "demo-bundle",
-		BundleDir:    demoDirPath,
+		BundleDir:    demoSubdir,
 		MarkdownFile: "demo.md",
 		MarkerPrefix: demoBundleMarkerPrefix,
 	}
@@ -371,7 +374,7 @@ func demoVisualBundleSpec() visualBundleSpec {
 func designVisualBundleSpec(kind string) visualBundleSpec {
 	return visualBundleSpec{
 		StageName:    kind + "-design-bundle",
-		BundleDir:    path.Join(designBundleBaseDir, kind),
+		BundleDir:    path.Join(designBundleBaseSubdir, kind),
 		MarkdownFile: microvm.StreamBundleDesignWalkthroughFile,
 		MarkerPrefix: visualBundleMarker,
 	}
@@ -391,12 +394,16 @@ func (s visualBundleSpec) effectiveMarkerPrefix() string {
 	return visualBundleMarker
 }
 
-func (s visualBundleSpec) markdownPath() string {
-	return path.Join(strings.TrimRight(strings.TrimSpace(s.BundleDir), "/"), s.effectiveMarkdownFile())
+func (s visualBundleSpec) bundleDirShellPath() string {
+	return workflowrt.ScratchShellPath(strings.TrimRight(strings.TrimSpace(s.BundleDir), "/"))
 }
 
-func (s visualBundleSpec) assetsDirPath() string {
-	return path.Join(strings.TrimRight(strings.TrimSpace(s.BundleDir), "/"), "assets")
+func (s visualBundleSpec) markdownShellPath() string {
+	return workflowrt.ScratchShellPath(strings.TrimRight(strings.TrimSpace(s.BundleDir), "/"), s.effectiveMarkdownFile())
+}
+
+func (s visualBundleSpec) assetsDirShellPath() string {
+	return workflowrt.ScratchShellPath(strings.TrimRight(strings.TrimSpace(s.BundleDir), "/"), "assets")
 }
 
 func extractVisualBundle(
@@ -656,6 +663,12 @@ func extractLocalVisualAssetName(rawTarget string) (string, bool) {
 	}
 	trimmed = strings.TrimPrefix(trimmed, "./")
 	for _, prefix := range []string{
+		"$" + microvm.EnvScratchDir + "/demo/",
+		"$" + microvm.EnvScratchDir + "/design/proposal/",
+		"$" + microvm.EnvScratchDir + "/design/design/",
+		microvm.GuestScratchDir + "/demo/",
+		microvm.GuestScratchDir + "/design/proposal/",
+		microvm.GuestScratchDir + "/design/design/",
 		".hatchery/demo/",
 		".hatchery/design/proposal/",
 		".hatchery/design/design/",
@@ -735,31 +748,33 @@ func buildIncrementalDemoReplayCommand() string {
 }
 
 func buildDemoReplayCommandWithMode(cleanSlate bool) string {
-	findAssetExpr := fmt.Sprintf(`find %s -maxdepth 1 -type f ! -name '.*' \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.webp' -o -iname '*.svg' -o -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mov' \) -print -quit 2>/dev/null || true`, workflowrt.ShellQuote(demoAssetsDirPath))
+	scriptShell := workflowrt.ScratchShellPath(demoScriptSubpath)
+	markdownShell := workflowrt.ScratchShellPath(demoMarkdownSubpath)
+	assetsShell := workflowrt.ScratchShellPath(demoAssetsSubpath)
+	findAssetExpr := fmt.Sprintf(`find %s -maxdepth 1 -type f ! -name '.*' \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.webp' -o -iname '*.svg' -o -iname '*.mp4' -o -iname '*.webm' -o -iname '*.mov' \) -print -quit 2>/dev/null || true`, assetsShell)
 	lines := []string{
 		"set -eu",
-		workflowrt.ExcludeHatcheryDirLine(),
-		fmt.Sprintf(`if [ ! -s %s ]; then echo "missing or empty %s" >&2; exit 1; fi`, workflowrt.ShellQuote(demoScriptPath), demoScriptPath),
+		fmt.Sprintf(`if [ ! -s %s ]; then echo "missing or empty %s" >&2; exit 1; fi`, scriptShell, demoScriptDisplayPath),
 		`pre_status=$(git status --porcelain)`,
 	}
 	if cleanSlate {
 		lines = append(lines,
-			fmt.Sprintf(`rm -rf %s %s && mkdir -p %s`, workflowrt.ShellQuote(demoAssetsDirPath), workflowrt.ShellQuote(demoMarkdownPath), workflowrt.ShellQuote(demoAssetsDirPath)),
-			fmt.Sprintf(`sh %s`, workflowrt.ShellQuote(demoScriptPath)),
+			fmt.Sprintf(`rm -rf %s %s && mkdir -p %s`, assetsShell, markdownShell, assetsShell),
+			fmt.Sprintf(`sh %s`, scriptShell),
 		)
 	} else {
 		lines = append(lines,
-			fmt.Sprintf(`mkdir -p %s`, workflowrt.ShellQuote(demoAssetsDirPath)),
+			fmt.Sprintf(`mkdir -p %s`, assetsShell),
 			fmt.Sprintf(`existing_asset=$(%s)`, findAssetExpr),
-			fmt.Sprintf(`if [ ! -s %s ] || [ -z "$existing_asset" ]; then HATCHERY_DEMO_INCREMENTAL=1 sh %s; fi`, workflowrt.ShellQuote(demoMarkdownPath), workflowrt.ShellQuote(demoScriptPath)),
+			fmt.Sprintf(`if [ ! -s %s ] || [ -z "$existing_asset" ]; then HATCHERY_DEMO_INCREMENTAL=1 sh %s; fi`, markdownShell, scriptShell),
 		)
 	}
 	lines = append(lines,
-		fmt.Sprintf(`if [ ! -s %s ]; then echo "demo script did not generate non-empty %s" >&2; exit 1; fi`, workflowrt.ShellQuote(demoMarkdownPath), demoMarkdownPath),
+		fmt.Sprintf(`if [ ! -s %s ]; then echo "demo script did not generate non-empty %s" >&2; exit 1; fi`, markdownShell, demoMarkdownDisplayPath),
 		fmt.Sprintf(`asset_file=$(%s)`, findAssetExpr),
-		fmt.Sprintf(`if [ -z "$asset_file" ]; then echo "demo script produced no visual assets in %s" >&2; exit 1; fi`, demoAssetsDirPath),
+		fmt.Sprintf(`if [ -z "$asset_file" ]; then echo "demo script produced no visual assets in %s" >&2; exit 1; fi`, demoAssetsDisplayPath),
 		`post_status=$(git status --porcelain)`,
-		`if [ "$pre_status" != "$post_status" ]; then echo "demo script left dirty repository files outside .hatchery/:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
+		`if [ "$pre_status" != "$post_status" ]; then echo "demo script left dirty repository files:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
 	)
 	return strings.Join(lines, "\n")
 }
@@ -767,13 +782,12 @@ func buildDemoReplayCommandWithMode(cleanSlate bool) string {
 func buildOptionalDemoReplayCommand() string {
 	return strings.Join([]string{
 		"set -eu",
-		fmt.Sprintf(`if [ ! -s %s ]; then exit 0; fi`, workflowrt.ShellQuote(demoScriptPath)),
+		fmt.Sprintf(`if [ ! -s %s ]; then exit 0; fi`, workflowrt.ScratchShellPath(demoScriptSubpath)),
 		buildDemoReplayCommand(),
 	}, "\n")
 }
 
 func buildVisualBundleCommand(spec visualBundleSpec) string {
-	bundleDir := strings.TrimRight(strings.TrimSpace(spec.BundleDir), "/")
 	markdownFile := spec.effectiveMarkdownFile()
 	markerPrefix := spec.effectiveMarkerPrefix()
 	emptyMarker := "VISUAL_BUNDLE_EMPTY=true"
@@ -782,12 +796,13 @@ func buildVisualBundleCommand(spec visualBundleSpec) string {
 	}
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf(`if [ ! -s %s ]; then printf '%%s\n' %s; exit 0; fi`, workflowrt.ShellQuote(spec.markdownPath()), workflowrt.ShellQuote(emptyMarker)),
+		`: ` + workflowrt.ScratchShellPath(),
+		fmt.Sprintf(`if [ ! -s %s ]; then printf '%%s\n' %s; exit 0; fi`, spec.markdownShellPath(), workflowrt.ShellQuote(emptyMarker)),
 		`tmp_tar="${TMPDIR:-/tmp}/hatchery-visual-bundle-$$.tar.gz"`,
 		`trap 'rm -f "$tmp_tar"' EXIT`,
 		fmt.Sprintf(`set -- %s`, workflowrt.ShellQuote(markdownFile)),
-		fmt.Sprintf(`if [ -d %s ]; then set -- "$@" assets; fi`, workflowrt.ShellQuote(spec.assetsDirPath())),
-		fmt.Sprintf(`COPYFILE_DISABLE=1 tar -czf "$tmp_tar" -C %s "$@"`, workflowrt.ShellQuote(bundleDir)),
+		fmt.Sprintf(`if [ -d %s ]; then set -- "$@" assets; fi`, spec.assetsDirShellPath()),
+		fmt.Sprintf(`COPYFILE_DISABLE=1 tar -czf "$tmp_tar" -C %s "$@"`, spec.bundleDirShellPath()),
 		fmt.Sprintf(`printf '%%s%%s\n' %s "$(base64 < "$tmp_tar" | tr -d '\n')"`, workflowrt.ShellQuote(markerPrefix)),
 	}
 	return strings.Join(lines, "\n")
