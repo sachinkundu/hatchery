@@ -1,0 +1,10 @@
+name: default
+runner: firecracker
+ci_mode: local
+requires_tools:
+  - git
+  - sh
+conventions:
+  agents_md: AGENTS.md
+  openspec_config: openspec/config.yaml
+  makefile: Makefile

@@ -1,0 +1,21 @@
+name: ios
+runner: macos
+ci_mode: forge
+viewport: 393x852
+ui_design_provider: mobbin
+requires_tools:
+  - xcodebuild
+  - xcrun
+  - sips
+  - img2webp
+  - axe
+  - lockf
+conventions:
+  agents_md: AGENTS.md
+  openspec_config: openspec/config.yaml
+  makefile: Makefile
+  setup_command: make generate
+  fast_verify_command: make check-fast
+  verify_command: make check
+  design_system_path: docs/design/design-system.md
+  screens_path: docs/design/ui-design-and-interactions.md
