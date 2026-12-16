@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +17,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
+	"hatchery/internal/doctor"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
@@ -211,4 +214,120 @@ func TestRuntimeTriggerConstructorsAndRegisterAllWorkflows(t *testing.T) {
 	if len(all) != 8 {
 		t.Fatalf("registerAllWorkflows count = %d, want 8", len(all))
 	}
+}
+
+func TestRunCLINoArgsRunsWorker(t *testing.T) {
+	called := false
+	var stdout, stderr bytes.Buffer
+	code := runCLI(context.Background(), nil, &stdout, &stderr, false, func(context.Context) error {
+		called = true
+		return nil
+	}, doctor.Deps{})
+	if code != 0 || !called {
+		t.Fatalf("code=%d called=%t, want 0 and true", code, called)
+	}
+
+	stderr.Reset()
+	code = runCLI(context.Background(), nil, &stdout, &stderr, false, func(context.Context) error {
+		return errors.New("boom")
+	}, doctor.Deps{})
+	if code != 1 || !strings.Contains(stderr.String(), "boom") {
+		t.Fatalf("code=%d stderr=%q, want 1 and boom", code, stderr.String())
+	}
+}
+
+func TestRunCLIUnknownSubcommand(t *testing.T) {
+	workerCalled := false
+	var stdout, stderr bytes.Buffer
+	code := runCLI(context.Background(), []string{"unknown"}, &stdout, &stderr, false, func(context.Context) error {
+		workerCalled = true
+		return nil
+	}, doctor.Deps{})
+	if code != 1 || workerCalled || !strings.Contains(stderr.String(), "unknown subcommand") {
+		t.Fatalf("code=%d workerCalled=%t stderr=%q", code, workerCalled, stderr.String())
+	}
+}
+
+func TestRunCLIDoctorHelpAndMissingProject(t *testing.T) {
+	neverWorker := func(context.Context) error {
+		t.Fatal("worker must not be started for doctor subcommand")
+		return nil
+	}
+
+	t.Run("help exits 0", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"doctor", "--help"}, &stdout, &stderr, false, neverWorker, doctor.Deps{})
+		if code != 0 || !strings.Contains(stderr.String(), "Usage: hatchery doctor <project>") {
+			t.Fatalf("code=%d stderr=%q, want 0 with usage", code, stderr.String())
+		}
+	})
+
+	t.Run("missing project arg exits 1", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI(context.Background(), []string{"doctor", "--json"}, &stdout, &stderr, false, neverWorker, doctor.Deps{})
+		if code != 1 || !strings.Contains(stderr.String(), "expected exactly one <project>") {
+			t.Fatalf("code=%d stderr=%q, want 1 with missing project error", code, stderr.String())
+		}
+	})
+}
+
+func TestRunCLIDoctorExitCodesAndFlagOrder(t *testing.T) {
+	neverWorker := func(context.Context) error {
+		t.Fatal("worker must not be started for doctor subcommand")
+		return nil
+	}
+
+	projects := map[string]linear.ProjectConfig{
+		"demo": {
+			GitProvider: "forgejo",
+			GitRemote:   "https://forgejo.example/sachin/demo.git",
+			Repo:        "sachin/demo",
+			BaseBranch:  "main",
+		},
+	}
+	deps := doctor.Deps{
+		LoadProjects: func(string) (map[string]linear.ProjectConfig, error) { return projects, nil },
+	}
+
+	t.Run("passing run with flags after project returns 0 and valid JSON", func(t *testing.T) {
+		repoDir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		code := runCLI(
+			context.Background(),
+			[]string{"doctor", "demo", "--json", "--repo-dir", repoDir, "--skip-control-plane", "--skip-worker"},
+			&stdout, &stderr, false, neverWorker, deps,
+		)
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q stdout=%q, want 0", code, stderr.String(), stdout.String())
+		}
+		var rep doctor.Report
+		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+			t.Fatalf("invalid json output: %v\n%s", err, stdout.String())
+		}
+		if !rep.Passed || rep.Project != "demo" || rep.Platform != "default" {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+	})
+
+	t.Run("failing run with flags before project returns 1", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repoDir, ".hatchery"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, ".hatchery", "config.yaml"), []byte("bad_key: 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCLI(
+			context.Background(),
+			[]string{"doctor", "--repo-dir", repoDir, "--skip-control-plane", "--skip-worker", "demo"},
+			&stdout, &stderr, false, neverWorker, deps,
+		)
+		if code != 1 {
+			t.Fatalf("code=%d, want 1\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "[FAIL]") || !strings.Contains(stdout.String(), "Result: FAILED") {
+			t.Fatalf("expected [FAIL] summary in stdout:\n%s", stdout.String())
+		}
+	})
 }
