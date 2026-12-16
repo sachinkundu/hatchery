@@ -1360,3 +1360,93 @@ exec ` + shellQuote(realRsync) + ` "$@"
 		t.Errorf("expected zero systemctl restart calls after prompts sync failure")
 	}
 }
+
+func TestDeployStagingPacksSyncAndRollbackSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	stagingDir := filepath.Join(tmp, "staging")
+	stagingPrevDir := filepath.Join(tmp, "staging-prev")
+	lockFile := filepath.Join(tmp, "deploy.lock")
+	systemctlLog := filepath.Join(tmp, "systemctl.log")
+
+	shaNoPacks := initFixtureRepo(t, srcDir, false)
+	goStub := writeGoBuildStub(t, tmp, "")
+	systemctlStub := writeSystemctlStub(t, tmp, systemctlLog, 0)
+
+	env := map[string]string{
+		"HATCHERY_SRC_DIR":          srcDir,
+		"HATCHERY_STAGING_DIR":      stagingDir,
+		"HATCHERY_STAGING_PREV_DIR": stagingPrevDir,
+		"HATCHERY_GO":               goStub,
+		"HATCHERY_SYSTEMCTL":        systemctlStub,
+		"HATCHERY_LOCK_FILE":        lockFile,
+		"HATCHERY_NO_FETCH":         "1",
+		"HATCHERY_SETTLE_SECONDS":   "0",
+	}
+
+	// 1. Deploy commit without packs/: must succeed and not create staging/packs/.
+	if stdout, stderr, err := runDeploy(t, env, "--ref", shaNoPacks); err != nil {
+		t.Fatalf("deploy without packs failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(stagingDir, "packs")); !os.IsNotExist(err) {
+		t.Fatalf("expected staging/packs absent when commit lacks packs/, stat err=%v", err)
+	}
+
+	// 2. Add packs/ v1 and verify --dry-run reports packs_sync and real deploy syncs packs/.
+	writeRepoFile(t, srcDir, "packs/ios/pack.yaml", "name: ios\nversion: v1\n")
+	writeRepoFile(t, srcDir, "packs/ios/prompts/apply.tmpl", "ios apply v1\n")
+	runGit(t, srcDir, "add", "packs")
+	runGit(t, srcDir, "commit", "-m", "add packs v1")
+	shaPacksV1 := runGit(t, srcDir, "rev-parse", "HEAD")
+
+	dryOut, dryErr, err := runDeploy(t, env, "--dry-run", "--ref", shaPacksV1)
+	if err != nil {
+		t.Fatalf("--dry-run with packs failed: %v\nstdout:\n%s\nstderr:\n%s", err, dryOut, dryErr)
+	}
+	if !strings.Contains(dryOut, "packs_sync:") || !strings.Contains(dryOut, filepath.Join(stagingDir, "packs/")) {
+		t.Errorf("--dry-run stdout missing packs_sync plan:\n%s", dryOut)
+	}
+
+	writeRepoFile(t, stagingDir, "packs/stale.yaml", "stale\n")
+	if stdout, stderr, err := runDeploy(t, env, "--ref", shaPacksV1); err != nil {
+		t.Fatalf("deploy packs v1 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if got, err := os.ReadFile(filepath.Join(stagingDir, "packs", "ios", "pack.yaml")); err != nil || string(got) != "name: ios\nversion: v1\n" {
+		t.Errorf("staging/packs/ios/pack.yaml = %q (err=%v)", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(stagingDir, "packs", "stale.yaml")); !os.IsNotExist(err) {
+		t.Errorf("expected stale packs/stale.yaml deleted during deploy, stat err=%v", err)
+	}
+
+	// 3. Update packs/ to v2 and deploy -> stagingPrevDir must preserve packs/ v1 snapshot.
+	writeRepoFile(t, srcDir, "packs/ios/pack.yaml", "name: ios\nversion: v2\n")
+	writeRepoFile(t, srcDir, "packs/default/pack.yaml", "name: default\nversion: v2\n")
+	runGit(t, srcDir, "add", "packs")
+	runGit(t, srcDir, "commit", "-m", "update packs v2")
+	shaPacksV2 := runGit(t, srcDir, "rev-parse", "HEAD")
+
+	if stdout, stderr, err := runDeploy(t, env, "--ref", shaPacksV2); err != nil {
+		t.Fatalf("deploy packs v2 failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if got, err := os.ReadFile(filepath.Join(stagingDir, "packs", "ios", "pack.yaml")); err != nil || string(got) != "name: ios\nversion: v2\n" {
+		t.Errorf("staging/packs/ios/pack.yaml = %q (err=%v)", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(stagingDir, "packs", "default", "pack.yaml")); err != nil || string(got) != "name: default\nversion: v2\n" {
+		t.Errorf("staging/packs/default/pack.yaml = %q (err=%v)", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(stagingPrevDir, "packs", "ios", "pack.yaml")); err != nil || string(got) != "name: ios\nversion: v1\n" {
+		t.Errorf("staging-prev/packs/ios/pack.yaml = %q (err=%v), want v1 snapshot", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(stagingPrevDir, "packs", "default", "pack.yaml")); !os.IsNotExist(err) {
+		t.Errorf("expected staging-prev/packs not to contain v2-only default/pack.yaml, stat err=%v", err)
+	}
+
+	// 4. Verify hatchery-staging.service exports HATCHERY_PACKS_DIR=/opt/hatchery-staging/packs.
+	unitBytes, err := os.ReadFile("hatchery-staging.service")
+	if err != nil {
+		t.Fatalf("read hatchery-staging.service: %v", err)
+	}
+	if !strings.Contains(string(unitBytes), "Environment=HATCHERY_PACKS_DIR=/opt/hatchery-staging/packs") {
+		t.Errorf("hatchery-staging.service missing Environment=HATCHERY_PACKS_DIR=/opt/hatchery-staging/packs")
+	}
+}

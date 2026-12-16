@@ -108,6 +108,7 @@ const (
 type TriggerPayload struct {
 	IssueID           string            `json:"issue_id"`
 	Title             string            `json:"title"`
+	Platform          string            `json:"platform,omitempty"`
 	GitProvider       string            `json:"git_provider,omitempty"`
 	GitRemote         string            `json:"git_remote,omitempty"`
 	VMGitRemote       string            `json:"vm_git_remote,omitempty"`
@@ -526,6 +527,7 @@ func buildTriggerPayload(issueID, title, defaultRepo string, projCfg ProjectConf
 	trigger := &TriggerPayload{
 		IssueID:      issueID,
 		Title:        title,
+		Platform:     projCfg.EffectivePlatform(),
 		Repo:         defaultRepo,
 		WaitForHuman: true,
 	}
