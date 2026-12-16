@@ -487,6 +487,8 @@ type CompounderData struct {
 	MaxNetAgentsMDLines int
 	HasEvalsDir         bool
 	IsHatcheryRepo      bool
+	PlatformPackName    string
+	PlatformPackSummary string
 	DigestPath          string
 	DigestJSON          string
 	EvalFeedback        string

@@ -1142,7 +1142,7 @@ func TestJSONSchemas(t *testing.T) {
 		if s.Type != "object" || !slices.Equal(s.Required, []string{"summary", "target_layer", "changed_files", "rationale"}) {
 			t.Fatalf("unexpected CompoundProposalSchema: %+v", s)
 		}
-		wantLayers := []string{"script_or_lint", "skill", "repo_instructions", "prompt_template"}
+		wantLayers := []string{"script_or_lint", "skill", "repo_instructions", "prompt_template", "none"}
 		if !slices.Equal(s.Properties["target_layer"].Enum, wantLayers) {
 			t.Fatalf("target_layer enum = %v, want %v", s.Properties["target_layer"].Enum, wantLayers)
 		}

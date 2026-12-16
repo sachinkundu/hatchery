@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -2109,5 +2110,278 @@ func TestCompoundNoLegacyIOSUIDesignReferences(t *testing.T) {
 		if strings.Contains(string(tmplRaw), tok) {
 			t.Errorf("prompts/compounder.tmpl still contains forbidden token %q", tok)
 		}
+	}
+}
+
+func TestCompoundPromptInjectsPlatformPackAndFreshnessAudit(t *testing.T) {
+	now := time.Date(2026, 12, 16, 21, 0, 0, 0, time.UTC)
+	projects := map[string]linear.ProjectConfig{
+		"polestr": {
+			Platform:    "ios",
+			Repo:        "sachin/polestr",
+			BaseBranch:  "main",
+			GitProvider: "forgejo",
+			GitRemote:   "https://forgejo.local/sachin/polestr.git",
+			VMGitRemote: "http://127.0.0.1:8098/sachin/polestr.git",
+			CodeRunner:  "macos",
+			Compound:    linear.CompoundConfig{Enabled: true},
+		},
+	}
+
+	var capturedPrompt string
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			switch call.Stage {
+			case "compound-checkout":
+				return microvm.Result{ID: "job-co", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\nHEAD_SHA=abc111\n"}, nil
+			case "propose-compound":
+				capturedPrompt = flowtest.ExtractDecodedPromptFromAgyCmd(t, call.Req.Command)
+				prop := compoundProposal{
+					Summary:      "All patterns already addressed",
+					TargetLayer:  "none",
+					ChangedFiles: []string{},
+					Rationale:    "Covered by packs/ios/architect.md and recent main commits.",
+				}
+				return microvm.Result{
+					ID:     "job-prop",
+					State:  "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(flowtest.MustJSON(t, prop))}),
+				}, nil
+			case "compound-inspect":
+				return microvm.Result{
+					ID:     "job-insp",
+					State:  "completed",
+					Stdout: "HEAD_SHA=abc123\nCHANGED_FILES_START\nCHANGED_FILES_END\nAGENTS_MD_NET_DELTA=0\n",
+				}, nil
+			default:
+				t.Fatalf("unexpected stage %q", call.Stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	target := compoundTargetState{
+		Project:        "polestr",
+		Repo:           "sachin/polestr",
+		BaseBranch:     "main",
+		CompoundBranch: defaultCompoundBranch,
+		Digest:         testActionableDigest("sachin/polestr", now),
+	}
+	rt := workflowrt.Runtime{
+		Sandbox:  sb,
+		Prompts:  flowtest.MustTestPrompts(t),
+		Projects: projects,
+		NowFn:    func() time.Time { return now },
+	}
+
+	if err := proposeCompoundForTarget(&flowtest.FakeDurableContext{}, rt, compoundFlowInput{}.withDefaults(), "2026-12-16", &target, "", 1); err != nil {
+		t.Fatalf("proposeCompoundForTarget failed: %v", err)
+	}
+	for _, want := range []string{
+		"Active Hatchery Platform Pack (`ios`)",
+		"packs/ios/architect.md",
+		"packs/ios/builder.md",
+		"packs/ios/reviewer.md",
+		"packs/ios/qa.md",
+		"Pre-edit relevance & freshness audit",
+		"Clean no-op exit",
+		`"target_layer": "none"`,
+	} {
+		if !strings.Contains(capturedPrompt, want) {
+			t.Errorf("propose-compound prompt missing %q", want)
+		}
+	}
+	if !target.NoOp {
+		t.Fatalf("expected target.NoOp=true when target_layer=none with clean working tree")
+	}
+}
+
+func TestCompoundFlowCleanNoOpSkipsEvalPRAndCI(t *testing.T) {
+	now := time.Date(2026, 12, 16, 21, 0, 0, 0, time.UTC)
+	projects := map[string]linear.ProjectConfig{
+		"polestr": {
+			Platform:    "ios",
+			Repo:        "sachin/polestr",
+			BaseBranch:  "main",
+			GitProvider: "forgejo",
+			GitRemote:   "https://forgejo.local/sachin/polestr.git",
+			VMGitRemote: "http://127.0.0.1:8098/sachin/polestr.git",
+			Compound:    linear.CompoundConfig{Enabled: true},
+		},
+	}
+
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			switch call.Stage {
+			case "compound-checkout":
+				return microvm.Result{ID: "job-co", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\nHEAD_SHA=abc111\n"}, nil
+			case "propose-compound":
+				prop := compoundProposal{
+					Summary:      "No changes needed",
+					TargetLayer:  "none",
+					ChangedFiles: []string{},
+					Rationale:    "All 24h traces predate SAC-531/SAC-532 fixes.",
+				}
+				return microvm.Result{
+					ID:     "job-prop",
+					State:  "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(flowtest.MustJSON(t, prop))}),
+				}, nil
+			case "compound-inspect":
+				return microvm.Result{
+					ID:     "job-insp",
+					State:  "completed",
+					Stdout: "HEAD_SHA=abc123\nCHANGED_FILES_START\nCHANGED_FILES_END\nAGENTS_MD_NET_DELTA=0\n",
+				}, nil
+			default:
+				t.Fatalf("unexpected sandbox stage %q", call.Stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	evalCalled := false
+	forgeCalled := false
+	scores := &fakeScorePoster{}
+	rt := workflowrt.Runtime{
+		Sandbox:  sb,
+		Prompts:  flowtest.MustTestPrompts(t),
+		Projects: projects,
+		NowFn:    func() time.Time { return now },
+		EvalGate: func(_ context.Context, _ workflowrt.HarborEvalGateRequest) (workflowrt.HarborEvalGateResponse, error) {
+			evalCalled = true
+			return workflowrt.HarborEvalGateResponse{}, nil
+		},
+		Forge: func(_, _ string) (forge.Provider, error) {
+			forgeCalled = true
+			return nil, errors.New("forge should not be called on no-op")
+		},
+		Langfuse: scores,
+	}
+
+	in := compoundFlowInput{OpenDraftOnFail: true}.withDefaults()
+	mined := compoundFlowState{
+		RunDate:        "2026-12-16",
+		ActionRequired: true,
+		Targets: []compoundTargetState{
+			{
+				Project:        "polestr",
+				Repo:           "sachin/polestr",
+				BaseBranch:     "main",
+				CompoundBranch: defaultCompoundBranch,
+				Digest:         testActionableDigest("sachin/polestr", now),
+			},
+		},
+		Trace: []string{"mine-traces:targets=1"},
+	}
+
+	ctx := &flowtest.FakeDurableContext{ParentQueue: []any{mined}}
+	proposed, err := handleProposeCompound(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleProposeCompound: %v", err)
+	}
+	ctx.ParentQueue = []any{proposed}
+	evaluated, err := handleEvalGate(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleEvalGate: %v", err)
+	}
+	ctx.ParentQueue = []any{evaluated}
+	opened, err := handleOpenCompoundPR(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleOpenCompoundPR: %v", err)
+	}
+	ctx.ParentQueue = []any{opened}
+	final, err := handleCompoundCIAndFix(ctx, in, nil, rt)
+	if err != nil {
+		t.Fatalf("handleCompoundCIAndFix: %v", err)
+	}
+
+	if evalCalled {
+		t.Error("expected EvalGate not to run for clean no-op target")
+	}
+	if forgeCalled {
+		t.Error("expected Forge not to be called for clean no-op target (even with OpenDraftOnFail=true)")
+	}
+	for _, sc := range scores.scores {
+		if sc.Name == langfuse.ScoreCompoundEvalGate {
+			t.Errorf("expected no %s score for clean no-op target, got %+v", langfuse.ScoreCompoundEvalGate, sc)
+		}
+	}
+	wantTrace := []string{
+		"mine-traces:targets=1",
+		"propose-compound:sachin/polestr:no-op",
+		"eval-gate:sachin/polestr:skipped-no-op",
+		"open-compound-pr:sachin/polestr:skipped-no-op",
+		"ci-and-fix:sachin/polestr:skipped-no-op",
+	}
+	if !slices.Equal(final.Trace, wantTrace) {
+		t.Fatalf("final.Trace = %v, want %v", final.Trace, wantTrace)
+	}
+	if !final.Targets[0].NoOp || !strings.Contains(final.Targets[0].SkippedReason, "SAC-531/SAC-532") {
+		t.Fatalf("unexpected final target state: %+v", final.Targets[0])
+	}
+}
+
+func TestCompoundFlowRejectsNoOpWithDirtyWorkingTree(t *testing.T) {
+	now := time.Date(2026, 12, 16, 21, 0, 0, 0, time.UTC)
+	projects := map[string]linear.ProjectConfig{
+		"polestr": {
+			Platform:    "ios",
+			Repo:        "sachin/polestr",
+			BaseBranch:  "main",
+			GitProvider: "forgejo",
+			GitRemote:   "https://forgejo.local/sachin/polestr.git",
+			VMGitRemote: "http://127.0.0.1:8098/sachin/polestr.git",
+			Compound:    linear.CompoundConfig{Enabled: true},
+		},
+	}
+
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			switch call.Stage {
+			case "compound-checkout":
+				return microvm.Result{ID: "job-co", State: "completed", Stdout: "HAS_EVALS_DIR=true\nIS_HATCHERY_REPO=false\nHEAD_SHA=abc111\n"}, nil
+			case "propose-compound":
+				prop := compoundProposal{
+					Summary:      "No changes needed",
+					TargetLayer:  "none",
+					ChangedFiles: []string{},
+					Rationale:    "Nothing to do",
+				}
+				return microvm.Result{
+					ID:     "job-prop",
+					State:  "completed",
+					Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", StructuredOutput: json.RawMessage(flowtest.MustJSON(t, prop))}),
+				}, nil
+			case "compound-inspect":
+				return microvm.Result{
+					ID:     "job-insp",
+					State:  "completed",
+					Stdout: "HEAD_SHA=abc123\nCHANGED_FILES_START\nAGENTS.md\nCHANGED_FILES_END\nAGENTS_MD_NET_DELTA=2\n",
+				}, nil
+			default:
+				t.Fatalf("unexpected sandbox stage %q", call.Stage)
+				return microvm.Result{}, nil
+			}
+		},
+	}
+
+	target := compoundTargetState{
+		Project:        "polestr",
+		Repo:           "sachin/polestr",
+		BaseBranch:     "main",
+		CompoundBranch: defaultCompoundBranch,
+		Digest:         testActionableDigest("sachin/polestr", now),
+	}
+	rt := workflowrt.Runtime{
+		Sandbox:  sb,
+		Prompts:  flowtest.MustTestPrompts(t),
+		Projects: projects,
+		NowFn:    func() time.Time { return now },
+	}
+
+	err := proposeCompoundForTarget(&flowtest.FakeDurableContext{}, rt, compoundFlowInput{}.withDefaults(), "2026-12-16", &target, "", 1)
+	if err == nil || !strings.Contains(err.Error(), `target_layer="none"`) || !strings.Contains(err.Error(), "AGENTS.md") {
+		t.Fatalf("expected guardrail rejection for target_layer=none with dirty working tree, got: %v", err)
 	}
 }

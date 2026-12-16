@@ -313,6 +313,7 @@ func attemptCompoundCIFix(
 
 	stepRT := rt.WithProjectImage(target.RootfsImage)
 	designSystemPath, _ := allowedDesignSystemCompoundPath(cfg.UIDesign)
+	platformPackName, platformPackSummary := buildCompoundPlatformPackContext(stepRT, cfg)
 	promptText, err := stepRT.RenderPrompt(prompts.Compounder, prompts.CompounderData{
 		Repo:                target.Repo,
 		BaseBranch:          target.BaseBranch,
@@ -321,6 +322,8 @@ func attemptCompoundCIFix(
 		MaxNetAgentsMDLines: opts.Input.MaxNetAgentsMDLines,
 		HasEvalsDir:         hasEvalsDir,
 		IsHatcheryRepo:      isHatcheryRepo,
+		PlatformPackName:    platformPackName,
+		PlatformPackSummary: platformPackSummary,
 		UIDesignEnabled:     cfg.UIDesign.IsEnabled(),
 		DesignSystemPath:    designSystemPath,
 		PRNumber:            cmp.Or(opts.PRNumber, target.PRNumber),

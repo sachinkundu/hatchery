@@ -125,7 +125,7 @@ const (
     },
     "target_layer": {
       "type": "string",
-      "enum": ["script_or_lint", "skill", "repo_instructions", "prompt_template"]
+      "enum": ["script_or_lint", "skill", "repo_instructions", "prompt_template", "none"]
     },
     "changed_files": {
       "type": "array",

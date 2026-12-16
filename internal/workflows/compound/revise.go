@@ -512,6 +512,7 @@ func reviseCompoundTarget(
 
 	stepRT := rt.WithProjectImage(target.RootfsImage)
 	designSystemPath, _ := allowedDesignSystemCompoundPath(cfg.UIDesign)
+	platformPackName, platformPackSummary := buildCompoundPlatformPackContext(stepRT, cfg)
 	promptText, err := stepRT.RenderPrompt(prompts.Compounder, prompts.CompounderData{
 		Repo:                target.Repo,
 		BaseBranch:          target.BaseBranch,
@@ -520,6 +521,8 @@ func reviseCompoundTarget(
 		MaxNetAgentsMDLines: in.MaxNetAgentsMDLines,
 		HasEvalsDir:         hasEvalsDir,
 		IsHatcheryRepo:      isHatcheryRepo,
+		PlatformPackName:    platformPackName,
+		PlatformPackSummary: platformPackSummary,
 		EvalFeedback:        evalFeedback,
 		UIDesignEnabled:     cfg.UIDesign.IsEnabled(),
 		DesignSystemPath:    designSystemPath,

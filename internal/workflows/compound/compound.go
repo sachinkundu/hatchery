@@ -49,6 +49,7 @@ const (
 	compoundProjectHatcheryDir = ".hatchery"
 	compoundProjectAgentsDir   = ".hatchery/agents"
 	maxCompoundAgentDeltaBytes = 64 << 10
+	compoundTargetLayerNone    = "none"
 )
 
 var harborDockerInspectFn = defaultHarborDockerInspect
@@ -127,6 +128,7 @@ type compoundTargetState struct {
 	PRState          string                     `json:"pr_state,omitempty"`
 	PRUpdated        bool                       `json:"pr_updated,omitempty"`
 	RequestedReview  []string                   `json:"requested_reviewers,omitempty"`
+	NoOp             bool                       `json:"no_op,omitempty"`
 	SkippedReason    string                     `json:"skipped_reason,omitempty"`
 }
 
@@ -352,6 +354,11 @@ func handleProposeCompound(ctx hatchet.DurableContext, raw compoundFlowInput, pa
 		if err := proposeCompoundForTarget(ctx, rt, in, state.RunDate, &state.Targets[i], "", 1); err != nil {
 			return state, err
 		}
+		if state.Targets[i].NoOp {
+			workflowrt.SafeLog(ctx, fmt.Sprintf("[compound] %s marked no-op (%s)", state.Targets[i].Repo, state.Targets[i].SkippedReason))
+			state.Trace = append(state.Trace, fmt.Sprintf("propose-compound:%s:no-op", state.Targets[i].Repo))
+			continue
+		}
 		state.Trace = append(state.Trace, fmt.Sprintf("propose-compound:%s:files=%d", state.Targets[i].Repo, len(state.Targets[i].ChangedFiles)))
 	}
 	return state, nil
@@ -393,6 +400,7 @@ func proposeCompoundForTarget(
 	}
 
 	designSystemPath, _ := allowedDesignSystemCompoundPath(cfg.UIDesign)
+	platformPackName, platformPackSummary := buildCompoundPlatformPackContext(stepRT, cfg)
 	promptText, err := stepRT.RenderPrompt(prompts.Compounder, prompts.CompounderData{
 		Repo:                target.Repo,
 		BaseBranch:          target.BaseBranch,
@@ -401,6 +409,8 @@ func proposeCompoundForTarget(
 		MaxNetAgentsMDLines: in.MaxNetAgentsMDLines,
 		HasEvalsDir:         hasEvalsDir,
 		IsHatcheryRepo:      isHatcheryRepo,
+		PlatformPackName:    platformPackName,
+		PlatformPackSummary: platformPackSummary,
 		DigestPath:          compoundDigestSandboxPath,
 		DigestJSON:          string(digestBytes),
 		EvalFeedback:        evalFeedback,
@@ -543,10 +553,29 @@ func inspectAndValidateCompoundChanges(
 	stdout, _ := workflowrt.ReadFullStepLogs(ctx, codeRT.Sandbox, res)
 
 	changedFiles, netDelta, baselineTar, candidateTar := parseCompoundInspectOutput(stdout)
+	if strings.EqualFold(strings.TrimSpace(target.Proposal.TargetLayer), compoundTargetLayerNone) {
+		if len(changedFiles) > 0 {
+			return fmt.Errorf(
+				"propose-compound %s: guardrail rejected target_layer=%q with non-empty working tree changes (%s)",
+				target.Repo,
+				compoundTargetLayerNone,
+				strings.Join(changedFiles, ", "),
+			)
+		}
+		target.NoOp = true
+		target.SkippedReason = cmp.Or(strings.TrimSpace(target.Proposal.Rationale), strings.TrimSpace(target.Proposal.Summary), "all mined friction patterns already addressed")
+		target.ChangedFiles = nil
+		target.AgentsMDNetDelta = 0
+		target.NewCompoundTasks = nil
+		target.BaselineTarB64 = ""
+		target.CandidateTarB64 = ""
+		return nil
+	}
 	if err := validateCompoundInspection(changedFiles, netDelta, in.MaxNetAgentsMDLines, cfg.UIDesign, evalTasksDir, candidateTar); err != nil {
 		return fmt.Errorf("propose-compound %s: %w", target.Repo, err)
 	}
 
+	target.NoOp = false
 	target.ChangedFiles = changedFiles
 	target.AgentsMDNetDelta = netDelta
 	target.NewCompoundTasks = extractNewCompoundTaskIDsFromDir(changedFiles, evalTasksDir)
@@ -760,6 +789,26 @@ func canonicalCompoundAgentPaths() []string {
 		}
 	}
 	return out
+}
+
+func buildCompoundPlatformPackContext(rt workflowrt.Runtime, cfg linear.ProjectConfig) (string, string) {
+	platform := cfg.EffectivePlatform()
+	pack, err := rt.LoadPack(platform)
+	if err != nil {
+		return platform, ""
+	}
+	var b strings.Builder
+	for _, hat := range packs.AllHats() {
+		guide := strings.TrimSpace(pack.HatGuide(hat))
+		if guide == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		fmt.Fprintf(&b, "### Hat: %s (`packs/%s/%s`)\n\n%s", hat, pack.Config.Name, hat.Filename(), guide)
+	}
+	return pack.Config.Name, b.String()
 }
 
 func isAllowedCompoundAgentPath(cleaned string) bool {
@@ -1057,6 +1106,11 @@ func runEvalGateWithRetry(
 	target *compoundTargetState,
 	trace *[]string,
 ) error {
+	if target.NoOp {
+		workflowrt.SafeLog(ctx, fmt.Sprintf("[compound] skipping eval-gate for %s (no-op: %s)", target.Repo, target.SkippedReason))
+		*trace = append(*trace, fmt.Sprintf("eval-gate:%s:skipped-no-op", target.Repo))
+		return nil
+	}
 	cfg := rt.Projects[target.Project]
 	for attempt := 1; attempt <= 2; attempt++ {
 		target.EvalAttempts = attempt
@@ -1113,6 +1167,11 @@ func runEvalGateWithRetry(
 		feedback := buildEvalRetryFeedback(evalResp.ScorecardMD, reasons)
 		if err := proposeCompoundForTarget(ctx, rt, in, runDate, target, feedback, attempt+1); err != nil {
 			return err
+		}
+		if target.NoOp {
+			workflowrt.SafeLog(ctx, fmt.Sprintf("[compound] skipping eval-gate retry for %s (no-op: %s)", target.Repo, target.SkippedReason))
+			*trace = append(*trace, fmt.Sprintf("eval-gate:%s:skipped-no-op", target.Repo))
+			return nil
 		}
 	}
 	return nil
@@ -1288,6 +1347,11 @@ func openPRForCompoundTarget(
 	target *compoundTargetState,
 	trace *[]string,
 ) error {
+	if target.NoOp {
+		workflowrt.SafeLog(ctx, fmt.Sprintf("[compound] skipping PR for %s (no-op: %s)", target.Repo, target.SkippedReason))
+		*trace = append(*trace, fmt.Sprintf("open-compound-pr:%s:skipped-no-op", target.Repo))
+		return nil
+	}
 	if !target.EvalPassed && !in.OpenDraftOnFail {
 		workflowrt.SafeLog(ctx, fmt.Sprintf("[compound] skipping PR for %s because eval-gate failed (%s)", target.Repo, target.SkippedReason))
 		*trace = append(*trace, fmt.Sprintf("open-compound-pr:%s:aborted", target.Repo))
@@ -1382,6 +1446,10 @@ func (f Flow) verifyAndPublishCompoundTargetCI(
 	target *compoundTargetState,
 	trace *[]string,
 ) error {
+	if target.NoOp {
+		*trace = append(*trace, fmt.Sprintf("ci-and-fix:%s:skipped-no-op", target.Repo))
+		return nil
+	}
 	if target.PRNumber <= 0 || !target.EvalPassed {
 		*trace = append(*trace, fmt.Sprintf("ci-and-fix:%s:skipped", target.Repo))
 		return nil
