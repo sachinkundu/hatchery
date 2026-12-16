@@ -32,12 +32,14 @@ DEFAULT_RUNNER_SOCKET = "/run/hatchery-runner.sock"
 DEFAULT_RUNNER_INBOX = "/var/lib/hatchery-firecracker/inbox"
 
 _GUEST_WORK_ROOT = "/work/workspace"
+_GUEST_SCRATCH_ROOT = "/work/scratch"
 _GUEST_HARBOR_ROOT = "/work/.hatchery/harbor"
 
 _SANDBOX_SHM_PREFIX = posixpath.join(posixpath.sep, "dev", "shm")
 
 _VIRTUAL_PATH_PREFIXES: tuple[tuple[str, str], ...] = (
     ("/workspace", _GUEST_WORK_ROOT),
+    ("/scratch", _GUEST_SCRATCH_ROOT),
     ("/logs", f"{_GUEST_HARBOR_ROOT}/logs"),
     ("/tests", f"{_GUEST_HARBOR_ROOT}/tests"),
     ("/installed-agent", f"{_GUEST_HARBOR_ROOT}/installed-agent"),
@@ -309,7 +311,8 @@ class HatcheryFirecrackerEnvironment(BaseEnvironment):
         bundle_name = self._stage_seed_bundle()
         init_cmd = (
             "set -eu; "
-            f"mkdir -p {_GUEST_HARBOR_ROOT}/logs/agent "
+            f"mkdir -p {_GUEST_SCRATCH_ROOT} "
+            f"{_GUEST_HARBOR_ROOT}/logs/agent "
             f"{_GUEST_HARBOR_ROOT}/logs/verifier "
             f"{_GUEST_HARBOR_ROOT}/logs/artifacts "
             f"{_GUEST_HARBOR_ROOT}/tests "
@@ -352,7 +355,8 @@ class HatcheryFirecrackerEnvironment(BaseEnvironment):
         script_parts: list[str] = []
         for key, val in merged_env.items():
             if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
-                script_parts.append(f"export {key}={shlex.quote(val)}")
+                effective_val = translate_firecracker_path(val) if key == "HATCHERY_SCRATCH_DIR" else val
+                script_parts.append(f"export {key}={shlex.quote(effective_val)}")
         script_parts.append(f"cd {shlex.quote(effective_cwd)}")
         script_parts.append(translated_cmd)
         full_script = "\n".join(script_parts)

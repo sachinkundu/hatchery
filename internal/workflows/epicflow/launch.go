@@ -351,7 +351,7 @@ func executeIsolatedEpicPlannerStep(
 		Repo:            state.Repo,
 		BaseBranch:      state.BaseBranch,
 		SubtreeSummary:  epic.FormatSubtreeSummary(subtree),
-		ContextDir:      workflowrt.LinearContextDirPath,
+		ContextDir:      microvm.GuestScratchDir + "/" + microvm.ScratchSubpathLinear,
 	})
 	if err != nil {
 		return epic.PlannerOutput{}, fmt.Errorf("plan-epic-dag: %w", err)
@@ -419,7 +419,6 @@ func buildEpicCheckoutCommand(cloneURL, baseBranch string) string {
 		"set -eu",
 		fmt.Sprintf("git clone --branch %s %s .", workflowrt.ShellQuote(branch), workflowrt.ShellQuote(cloneURL)),
 		"git config --unset-all http.extraheader >/dev/null 2>&1 || true",
-		workflowrt.ExcludeHatcheryDirLine(),
 		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}, "\n")
 }

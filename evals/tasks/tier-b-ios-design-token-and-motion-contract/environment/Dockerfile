@@ -19,7 +19,6 @@ RUN mkdir -p /workspace/.agents/skills \
     && git init -q -b main \
     && git config user.name "Hatchery Eval" \
     && git config user.email "eval@hatchery.local" \
-    && printf '.hatchery/\n' >> /workspace/.git/info/exclude \
     && git add AGENTS.md docs/ openspec/config.yaml \
     && git commit -q -m "Initial main branch with iOS design system" \
     && git checkout -q -b design/sac-910 \

@@ -14,7 +14,6 @@ RUN mkdir -p /workspace/.agents/skills \
     && git init -q -b main \
     && git config user.name "Hatchery Eval" \
     && git config user.email "eval@hatchery.local" \
-    && printf '.hatchery/\n' >> /workspace/.git/info/exclude \
     && git add -A \
     && git commit -q -m "Initial tier-a-negative-non-ios-and-non-ui-fastpath workspace" \
     && git checkout -q -b plan/sac-912 \

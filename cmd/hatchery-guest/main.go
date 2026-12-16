@@ -21,7 +21,6 @@ import (
 
 const (
 	guestUser = 1000
-	workDir   = "/work/workspace"
 )
 
 func main() {
@@ -192,13 +191,8 @@ func mountWorkspace() (*os.File, error) {
 	if err := syscall.Mount("/dev/vdd", "/work", "ext4", syscall.MS_NOSUID|syscall.MS_NODEV, "commit=5"); err != nil {
 		return nil, fmt.Errorf("mount work disk: %w", err)
 	}
-	for _, dir := range []string{workDir, toolDir} {
-		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
-		if err := os.Lchown(dir, guestUser, guestUser); err != nil {
-			return nil, err
-		}
+	if err := ensureGuestDirs(guestWorkDirs(), guestUser, guestUser, os.Mkdir, os.Lchown); err != nil {
+		return nil, err
 	}
 	if err := mountGuestTmp(); err != nil {
 		return nil, err

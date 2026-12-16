@@ -582,9 +582,9 @@ func pushArtifactFiles(ctx hatchet.Context, rt workflowrt.Runtime, state *workfl
 	if round > 0 {
 		msg = fmt.Sprintf("docs(%s): revise OpenSpec %s (round %d)", state.IssueID, cfg.kind, round)
 	}
-	walkthroughPath := designVisualBundleSpec(cfg.kind).markdownPath()
+	walkthroughShellPath := designVisualBundleSpec(cfg.kind).markdownShellPath()
 	pushCmd := workflowrt.BuildPushArtifactBranchCommand(state.BaseBranch, cfg.branch, cfg.allowedPaths, msg, round) +
-		"\n" + fmt.Sprintf(`if [ -s %s ]; then printf 'HAS_VISUAL_BUNDLE=true\n'; fi`, workflowrt.ShellQuote(walkthroughPath))
+		"\n" + fmt.Sprintf(`if [ -s %s ]; then printf 'HAS_VISUAL_BUNDLE=true\n'; fi`, walkthroughShellPath)
 	stage := "push-" + cfg.kind
 	cycle := 1
 	if round > 0 {

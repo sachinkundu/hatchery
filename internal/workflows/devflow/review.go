@@ -233,7 +233,7 @@ func evaluatePostCodeReviewDemo(
 	}
 	// Demo is the LAST step: run clean-slate demo replay only after code review
 	// is clean (or whenever tracked repository code changed); preserve existing
-	// .hatchery/demo/assets on demo-only fix cycles so fixing demo.md or a
+	// $HATCHERY_SCRATCH_DIR/demo/assets on demo-only fix cycles so fixing demo.md or a
 	// single failed capture does not wipe and re-record every passing screenshot.
 	demoVerdict, err := tracker.evaluateDemoVerify(ctx, codeRT, in, state, cycle)
 	if err != nil {

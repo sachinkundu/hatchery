@@ -351,7 +351,7 @@ func TestDevFlowPublishDemo_UnsupportedAttachmentsAndGitExclusions(t *testing.T)
 		t.Fatalf("expected stripped local media link fallback, got:\n%s", fg.UpdatedPRBodies[0])
 	}
 
-	// Verify .hatchery/ git exclusion is enforced on clone and every push helper.
+	// Verify repo-pollution workarounds (.git/info/exclude, :!.hatchery, git rm --cached) are removed from clone and every push helper.
 	for name, cmd := range map[string]string{
 		"clone":            workflowrt.BuildCloneCommand("https://git.local/r.git", "main", "hatchery/sac-1", "", ""),
 		"code-checkout":    workflowrt.BuildCodeCheckoutCommand("https://git.local/r.git", "hatchery/sac-1", "", "", ""),
@@ -359,11 +359,13 @@ func TestDevFlowPublishDemo_UnsupportedAttachmentsAndGitExclusions(t *testing.T)
 		"push-ci-fix":      workflowrt.BuildPushCIFixCommand("hatchery/sac-1", "SAC-1", 1),
 		"push-pr-feedback": workflowrt.BuildPushPRFeedbackCommand("hatchery/sac-1", "SAC-1", 1),
 	} {
-		if !strings.Contains(cmd, ".git/info/exclude") || !strings.Contains(cmd, ".hatchery/") {
-			t.Errorf("%s command missing .hatchery/ exclusion:\n%s", name, cmd)
+		for _, forbidden := range []string{".git/info/exclude", ":!.hatchery", "git rm -rf --cached", ".hatchery/"} {
+			if strings.Contains(cmd, forbidden) {
+				t.Errorf("%s command still contains forbidden repo-pollution hack %q:\n%s", name, forbidden, cmd)
+			}
 		}
-		if strings.HasPrefix(name, "push-") && !strings.Contains(cmd, ":!.hatchery") {
-			t.Errorf("%s command missing :!.hatchery pathspec guard:\n%s", name, cmd)
+		if strings.HasPrefix(name, "push-") && !strings.Contains(cmd, "git add -A && git commit") {
+			t.Errorf("%s command missing clean git add -A:\n%s", name, cmd)
 		}
 	}
 }
@@ -380,11 +382,12 @@ func TestDevFlowDemoMacOSHygieneAndChunkedLogRead(t *testing.T) {
 	// Execute buildDemoBundleCommand under both /bin/sh and /bin/zsh (when available)
 	// to verify zsh's no-word-splitting default does not break tar argument passing.
 	workDir := t.TempDir()
-	assetsDir := filepath.Join(workDir, ".hatchery", "demo", "assets")
+	scratchDir := t.TempDir()
+	assetsDir := filepath.Join(scratchDir, "demo", "assets")
 	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(workDir, ".hatchery", "demo", "demo.md"), []byte("## iOS Studio\n\n![Home](assets/studio-positive.png)\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(scratchDir, "demo", "demo.md"), []byte("## iOS Studio\n\n![Home](assets/studio-positive.png)\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(assetsDir, "studio-positive.png"), []byte("png-sim-bytes"), 0o600); err != nil {
@@ -408,6 +411,7 @@ func TestDevFlowDemoMacOSHygieneAndChunkedLogRead(t *testing.T) {
 		t.Run("bundle-exec-"+sh.name, func(t *testing.T) {
 			cmd := exec.Command(sh.bin, sh.flag, bundleCmd)
 			cmd.Dir = workDir
+			cmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+scratchDir)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%s failed: %v\noutput:\n%s", sh.name, err, string(out))
@@ -670,25 +674,26 @@ func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
 		}
 	}
 
-	// Verify buildVisualBundleCommand + real shell execution for proposal walkthrough.md + 6 assets.
+	// Verify buildVisualBundleCommand + real shell execution for proposal walkthrough.md + 7 assets.
 	spec := designVisualBundleSpec("proposal")
 	bundleCmd := buildVisualBundleCommand(spec)
 	workDir := t.TempDir()
-	assetsDir := filepath.Join(workDir, ".hatchery", "design", "proposal", "assets")
+	scratchDir := t.TempDir()
+	assetsDir := filepath.Join(scratchDir, "design", "proposal", "assets")
 	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	walkthrough := strings.Join([]string{
 		"## Proposal Exploration",
-		"![Option A](.hatchery/design/proposal/assets/01-option-a.png)",
+		"![Option A]($HATCHERY_SCRATCH_DIR/design/proposal/assets/01-option-a.png)",
 		"![Option B](assets/02-option-b.jpg)",
 		"![Option C](./assets/03-option-c.jpeg)",
 		"![Icons](assets/04-icons.svg)",
 		"![State Loop](assets/05-state.gif)",
-		"![Spring Motion](.hatchery/design/proposal/assets/06-spring-motion.webp)",
+		"![Spring Motion]($HATCHERY_SCRATCH_DIR/design/proposal/assets/06-spring-motion.webp)",
 		"![Reference](https://mobbin.com/screens/ios-home.png)",
 	}, "\n\n")
-	if err := os.WriteFile(filepath.Join(workDir, ".hatchery", "design", "proposal", "walkthrough.md"), []byte(walkthrough), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(scratchDir, "design", "proposal", "walkthrough.md"), []byte(walkthrough), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{
@@ -707,6 +712,7 @@ func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
 
 	cmd := exec.Command("/bin/sh", "-c", bundleCmd)
 	cmd.Dir = workDir
+	cmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+scratchDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("sh buildVisualBundleCommand failed: %v\n%s", err, string(out))
@@ -778,6 +784,7 @@ func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
 	// Verify empty bundle directory emits VISUAL_BUNDLE_EMPTY=true.
 	emptyCmd := exec.Command("/bin/sh", "-c", bundleCmd)
 	emptyCmd.Dir = t.TempDir()
+	emptyCmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+t.TempDir())
 	emptyOut, err := emptyCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("empty visual bundle command failed: %v\n%s", err, string(emptyOut))
@@ -836,19 +843,19 @@ func TestDevFlowPromptDataPropagatesIOSUIDesignAndApprovedMockups(t *testing.T) 
 
 		// Render all 4 templates end-to-end with populated workflowrt.DevFlowState data.
 		dpOut, err := renderer.Render(prompts.DemoPlanner, dp)
-		if err != nil || !strings.Contains(dpOut, "/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock") || !strings.Contains(dpOut, ".hatchery/design/approved/") {
+		if err != nil || !strings.Contains(dpOut, "/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock") || !strings.Contains(dpOut, "$HATCHERY_SCRATCH_DIR/design/approved/") {
 			t.Fatalf("Render(DemoPlanner) = (%q, %v)", dpOut, err)
 		}
 		implOut, err := renderer.Render(prompts.Implementer, impl)
-		if err != nil || !strings.Contains(implOut, ".hatchery/design/approved/walkthrough.md") || !strings.Contains(implOut, "`docs/design-system.md`") {
+		if err != nil || !strings.Contains(implOut, "$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md") || !strings.Contains(implOut, "`docs/design-system.md`") {
 			t.Fatalf("Render(Implementer) = (%q, %v)", implOut, err)
 		}
 		fbOut, err := renderer.Render(prompts.PRFeedback, fb)
-		if err != nil || !strings.Contains(fbOut, ".hatchery/design/approved/walkthrough.md") || !strings.Contains(fbOut, "Polestr UI & Motion References") {
+		if err != nil || !strings.Contains(fbOut, "$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md") || !strings.Contains(fbOut, "Polestr UI & Motion References") {
 			t.Fatalf("Render(PRFeedback) = (%q, %v)", fbOut, err)
 		}
 		dvOut, err := renderer.Render(prompts.DemoVerifier, dv)
-		if err != nil || !strings.Contains(dvOut, "Criterion 5 — iOS Design Fidelity, Motion Smoothness & Craft") || !strings.Contains(dvOut, ".hatchery/design/approved/assets/*") {
+		if err != nil || !strings.Contains(dvOut, "Criterion 5 — iOS Design Fidelity, Motion Smoothness & Craft") || !strings.Contains(dvOut, "$HATCHERY_SCRATCH_DIR/design/approved/assets/*") {
 			t.Fatalf("Render(DemoVerifier) = (%q, %v)", dvOut, err)
 		}
 	})
@@ -1048,15 +1055,16 @@ func TestBuildIncrementalDemoReplayCommand_PreservesExistingAssets(t *testing.T)
 		}
 	}
 
-	assetsDir := filepath.Join(dir, ".hatchery", "demo", "assets")
+	scratchDir := t.TempDir()
+	assetsDir := filepath.Join(scratchDir, "demo", "assets")
 	if err := os.MkdirAll(assetsDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	// Script that fails if re-executed, proving incremental mode skips re-running when demo.md + assets already exist.
-	if err := os.WriteFile(filepath.Join(dir, ".hatchery", "demo", "run.sh"), []byte("echo SHOULD_NOT_RUN >&2; exit 99\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(scratchDir, "demo", "run.sh"), []byte("echo SHOULD_NOT_RUN >&2; exit 99\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".hatchery", "demo", "demo.md"), []byte("# Demo\n![Shot](assets/01.png)\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(scratchDir, "demo", "demo.md"), []byte("# Demo\n![Shot](assets/01.png)\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(assetsDir, "01.png"), []byte("png-data"), 0o600); err != nil {
@@ -1065,6 +1073,7 @@ func TestBuildIncrementalDemoReplayCommand_PreservesExistingAssets(t *testing.T)
 
 	cmd := exec.Command("sh", "-c", buildIncrementalDemoReplayCommand())
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+scratchDir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("incremental demo replay failed unexpectedly: %v\n%s", err, out)
 	}

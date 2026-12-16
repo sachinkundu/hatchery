@@ -22,6 +22,8 @@ from hatchery_evals.firecracker_env import (
 def test_firecracker_virtual_path_and_command_translation() -> None:
     assert translate_firecracker_path("/workspace") == "/work/workspace"
     assert translate_firecracker_path("/workspace/foo/bar.go") == "/work/workspace/foo/bar.go"
+    assert translate_firecracker_path("/scratch") == "/work/scratch"
+    assert translate_firecracker_path("/scratch/demo/demo.md") == "/work/scratch/demo/demo.md"
     assert translate_firecracker_path("/logs/agent/trajectory.json") == (
         "/work/.hatchery/harbor/logs/agent/trajectory.json"
     )
@@ -121,11 +123,12 @@ async def test_firecracker_environment_lifecycle_over_runner_api(tmp_path: Path)
     assert submitted_jobs[first_id]["bundle"].endswith(".tar.gz")
 
     # Exec with agy automatically injects ["agy"] credentials and chains resume_from!
-    res = await fc_env.exec("agy --version", env={"FOO": "bar"})
+    res = await fc_env.exec("agy --version", env={"FOO": "bar", "HATCHERY_SCRATCH_DIR": "/scratch"})
     assert res.return_code == 0
     second_id = "11111111-2222-3333-4444-555555555555-eval-2"
     assert submitted_jobs[second_id]["resume_from"] == first_id
     assert submitted_jobs[second_id]["credentials"] == ["agy"]
+    assert "export HATCHERY_SCRATCH_DIR=/work/scratch" in submitted_jobs[second_id]["command"]
 
     local_src = tmp_path / "hello.txt"
     local_src.write_text("hi", encoding="utf-8")

@@ -148,12 +148,12 @@ func TestFormatLinearRelatedLinks_AndFiles(t *testing.T) {
 	ic := sampleLinearIssueContext()
 	links := FormatLinearRelatedLinks(ic)
 	for _, want := range []string{
-		".hatchery/linear/<ID>.md",
-		"**Epic:** `SAC-400` — Offline-First Sync Engine (`In Progress`) — `.hatchery/linear/SAC-400.md`",
-		"**Parent:** `SAC-490` — Mutation Queue Feature (`In Progress`) — `.hatchery/linear/SAC-490.md`",
-		"**Blocked by (prerequisite):** `SAC-498` — Define mutation schema (`Done`) — `.hatchery/linear/SAC-498.md`",
-		"**Blocks (unblocked when this issue is done):** `SAC-502` — Sync status indicator UI (`Todo`) — `.hatchery/linear/SAC-502.md`",
-		"**Related:** `SAC-505` — Sync telemetry counters (`Backlog`) — `.hatchery/linear/SAC-505.md`",
+		"$HATCHERY_SCRATCH_DIR/linear/<ID>.md",
+		"**Epic:** `SAC-400` — Offline-First Sync Engine (`In Progress`) — `$HATCHERY_SCRATCH_DIR/linear/SAC-400.md`",
+		"**Parent:** `SAC-490` — Mutation Queue Feature (`In Progress`) — `$HATCHERY_SCRATCH_DIR/linear/SAC-490.md`",
+		"**Blocked by (prerequisite):** `SAC-498` — Define mutation schema (`Done`) — `$HATCHERY_SCRATCH_DIR/linear/SAC-498.md`",
+		"**Blocks (unblocked when this issue is done):** `SAC-502` — Sync status indicator UI (`Todo`) — `$HATCHERY_SCRATCH_DIR/linear/SAC-502.md`",
+		"**Related:** `SAC-505` — Sync telemetry counters (`Backlog`) — `$HATCHERY_SCRATCH_DIR/linear/SAC-505.md`",
 	} {
 		if !strings.Contains(links, want) {
 			t.Errorf("links missing %q\nfull output:\n%s", want, links)
@@ -310,8 +310,8 @@ func TestMaterializeLinearContextBundle_ChunkedAndMacOS(t *testing.T) {
 	if len(macSandbox.Calls) < 2 {
 		t.Fatalf("expected multi-chunk materialization, got %d call(s)", len(macSandbox.Calls))
 	}
-	if !strings.Contains(macSandbox.Calls[0].Req.Command, linearContextPartFile) {
-		t.Fatalf("expected start chunk command to write %s", linearContextPartFile)
+	if !strings.Contains(macSandbox.Calls[0].Req.Command, linearContextPartShellExpr) {
+		t.Fatalf("expected start chunk command to write %s", linearContextPartShellExpr)
 	}
 	lastCmd := macSandbox.Calls[len(macSandbox.Calls)-1].Req.Command
 	if !strings.Contains(lastCmd, "tar -xzf") {

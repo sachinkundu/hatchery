@@ -19,6 +19,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NO_COLOR=1 \
     AGY_CLI_DISABLE_AUTO_UPDATE=true \
     PYTHONPATH=/opt/hatchery-evals \
+    HATCHERY_SCRATCH_DIR=/scratch \
     PATH="/usr/local/go/bin:/usr/local/bin:/home/hatchery/go/bin:/home/hatchery/.local/bin:${PATH}"
 
 RUN apt-get update \
@@ -138,6 +139,7 @@ RUN groupadd -g 1000 hatchery \
     && useradd -m -u 1000 -g 1000 -s /bin/bash hatchery \
     && mkdir -p \
         /workspace \
+        /scratch \
         /installed-agent \
         /runtime/skills \
         /tests \
@@ -151,7 +153,7 @@ RUN groupadd -g 1000 hatchery \
     && cp -a /usr/share/hatchery/openspec-skills/. /home/hatchery/.agents/skills/ \
     && cp -a /usr/share/hatchery/openspec-skills/. /home/hatchery/.gemini/config/skills/ \
     && cp -a /usr/share/hatchery/openspec-skills/. /home/hatchery/.config/opencode/skills/ \
-    && chown -R hatchery:hatchery /workspace /home/hatchery /installed-agent /runtime \
+    && chown -R hatchery:hatchery /workspace /scratch /home/hatchery /installed-agent /runtime \
     && chmod -R 0777 /logs /tests /installed-agent /runtime/skills
 
 # Install standalone Python verifier + ATIF helper modules for tests/test.sh,
@@ -164,6 +166,7 @@ RUN ln -sf /usr/local/go/bin/go /usr/local/bin/go \
     && printf '%s\n' \
         'export PATH="/usr/local/go/bin:/usr/local/bin:$HOME/go/bin:$HOME/.local/bin:$PATH"' \
         'export PYTHONPATH="/opt/hatchery-evals${PYTHONPATH:+:$PYTHONPATH}"' \
+        'export HATCHERY_SCRATCH_DIR="${HATCHERY_SCRATCH_DIR:-/scratch}"' \
         > /etc/profile.d/hatchery-eval.sh \
     && chmod 0644 /etc/profile.d/hatchery-eval.sh \
     && chmod -R a+rX /opt/hatchery-evals

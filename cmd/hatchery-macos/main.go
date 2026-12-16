@@ -340,11 +340,11 @@ func runIOSCommand(
 	jobID := ctx.WorkflowRunId()
 	jobDir := filepath.Join(base, jobID)
 	emitMacStageHeartbeat(ctx, pub, input, "Preparing workspace", trajectory.ActionKindStageCommand)
-	workDir, err := prepareStepWorkspace(ctx, base, jobID, input)
+	workDir, scratchDir, err := prepareStepWorkspace(ctx, base, jobID, input)
 	if err != nil {
 		return microvm.Result{}, err
 	}
-	if err := materializeMacStreamBundles(ctx, rawStreams, workDir, input.StreamBundles); err != nil {
+	if err := materializeMacStreamBundles(ctx, rawStreams, scratchDir, input.StreamBundles); err != nil {
 		return microvm.Result{}, err
 	}
 	cacheDir, err := prepareCacheDir(input.CacheKey)
@@ -357,7 +357,7 @@ func runIOSCommand(
 	}
 	defer func() { _ = os.RemoveAll(runtimeDir) }()
 
-	env, redact, err := prepareJobEnv(input, cacheDir, runtimeDir)
+	env, redact, err := prepareJobEnv(input, cacheDir, runtimeDir, scratchDir)
 	if err != nil {
 		return microvm.Result{}, err
 	}

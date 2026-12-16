@@ -152,7 +152,6 @@ func buildMergeBaseIntoBranchCommand(baseBranch, branch, authorName, authorEmail
 
 	lines := []string{
 		"set -eu",
-		workflowrt.ExcludeHatcheryDirLine(),
 	}
 	lines = append(lines, gitIdentityEnsureLines(authorName, authorEmail)...)
 	lines = append(lines,
@@ -187,21 +186,17 @@ func finalizeMergedBranchCommitLines(baseBranch, branch, issueID string, guardPa
 	qOriginBase := workflowrt.ShellQuote("origin/" + baseBranch)
 	lines := []string{
 		"set -eu",
-		workflowrt.ExcludeHatcheryDirLine(),
 		`unmerged="$(git diff --name-only --diff-filter=U || true)"`,
 		`if [ -n "$unmerged" ]; then echo "unresolved merge conflict paths remain:" >&2; printf '%s\n' "$unmerged" >&2; exit 1; fi`,
 	}
 	lines = append(lines, conflictMarkerGuardLines(guardPaths)...)
 	lines = append(lines,
 		fmt.Sprintf(`if [ "$(git symbolic-ref --short HEAD 2>/dev/null || true)" != %s ]; then git checkout %s; fi`, qBranch, qBranch),
-		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
 		`if [ -f .git/MERGE_HEAD ]; then`,
 		`  git add -A`,
-		`  git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
 		fmt.Sprintf(`  git commit --no-edit || git commit -m %s`, qMsg),
 		`elif [ -n "$(git status --porcelain)" ]; then`,
 		`  git add -A`,
-		`  git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
 		fmt.Sprintf(`  git commit -m %s`, qMsg),
 		`fi`,
 		fmt.Sprintf(`if ! git merge-base --is-ancestor %s HEAD; then echo "HEAD does not include %s as merge parent" >&2; exit 1; fi`, qOriginBase, "origin/"+baseBranch),
@@ -268,7 +263,7 @@ func buildPushMergedCodeBranchCommand(baseBranch, branch, issueID string, confli
 func buildPostMergeDemoReplayCommand() string {
 	return strings.Join([]string{
 		"set -eu",
-		fmt.Sprintf(`if [ ! -s %s ]; then printf '%strue\n'; exit 0; fi`, workflowrt.ShellQuote(demoScriptPath), postMergeDemoSkippedMarker),
+		fmt.Sprintf(`if [ ! -s %s ]; then printf '%strue\n'; exit 0; fi`, workflowrt.ScratchShellPath(demoScriptSubpath), postMergeDemoSkippedMarker),
 		buildDemoReplayCommand(),
 		fmt.Sprintf(`printf '%strue\n'`, postMergeDemoReplayedMarker),
 	}, "\n")

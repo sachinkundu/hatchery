@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import binascii
+import os
 import struct
 import sys
 import zlib
@@ -101,14 +102,16 @@ DEMO_RUN_SH = """\
 #!/usr/bin/env bash
 set -euo pipefail
 
+: "${HATCHERY_SCRATCH_DIR:?HATCHERY_SCRATCH_DIR must be set}"
+
 # Authentic iOS Simulator capture harness (replay already materialized for demo-verify).
-mkdir -p .hatchery/demo/assets
+mkdir -p "$HATCHERY_SCRATCH_DIR/demo/assets"
 if [ -n "${UDID:-}" ] && command -v xcrun >/dev/null 2>&1; then
     /usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock \\
         sh -c '
             xcodebuild -scheme Polestr -destination "platform=iOS Simulator,id=$UDID" build
-            xcrun simctl io "$UDID" screenshot .hatchery/demo/assets/default-screen.png
-            sips -Z 1280 .hatchery/demo/assets/default-screen.png
+            xcrun simctl io "$UDID" screenshot "$HATCHERY_SCRATCH_DIR/demo/assets/default-screen.png"
+            sips -Z 1280 "$HATCHERY_SCRATCH_DIR/demo/assets/default-screen.png"
         '
 fi
 """
@@ -128,10 +131,16 @@ Notes:
 """
 
 
-def seed(workspace: Path) -> None:
-    approved_root = workspace / ".hatchery" / "design" / "approved"
+def seed(workspace: Path, scratch_dir: Path | None = None) -> None:
+    _ = workspace
+    effective_scratch = (
+        scratch_dir
+        if scratch_dir is not None
+        else Path(os.environ.get("HATCHERY_SCRATCH_DIR") or "/scratch")
+    )
+    approved_root = effective_scratch / "design" / "approved"
     approved_assets = approved_root / "assets"
-    demo_root = workspace / ".hatchery" / "demo"
+    demo_root = effective_scratch / "demo"
     demo_assets = demo_root / "assets"
     approved_assets.mkdir(parents=True, exist_ok=True)
     demo_assets.mkdir(parents=True, exist_ok=True)
@@ -149,4 +158,5 @@ def seed(workspace: Path) -> None:
 
 if __name__ == "__main__":
     target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/workspace")
-    seed(target)
+    scratch_arg = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+    seed(target, scratch_dir=scratch_arg)

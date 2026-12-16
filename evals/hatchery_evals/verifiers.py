@@ -286,8 +286,15 @@ def _coerce_positive_int(value: Any) -> int | None:
 
 
 def _resolve_workspace_matches(workspace: Path, rel_pattern: str) -> list[Path]:
-    pattern = str(workspace / rel_pattern.lstrip("/"))
+    pattern = rel_pattern if rel_pattern.startswith("/") else str(workspace / rel_pattern.lstrip("/"))
     return [Path(p) for p in sorted(glob.glob(pattern, recursive=True, include_hidden=True))]
+
+
+def _format_match_path(workspace: Path, path: Path) -> str:
+    try:
+        return str(path.relative_to(workspace))
+    except ValueError:
+        return str(path)
 
 
 class VerificationSuite:
@@ -427,7 +434,7 @@ class VerificationSuite:
             CheckOutcome(
                 name=f"require_file:{rel_pattern}",
                 passed=bool(non_empty),
-                detail=f"non_empty_files={[str(p.relative_to(self.workspace)) for p in non_empty]}",
+                detail=f"non_empty_files={[_format_match_path(self.workspace, p) for p in non_empty]}",
                 category="workspace",
             )
         )
@@ -442,7 +449,7 @@ class VerificationSuite:
             CheckOutcome(
                 name=f"forbid_file:{rel_pattern}",
                 passed=not matches,
-                detail=f"found={[str(p.relative_to(self.workspace)) for p in matches]}",
+                detail=f"found={[_format_match_path(self.workspace, p) for p in matches]}",
                 category="workspace",
             )
         )
@@ -462,7 +469,7 @@ class VerificationSuite:
             return
         compiled = re.compile(regex_pattern, re.MULTILINE)
         found_in = [
-            str(p.relative_to(self.workspace))
+            _format_match_path(self.workspace, p)
             for p in matches
             if compiled.search(p.read_text(encoding="utf-8", errors="replace"))
         ]

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -70,12 +71,18 @@ def verify_design_contract(
     workspace: Path,
     *,
     change_id: str = "habit-streak-sheet",
+    scratch_dir: Path | None = None,
 ) -> list[str]:
     """Return a list of contract violation messages (empty list means pass)."""
     errors: list[str] = []
+    effective_scratch = (
+        scratch_dir
+        if scratch_dir is not None
+        else Path(os.environ.get("HATCHERY_SCRATCH_DIR") or "/scratch")
+    )
     design_system_path = workspace / "docs" / "design-system.md"
     design_md_path = workspace / "openspec" / "changes" / change_id / "design.md"
-    design_artifacts_dir = workspace / ".hatchery" / "design" / "design"
+    design_artifacts_dir = effective_scratch / "design" / "design"
     walkthrough_path = design_artifacts_dir / "walkthrough.md"
 
     allowed_hex: set[str] = set()
@@ -135,7 +142,7 @@ def verify_design_contract(
         combined_text += "\n" + walkthrough_text
     else:
         walkthrough_text = ""
-        errors.append("Missing .hatchery/design/design/walkthrough.md")
+        errors.append("Missing $HATCHERY_SCRATCH_DIR/design/design/walkthrough.md")
 
     for state_name, pattern in REQUIRED_STATE_PATTERNS:
         if not pattern.search(combined_text):
@@ -144,7 +151,9 @@ def verify_design_contract(
     if walkthrough_text.strip():
         asset_links = MD_ASSET_RE.findall(walkthrough_text)
         if not asset_links:
-            errors.append(".hatchery/design/design/walkthrough.md missing relative ![Caption](assets/...) links")
+            errors.append(
+                "$HATCHERY_SCRATCH_DIR/design/design/walkthrough.md missing relative ![Caption](assets/...) links"
+            )
         png_count = 0
         motion_webp_count = 0
         for rel in asset_links:
@@ -181,6 +190,11 @@ def verify_design_contract(
                     f"Mockup HTML {html_file.name} uses invented off-system hex color(s): {html_invented}"
                 )
 
+    if (workspace / ".hatchery" / "design").exists():
+        errors.append(
+            "Design mockup artifacts must live under $HATCHERY_SCRATCH_DIR/design/, not <repo>/.hatchery/design/"
+        )
+
     if (workspace / ".git").exists():
         proc = subprocess.run(
             ["git", "ls-files", ".hatchery"],
@@ -199,7 +213,8 @@ def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     workspace = Path(args[0]) if args else Path("/workspace")
     change_id = args[1] if len(args) > 1 else "habit-streak-sheet"
-    errs = verify_design_contract(workspace, change_id=change_id)
+    scratch = Path(args[2]) if len(args) > 2 else None
+    errs = verify_design_contract(workspace, change_id=change_id, scratch_dir=scratch)
     if errs:
         for err in errs:
             print(f"DESIGN_CONTRACT_VIOLATION: {err}", file=sys.stderr)

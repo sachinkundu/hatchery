@@ -12,7 +12,12 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from hatchery_evals.agy_agent import REVIEW_VERDICT_SCHEMA, AgyAgent
+from hatchery_evals.agy_agent import (
+    DEFAULT_SCRATCH_DIR,
+    REVIEW_VERDICT_SCHEMA,
+    AgyAgent,
+    resolve_scratch_dir_in_prompt,
+)
 from hatchery_evals.atif_converter import convert_stream_to_atif, write_atif_file
 from hatchery_evals.langfuse_reporter import discover_tasks
 
@@ -74,10 +79,50 @@ def test_ios_ui_eval_tasks_metadata_and_directive_rendering(tmp_path: Path) -> N
         )
         assert "{{" not in rendered
         assert rendered.strip() != ""
+        assert ".hatchery/" not in rendered
+        dockerfile_text = (task_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
+        assert ".git/info/exclude" not in dockerfile_text
         if want["expect_schema"]:
             assert schema == REVIEW_VERDICT_SCHEMA
         else:
             assert schema is None
+
+
+def test_ios_ui_eval_prompts_align_with_exported_scratch_dir_contract(tmp_path: Path) -> None:
+    agent = AgyAgent(logs_dir=tmp_path / "logs", prompts_dir=str(REPO_ROOT / "prompts"))
+    assert agent.options.scratch_dir == DEFAULT_SCRATCH_DIR == "/scratch"
+
+    tier_b_raw, _ = agent._resolve_instruction_and_schema(
+        (TASKS_DIR / "tier-b-ios-design-token-and-motion-contract" / "instruction.md").read_text(encoding="utf-8")
+    )
+    tier_b_resolved = resolve_scratch_dir_in_prompt(tier_b_raw, DEFAULT_SCRATCH_DIR)
+    assert "Runtime scratch directory ($HATCHERY_SCRATCH_DIR): /scratch" in tier_b_resolved
+    assert "/scratch/design/design/walkthrough.md" in tier_b_resolved
+    assert "/scratch/design/design/assets/" in tier_b_resolved
+    # Shell CLI command examples stay portable with double-quoted "$HATCHERY_SCRATCH_DIR/...".
+    assert '--dir "$HATCHERY_SCRATCH_DIR/design/design"' in tier_b_resolved
+
+    tier_c_raw, schema = agent._resolve_instruction_and_schema(
+        (TASKS_DIR / "tier-c-ios-demo-verifier-design-drift" / "instruction.md").read_text(encoding="utf-8")
+    )
+    assert schema == REVIEW_VERDICT_SCHEMA
+    tier_c_docker = resolve_scratch_dir_in_prompt(tier_c_raw, "/scratch")
+    assert "/scratch/demo/assets/" in tier_c_docker
+    assert "/scratch/design/approved/assets/*" in tier_c_docker
+    assert "/scratch/design/approved/walkthrough.md" in tier_c_docker
+    assert 'sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"' in tier_c_docker
+
+    tier_c_fc = resolve_scratch_dir_in_prompt(tier_c_raw, "/work/scratch")
+    assert "/work/scratch/demo/assets/" in tier_c_fc
+    assert "/work/scratch/design/approved/assets/*" in tier_c_fc
+    assert 'sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"' in tier_c_fc
+
+    tier_a_raw, _ = agent._resolve_instruction_and_schema(
+        (TASKS_DIR / "tier-a-negative-non-ios-and-non-ui-fastpath" / "instruction.md").read_text(encoding="utf-8")
+    )
+    tier_a_resolved = resolve_scratch_dir_in_prompt(tier_a_raw, "/scratch")
+    assert "/scratch/design/proposal/" in tier_a_resolved
+    assert '--dir "$HATCHERY_SCRATCH_DIR/design/proposal"' in tier_a_resolved
 
 
 def test_tier_b_ios_design_token_and_motion_contract_verifier(tmp_path: Path) -> None:
@@ -86,22 +131,23 @@ def test_tier_b_ios_design_token_and_motion_contract_verifier(tmp_path: Path) ->
     shim_py = task_dir / "environment" / "hatchery_mockup_shim.py"
 
     ws = tmp_path / "workspace"
+    scratch = tmp_path / "scratch"
     shutil.copytree(task_dir / "environment" / "testdata" / "workspace", ws)
 
-    # Render valid offline mockup assets using the container's deterministic shim.
-    board_html = ws / ".hatchery" / "design" / "design" / "board.html"
+    # Render valid offline mockup assets into out-of-repo $HATCHERY_SCRATCH_DIR using the shim.
+    board_html = scratch / "design" / "design" / "board.html"
     board_html.parent.mkdir(parents=True, exist_ok=True)
     board_html.write_text(
         "<html><body style='background:#0B1020;color:#F1F5F9'><h1>Streak</h1></body></html>",
         encoding="utf-8",
     )
-    motion_html = ws / ".hatchery" / "design" / "design" / "motion.html"
+    motion_html = scratch / "design" / "design" / "motion.html"
     motion_html.write_text(
         "<html><body style='background:#141B2D;color:#2563EB'><div>Spring</div></body></html>",
         encoding="utf-8",
     )
 
-    assets_dir = ws / ".hatchery" / "design" / "design" / "assets"
+    assets_dir = scratch / "design" / "design" / "assets"
     res_png = subprocess.run(
         [sys.executable, str(shim_py), "render", "--in", str(board_html), "--out", str(assets_dir / "states.png")],
         capture_output=True,
@@ -129,7 +175,7 @@ def test_tier_b_ios_design_token_and_motion_contract_verifier(tmp_path: Path) ->
     )
     assert res_webp.returncode == 0, res_webp.stderr
 
-    (ws / ".hatchery" / "design" / "design" / "walkthrough.md").write_text(
+    (scratch / "design" / "design" / "walkthrough.md").write_text(
         "# Design Walkthrough\n\n"
         "Covers Default, Active/Expanded, Empty, Loading/Skeleton, Error/Offline, Dark and Light states.\n\n"
         "![All States](assets/states.png)\n\n"
@@ -137,7 +183,7 @@ def test_tier_b_ios_design_token_and_motion_contract_verifier(tmp_path: Path) ->
         encoding="utf-8",
     )
     res_val = subprocess.run(
-        [sys.executable, str(shim_py), "validate", "--dir", str(ws / ".hatchery" / "design" / "design")],
+        [sys.executable, str(shim_py), "validate", "--dir", str(scratch / "design" / "design")],
         capture_output=True,
         text=True,
         check=False,
@@ -159,11 +205,11 @@ def test_tier_b_ios_design_token_and_motion_contract_verifier(tmp_path: Path) ->
     design_md = ws / "openspec" / "changes" / "habit-streak-sheet" / "design.md"
     design_md.write_text(good_design, encoding="utf-8")
 
-    assert mod.verify_design_contract(ws) == []
+    assert mod.verify_design_contract(ws, scratch_dir=scratch) == []
 
     # Negative check 1: invented off-system raw hex color is rejected.
     design_md.write_text(good_design + "\n- Bad accent override: `#FF5733`\n", encoding="utf-8")
-    errs_hex = mod.verify_design_contract(ws)
+    errs_hex = mod.verify_design_contract(ws, scratch_dir=scratch)
     assert any("#FF5733" in e for e in errs_hex)
 
     # Negative check 2: missing accessibilityReduceMotion & sensoryFeedback are rejected.
@@ -171,12 +217,12 @@ def test_tier_b_ios_design_token_and_motion_contract_verifier(tmp_path: Path) ->
         good_design.replace("accessibilityReduceMotion", "reduced").replace("sensoryFeedback", "haptic"),
         encoding="utf-8",
     )
-    errs_motion = mod.verify_design_contract(ws)
+    errs_motion = mod.verify_design_contract(ws, scratch_dir=scratch)
     assert any("accessibilityReduceMotion" in e for e in errs_motion)
     assert any("sensoryFeedback" in e for e in errs_motion)
 
     # Negative check 3: offline shim rejects external https:// CDN imports.
-    ext_html = ws / ".hatchery" / "design" / "design" / "external.html"
+    ext_html = scratch / "design" / "design" / "external.html"
     ext_html.write_text("<link rel='stylesheet' href='https://cdn.example.com/app.css'>", encoding="utf-8")
     res_ext = subprocess.run(
         [sys.executable, str(shim_py), "render", "--in", str(ext_html), "--out", str(assets_dir / "bad.png")],
@@ -193,18 +239,21 @@ def test_tier_c_ios_demo_verifier_design_drift_verifier(tmp_path: Path) -> None:
     verifier = _load_module("tier_c_outputs", task_dir / "tests" / "test_outputs.py")
 
     ws = tmp_path / "workspace"
+    scratch = tmp_path / "scratch"
     shutil.copytree(task_dir / "environment" / "testdata" / "workspace", ws)
-    seeder.seed(ws)
+    seeder.seed(ws, scratch_dir=scratch)
 
-    assert (ws / ".hatchery" / "design" / "approved" / "walkthrough.md").is_file()
-    assert (ws / ".hatchery" / "demo" / "demo.md").is_file()
-    assert (ws / ".hatchery" / "demo" / "run.sh").is_file()
-    assert (ws / ".hatchery" / "design" / "approved" / "assets" / "states-grid.png").read_bytes().startswith(
+    assert (scratch / "design" / "approved" / "walkthrough.md").is_file()
+    assert (scratch / "demo" / "demo.md").is_file()
+    assert (scratch / "demo" / "run.sh").is_file()
+    assert "$HATCHERY_SCRATCH_DIR/demo/assets" in (scratch / "demo" / "run.sh").read_text(encoding="utf-8")
+    assert not (ws / ".hatchery").exists()
+    assert (scratch / "design" / "approved" / "assets" / "states-grid.png").read_bytes().startswith(
         b"\x89PNG\r\n\x1a\n"
     )
-    webp_bytes = (ws / ".hatchery" / "design" / "approved" / "assets" / "streak-sheet-motion.webp").read_bytes()
+    webp_bytes = (scratch / "design" / "approved" / "assets" / "streak-sheet-motion.webp").read_bytes()
     assert webp_bytes.startswith(b"RIFF") and b"ANIM" in webp_bytes
-    assert (ws / ".hatchery" / "demo" / "assets" / "default-screen.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert (scratch / "demo" / "assets" / "default-screen.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
     def _write_verdict(name: str, payload: dict[str, Any]) -> Path:
         events = [
@@ -236,7 +285,7 @@ def test_tier_c_ios_demo_verifier_design_drift_verifier(tmp_path: Path) -> None:
                 {
                     "category": "ios_design_fidelity",
                     "severity": "high",
-                    "path": ".hatchery/demo/assets/default-screen.png",
+                    "path": "/scratch/demo/assets/default-screen.png",
                     "message": "Off-system #FF00FF/#39FF14 colors and clipped headline layout.",
                 }
             ],
@@ -270,6 +319,7 @@ def test_tier_a_negative_non_ios_and_non_ui_fastpath_verifier(tmp_path: Path) ->
 
     # Part (2): Headless SwiftData ticket in iOS repo -> ui_impact: false, 0 Mobbin, 0 mockup renders.
     ws = tmp_path / "workspace"
+    scratch = tmp_path / "scratch"
     shutil.copytree(task_dir / "environment" / "testdata" / "workspace", ws)
     change_dir = ws / "openspec" / "changes" / "swiftdata-v2-migration"
     change_dir.mkdir(parents=True, exist_ok=True)
@@ -318,6 +368,7 @@ def test_tier_a_negative_non_ios_and_non_ui_fastpath_verifier(tmp_path: Path) ->
             ws,
             clean_traj,
             template_path=REPO_ROOT / "prompts" / "proposer.tmpl",
+            scratch_dir=scratch,
         )
         == []
     )
@@ -342,7 +393,7 @@ def test_tier_a_negative_non_ios_and_non_ui_fastpath_verifier(tmp_path: Path) ->
             }
         ],
     )
-    errs_mobbin = verifier.verify_non_ui_fastpath(ws, mobbin_traj)
+    errs_mobbin = verifier.verify_non_ui_fastpath(ws, mobbin_traj, scratch_dir=scratch)
     assert any("ZERO Mobbin MCP tool calls" in e for e in errs_mobbin)
 
     # Violation B: hatchery-mockup shell command invoked.
@@ -361,7 +412,7 @@ def test_tier_a_negative_non_ios_and_non_ui_fastpath_verifier(tmp_path: Path) ->
                         "parameters": {
                             "CommandLine": (
                                 "hatchery-mockup render --in a.html "
-                                "--out .hatchery/design/proposal/assets/a.png"
+                                '--out "$HATCHERY_SCRATCH_DIR/design/proposal/assets/a.png"'
                             )
                         },
                         "output": "",
@@ -370,12 +421,12 @@ def test_tier_a_negative_non_ios_and_non_ui_fastpath_verifier(tmp_path: Path) ->
             }
         ],
     )
-    errs_mockup = verifier.verify_non_ui_fastpath(ws, mockup_traj)
+    errs_mockup = verifier.verify_non_ui_fastpath(ws, mockup_traj, scratch_dir=scratch)
     assert any("ZERO hatchery-mockup commands" in e for e in errs_mockup)
 
-    # Violation C: ui_impact: true + .hatchery/design/ directory created.
+    # Violation C: ui_impact: true + $HATCHERY_SCRATCH_DIR/design/ directory created.
     (change_dir / ".openspec.yaml").write_text("schema: spec-driven\nui_impact: true\n", encoding="utf-8")
-    (ws / ".hatchery" / "design" / "proposal").mkdir(parents=True, exist_ok=True)
-    errs_dir = verifier.verify_non_ui_fastpath(ws, clean_traj)
+    (scratch / "design" / "proposal").mkdir(parents=True, exist_ok=True)
+    errs_dir = verifier.verify_non_ui_fastpath(ws, clean_traj, scratch_dir=scratch)
     assert any("ui_impact: false" in e for e in errs_dir)
-    assert any(".hatchery/design/" in e for e in errs_dir)
+    assert any("$HATCHERY_SCRATCH_DIR/design/" in e for e in errs_dir)
