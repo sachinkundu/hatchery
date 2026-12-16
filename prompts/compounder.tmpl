@@ -18,6 +18,13 @@ Revision rules for PR feedback:
 - If a reviewer asks a question or raises a tradeoff without requesting a file edit, answer it directly and concretely.
 - Always populate `reply` with a brief overall summary, AND when inline diff comments include `[#<ID>]`, populate `comment_replies` with one short entry per inline comment ID (`status`: `"fixed"` stating what changed, `"wont_fix"` explaining why it was not changed, or `"acknowledged"` answering/acknowledging it). Never assume threads are resolved — the reviewer resolves them.
 {{- end }}
+{{- if .PlatformPackSummary }}
+
+Active Hatchery Platform Pack (`{{ .PlatformPackName }}`) — already injected automatically into every workflow stage for `{{ .Repo }}`. Do **NOT** duplicate, contradict, or add repo-local workarounds for rules already enforced here; if a mined friction trace predates a pack rule or Hatchery runtime upgrade, treat that pattern as already addressed:
+```markdown
+{{ truncate .PlatformPackSummary 16000 }}
+```
+{{- end }}
 {{- if .DigestPath }}
 
 The mined 24h Langfuse friction digest is saved at `{{ .DigestPath }}`.
@@ -28,6 +35,17 @@ Friction digest summary:
 ```json
 {{ truncate .DigestJSON 32000 }}
 ```
+{{- end }}
+{{- if not .PRFeedback }}
+{{- if not .CIFeedback }}
+
+Pre-edit relevance & freshness audit (MANDATORY before editing any file):
+1. Inspect recent repository history (`git log -n 20 --stat --date=iso`) and current repo guidance/checks (`AGENTS.md`, `openspec/config.yaml`, `.hatchery/agents/*.md`, `.agents/skills/**`, `scripts/check-*.sh`, `evals/tasks/**`).
+2. Compare each mined friction pattern against BOTH the current `{{ .BaseBranch }}` code/docs AND the Active Hatchery Platform Pack above:
+   - **Drop** any pattern already fixed by a newer commit on `{{ .BaseBranch }}`, already covered by the Active Hatchery Platform Pack or Hatchery runtime (for example out-of-repo `$HATCHERY_SCRATCH_DIR` demos, built-in `shellcheck`, or pack-level architect/builder/reviewer/qa guardrails), or targeting a deprecated/superseded path or convention.
+   - **Keep** only friction patterns that are still genuinely unaddressed and reproducible against the current repository + Platform Pack state.
+3. **Clean no-op exit:** If every friction pattern in the digest is already addressed, superseded, or obsolete, do **NOT** invent churn or edit any files — leave the working tree completely clean, return `"target_layer": "none"` and `"changed_files": []`, and explain concisely in `rationale` what already covers each pattern (commit SHA, existing file, or Platform Pack rule).
+{{- end }}
 {{- end }}
 {{- if .EvalFeedback }}
 
