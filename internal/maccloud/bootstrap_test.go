@@ -1,7 +1,11 @@
 package maccloud
 
 import (
+	"bytes"
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -117,6 +121,10 @@ func TestBootstrapCloudWorkerKeepsSecretsOutOfArgv(t *testing.T) {
 		"100.117.123.66",
 		"homedesktop.tailde98db.ts.net",
 		"ensure-host-deps.sh",
+		"command -v axe >/dev/null 2>&1",
+		"HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cameroncooke/axe/axe",
+		`HOMEBREW_CACHE="$DRIVE_DIR/brew-cache" HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cameroncooke/axe/axe`,
+		"axe binary not found on PATH after bootstrap",
 		"hatchery-macos",
 		"pgrep -f hatchery-macos",
 	} {
@@ -125,16 +133,28 @@ func TestBootstrapCloudWorkerKeepsSecretsOutOfArgv(t *testing.T) {
 		}
 	}
 
-	// Verify failed bootstrap redacts secrets from stderr.
+	// Ensure axe provisioning runs after PATH + ensure-host-deps.sh and before tailscaled / hatchery-macos.
+	depsIdx := strings.Index(argvJoined, "ensure-host-deps.sh")
+	axeIdx := strings.Index(argvJoined, "command -v axe >/dev/null 2>&1")
+	tsIdx := strings.Index(argvJoined, "--state=mem: --socket=/tmp/tailscaled.sock")
+	workerIdx := strings.Index(argvJoined, `nohup "$DRIVE_DIR/bin/hatchery-macos"`)
+	if depsIdx < 0 || depsIdx >= axeIdx || axeIdx >= tsIdx || tsIdx >= workerIdx {
+		t.Fatalf("unexpected bootstrap step order: deps=%d axe=%d tailscale=%d worker=%d", depsIdx, axeIdx, tsIdx, workerIdx)
+	}
+
+	// Verify failed bootstrap (including axe failure) redacts secrets from stderr.
 	failProvider := &fakeBootstrapProvider{
 		execRes: ExecResult{
 			ExitCode: 1,
-			Stderr:   "failed with " + cfg.TailscaleAuthKey + " and " + cfg.MeliousAPIKey,
+			Stderr:   "axe binary not found on PATH after bootstrap: " + cfg.TailscaleAuthKey + " and " + cfg.MeliousAPIKey,
 		},
 	}
 	err := BootstrapCloudWorker(context.Background(), failProvider, sess, cfg)
 	if err == nil {
 		t.Fatal("expected error for non-zero bootstrap exit")
+	}
+	if !strings.Contains(err.Error(), "axe binary not found on PATH after bootstrap") {
+		t.Fatalf("bootstrap error missing axe diagnostic: %v", err)
 	}
 	if strings.Contains(err.Error(), cfg.TailscaleAuthKey) || strings.Contains(err.Error(), cfg.MeliousAPIKey) {
 		t.Fatalf("bootstrap error leaked secret: %v", err)
@@ -177,4 +197,193 @@ func TestBootstrapCloudWorkerValidation(t *testing.T) {
 	if got := shortSessionID("---"); got != "worker" {
 		t.Fatalf("shortSessionID(---) = %q, want worker", got)
 	}
+}
+
+func TestBuildBootstrapScriptSyntax(t *testing.T) {
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available on PATH")
+	}
+
+	cases := []struct {
+		name     string
+		driveDir string
+	}{
+		{name: "default_drive_dir", driveDir: ""},
+		{name: "custom_drive_dir_with_spaces", driveDir: "/Volumes/hatchery ios drive"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			script := buildBootstrapScript(
+				HostSession{ID: "sess-12345678", Provider: "nomac"},
+				BootstrapConfig{DriveDir: tc.driveDir},
+			)
+			cmd := exec.Command(bashPath, "-n")
+			cmd.Stdin = strings.NewReader(script)
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil {
+				t.Fatalf("bash -n failed: %v\noutput:\n%s\nscript:\n%s", runErr, string(out), script)
+			}
+		})
+	}
+}
+
+func TestAxeBootstrapScriptBehavior(t *testing.T) {
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available on PATH")
+	}
+
+	snippet := "set -euo pipefail\n" + strings.Join(axeBootstrapLines(), "\n")
+
+	runSnippet := func(t *testing.T, driveDir, pathEnv string) (string, string, error) {
+		t.Helper()
+		cmd := exec.Command(bashPath, "-c", snippet)
+		cmd.Env = []string{
+			"DRIVE_DIR=" + driveDir,
+			"PATH=" + pathEnv,
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		return stdout.String(), stderr.String(), runErr
+	}
+
+	t.Run("pre_staged_axe_skips_brew", func(t *testing.T) {
+		driveDir := t.TempDir()
+		binDir := filepath.Join(driveDir, "bin")
+		brewDir := t.TempDir()
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "axe"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(brewDir, "brew"), []byte("#!/bin/sh\necho 'brew must not be called' >&2\nexit 99\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, stderr, runErr := runSnippet(t, driveDir, binDir+":"+brewDir)
+		if runErr != nil {
+			t.Fatalf("expected zero-latency success when axe is pre-staged, got %v (stderr=%q)", runErr, stderr)
+		}
+	})
+
+	t.Run("brew_install_with_cached_bottles", func(t *testing.T) {
+		driveDir := t.TempDir()
+		binDir := filepath.Join(driveDir, "bin")
+		cacheDir := filepath.Join(driveDir, "brew-cache")
+		brewDir := t.TempDir()
+		logPath := filepath.Join(driveDir, "brew.log")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeBrew := "#!/bin/sh\n" +
+			"PATH=/usr/bin:/bin\n" +
+			"printf 'args=%s\\nno_auto_update=%s\\nno_cleanup=%s\\ncache=%s\\n' \"$*\" \"${HOMEBREW_NO_AUTO_UPDATE:-}\" \"${HOMEBREW_NO_INSTALL_CLEANUP:-}\" \"${HOMEBREW_CACHE:-}\" > " + shellSingleQuote(logPath) + "\n" +
+			"printf '#!/bin/sh\\nexit 0\\n' > " + shellSingleQuote(filepath.Join(binDir, "axe")) + "\n" +
+			"chmod 755 " + shellSingleQuote(filepath.Join(binDir, "axe")) + "\n"
+		if err := os.WriteFile(filepath.Join(brewDir, "brew"), []byte(fakeBrew), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, stderr, runErr := runSnippet(t, driveDir, binDir+":"+brewDir)
+		if runErr != nil {
+			t.Fatalf("expected brew fallback to succeed, got %v (stderr=%q)", runErr, stderr)
+		}
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read fake brew log: %v", err)
+		}
+		logText := string(logBytes)
+		for _, want := range []string{
+			"args=install cameroncooke/axe/axe\n",
+			"no_auto_update=1\n",
+			"no_cleanup=1\n",
+			"cache=" + cacheDir + "\n",
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("brew log missing %q:\n%s", want, logText)
+			}
+		}
+	})
+
+	t.Run("brew_install_without_brew_cache", func(t *testing.T) {
+		driveDir := t.TempDir()
+		binDir := filepath.Join(driveDir, "bin")
+		brewDir := t.TempDir()
+		logPath := filepath.Join(driveDir, "brew.log")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeBrew := "#!/bin/sh\n" +
+			"PATH=/usr/bin:/bin\n" +
+			"printf 'args=%s\\nno_auto_update=%s\\nno_cleanup=%s\\ncache=%s\\n' \"$*\" \"${HOMEBREW_NO_AUTO_UPDATE:-}\" \"${HOMEBREW_NO_INSTALL_CLEANUP:-}\" \"${HOMEBREW_CACHE:-}\" > " + shellSingleQuote(logPath) + "\n" +
+			"printf '#!/bin/sh\\nexit 0\\n' > " + shellSingleQuote(filepath.Join(binDir, "axe")) + "\n" +
+			"chmod 755 " + shellSingleQuote(filepath.Join(binDir, "axe")) + "\n"
+		if err := os.WriteFile(filepath.Join(brewDir, "brew"), []byte(fakeBrew), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, stderr, runErr := runSnippet(t, driveDir, binDir+":"+brewDir)
+		if runErr != nil {
+			t.Fatalf("expected brew fallback without cache to succeed, got %v (stderr=%q)", runErr, stderr)
+		}
+		logBytes, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("read fake brew log: %v", err)
+		}
+		logText := string(logBytes)
+		for _, want := range []string{
+			"args=install cameroncooke/axe/axe\n",
+			"no_auto_update=1\n",
+			"no_cleanup=1\n",
+			"cache=\n",
+		} {
+			if !strings.Contains(logText, want) {
+				t.Fatalf("brew log missing %q:\n%s", want, logText)
+			}
+		}
+	})
+
+	t.Run("missing_axe_and_no_brew_fails_fast", func(t *testing.T) {
+		driveDir := t.TempDir()
+		emptyBin := filepath.Join(driveDir, "bin")
+		if err := os.MkdirAll(emptyBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, stderr, runErr := runSnippet(t, driveDir, emptyBin)
+		if runErr == nil {
+			t.Fatal("expected non-zero exit when axe and brew are unavailable")
+		}
+		if !strings.Contains(stderr, "axe binary not found on PATH after bootstrap") {
+			t.Fatalf("stderr = %q, want diagnostic message", stderr)
+		}
+	})
+
+	t.Run("brew_noop_still_missing_axe_fails_fast", func(t *testing.T) {
+		driveDir := t.TempDir()
+		emptyBin := filepath.Join(driveDir, "bin")
+		brewDir := t.TempDir()
+		if err := os.MkdirAll(emptyBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(brewDir, "brew"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, stderr, runErr := runSnippet(t, driveDir, emptyBin+":"+brewDir)
+		if runErr == nil {
+			t.Fatal("expected non-zero exit when axe is still missing after brew")
+		}
+		if !strings.Contains(stderr, "axe binary not found on PATH after bootstrap") {
+			t.Fatalf("stderr = %q, want diagnostic message", stderr)
+		}
+	})
 }
