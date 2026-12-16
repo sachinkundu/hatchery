@@ -19,6 +19,7 @@ import (
 
 	"hatchery/internal/executil"
 	"hatchery/internal/forge"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
 )
 
@@ -38,6 +39,10 @@ const (
 	antigravityPluginsKeychainService = "antigravity.plugins"
 	mobbinMCPAccountSuffix            = "mcp-oauth:mobbin:https://api.mobbin.com/mcp"
 )
+
+// resolveMacGitBin resolves the path to the current hatchery-macos binary for
+// HATCHERY_GIT_BIN and is overridable in unit tests.
+var resolveMacGitBin = os.Executable
 
 // readKeychainSecret is overridable in unit tests.
 var readKeychainSecret = func(service, account string) (string, error) {
@@ -90,10 +95,21 @@ func validateStepInput(input microvm.StepInput) error {
 	return microvm.ValidateStreamBundles(input.StreamBundles)
 }
 
-func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir string) ([]string, []string, error) {
+func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir, scratchDir string) ([]string, []string, error) {
 	env := ensureLocalBinPath(os.Environ())
+	env = unsetEnvVar(env, gitctrl.EnvAgentTurn)
 	env = setEnvVar(env, "HATCHERY_CACHE_DIR", cacheDir)
 	env = setEnvVar(env, "TMPDIR", runtimeDir)
+	if trimmedScratch := strings.TrimSpace(scratchDir); trimmedScratch != "" {
+		env = setEnvVar(env, microvm.EnvScratchDir, trimmedScratch)
+	}
+	gitBin, err := resolveMacGitBin()
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve macOS git controller binary: %w", err)
+	}
+	if trimmedBin := strings.TrimSpace(gitBin); trimmedBin != "" {
+		env = setEnvVar(env, gitctrl.EnvGitBin, trimmedBin)
+	}
 	env = setEnvVar(env, "OPENSPEC_TELEMETRY", "0")
 	env = setEnvVar(env, "OPENSPEC_NO_COMPLETIONS", "1")
 	env = setEnvVar(env, "OPENSPEC_NO_UPDATE_CHECK", "1")
@@ -227,7 +243,7 @@ func applyMobbinCredential(env []string, secrets map[string]string) ([]string, e
 	if err != nil {
 		if strings.EqualFold(strings.TrimSpace(os.Getenv("HATCHERY_IOS_WORKER_TIER")), workerTierCloud) {
 			// Cloud failover workers do not share hatchery-runner's single-use rotating
-			// Mobbin refresh token; pr-feedback uses materialized .hatchery/design/approved/.
+			// Mobbin refresh token; pr-feedback uses materialized $HATCHERY_SCRATCH_DIR/design/approved/.
 			return env, nil
 		}
 		return nil, err
@@ -677,6 +693,17 @@ func setEnvVar(env []string, key, value string) []string {
 		}
 	}
 	return append(env, prefix+value)
+}
+
+func unsetEnvVar(env []string, key string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, prefix) {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 func shutdownBootedSimulators() {

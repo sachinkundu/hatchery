@@ -361,7 +361,7 @@ func TestFeedbackFlowNewBugEndToEndAndCredentialIsolation(t *testing.T) {
 				if len(call.Req.Credentials) != 0 {
 					t.Fatalf("feedback-materialize MUST run with ZERO credentials, got %v", call.Req.Credentials)
 				}
-				if !strings.Contains(call.Req.Command, ".hatchery/feedback") {
+				if !strings.Contains(call.Req.Command, workflowrt.ScratchShellPath(microvm.ScratchSubpathFeedback)) {
 					t.Fatalf("unexpected materialize command:\n%s", call.Req.Command)
 				}
 				return microvm.Result{ID: "ws-mat-2", State: "completed"}, nil
@@ -384,8 +384,8 @@ func TestFeedbackFlowNewBugEndToEndAndCredentialIsolation(t *testing.T) {
 					"124",
 					"docs/design-system.md",
 					"docs/screens.md",
-					".hatchery/feedback/crash.log",
-					".hatchery/feedback/screenshots/Dirty-Screen.png",
+					"/work/scratch/feedback/crash.log",
+					"/work/scratch/feedback/screenshots/Dirty-Screen.png",
 					"SAC-101",
 					`"labels":["Bug"]`,
 				} {

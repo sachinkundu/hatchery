@@ -122,10 +122,12 @@ func TestProposeAndDesignPRVisualBundlePublishing(t *testing.T) {
 		t.Fatalf("handleDesignAndReview: %v", err)
 	}
 
-	if !strings.Contains(pushProposalCmd, "if [ -s '.hatchery/design/proposal/walkthrough.md' ]; then printf 'HAS_VISUAL_BUNDLE=true\\n'; fi") {
+	wantProposalCheck := fmt.Sprintf("if [ -s %s ]; then printf 'HAS_VISUAL_BUNDLE=true\\n'; fi", workflowrt.ScratchShellPath(workflowrt.ScratchSubpathDesign, "proposal", "walkthrough.md"))
+	if !strings.Contains(pushProposalCmd, wantProposalCheck) {
 		t.Errorf("push-proposal command missing visual bundle marker check:\n%s", pushProposalCmd)
 	}
-	if !strings.Contains(pushDesignCmd, "if [ -s '.hatchery/design/design/walkthrough.md' ]; then printf 'HAS_VISUAL_BUNDLE=true\\n'; fi") {
+	wantDesignCheck := fmt.Sprintf("if [ -s %s ]; then printf 'HAS_VISUAL_BUNDLE=true\\n'; fi", workflowrt.ScratchShellPath(workflowrt.ScratchSubpathDesign, "design", "walkthrough.md"))
+	if !strings.Contains(pushDesignCmd, wantDesignCheck) {
 		t.Errorf("push-design command missing visual bundle marker check:\n%s", pushDesignCmd)
 	}
 	if !slices.Equal(bundleResumeFrom, []string{"job-push-proposal-1", "job-push-design-1"}) {

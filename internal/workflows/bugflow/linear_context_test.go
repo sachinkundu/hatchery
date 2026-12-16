@@ -120,22 +120,27 @@ func TestHandleBugIntake_HydratesAndMaterializesLinearContext(t *testing.T) {
 	if !strings.Contains(state.IssueComments, "exponential backoff") {
 		t.Fatalf("expected bug state to carry issue comments, got %q", state.IssueComments)
 	}
-	if !strings.Contains(state.IssueLinks, ".hatchery/linear/SAC-498.md") {
+	if !strings.Contains(state.IssueLinks, "$HATCHERY_SCRATCH_DIR/linear/SAC-498.md") {
 		t.Fatalf("expected bug state to carry related links, got %q", state.IssueLinks)
 	}
 	if !slices.Contains(state.Trace, workflowrt.LinearContextMaterializedTrace) {
 		t.Fatalf("expected %q in bug trace, got %v", workflowrt.LinearContextMaterializedTrace, state.Trace)
 	}
 
-	// Verify bug clone & push commands exclude .hatchery
-	if !strings.Contains(sandbox.Calls[0].Req.Command, ".hatchery/") {
-		t.Fatalf("expected bug clone command to exclude .hatchery/, got: %s", sandbox.Calls[0].Req.Command)
-	}
-	if pushCmd := buildBugOpenPRPushCommand("hatchery/fix-sac-500", "main", "SAC-500", "Fix"); !strings.Contains(pushCmd, ":!.hatchery") {
-		t.Fatalf("expected bug open PR push command to exclude .hatchery, got: %s", pushCmd)
-	}
-	if revPushCmd := buildBugReviewFixPushCommand("hatchery/fix-sac-500", "SAC-500", 1); !strings.Contains(revPushCmd, ":!.hatchery") {
-		t.Fatalf("expected bug review fix push command to exclude .hatchery, got: %s", revPushCmd)
+	// Verify bug clone & push commands have zero repo-pollution workarounds (.git/info/exclude, :!.hatchery, git rm --cached).
+	for name, cmd := range map[string]string{
+		"bug-clone":           sandbox.Calls[0].Req.Command,
+		"bug-open-pr-push":    buildBugOpenPRPushCommand("hatchery/fix-sac-500", "main", "SAC-500", "Fix"),
+		"bug-review-fix-push": buildBugReviewFixPushCommand("hatchery/fix-sac-500", "SAC-500", 1),
+	} {
+		for _, forbidden := range []string{".git/info/exclude", ":!.hatchery", "git rm -rf --cached", ".hatchery/"} {
+			if strings.Contains(cmd, forbidden) {
+				t.Fatalf("%s still contains forbidden repo-pollution hack %q:\n%s", name, forbidden, cmd)
+			}
+		}
+		if strings.HasSuffix(name, "-push") && !strings.Contains(cmd, `"${HATCHERY_GIT_BIN:?HATCHERY_GIT_BIN must be set}" git 'commit-push'`) {
+			t.Fatalf("%s missing typed gitctrl commit-push:\n%s", name, cmd)
+		}
 	}
 
 	// Verify bug reproducer prompt includes comments and links

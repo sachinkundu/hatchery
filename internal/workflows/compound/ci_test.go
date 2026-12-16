@@ -716,3 +716,59 @@ func TestCompoundCIAndFixBlocksEvalRegressingCIFix(t *testing.T) {
 		t.Fatalf("must not mark ready or request reviewers, got ready=%d reviewers=%+v", fp.MarkReadyCalls, fp.RequestedReviewers)
 	}
 }
+
+func TestCompoundCIAndFixFailsCleanlyOnMaxWaitTimeout(t *testing.T) {
+	baseTime := time.Date(2026, 12, 16, 8, 30, 0, 0, time.UTC)
+	tick := 0
+	fp := &flowtest.FakeForgeProvider{
+		CiResponses: []forge.CIStatus{
+			{State: forge.CIStatePending, Summary: "hung job", Jobs: []forge.CheckJob{{Name: "quality", Status: "running"}}},
+			{State: forge.CIStatePending, Summary: "hung job", Jobs: []forge.CheckJob{{Name: "quality", Status: "running"}}},
+		},
+	}
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			t.Fatalf("must not invoke sandbox stage %q when CI wait times out", call.Stage)
+			return microvm.Result{}, nil
+		},
+	}
+	rt := workflowrt.Runtime{
+		Sandbox:  sb,
+		Prompts:  flowtest.MustTestPrompts(t),
+		Projects: testCompoundProjectRegistry(),
+		Forge:    func(_, _ string) (forge.Provider, error) { return fp, nil },
+		NowFn: func() time.Time {
+			cur := baseTime.Add(time.Duration(tick) * 5 * time.Minute)
+			tick++
+			return cur
+		},
+	}
+	state := compoundFlowState{
+		RunDate:        "2026-12-16",
+		ActionRequired: true,
+		Targets: []compoundTargetState{
+			{
+				Project:        "hatchery-test",
+				Repo:           "sachin/hatchery-test",
+				BaseBranch:     "main",
+				CompoundBranch: defaultCompoundBranch,
+				HeadSHA:        "hungsha12345",
+				WorkspaceJobID: "ws-open",
+				ChangedFiles:   []string{"scripts/check-demo.sh"},
+				EvalPassed:     true,
+				PRNumber:       52,
+				PRDraft:        true,
+				Proposal:       compoundProposal{Summary: "Guard demo script"},
+			},
+		},
+	}
+	flow := New(rt, workflowrt.WithCIWaitPolicy(workflowrt.CIWaitPolicy{MaxWait: 10 * time.Minute}))
+	ctx := &flowtest.FakeDurableContext{ParentQueue: []any{state}}
+	_, err := flow.handleCompoundCIAndFix(ctx, compoundFlowInput{}, nil)
+	if !errors.Is(err, workflowrt.ErrCIWaitTimeout) {
+		t.Fatalf("expected ErrCIWaitTimeout, got %v", err)
+	}
+	if fp.MarkReadyCalls != 0 || len(fp.RequestedReviewers) != 0 {
+		t.Fatalf("must not mark PR ready or request reviewers on CI timeout, got ready=%d reviewers=%+v", fp.MarkReadyCalls, fp.RequestedReviewers)
+	}
+}

@@ -60,52 +60,6 @@ func waitForgePREvent(ctx hatchet.DurableContext, repo string, prNumber int) err
 	return waitForgeEvent(ctx, forge.PREventKey, expr, &evt)
 }
 
-const ciWebhookSafetyInterval = 20 * time.Second
-
-var ciNonDurablePollInterval = ciWebhookSafetyInterval
-
-func waitForgeCIEvent(ctx hatchet.DurableContext, repo, sha string, nonDurable bool) (forge.CIWebhookEvent, error) {
-	expr := fmt.Sprintf("input.repo == '%s' && input.sha == '%s' && input.state != 'pending'", repo, sha)
-	if waiter, ok := ctx.(forgeEventWaiter); ok {
-		ctx.Log(fmt.Sprintf("[wait:%s] waiting for Hatchet event (%s) with %s safety recheck", forge.CIStatusEventKey, expr, ciWebhookSafetyInterval))
-		var evt forge.CIWebhookEvent
-		if err := waiter.WaitForForgeEvent(forge.CIStatusEventKey, expr, &evt); err != nil {
-			return forge.CIWebhookEvent{}, err
-		}
-		return evt, nil
-	}
-	if nonDurable {
-		// Inside pr-review (post-approval auto-rebase or PR feedback rounds), the parent durable
-		// task has already recorded forge:pr-event WaitFor nodes prior to DURABLE_EVICTED. Polling
-		// with a plain context-aware timer avoids recording a mismatched durable WaitFor node.
-		interval := ciNonDurablePollInterval
-		ctx.Log(fmt.Sprintf("[wait:%s] polling Forge CI on %s every %s (non-durable PR review mode)", forge.CIStatusEventKey, sha, interval))
-		timer := time.NewTimer(interval)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return forge.CIWebhookEvent{}, ctx.Err()
-		case <-timer.C:
-			return forge.CIWebhookEvent{}, nil
-		}
-	}
-	ctx.Log(fmt.Sprintf("[wait:%s] waiting for Hatchet event (%s) with %s safety recheck", forge.CIStatusEventKey, expr, ciWebhookSafetyInterval))
-	res, err := ctx.WaitFor(hatchet.OrCondition(
-		hatchet.UserEventCondition(forge.CIStatusEventKey, expr),
-		hatchet.SleepCondition(ciWebhookSafetyInterval),
-	))
-	if err != nil {
-		return forge.CIWebhookEvent{}, err
-	}
-	var evt forge.CIWebhookEvent
-	for _, key := range res.Keys() {
-		if unmarshalErr := res.Unmarshal(key, &evt); unmarshalErr == nil && evt.State != "" {
-			return evt, nil
-		}
-	}
-	return evt, nil
-}
-
 func fetchPRActivity(ctx context.Context, provider forge.Provider, repo string, prNumber int) (forge.PRActivity, error) {
 	pr, err := provider.GetPR(ctx, repo, prNumber)
 	if err != nil {
@@ -563,6 +517,8 @@ func runPRFeedbackLoop(
 	var reviewFeedback string
 	var demoFeedback string
 	var summary string
+	var lastCodeVerdict workflowrt.ReviewVerdict
+	var lastDemoVerdict workflowrt.ReviewVerdict
 	verifyDemo := !state.SkipsDemo() && (state.FastTrack || strings.TrimSpace(state.ChangeID) != "")
 
 	for cycle := 1; cycle <= in.MaxImplCycles; cycle++ {
@@ -596,21 +552,29 @@ func runPRFeedbackLoop(
 		if err != nil {
 			return "", fmt.Errorf("pr-feedback-review round %d cycle %d: %w", round, cycle, err)
 		}
+		lastCodeVerdict = codeVerdict
+		state.ReviewVerdict = codeVerdict.Verdict
+		state.ReviewFeedback = codeVerdict.Feedback
 		if codeVerdict.Verdict != "approve" {
 			reviewFeedback = codeVerdict.Feedback
 			demoFeedback = ""
 			continue
 		}
-		demoApproved, nextDemoFeedback, err := verifyPRFeedbackDemo(ctx, rt, in, state, verifyDemo, round, cycle, stepCycle)
+		demoApproved, dv, err := verifyPRFeedbackDemo(ctx, rt, in, state, verifyDemo, round, cycle, stepCycle)
 		if err != nil {
 			return "", err
 		}
-		demoFeedback = nextDemoFeedback
+		lastDemoVerdict = dv
+		demoFeedback = dv.Feedback
 		if demoApproved {
+			state.MaxImplCyclesReached = false
+			state.DemoFailureReason = ""
 			return summary, nil
 		}
 		reviewFeedback = ""
 	}
+	state.MaxImplCyclesReached = true
+	state.DemoFailureReason = buildMaxImplCyclesFailureReason(in.MaxImplCycles, lastCodeVerdict, lastDemoVerdict, false)
 	return summary, nil
 }
 
@@ -621,21 +585,21 @@ func verifyPRFeedbackDemo(
 	state *workflowrt.DevFlowState,
 	verifyDemo bool,
 	round, cycle, stepCycle int,
-) (bool, string, error) {
+) (bool, workflowrt.ReviewVerdict, error) {
 	if !verifyDemo {
-		return true, "", nil
+		return true, workflowrt.ReviewVerdict{}, nil
 	}
 	demoVerdict, err := runSandboxedDemoVerify(ctx, rt, in, state, stepCycle, "PR Review")
 	if err != nil {
-		return false, "", fmt.Errorf("pr-feedback-demo-verify round %d cycle %d: %w", round, cycle, err)
+		return false, workflowrt.ReviewVerdict{}, fmt.Errorf("pr-feedback-demo-verify round %d cycle %d: %w", round, cycle, err)
 	}
 	state.DemoVerdict = demoVerdict.Verdict
 	state.DemoFeedback = demoVerdict.Feedback
 	state.DemoNotes = collectDemoNonBlockingNotes(demoVerdict)
 	if demoVerdict.Verdict == "approve" {
-		return true, "", nil
+		return true, demoVerdict, nil
 	}
-	return false, demoVerdict.Feedback, nil
+	return false, demoVerdict, nil
 }
 
 func formatPRFeedbackReply(round int, kindsSummary, agentSummary, headSHA string, pushedNewCommit, demoRefreshed bool) string {
@@ -655,4 +619,96 @@ func formatPRFeedbackReply(round int, kindsSummary, agentSummary, headSHA string
 		b.WriteString("No additional code changes were needed.")
 	}
 	return b.String()
+}
+
+func needsMaxImplCyclesHandoffBody(state workflowrt.DevFlowState) bool {
+	if state.MaxImplCyclesReached || strings.TrimSpace(state.DemoFailureReason) != "" {
+		return true
+	}
+	if rv := strings.TrimSpace(state.ReviewVerdict); rv != "" && rv != "approve" {
+		return true
+	}
+	if dv := strings.TrimSpace(state.DemoVerdict); dv != "" && dv != "approve" && dv != "skipped" {
+		return true
+	}
+	return false
+}
+
+func formatMaxImplCyclesHandoffPRBody(state workflowrt.DevFlowState) string {
+	var b strings.Builder
+	issueID := strings.TrimSpace(state.IssueID)
+	title := strings.TrimSpace(state.Title)
+	switch {
+	case issueID != "" && title != "":
+		fmt.Fprintf(&b, "## %s — %s\n\n", issueID, title)
+	case issueID != "":
+		fmt.Fprintf(&b, "## %s\n\n", issueID)
+	case title != "":
+		fmt.Fprintf(&b, "## %s\n\n", title)
+	}
+
+	b.WriteString("### Human Review Handoff (`MaxImplCycles` Reached)\n\n")
+	if state.ImplCycles > 0 {
+		fmt.Fprintf(&b, "Automated implementation and verification reached the `MaxImplCycles` limit (%d cycle(s)) and handed this PR off for human review without an attached verified visual demo.\n\n", state.ImplCycles)
+	} else {
+		b.WriteString("Automated implementation and verification reached the `MaxImplCycles` limit and handed this PR off for human review without an attached verified visual demo.\n\n")
+	}
+
+	reviewVerdict := strings.TrimSpace(state.ReviewVerdict)
+	if reviewVerdict == "" {
+		reviewVerdict = "unapproved"
+	}
+	demoVerdict := strings.TrimSpace(state.DemoVerdict)
+	if demoVerdict == "" {
+		if reviewVerdict != "approve" {
+			demoVerdict = "not run (blocked by code review)"
+		} else {
+			demoVerdict = "unverified"
+		}
+	}
+
+	fmt.Fprintf(&b, "- **Code Review Verdict:** `%s`\n", reviewVerdict)
+	fmt.Fprintf(&b, "- **Visual Demo Verdict:** `%s`\n", demoVerdict)
+	if state.DemoSalvageUsed {
+		b.WriteString("- **1-Shot Demo Salvage Pass:** Attempted (demo-only; zero repository edits) and did not produce a verified demo.\n")
+	}
+
+	reason := strings.TrimSpace(state.DemoFailureReason)
+	if reason == "" {
+		reason = deriveFallbackHandoffReason(state)
+	}
+	fmt.Fprintf(&b, "- **Why No Verified Visual Demo Is Attached:** %s\n", reason)
+
+	if detail := selectHandoffFailureDetail(state); detail != "" {
+		fmt.Fprintf(&b, "\n### Last Verification Details\n\n%s\n", workflowrt.TruncateText(detail, 2500))
+	}
+
+	if footer := formatPRReferenceFooter(state); footer != "" {
+		b.WriteString("\n---\n")
+		b.WriteString(footer)
+	}
+	return strings.TrimSpace(b.String()) + "\n"
+}
+
+func deriveFallbackHandoffReason(state workflowrt.DevFlowState) string {
+	rv := strings.TrimSpace(state.ReviewVerdict)
+	if rv != "" && rv != "approve" {
+		return "Code review did not approve within `MaxImplCycles`, so visual demo capture and verification were not finalized."
+	}
+	if state.DemoSalvageUsed {
+		return "Visual demo capture/verification failed even after the 1-shot demo-only salvage pass."
+	}
+	return "Visual demo capture/verification did not pass within `MaxImplCycles`."
+}
+
+func selectHandoffFailureDetail(state workflowrt.DevFlowState) string {
+	if rv := strings.TrimSpace(state.ReviewVerdict); rv != "" && rv != "approve" {
+		if fb := strings.TrimSpace(state.ReviewFeedback); fb != "" {
+			return fb
+		}
+	}
+	if fb := strings.TrimSpace(state.DemoFeedback); fb != "" {
+		return fb
+	}
+	return strings.TrimSpace(state.ReviewFeedback)
 }

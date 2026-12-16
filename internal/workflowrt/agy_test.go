@@ -699,7 +699,7 @@ func readRepoFile(t *testing.T, root, rel string) string {
 }
 
 func TestScopedOpenSpecBranchSyncAndPushCarryOver(t *testing.T) {
-	t.Run("command structure scopes strictly to openspec/changes/<change-id> and conditional config.yaml", func(t *testing.T) {
+	t.Run("command structure scopes strictly to openspec/changes/<change-id> via gitctrl", func(t *testing.T) {
 		syncCmd := BuildSyncOpenSpecBranchCommand("main", "hatchery/sac-475-design", "sac-475")
 		pushCmd := BuildOpenPRPushCommand("main", "hatchery/sac-475", "SAC-475", "Concurrent isolation", "")
 
@@ -711,14 +711,17 @@ func TestScopedOpenSpecBranchSyncAndPushCarryOver(t *testing.T) {
 				t.Fatalf("%s command must not copy entire openspec/ tree:\n%s", name, cmd)
 			}
 			for _, want := range []string{
-				`'openspec/changes/sac-475'`,
-				`'openspec/changes/sac-475/.'`,
-				`if [ ! -f openspec/config.yaml ]`,
+				`"${HATCHERY_GIT_BIN:?HATCHERY_GIT_BIN must be set}" git 'sync-openspec'`,
+				`'--base' 'main'`,
+				`'--change-id' 'sac-475'`,
 			} {
 				if !strings.Contains(cmd, want) {
 					t.Fatalf("%s command missing %q:\n%s", name, want, cmd)
 				}
 			}
+		}
+		if !strings.Contains(pushCmd, "'--commit-push'") {
+			t.Fatalf("push command missing --commit-push:\n%s", pushCmd)
 		}
 
 		// Unsafe/archive changeIDs are rejected by scopedOpenSpecChangeDir.
@@ -842,4 +845,148 @@ func TestScopedOpenSpecBranchSyncAndPushCarryOver(t *testing.T) {
 			t.Fatalf("expected restored openspec/config.yaml and change files committed, got:\n%s", diffNames)
 		}
 	})
+}
+
+func TestOutOfRepoScratchCommandsHaveNoGitExclusionHacks(t *testing.T) {
+	commands := map[string]string{
+		"agy-cmd":            buildAgyCommand("implement feature", AgyModeAuto, ReviewVerdictSchema),
+		"opencode-plan-cmd":  BuildOpenCodeCommand("review diff", AgyModePlan, ReviewVerdictSchema),
+		"clone":              BuildCloneCommand("https://git.local/r.git", "main", "hatchery/sac-534", "Bot", "bot@local"),
+		"code-checkout":      BuildCodeCheckoutCommand("https://git.local/r.git", "hatchery/sac-534", "Bot", "bot@local", ""),
+		"open-pr-push":       BuildOpenPRPushCommand("main", "hatchery/sac-534", "SAC-534", "Scratch dir", "sac-534"),
+		"fast-track-open-pr": BuildFastTrackOpenWIPPRPushCommand("main", "hatchery/sac-534", "SAC-534", "Scratch dir"),
+		"push-pr":            BuildPushPRCommand("hatchery/sac-534", "SAC-534", "Scratch dir"),
+		"push-ci-fix":        BuildPushCIFixCommand("hatchery/sac-534", "SAC-534", 1),
+		"push-pr-feedback":   BuildPushPRFeedbackCommand("hatchery/sac-534", "SAC-534", 1),
+		"materialize-design": BuildMaterializeApprovedDesignCommand("YWJj"),
+		"materialize-linear": BuildMaterializeLinearContextCommand("YWJj"),
+	}
+
+	forbidden := []string{
+		".git/info/exclude",
+		":!.hatchery",
+		"git rm -rf --cached",
+		"/work/.hatchery",
+		".hatchery/",
+	}
+	for name, cmd := range commands {
+		for _, hack := range forbidden {
+			if strings.Contains(cmd, hack) {
+				t.Errorf("%s command still contains forbidden workaround %q:\n%s", name, hack, cmd)
+			}
+		}
+	}
+
+	for _, key := range []string{"agy-cmd", "opencode-plan-cmd"} {
+		if !strings.Contains(commands[key], `${HATCHERY_SCRATCH_DIR:-${TMPDIR:-/tmp}}/hatchery-prompt.txt`) {
+			t.Errorf("%s missing HATCHERY_SCRATCH_DIR prompt temp path:\n%s", key, commands[key])
+		}
+	}
+	if !strings.Contains(commands["agy-cmd"], `${HATCHERY_SCRATCH_DIR:-${TMPDIR:-/tmp}}/hatchery-schema.json`) {
+		t.Errorf("agy-cmd missing HATCHERY_SCRATCH_DIR schema temp path:\n%s", commands["agy-cmd"])
+	}
+	if !strings.Contains(commands["materialize-design"], ScratchShellPath(ScratchSubpathDesign, "approved")) {
+		t.Errorf("materialize-design missing scratch target:\n%s", commands["materialize-design"])
+	}
+	if !strings.Contains(commands["materialize-linear"], ScratchShellPath(ScratchSubpathLinear)) {
+		t.Errorf("materialize-linear missing scratch target:\n%s", commands["materialize-linear"])
+	}
+}
+
+func TestBuildAgentCommands_ResolveScratchPathsForReadFile(t *testing.T) {
+	t.Parallel()
+
+	binDir := t.TempDir()
+	// Stub agy captures the -p prompt argument into CAPTURED_PROMPT_FILE.
+	agyStub := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(agyStub, []byte("#!/bin/sh\nset -eu\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-p\" ]; then\n    printf '%s' \"$2\" > \"$CAPTURED_PROMPT_FILE\"\n    exit 0\n  fi\n  shift\ndone\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write agy stub: %v", err)
+	}
+	// Stub opencode captures the last positional argument (the prompt) into CAPTURED_PROMPT_FILE.
+	ocStub := filepath.Join(binDir, "opencode")
+	if err := os.WriteFile(ocStub, []byte("#!/bin/sh\nset -eu\nlast=\"\"\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf '%s' \"$last\" > \"$CAPTURED_PROMPT_FILE\"\n"), 0o755); err != nil {
+		t.Fatalf("write opencode stub: %v", err)
+	}
+
+	links := FormatLinearRelatedLinks(linear.IssueContext{
+		Epic: &linear.RelatedIssue{
+			Identifier: "SAC-532",
+			Title:      "Eliminate Repo Pollution",
+			State:      linear.WorkflowState{Name: "In Progress"},
+		},
+	})
+	promptWithScratch := strings.Join([]string{
+		"Inspect `$HATCHERY_SCRATCH_DIR/demo/assets/` and `$HATCHERY_SCRATCH_DIR/design/approved/assets/*` via `read_file`.",
+		"Replay script: `sh \"$HATCHERY_SCRATCH_DIR/demo/run.sh\"` and validate via `hatchery-mockup validate --dir \"$HATCHERY_SCRATCH_DIR/design/design\"`.",
+		"Read `$HATCHERY_SCRATCH_DIR/design/proposal/walkthrough.md` and `$HATCHERY_SCRATCH_DIR/feedback/submission.json`.",
+		"Keep files under `$HATCHERY_SCRATCH_DIR` out of git.",
+		links,
+	}, "\n")
+
+	runCaptured := func(t *testing.T, shellCmd, scratchEnv string) string {
+		t.Helper()
+		captureFile := filepath.Join(t.TempDir(), "captured-prompt.txt")
+		cmd := exec.Command("sh", "-c", shellCmd)
+		cmd.Env = []string{
+			"PATH=" + binDir + ":" + os.Getenv("PATH"),
+			"TMPDIR=" + t.TempDir(),
+			"CAPTURED_PROMPT_FILE=" + captureFile,
+		}
+		if scratchEnv != "" {
+			cmd.Env = append(cmd.Env, EnvScratchDir+"="+scratchEnv)
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("execute agent command failed: %v\noutput:\n%s", err, string(out))
+		}
+		raw, err := os.ReadFile(captureFile)
+		if err != nil {
+			t.Fatalf("read captured prompt: %v", err)
+		}
+		return string(raw)
+	}
+
+	macScratch := filepath.Join(t.TempDir(), "jobs", "ios-run-42", "scratch")
+	agyDelivered := runCaptured(t, buildAgyCommand(promptWithScratch, AgyModePlan, ""), macScratch)
+	for _, want := range []string{
+		"Runtime scratch directory ($HATCHERY_SCRATCH_DIR): " + macScratch,
+		"`" + macScratch + "/demo/assets/`",
+		"`" + macScratch + "/design/approved/assets/*`",
+		"`" + macScratch + "/design/proposal/walkthrough.md`",
+		"`" + macScratch + "/feedback/submission.json`",
+		"`" + macScratch + "/linear/SAC-532.md`",
+		`sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"`,
+		`hatchery-mockup validate --dir "$HATCHERY_SCRATCH_DIR/design/design"`,
+		"under `$HATCHERY_SCRATCH_DIR` out of git",
+	} {
+		if !strings.Contains(agyDelivered, want) {
+			t.Errorf("agy delivered prompt missing %q:\n%s", want, agyDelivered)
+		}
+	}
+	if strings.Contains(agyDelivered, "`$HATCHERY_SCRATCH_DIR/") {
+		t.Errorf("agy delivered prompt still contains unexpanded backticked scratch path:\n%s", agyDelivered)
+	}
+
+	linuxScratch := filepath.Join(t.TempDir(), "work", "scratch")
+	ocDelivered := runCaptured(t, BuildOpenCodeCommand(promptWithScratch, AgyModePlan, ""), linuxScratch+"/")
+	for _, want := range []string{
+		"Runtime scratch directory ($HATCHERY_SCRATCH_DIR): " + linuxScratch,
+		"`" + linuxScratch + "/demo/assets/`",
+		"`" + linuxScratch + "/design/approved/assets/*`",
+		"`" + linuxScratch + "/linear/SAC-532.md`",
+		`sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"`,
+	} {
+		if !strings.Contains(ocDelivered, want) {
+			t.Errorf("opencode delivered prompt missing %q:\n%s", want, ocDelivered)
+		}
+	}
+	if strings.Contains(ocDelivered, linuxScratch+"//") {
+		t.Errorf("opencode delivered prompt has double slash from trailing slash:\n%s", ocDelivered)
+	}
+
+	// Prompts without $HATCHERY_SCRATCH_DIR are delivered verbatim with no header.
+	plainPrompt := "Review cmd/server/main.go for nil dereferences."
+	plainDelivered := runCaptured(t, buildAgyCommand(plainPrompt, AgyModePlan, ""), linuxScratch)
+	if plainDelivered != plainPrompt {
+		t.Errorf("plain prompt unexpectedly modified:\ngot:  %q\nwant: %q", plainDelivered, plainPrompt)
+	}
 }

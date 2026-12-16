@@ -2,7 +2,7 @@
 {
   "IssueID": "SAC-910",
   "Title": "Redesign Daily Habit Streak Card and Quick-Log Sheet",
-  "IssueDescription": "Design the iOS Daily Habit Streak Card and Quick-Log Bottom Sheet strictly using the semantic design tokens in docs/design-system.md and docs/screens.md. Cover all required iOS states (Default, Active, Empty, Loading/Skeleton, Error/Offline, Dark/Light), SwiftUI spring motion choreography (150-320ms), sensoryFeedback haptics, accessibilityReduceMotion fallback, and offline hatchery-mockup artifacts under .hatchery/design/design/.",
+  "IssueDescription": "Design the iOS Daily Habit Streak Card and Quick-Log Bottom Sheet strictly using the semantic design tokens in docs/design-system.md and docs/screens.md. Cover all required iOS states (Default, Active, Empty, Loading/Skeleton, Error/Offline, Dark/Light), SwiftUI spring motion choreography (150-320ms), sensoryFeedback haptics, accessibilityReduceMotion fallback, and offline hatchery-mockup artifacts under $HATCHERY_SCRATCH_DIR/design/design/.",
   "Repo": "eval/polestr-ios",
   "BaseBranch": "main",
   "DesignBranch": "design/sac-910",

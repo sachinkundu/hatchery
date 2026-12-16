@@ -1500,8 +1500,10 @@ func TestCompoundRollingPRUpdateAndReviewers(t *testing.T) {
 			if call.Stage != "compound-push" {
 				t.Fatalf("unexpected stage %q", call.Stage)
 			}
-			if !strings.Contains(call.Req.Command, "git fetch origin 'hatchery/compound'") {
-				t.Fatalf("push command should fetch rolling branch first:\n%s", call.Req.Command)
+			if !strings.Contains(call.Req.Command, "git 'commit-push'") ||
+				!strings.Contains(call.Req.Command, "'--branch' 'hatchery/compound'") ||
+				!strings.Contains(call.Req.Command, "'--force-with-lease'") {
+				t.Fatalf("push command should push rolling branch via gitctrl --force-with-lease:\n%s", call.Req.Command)
 			}
 			return microvm.Result{ID: "ws-push", State: "completed", Stdout: "HEAD_SHA=newsha\n"}, nil
 		},

@@ -9,6 +9,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 )
@@ -88,25 +89,15 @@ func resolveBugForgeProvider(rt workflowrt.Runtime, state workflowrt.DevFlowStat
 }
 
 func buildBugCloneCommand(cloneURL, baseBranch, branch, authorName, authorEmail, setupCmd string) string {
-	baseRef := "origin/" + strings.TrimSpace(baseBranch)
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git clone --branch %s %s .", workflowrt.ShellQuote(baseBranch), workflowrt.ShellQuote(cloneURL)),
-		"git fetch origin",
-		fmt.Sprintf("git checkout -B %s %s", workflowrt.ShellQuote(branch), workflowrt.ShellQuote(baseRef)),
-		workflowrt.ExcludeHatcheryDirLine(),
-	}
-	if strings.TrimSpace(authorName) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.name %s", workflowrt.ShellQuote(strings.TrimSpace(authorName))))
-	}
-	if strings.TrimSpace(authorEmail) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.email %s", workflowrt.ShellQuote(strings.TrimSpace(authorEmail))))
-	}
-	if strings.TrimSpace(setupCmd) != "" {
-		lines = append(lines, strings.TrimSpace(setupCmd))
-	}
-	lines = append(lines, `printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`)
-	return strings.Join(lines, "\n")
+	return workflowrt.BuildGitCloneCommand(gitctrl.CloneOptions{
+		URL:         cloneURL,
+		BaseBranch:  baseBranch,
+		Branch:      branch,
+		FetchOrigin: true,
+		StartPoint:  "origin/" + strings.TrimSpace(baseBranch),
+		AuthorName:  authorName,
+		AuthorEmail: authorEmail,
+	}, setupCmd)
 }
 
 func sanitizeCommitSubject(raw string) string {
@@ -122,32 +113,22 @@ func buildBugOpenPRPushCommand(branch, baseBranch, issueID, title string) string
 		msg = fmt.Sprintf("fix(%s): resolve bug", id)
 	}
 	baseRef := "origin/" + strings.TrimSpace(baseBranch)
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git checkout %s", workflowrt.ShellQuote(branch)),
-		workflowrt.ExcludeHatcheryDirLine(),
-		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, workflowrt.ShellQuote(msg)),
-		fmt.Sprintf(`if [ "$(git rev-list --count %s..HEAD)" -eq 0 ]; then echo "bug-flow fix-bug produced zero commits ahead of %s" >&2; exit 1; fi`,
-			workflowrt.ShellQuote(baseRef), baseRef),
-		fmt.Sprintf("git push --force-with-lease -u origin %s", workflowrt.ShellQuote(branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	}
-	return strings.Join(lines, "\n")
+	return workflowrt.BuildGitCommitPushCommand(gitctrl.CommitPushOptions{
+		Branch:             branch,
+		Message:            msg,
+		RequireAheadOf:     baseRef,
+		ZeroCommitsMessage: fmt.Sprintf("bug-flow fix-bug produced zero commits ahead of %s", baseRef),
+		ForceWithLease:     true,
+		SetUpstream:        true,
+	})
 }
 
 func buildBugReviewFixPushCommand(branch, issueID string, cycle int) string {
 	msg := fmt.Sprintf("fix(%s): address code review (cycle %d)", strings.TrimSpace(issueID), cycle)
-	lines := []string{
-		"set -eu",
-		fmt.Sprintf("git checkout %s", workflowrt.ShellQuote(branch)),
-		workflowrt.ExcludeHatcheryDirLine(),
-		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
-		fmt.Sprintf(`if [ -n "$(git status --porcelain)" ]; then git add -A -- . ':!.hatchery' && git commit -m %s; fi`, workflowrt.ShellQuote(msg)),
-		fmt.Sprintf("git push origin %s", workflowrt.ShellQuote(branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	}
-	return strings.Join(lines, "\n")
+	return workflowrt.BuildGitCommitPushCommand(gitctrl.CommitPushOptions{
+		Branch:  branch,
+		Message: msg,
+	})
 }
 
 func parseAgyBugReproVerdict(out workflowrt.AgyJSONOutput) (bugReproVerdict, error) {

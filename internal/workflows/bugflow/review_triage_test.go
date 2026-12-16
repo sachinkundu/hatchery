@@ -30,6 +30,7 @@ func TestBugFlowMinorOnlyAuthorIgnored(t *testing.T) {
 							Verdict: "revise",
 							Summary: "Minor nits only",
 							Findings: []workflowrt.ReviewFinding{
+								{Severity: "medium", Path: "fix.go", Line: 4, Message: "Consider extracting small helper"},
 								{Severity: "low", Path: "fix.go", Line: 8, Message: "Combine two if checks"},
 								{Severity: "nit", Path: "fix_test.go", Line: 14, Message: "Use t.Helper()"},
 							},
@@ -44,8 +45,9 @@ func TestBugFlowMinorOnlyAuthorIgnored(t *testing.T) {
 						Status: "SUCCESS",
 						Response: flowtest.MustJSON(t, workflowrt.MinorTriageVerdict{
 							Decisions: []workflowrt.MinorTriageDecision{
-								{Index: 1, Decision: "ignore", Rationale: "Separate checks are clearer"},
-								{Index: 2, Decision: "ignore", Rationale: "Single-use test helper"},
+								{Index: 1, Decision: "ignore", Rationale: "Inline logic keeps fix localized"},
+								{Index: 2, Decision: "ignore", Rationale: "Separate checks are clearer"},
+								{Index: 3, Decision: "ignore", Rationale: "Single-use test helper"},
 							},
 						}),
 					}),

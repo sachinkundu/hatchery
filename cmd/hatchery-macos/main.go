@@ -27,6 +27,7 @@ import (
 
 	"hatchery/internal/cockpit"
 	"hatchery/internal/executil"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
 	"hatchery/internal/otel"
@@ -54,6 +55,9 @@ const (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "git" {
+		os.Exit(gitctrl.RunCLI(os.Args[2:]))
+	}
 	slotsFlag := flag.Int("slots", 0, "number of concurrent iOS worker slots (overrides HATCHERY_IOS_SLOTS)")
 	flag.Parse()
 
@@ -340,11 +344,11 @@ func runIOSCommand(
 	jobID := ctx.WorkflowRunId()
 	jobDir := filepath.Join(base, jobID)
 	emitMacStageHeartbeat(ctx, pub, input, "Preparing workspace", trajectory.ActionKindStageCommand)
-	workDir, err := prepareStepWorkspace(ctx, base, jobID, input)
+	workDir, scratchDir, err := prepareStepWorkspace(ctx, base, jobID, input)
 	if err != nil {
 		return microvm.Result{}, err
 	}
-	if err := materializeMacStreamBundles(ctx, rawStreams, workDir, input.StreamBundles); err != nil {
+	if err := materializeMacStreamBundles(ctx, rawStreams, scratchDir, input.StreamBundles); err != nil {
 		return microvm.Result{}, err
 	}
 	cacheDir, err := prepareCacheDir(input.CacheKey)
@@ -357,7 +361,7 @@ func runIOSCommand(
 	}
 	defer func() { _ = os.RemoveAll(runtimeDir) }()
 
-	env, redact, err := prepareJobEnv(input, cacheDir, runtimeDir)
+	env, redact, err := prepareJobEnv(input, cacheDir, runtimeDir, scratchDir)
 	if err != nil {
 		return microvm.Result{}, err
 	}

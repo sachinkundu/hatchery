@@ -700,3 +700,63 @@ func TestApplyOverlay_OptionalMockupHarness(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyOverlay_OptionalShellcheck(t *testing.T) {
+	t.Run("installs usr/bin/shellcheck when present", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, false)
+		if err := os.WriteFile(filepath.Join(harness, "shellcheck"), []byte("bin-shellcheck"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		stageRoot := filepath.Join(t.TempDir(), "stage")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+			t.Fatalf("ApplyOverlay: %v", err)
+		}
+		binPath := filepath.Join(stageRoot, "usr/bin/shellcheck")
+		info, err := os.Stat(binPath)
+		if err != nil {
+			t.Fatalf("stat shellcheck: %v", err)
+		}
+		if info.Mode().Perm() != 0755 {
+			t.Errorf("shellcheck perm = %04o, want 0755", info.Mode().Perm())
+		}
+		got, err := os.ReadFile(binPath)
+		if err != nil {
+			t.Fatalf("read shellcheck: %v", err)
+		}
+		if string(got) != "bin-shellcheck" {
+			t.Errorf("shellcheck content = %q, want %q", got, "bin-shellcheck")
+		}
+	})
+
+	t.Run("skips cleanly when absent", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, false)
+		stageRoot := filepath.Join(t.TempDir(), "stage")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+			t.Fatalf("ApplyOverlay: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(stageRoot, "usr/bin/shellcheck")); !os.IsNotExist(err) {
+			t.Errorf("expected shellcheck absent, got err=%v", err)
+		}
+	})
+
+	t.Run("rejects non-regular file fail-closed", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, false)
+		if err := os.MkdirAll(filepath.Join(harness, "shellcheck"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		stageRoot := filepath.Join(t.TempDir(), "stage-bad-sc")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile})
+		if err == nil || !strings.Contains(err.Error(), "shellcheck in harness directory must be a regular file") {
+			t.Fatalf("expected regular-file error for shellcheck dir, got %v", err)
+		}
+	})
+}

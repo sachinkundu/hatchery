@@ -32,12 +32,12 @@ const (
 	// StreamBundleKindLinear identifies a hydrated Linear context archive.
 	StreamBundleKindLinear = "linear"
 
-	// StreamBundleTargetDesign is the workspace-relative target for approved design bundles.
-	StreamBundleTargetDesign = ".hatchery/design/approved"
+	// StreamBundleTargetDesign is the scratch-relative target for approved design bundles.
+	StreamBundleTargetDesign = ScratchSubpathDesign + "/approved"
 	// StreamBundleDesignWalkthroughFile is the required walkthrough Markdown file inside an approved design bundle.
 	StreamBundleDesignWalkthroughFile = "walkthrough.md"
-	// StreamBundleTargetLinear is the workspace-relative target for Linear context bundles.
-	StreamBundleTargetLinear = ".hatchery/linear"
+	// StreamBundleTargetLinear is the scratch-relative target for Linear context bundles.
+	StreamBundleTargetLinear = ScratchSubpathLinear
 
 	streamFrameData byte = 'D'
 	streamFrameEOF  byte = 'E'

@@ -55,6 +55,7 @@ from hatchery_evals.atif_converter import (
 )
 
 DEFAULT_AGY_MODEL = "gemini-4-neon-high"
+DEFAULT_SCRATCH_DIR = "/scratch"
 DEFAULT_AGY_OAUTH_FILE = "/etc/hatchery/agy-oauth-token"
 DEFAULT_AGY_MANIFEST_AMD64 = (
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64_musl.json"
@@ -130,10 +131,52 @@ class AgyAgentOptions(InstalledAgentOptions):
         default="/workspace",
         description="Working directory inside the evaluation environment.",
     )
+    scratch_dir: str = Field(
+        default=DEFAULT_SCRATCH_DIR,
+        description="Out-of-repo runtime scratch directory exported as HATCHERY_SCRATCH_DIR.",
+    )
     print_timeout: str = Field(
         default="30m",
         description="Headless --print-timeout ceiling passed to agy.",
     )
+
+
+def resolve_scratch_dir_in_prompt(prompt: str, scratch_dir: str) -> str:
+    """Resolve non-shell-quoted `$HATCHERY_SCRATCH_DIR/...` paths in prompts to concrete paths.
+
+    Mirrors Hatchery's sandbox prompt materializer in `internal/workflowrt/agy.go`:
+    - Leaves prompts without `$HATCHERY_SCRATCH_DIR` untouched.
+    - Prepends an explicit runtime scratch directory header.
+    - Expands non-double-quoted `$HATCHERY_SCRATCH_DIR/` paths (used by `read_file`/`write_file`)
+      while preserving double-quoted `"$HATCHERY_SCRATCH_DIR/..."` in shell commands/scripts.
+    """
+    clean_dir = scratch_dir.strip()
+    if not clean_dir or "$HATCHERY_SCRATCH_DIR" not in prompt:
+        return prompt
+    resolved = clean_dir.rstrip("/") or "/"
+    tok = "$HATCHERY_SCRATCH_DIR/"
+    out_lines: list[str] = []
+    for line in prompt.splitlines(keepends=True):
+        out_parts: list[str] = []
+        rest = line
+        while True:
+            idx = rest.find(tok)
+            if idx == -1:
+                out_parts.append(rest)
+                break
+            if idx > 0 and rest[idx - 1] == '"':
+                out_parts.append(rest[: idx + len(tok)])
+            else:
+                out_parts.append(rest[:idx])
+                out_parts.append(f"{resolved}/")
+            rest = rest[idx + len(tok) :]
+        out_lines.append("".join(out_parts))
+    header = (
+        f"Runtime scratch directory ($HATCHERY_SCRATCH_DIR): {resolved} "
+        '(use this exact absolute path with file tools like read_file/write_file; '
+        'keep "$HATCHERY_SCRATCH_DIR" inside shell scripts such as demo/run.sh so they stay portable across steps).\n\n'
+    )
+    return header + "".join(out_lines)
 
 
 def _sanitize_workspace_rel_path(raw: str | None, *, default: str) -> str:
@@ -258,8 +301,8 @@ def render_go_prompt_template(template_text: str, data: Mapping[str, Any]) -> st
             '"${HATCHERY_IOS_DERIVED_DATA_DIR:-${HATCHERY_CACHE_DIR:-$TMPDIR}/DerivedData}" '
             "CODE_SIGNING_ALLOWED=NO`, downscale `.png` captures with `sips -Z 1280`, and record "
             'deterministic SwiftUI transitions via `xcrun simctl io "$UDID" recordVideo` transcoded '
-            "into `.hatchery/demo/assets/<slug>-motion.webp` (`<= 8 MiB`, embedded inline via "
-            "`![Caption](assets/<slug>-motion.webp)` in `.hatchery/demo/demo.md`) using "
+            'into `"$HATCHERY_SCRATCH_DIR/demo/assets/<slug>-motion.webp"` (`<= 8 MiB`, embedded inline via '
+            '`![Caption](assets/<slug>-motion.webp)` in `"$HATCHERY_SCRATCH_DIR/demo/demo.md"`) using '
             "`ffmpeg -vcodec libwebp -loop 0 -r 24 -q:v 75 -an` when `ffmpeg -hide_banner -encoders` "
             'supports `libwebp` or `ffmpeg` scaled PNG frame extraction (`-vf "fps=24,scale=590:-2"`) '
             "+ `img2webp -loop 0 -d 42 -lossy -q 75` when Homebrew `ffmpeg` omits `libwebp`. When "
@@ -895,6 +938,13 @@ class AgyAgent(BaseInstalledAgent):
 
         start_time = datetime.now(UTC)
         workdir = self.options.workdir or "/workspace"
+        scratch_dir = self.options.scratch_dir or DEFAULT_SCRATCH_DIR
+        effective_scratch_dir = (
+            "/work/scratch"
+            if environment.type() == "hatchery-firecracker" and scratch_dir == DEFAULT_SCRATCH_DIR
+            else scratch_dir
+        )
+        delivered_instruction = resolve_scratch_dir_in_prompt(rendered_instruction, effective_scratch_dir)
         model_slug = self._effective_model_slug()
         exec_result: Any = None
         captured_stdout = ""
@@ -902,13 +952,14 @@ class AgyAgent(BaseInstalledAgent):
 
         try:
             await self._upload_ephemeral_text(environment, oauth_token, _SHM_TOKEN_PATH, mode="600")
-            await self._upload_ephemeral_text(environment, rendered_instruction, _SHM_PROMPT_PATH, mode="600")
+            await self._upload_ephemeral_text(environment, delivered_instruction, _SHM_PROMPT_PATH, mode="600")
             if schema_content is not None:
                 await self._upload_ephemeral_text(environment, schema_content, _SHM_SCHEMA_PATH, mode="600")
 
             settings_escaped = shlex.quote(self._build_settings_json())
             link_cmd = (
-                'mkdir -p "$HOME/.gemini/antigravity-cli" && '
+                'mkdir -p "$HOME/.gemini/antigravity-cli" '
+                f"{shlex.quote(scratch_dir)} && "
                 f"chmod 600 {shlex.quote(_SHM_TOKEN_PATH)} && "
                 f"ln -sf {shlex.quote(_SHM_TOKEN_PATH)} "
                 '"$HOME/.gemini/antigravity-cli/antigravity-oauth-token" && '
@@ -923,6 +974,7 @@ class AgyAgent(BaseInstalledAgent):
                 f"--mode {shlex.quote(self.options.mode)}",
                 f"--print-timeout {shlex.quote(self.options.print_timeout)}",
                 '--add-dir "$PWD"',
+                '--add-dir "$HATCHERY_SCRATCH_DIR"',
                 "--dangerously-skip-permissions",
             ]
             if model_slug:
@@ -944,6 +996,7 @@ class AgyAgent(BaseInstalledAgent):
                 env={
                     "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
                     "GEMINI_CLI_TRUST_WORKSPACE": "true",
+                    "HATCHERY_SCRATCH_DIR": scratch_dir,
                 },
             )
         finally:
@@ -964,7 +1017,7 @@ class AgyAgent(BaseInstalledAgent):
                     context=context,
                     raw_stdout=captured_stdout,
                     raw_stderr=captured_stderr,
-                    prompt=rendered_instruction,
+                    prompt=delivered_instruction,
                     model_slug=model_slug or "",
                     start_time=start_time,
                     secret_literals=secret_literals,

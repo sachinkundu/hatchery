@@ -12,7 +12,6 @@ import (
 	"io"
 	"iter"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -66,7 +65,7 @@ func (t hatchetRawStreamTransport) Reset(ctx context.Context, topic string) erro
 func materializeMacStreamBundles(
 	ctx context.Context,
 	sub microvm.StreamSubscriber,
-	workDir string,
+	scratchDir string,
 	bundles []microvm.StreamBundle,
 ) error {
 	if len(bundles) == 0 {
@@ -78,28 +77,16 @@ func materializeMacStreamBundles(
 	if sub == nil {
 		return errors.New("stream subscriber is not configured for stream_bundles")
 	}
-
-	if err := ensureMacGitExcludeHatchery(ctx, workDir); err != nil {
-		return err
+	if strings.TrimSpace(scratchDir) == "" {
+		return errors.New("scratch directory is required for stream_bundles")
 	}
-	preStatus, hasGit, err := macGitStatusPorcelain(ctx, workDir)
-	if err != nil {
-		return err
+	if err := os.MkdirAll(scratchDir, 0750); err != nil {
+		return fmt.Errorf("create scratch directory: %w", err)
 	}
 
 	for _, b := range bundles {
-		if err := extractSingleMacStreamBundle(ctx, sub, workDir, b); err != nil {
+		if err := extractSingleMacStreamBundle(ctx, sub, scratchDir, b); err != nil {
 			return err
-		}
-	}
-
-	if hasGit {
-		postStatus, _, err := macGitStatusPorcelain(ctx, workDir)
-		if err != nil {
-			return err
-		}
-		if preStatus != postStatus {
-			return fmt.Errorf("stream bundle materialization modified tracked git status: %s", strings.TrimSpace(postStatus))
 		}
 	}
 	return nil
@@ -108,7 +95,7 @@ func materializeMacStreamBundles(
 func extractSingleMacStreamBundle(
 	ctx context.Context,
 	sub microvm.StreamSubscriber,
-	workDir string,
+	scratchDir string,
 	b microvm.StreamBundle,
 ) error {
 	maxBytes := b.MaxBytes
@@ -123,7 +110,7 @@ func extractSingleMacStreamBundle(
 		return fmt.Errorf("read %s stream bundle %s: %w", b.Kind, b.Topic, err)
 	}
 
-	targetPath := filepath.Join(workDir, filepath.FromSlash(b.TargetDir))
+	targetPath := filepath.Join(scratchDir, filepath.FromSlash(b.TargetDir))
 	if err := os.RemoveAll(targetPath); err != nil {
 		return fmt.Errorf("clear bundle target %s: %w", b.TargetDir, err)
 	}
@@ -273,67 +260,6 @@ func mkdirAllInRoot(root *os.Root, dir string) error {
 		}
 	}
 	return nil
-}
-
-func ensureMacGitExcludeHatchery(ctx context.Context, workDir string) error {
-	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--git-path", "info/exclude")
-	cmd.Dir = workDir
-	out, revErr := cmd.Output()
-	if revErr != nil {
-		return nil // non-git working directory has no .git/info/exclude
-	}
-	excludeRel := strings.TrimSpace(string(out))
-	if excludeRel == "" {
-		return nil
-	}
-	excludePath := excludeRel
-	if !filepath.IsAbs(excludePath) {
-		excludePath = filepath.Join(workDir, excludePath)
-	}
-	if err := os.MkdirAll(filepath.Dir(excludePath), 0750); err != nil {
-		return fmt.Errorf("create git exclude dir: %w", err)
-	}
-	existing, err := os.ReadFile(excludePath) //nolint:gosec // path returned by git rev-parse inside workspace
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read git exclude: %w", err)
-	}
-	for line := range strings.SplitSeq(string(existing), "\n") {
-		if strings.TrimSpace(line) == ".hatchery/" {
-			return nil
-		}
-	}
-	f, err := os.OpenFile(excludePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600) //nolint:gosec // git info/exclude inside workspace
-	if err != nil {
-		return fmt.Errorf("open git exclude: %w", err)
-	}
-	prefix := ""
-	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
-		prefix = "\n"
-	}
-	_, writeErr := io.WriteString(f, prefix+".hatchery/\n")
-	closeErr := f.Close()
-	if writeErr != nil {
-		return fmt.Errorf("update git exclude: %w", writeErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close git exclude: %w", closeErr)
-	}
-	return nil
-}
-
-func macGitStatusPorcelain(ctx context.Context, workDir string) (string, bool, error) {
-	check := exec.CommandContext(ctx, "git", "rev-parse", "--is-inside-work-tree")
-	check.Dir = workDir
-	if checkErr := check.Run(); checkErr != nil {
-		return "", false, nil //nolint:nilerr // non-git working directory skips git status check
-	}
-	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
-	cmd.Dir = workDir
-	out, err := cmd.Output()
-	if err != nil {
-		return "", true, fmt.Errorf("git status --porcelain: %w", err)
-	}
-	return string(out), true, nil
 }
 
 func publishMacJobLogs(

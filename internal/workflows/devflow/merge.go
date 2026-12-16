@@ -11,6 +11,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
 	"hatchery/internal/workflowrt"
 )
@@ -129,146 +130,40 @@ func applyMergeSyncMarkerLine(out *mergeSyncOutcome, line string) {
 	}
 }
 
-func gitIdentityEnsureLines(authorName, authorEmail string) []string {
-	var lines []string
-	if name := strings.TrimSpace(authorName); name != "" {
-		lines = append(lines, fmt.Sprintf("git config user.name %s", workflowrt.ShellQuote(name)))
-	} else {
-		lines = append(lines, `if [ -z "$(git config user.name 2>/dev/null || true)" ]; then git config user.name 'Hatchery'; fi`)
-	}
-	if email := strings.TrimSpace(authorEmail); email != "" {
-		lines = append(lines, fmt.Sprintf("git config user.email %s", workflowrt.ShellQuote(email)))
-	} else {
-		lines = append(lines, `if [ -z "$(git config user.email 2>/dev/null || true)" ]; then git config user.email 'hatchery@noreply.local'; fi`)
-	}
-	return lines
-}
-
 func buildMergeBaseIntoBranchCommand(baseBranch, branch, authorName, authorEmail string) string {
-	qBase := workflowrt.ShellQuote(baseBranch)
-	qBranch := workflowrt.ShellQuote(branch)
-	qOriginBase := workflowrt.ShellQuote("origin/" + baseBranch)
-	qOriginBranch := workflowrt.ShellQuote("origin/" + branch)
-
-	lines := []string{
-		"set -eu",
-		workflowrt.ExcludeHatcheryDirLine(),
-	}
-	lines = append(lines, gitIdentityEnsureLines(authorName, authorEmail)...)
-	lines = append(lines,
-		"git merge --abort >/dev/null 2>&1 || true",
-		fmt.Sprintf("git fetch origin %s %s", qBase, qBranch),
-		fmt.Sprintf("git checkout -B %s %s", qBranch, qOriginBranch),
-		`before_sha="$(git rev-parse HEAD)"`,
-		"set +e",
-		fmt.Sprintf("git merge --no-edit %s", qOriginBase),
-		"merge_rc=$?",
-		"set -e",
-		`if [ "$merge_rc" -eq 0 ]; then`,
-		`  after_sha="$(git rev-parse HEAD)"`,
-		`  printf 'MERGE_STATUS=clean\nBEFORE_SHA=%s\nHEAD_SHA=%s\n' "$before_sha" "$after_sha"`,
-		`  exit 0`,
-		`fi`,
-		`unmerged="$(git diff --name-only --diff-filter=U || true)"`,
-		`if [ -n "$unmerged" ]; then`,
-		`  printf 'MERGE_STATUS=conflict\nCONFLICT_FILES_BEGIN\n%s\nCONFLICT_FILES_END\n' "$unmerged"`,
-		`  exit 0`,
-		`fi`,
-		`echo "git merge exited with status $merge_rc without unmerged conflict paths" >&2`,
-		`exit "$merge_rc"`,
-	)
-	return strings.Join(lines, "\n")
-}
-
-func finalizeMergedBranchCommitLines(baseBranch, branch, issueID string, guardPaths []string) []string {
-	msg := fmt.Sprintf("chore(%s): merge %s into %s", issueID, baseBranch, branch)
-	qBranch := workflowrt.ShellQuote(branch)
-	qMsg := workflowrt.ShellQuote(msg)
-	qOriginBase := workflowrt.ShellQuote("origin/" + baseBranch)
-	lines := []string{
-		"set -eu",
-		workflowrt.ExcludeHatcheryDirLine(),
-		`unmerged="$(git diff --name-only --diff-filter=U || true)"`,
-		`if [ -n "$unmerged" ]; then echo "unresolved merge conflict paths remain:" >&2; printf '%s\n' "$unmerged" >&2; exit 1; fi`,
-	}
-	lines = append(lines, conflictMarkerGuardLines(guardPaths)...)
-	lines = append(lines,
-		fmt.Sprintf(`if [ "$(git symbolic-ref --short HEAD 2>/dev/null || true)" != %s ]; then git checkout %s; fi`, qBranch, qBranch),
-		`git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
-		`if [ -f .git/MERGE_HEAD ]; then`,
-		`  git add -A`,
-		`  git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
-		fmt.Sprintf(`  git commit --no-edit || git commit -m %s`, qMsg),
-		`elif [ -n "$(git status --porcelain)" ]; then`,
-		`  git add -A`,
-		`  git rm -rf --cached --ignore-unmatch .hatchery >/dev/null 2>&1 || true`,
-		fmt.Sprintf(`  git commit -m %s`, qMsg),
-		`fi`,
-		fmt.Sprintf(`if ! git merge-base --is-ancestor %s HEAD; then echo "HEAD does not include %s as merge parent" >&2; exit 1; fi`, qOriginBase, "origin/"+baseBranch),
-	)
-	return lines
-}
-
-func conflictMarkerGuardLines(paths []string) []string {
-	var lines []string
-	for _, p := range paths {
-		trimmed := strings.TrimSpace(p)
-		if trimmed == "" {
-			continue
-		}
-		qp := workflowrt.ShellQuote(trimmed)
-		lines = append(lines,
-			fmt.Sprintf(`if [ -f %s ] && grep -nE '^(<<<<<<< |>>>>>>> )' %s >/dev/null 2>&1; then echo "unresolved git conflict markers remain in %s" >&2; exit 1; fi`, qp, qp, trimmed),
-		)
-	}
-	return lines
+	return workflowrt.BuildGitMergeBaseCommand(gitctrl.MergeBaseOptions{
+		BaseBranch:  baseBranch,
+		Branch:      branch,
+		AuthorName:  authorName,
+		AuthorEmail: authorEmail,
+	})
 }
 
 func buildPushMergedArtifactBranchCommand(baseBranch, branch, issueID string, allowedPaths []string) string {
-	lines := finalizeMergedBranchCommitLines(baseBranch, branch, issueID, allowedPaths)
-
-	quotedAllowed := make([]string, 0, len(allowedPaths))
-	for _, p := range allowedPaths {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			quotedAllowed = append(quotedAllowed, workflowrt.ShellQuote(trimmed))
-		}
-	}
-	qOriginBase := workflowrt.ShellQuote("origin/" + baseBranch)
-	if len(quotedAllowed) > 0 {
-		pattern := strings.Join(quotedAllowed, "|")
-		lines = append(lines,
-			fmt.Sprintf(`changed_paths="$(git diff --name-only %s HEAD || true)"`, qOriginBase),
-			`while IFS= read -r f; do`,
-			`  [ -z "$f" ] && continue`,
-			`  case "$f" in`,
-			fmt.Sprintf(`    %s) ;;`, pattern),
-			fmt.Sprintf(`    *) echo "disallowed path modified relative to origin/%s on artifact PR: $f" >&2; exit 1 ;;`, baseBranch),
-			`  esac`,
-			`done <<HATCHERY_CHANGED_EOF`,
-			`$changed_paths`,
-			`HATCHERY_CHANGED_EOF`,
-		)
-	}
-	lines = append(lines,
-		fmt.Sprintf("git push origin %s", workflowrt.ShellQuote("HEAD:refs/heads/"+branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	)
-	return strings.Join(lines, "\n")
+	msg := fmt.Sprintf("chore(%s): merge %s into %s", issueID, baseBranch, branch)
+	return workflowrt.BuildGitPushMergedCommand(gitctrl.PushMergedOptions{
+		BaseBranch:   baseBranch,
+		Branch:       branch,
+		Message:      msg,
+		GuardPaths:   allowedPaths,
+		AllowedPaths: allowedPaths,
+	})
 }
 
 func buildPushMergedCodeBranchCommand(baseBranch, branch, issueID string, conflictFiles []string) string {
-	lines := finalizeMergedBranchCommitLines(baseBranch, branch, issueID, conflictFiles)
-	lines = append(lines,
-		fmt.Sprintf("git push origin %s", workflowrt.ShellQuote("HEAD:refs/heads/"+branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	)
-	return strings.Join(lines, "\n")
+	msg := fmt.Sprintf("chore(%s): merge %s into %s", issueID, baseBranch, branch)
+	return workflowrt.BuildGitPushMergedCommand(gitctrl.PushMergedOptions{
+		BaseBranch: baseBranch,
+		Branch:     branch,
+		Message:    msg,
+		GuardPaths: conflictFiles,
+	})
 }
 
 func buildPostMergeDemoReplayCommand() string {
 	return strings.Join([]string{
 		"set -eu",
-		fmt.Sprintf(`if [ ! -s %s ]; then printf '%strue\n'; exit 0; fi`, workflowrt.ShellQuote(demoScriptPath), postMergeDemoSkippedMarker),
+		fmt.Sprintf(`if [ ! -s %s ]; then printf '%strue\n'; exit 0; fi`, workflowrt.ScratchShellPath(demoScriptSubpath), postMergeDemoSkippedMarker),
 		buildDemoReplayCommand(),
 		fmt.Sprintf(`printf '%strue\n'`, postMergeDemoReplayedMarker),
 	}, "\n")
@@ -304,7 +199,7 @@ func buildConflictResolutionPrompt(
 		fmt.Fprintf(&b, "4. Run the project verification command (`%s`) locally and fix any compile, lint, or test interactions between `origin/%s` and this slice.\n",
 			verifyCmd, state.BaseBranch)
 	}
-	b.WriteString("5. Stage all resolved files (`git add`) and complete the merge commit (`git commit --no-edit`). Never run `git rebase`, never reset past the PR branch commits, and do NOT run `git push` (the outer harness verifies and pushes).\n")
+	b.WriteString("5. Stage all resolved files (`git add`) and leave the resolved merge ready in the working tree/index — do NOT run `git commit`, `git rebase`, or `git push`, and never reset past the PR branch commits (Hatchery verifies, completes the merge commit, and pushes automatically).\n")
 	return b.String()
 }
 

@@ -4,8 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"hatchery/internal/gitctrl"
+	"hatchery/internal/microvm"
 )
 
 func envSliceToMap(t *testing.T, env []string) map[string]string {
@@ -46,6 +50,8 @@ func TestBuildGuestEnvMinimalBusyBoxFallback(t *testing.T) {
 		"CGO_ENABLED":              "0",
 		"HOME":                     "/work/.hatchery",
 		"TMPDIR":                   "/work/.hatchery",
+		"HATCHERY_SCRATCH_DIR":     "/work/scratch",
+		"HATCHERY_GIT_BIN":         "/init",
 		"GOCACHE":                  "/work/.hatchery/cache",
 		"GOPATH":                   "/work/.hatchery/go",
 		"GOMODCACHE":               "/work/.hatchery/go/pkg/mod",
@@ -214,6 +220,7 @@ func TestBuildGuestEnvBlocksReservedOverrides(t *testing.T) {
 	content := strings.Join([]string{
 		"HOME=/root",
 		"TMPDIR=/tmp",
+		"HATCHERY_SCRATCH_DIR=/evil/scratch",
 		"SSL_CERT_FILE=/evil/ca.pem",
 		"GIT_EXEC_PATH=/evil/git-core",
 		"GIT_SSL_CAINFO=/evil/git-ca.pem",
@@ -231,18 +238,19 @@ func TestBuildGuestEnvBlocksReservedOverrides(t *testing.T) {
 
 	got := envSliceToMap(t, buildGuestEnv(imageEnv, nil))
 	wantReserved := map[string]string{
-		"HOME":                "/work/.hatchery",
-		"TMPDIR":              "/work/.hatchery",
-		"SSL_CERT_FILE":       "/etc/ssl/certs/ca-certificates.crt",
-		"GIT_EXEC_PATH":       "/usr/lib/git-core",
-		"GIT_SSL_CAINFO":      "/etc/ssl/certs/ca-certificates.crt",
-		"GIT_CONFIG_NOSYSTEM": "1",
-		"GOCACHE":             "/work/.hatchery/cache",
-		"GOPATH":              "/work/.hatchery/go",
-		"GOMODCACHE":          "/work/.hatchery/go/pkg/mod",
-		"XDG_CACHE_HOME":      "/work/.hatchery/xdg-cache",
-		"ALLOWED_CUSTOM":      "preserved",
-		"PATH":                defaultGuestPath + ":/opt/custom",
+		"HOME":                 "/work/.hatchery",
+		"TMPDIR":               "/work/.hatchery",
+		"HATCHERY_SCRATCH_DIR": "/work/scratch",
+		"SSL_CERT_FILE":        "/etc/ssl/certs/ca-certificates.crt",
+		"GIT_EXEC_PATH":        "/usr/lib/git-core",
+		"GIT_SSL_CAINFO":       "/etc/ssl/certs/ca-certificates.crt",
+		"GIT_CONFIG_NOSYSTEM":  "1",
+		"GOCACHE":              "/work/.hatchery/cache",
+		"GOPATH":               "/work/.hatchery/go",
+		"GOMODCACHE":           "/work/.hatchery/go/pkg/mod",
+		"XDG_CACHE_HOME":       "/work/.hatchery/xdg-cache",
+		"ALLOWED_CUSTOM":       "preserved",
+		"PATH":                 defaultGuestPath + ":/opt/custom",
 	}
 	for k, wantVal := range wantReserved {
 		if got[k] != wantVal {
@@ -384,7 +392,69 @@ func TestGuestFileExistsAndGuestEnv(t *testing.T) {
 	if env["HOME"] != toolDir {
 		t.Fatalf("guestEnv() HOME = %q, want %q", env["HOME"], toolDir)
 	}
+	if env[microvm.EnvScratchDir] != microvm.GuestScratchDir {
+		t.Fatalf("guestEnv() %s = %q, want %q", microvm.EnvScratchDir, env[microvm.EnvScratchDir], microvm.GuestScratchDir)
+	}
+	if env[gitctrl.EnvGitBin] != guestGitBin {
+		t.Fatalf("guestEnv() %s = %q, want %q", gitctrl.EnvGitBin, env[gitctrl.EnvGitBin], guestGitBin)
+	}
 	if env["SSL_CERT_FILE"] != "/etc/ssl/certs/ca-certificates.crt" {
 		t.Fatalf("guestEnv() SSL_CERT_FILE = %q", env["SSL_CERT_FILE"])
+	}
+
+	// Verify reserved git controller env keys cannot be overridden by image.env.
+	imgEnvFile := filepath.Join(dir, "image.env")
+	if err := os.WriteFile(imgEnvFile, []byte(gitctrl.EnvGitBin+"=/tmp/evil\n"+gitctrl.EnvAgentTurn+"=1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	overridden := envSliceToMap(t, buildGuestEnv(imgEnvFile, guestFileExists))
+	if overridden[gitctrl.EnvGitBin] != guestGitBin {
+		t.Fatalf("buildGuestEnv allowed overriding %s: got %q, want %q", gitctrl.EnvGitBin, overridden[gitctrl.EnvGitBin], guestGitBin)
+	}
+	if _, leaked := overridden[gitctrl.EnvAgentTurn]; leaked {
+		t.Fatalf("buildGuestEnv allowed injecting %s", gitctrl.EnvAgentTurn)
+	}
+}
+
+func TestGuestWorkDirsAndEnsureGuestDirs(t *testing.T) {
+	dirs := guestWorkDirs()
+	if !slices.Contains(dirs, microvm.GuestScratchDir) {
+		t.Fatalf("guestWorkDirs() = %v, missing %q", dirs, microvm.GuestScratchDir)
+	}
+	if !slices.Contains(dirs, workDir) || !slices.Contains(dirs, toolDir) {
+		t.Fatalf("guestWorkDirs() = %v, missing workspace or tool dir", dirs)
+	}
+
+	root := t.TempDir()
+	targetDirs := []string{
+		filepath.Join(root, "workspace"),
+		filepath.Join(root, ".hatchery"),
+		filepath.Join(root, "scratch"),
+	}
+	// Pre-create scratch with a persisted artifact to simulate ResumeFrom ext4 persistence.
+	if err := os.MkdirAll(filepath.Join(targetDirs[2], "demo"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	artifact := filepath.Join(targetDirs[2], "demo", "run.sh")
+	if err := os.WriteFile(artifact, []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var chowned []string
+	err := ensureGuestDirs(targetDirs, 1000, 1000, os.Mkdir, func(path string, uid, gid int) error {
+		if uid != 1000 || gid != 1000 {
+			t.Fatalf("unexpected chown uid/gid (%d, %d) for %s", uid, gid, path)
+		}
+		chowned = append(chowned, path)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ensureGuestDirs error = %v", err)
+	}
+	if !reflect.DeepEqual(chowned, targetDirs) {
+		t.Fatalf("chowned = %v, want %v", chowned, targetDirs)
+	}
+	if data, err := os.ReadFile(artifact); err != nil || string(data) != "#!/bin/sh\n" {
+		t.Fatalf("existing scratch artifact not preserved across ensureGuestDirs: data=%q err=%v", data, err)
 	}
 }

@@ -351,7 +351,7 @@ func TestDevFlowPublishDemo_UnsupportedAttachmentsAndGitExclusions(t *testing.T)
 		t.Fatalf("expected stripped local media link fallback, got:\n%s", fg.UpdatedPRBodies[0])
 	}
 
-	// Verify .hatchery/ git exclusion is enforced on clone and every push helper.
+	// Verify repo-pollution workarounds (.git/info/exclude, :!.hatchery, git rm --cached) are removed from clone and every push helper.
 	for name, cmd := range map[string]string{
 		"clone":            workflowrt.BuildCloneCommand("https://git.local/r.git", "main", "hatchery/sac-1", "", ""),
 		"code-checkout":    workflowrt.BuildCodeCheckoutCommand("https://git.local/r.git", "hatchery/sac-1", "", "", ""),
@@ -359,11 +359,13 @@ func TestDevFlowPublishDemo_UnsupportedAttachmentsAndGitExclusions(t *testing.T)
 		"push-ci-fix":      workflowrt.BuildPushCIFixCommand("hatchery/sac-1", "SAC-1", 1),
 		"push-pr-feedback": workflowrt.BuildPushPRFeedbackCommand("hatchery/sac-1", "SAC-1", 1),
 	} {
-		if !strings.Contains(cmd, ".git/info/exclude") || !strings.Contains(cmd, ".hatchery/") {
-			t.Errorf("%s command missing .hatchery/ exclusion:\n%s", name, cmd)
+		for _, forbidden := range []string{".git/info/exclude", ":!.hatchery", "git rm -rf --cached", ".hatchery/"} {
+			if strings.Contains(cmd, forbidden) {
+				t.Errorf("%s command still contains forbidden repo-pollution hack %q:\n%s", name, forbidden, cmd)
+			}
 		}
-		if strings.HasPrefix(name, "push-") && !strings.Contains(cmd, ":!.hatchery") {
-			t.Errorf("%s command missing :!.hatchery pathspec guard:\n%s", name, cmd)
+		if strings.HasPrefix(name, "push-") && !strings.Contains(cmd, `"${HATCHERY_GIT_BIN:?HATCHERY_GIT_BIN must be set}" git 'commit-push'`) {
+			t.Errorf("%s command missing typed gitctrl commit-push:\n%s", name, cmd)
 		}
 	}
 }
@@ -380,11 +382,12 @@ func TestDevFlowDemoMacOSHygieneAndChunkedLogRead(t *testing.T) {
 	// Execute buildDemoBundleCommand under both /bin/sh and /bin/zsh (when available)
 	// to verify zsh's no-word-splitting default does not break tar argument passing.
 	workDir := t.TempDir()
-	assetsDir := filepath.Join(workDir, ".hatchery", "demo", "assets")
+	scratchDir := t.TempDir()
+	assetsDir := filepath.Join(scratchDir, "demo", "assets")
 	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(workDir, ".hatchery", "demo", "demo.md"), []byte("## iOS Studio\n\n![Home](assets/studio-positive.png)\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(scratchDir, "demo", "demo.md"), []byte("## iOS Studio\n\n![Home](assets/studio-positive.png)\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(assetsDir, "studio-positive.png"), []byte("png-sim-bytes"), 0o600); err != nil {
@@ -408,6 +411,7 @@ func TestDevFlowDemoMacOSHygieneAndChunkedLogRead(t *testing.T) {
 		t.Run("bundle-exec-"+sh.name, func(t *testing.T) {
 			cmd := exec.Command(sh.bin, sh.flag, bundleCmd)
 			cmd.Dir = workDir
+			cmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+scratchDir)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%s failed: %v\noutput:\n%s", sh.name, err, string(out))
@@ -670,25 +674,26 @@ func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
 		}
 	}
 
-	// Verify buildVisualBundleCommand + real shell execution for proposal walkthrough.md + 6 assets.
+	// Verify buildVisualBundleCommand + real shell execution for proposal walkthrough.md + 7 assets.
 	spec := designVisualBundleSpec("proposal")
 	bundleCmd := buildVisualBundleCommand(spec)
 	workDir := t.TempDir()
-	assetsDir := filepath.Join(workDir, ".hatchery", "design", "proposal", "assets")
+	scratchDir := t.TempDir()
+	assetsDir := filepath.Join(scratchDir, "design", "proposal", "assets")
 	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	walkthrough := strings.Join([]string{
 		"## Proposal Exploration",
-		"![Option A](.hatchery/design/proposal/assets/01-option-a.png)",
+		"![Option A]($HATCHERY_SCRATCH_DIR/design/proposal/assets/01-option-a.png)",
 		"![Option B](assets/02-option-b.jpg)",
 		"![Option C](./assets/03-option-c.jpeg)",
 		"![Icons](assets/04-icons.svg)",
 		"![State Loop](assets/05-state.gif)",
-		"![Spring Motion](.hatchery/design/proposal/assets/06-spring-motion.webp)",
+		"![Spring Motion]($HATCHERY_SCRATCH_DIR/design/proposal/assets/06-spring-motion.webp)",
 		"![Reference](https://mobbin.com/screens/ios-home.png)",
 	}, "\n\n")
-	if err := os.WriteFile(filepath.Join(workDir, ".hatchery", "design", "proposal", "walkthrough.md"), []byte(walkthrough), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(scratchDir, "design", "proposal", "walkthrough.md"), []byte(walkthrough), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{
@@ -707,6 +712,7 @@ func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
 
 	cmd := exec.Command("/bin/sh", "-c", bundleCmd)
 	cmd.Dir = workDir
+	cmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+scratchDir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("sh buildVisualBundleCommand failed: %v\n%s", err, string(out))
@@ -778,6 +784,7 @@ func TestVisualBundleParameterizedExtractionAndInlineWebP(t *testing.T) {
 	// Verify empty bundle directory emits VISUAL_BUNDLE_EMPTY=true.
 	emptyCmd := exec.Command("/bin/sh", "-c", bundleCmd)
 	emptyCmd.Dir = t.TempDir()
+	emptyCmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+t.TempDir())
 	emptyOut, err := emptyCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("empty visual bundle command failed: %v\n%s", err, string(emptyOut))
@@ -836,19 +843,19 @@ func TestDevFlowPromptDataPropagatesIOSUIDesignAndApprovedMockups(t *testing.T) 
 
 		// Render all 4 templates end-to-end with populated workflowrt.DevFlowState data.
 		dpOut, err := renderer.Render(prompts.DemoPlanner, dp)
-		if err != nil || !strings.Contains(dpOut, "/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock") || !strings.Contains(dpOut, ".hatchery/design/approved/") {
+		if err != nil || !strings.Contains(dpOut, "/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock") || !strings.Contains(dpOut, "$HATCHERY_SCRATCH_DIR/design/approved/") {
 			t.Fatalf("Render(DemoPlanner) = (%q, %v)", dpOut, err)
 		}
 		implOut, err := renderer.Render(prompts.Implementer, impl)
-		if err != nil || !strings.Contains(implOut, ".hatchery/design/approved/walkthrough.md") || !strings.Contains(implOut, "`docs/design-system.md`") {
+		if err != nil || !strings.Contains(implOut, "$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md") || !strings.Contains(implOut, "`docs/design-system.md`") {
 			t.Fatalf("Render(Implementer) = (%q, %v)", implOut, err)
 		}
 		fbOut, err := renderer.Render(prompts.PRFeedback, fb)
-		if err != nil || !strings.Contains(fbOut, ".hatchery/design/approved/walkthrough.md") || !strings.Contains(fbOut, "Polestr UI & Motion References") {
+		if err != nil || !strings.Contains(fbOut, "$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md") || !strings.Contains(fbOut, "Polestr UI & Motion References") {
 			t.Fatalf("Render(PRFeedback) = (%q, %v)", fbOut, err)
 		}
 		dvOut, err := renderer.Render(prompts.DemoVerifier, dv)
-		if err != nil || !strings.Contains(dvOut, "Criterion 5 — iOS Design Fidelity, Motion Smoothness & Craft") || !strings.Contains(dvOut, ".hatchery/design/approved/assets/*") {
+		if err != nil || !strings.Contains(dvOut, "Criterion 5 — iOS Design Fidelity, Motion Smoothness & Craft") || !strings.Contains(dvOut, "$HATCHERY_SCRATCH_DIR/design/approved/assets/*") {
 			t.Fatalf("Render(DemoVerifier) = (%q, %v)", dvOut, err)
 		}
 	})
@@ -1048,15 +1055,16 @@ func TestBuildIncrementalDemoReplayCommand_PreservesExistingAssets(t *testing.T)
 		}
 	}
 
-	assetsDir := filepath.Join(dir, ".hatchery", "demo", "assets")
+	scratchDir := t.TempDir()
+	assetsDir := filepath.Join(scratchDir, "demo", "assets")
 	if err := os.MkdirAll(assetsDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	// Script that fails if re-executed, proving incremental mode skips re-running when demo.md + assets already exist.
-	if err := os.WriteFile(filepath.Join(dir, ".hatchery", "demo", "run.sh"), []byte("echo SHOULD_NOT_RUN >&2; exit 99\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(scratchDir, "demo", "run.sh"), []byte("#!/bin/sh\necho SHOULD_NOT_RUN >&2; exit 99\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".hatchery", "demo", "demo.md"), []byte("# Demo\n![Shot](assets/01.png)\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(scratchDir, "demo", "demo.md"), []byte("# Demo\n![Shot](assets/01.png)\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(assetsDir, "01.png"), []byte("png-data"), 0o600); err != nil {
@@ -1065,6 +1073,7 @@ func TestBuildIncrementalDemoReplayCommand_PreservesExistingAssets(t *testing.T)
 
 	cmd := exec.Command("sh", "-c", buildIncrementalDemoReplayCommand())
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+scratchDir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("incremental demo replay failed unexpectedly: %v\n%s", err, out)
 	}
@@ -1494,4 +1503,410 @@ func TestRunCodeReviewAndReviseLoop_SkipsCodeReviewOnDemoOnlyCommit(t *testing.T
 	if !slices.Contains(state.Trace, "code-review:2:skip-approved") {
 		t.Errorf("expected code-review:2:skip-approved trace marker, got %v", state.Trace)
 	}
+}
+
+func initDemoTestGitRepo(t *testing.T) (dir, headSHA string) {
+	t.Helper()
+	dir = t.TempDir()
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "README.md"}, {"commit", "-m", "init"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD: %v\n%s", err, out)
+	}
+	return dir, strings.TrimSpace(string(out))
+}
+
+func TestBuildDemoReplayCommand_ValidatesWithShellCheckBeforeExecuting(t *testing.T) {
+	t.Parallel()
+
+	replayCmd := buildDemoReplayCommand()
+	scIdx := strings.Index(replayCmd, "shellcheck -S warning")
+	execIdx := strings.Index(replayCmd, "sh "+workflowrt.ScratchShellPath(demoScriptSubpath))
+	if scIdx < 0 || execIdx < 0 || scIdx >= execIdx {
+		t.Fatalf("expected shellcheck validation before executing run.sh:\n%s", replayCmd)
+	}
+
+	repoDir, _ := initDemoTestGitRepo(t)
+	scratchDir := t.TempDir()
+	demoDir := filepath.Join(scratchDir, "demo")
+	if err := os.MkdirAll(demoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(scratchDir, "executed.sentinel")
+	runSh := filepath.Join(demoDir, "run.sh")
+	scriptBody := fmt.Sprintf("#!/bin/sh\nset -eu\nprintf 'ran\\n' > %s\nmkdir -p \"$HATCHERY_SCRATCH_DIR/demo/assets\"\nprintf 'png' > \"$HATCHERY_SCRATCH_DIR/demo/assets/shot.png\"\nprintf '# Demo\\n![Shot](assets/shot.png)\\n' > \"$HATCHERY_SCRATCH_DIR/demo/demo.md\"\n", workflowrt.ShellQuote(sentinel))
+	if err := os.WriteFile(runSh, []byte(scriptBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Failing stub shellcheck MUST abort BEFORE run.sh executes.
+	failStubDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(failStubDir, "shellcheck"), []byte("#!/bin/sh\nprintf 'SC2086: quote var\\n'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	failCmd := exec.Command("/bin/sh", "-c", replayCmd)
+	failCmd.Dir = repoDir
+	failCmd.Env = []string{
+		"PATH=" + failStubDir + string(os.PathListSeparator) + "/usr/bin:/bin",
+		microvm.EnvScratchDir + "=" + scratchDir,
+	}
+	out, err := failCmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected demo-run to fail when shellcheck fails, got success:\n%s", out)
+	}
+	if !strings.Contains(string(out), "SC2086: quote var") {
+		t.Fatalf("expected shellcheck diagnostic in output, got:\n%s", out)
+	}
+	if _, statErr := os.Stat(sentinel); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("run.sh executed despite shellcheck failure (sentinel stat err=%v)", statErr)
+	}
+
+	// Passing stub shellcheck validates $HATCHERY_SCRATCH_DIR/demo/run.sh and then executes it cleanly.
+	passStubDir := t.TempDir()
+	argsFile := filepath.Join(scratchDir, "sc-args.txt")
+	passStub := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + workflowrt.ShellQuote(argsFile) + "\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(passStubDir, "shellcheck"), []byte(passStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	passCmd := exec.Command("/bin/sh", "-c", replayCmd)
+	passCmd.Dir = repoDir
+	passCmd.Env = []string{
+		"PATH=" + passStubDir + string(os.PathListSeparator) + "/usr/bin:/bin",
+		microvm.EnvScratchDir + "=" + scratchDir,
+	}
+	if out, err := passCmd.CombinedOutput(); err != nil {
+		t.Fatalf("expected demo-run to pass when shellcheck passes: %v\n%s", err, out)
+	}
+	if _, statErr := os.Stat(sentinel); statErr != nil {
+		t.Fatalf("expected run.sh to execute after shellcheck passed: %v", statErr)
+	}
+	gotArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read shellcheck args: %v", err)
+	}
+	wantArgs := strings.Join([]string{"-S", "warning", "--", runSh}, "\n")
+	if strings.TrimSpace(string(gotArgs)) != wantArgs {
+		t.Fatalf("shellcheck args = %q, want %q", strings.TrimSpace(string(gotArgs)), wantArgs)
+	}
+}
+
+func TestCodeReviewLoop_DemoOnlySalvagePass(t *testing.T) {
+	t.Parallel()
+
+	t.Run("grants 1-shot demo-only salvage when code-review approves on final cycle and demo fails", func(t *testing.T) {
+		t.Parallel()
+		var stages []string
+		var salvagePrompt string
+		var guardCmd string
+		demoVerifyCalls := 0
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				stages = append(stages, fmt.Sprintf("%s:%d", call.Stage, call.Cycle))
+				id := fmt.Sprintf("job-%s-%d", call.Stage, call.Cycle)
+				switch call.Stage {
+				case "code-review":
+					if call.Cycle == 1 {
+						return microvm.Result{ID: id, State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"revise","summary":"Fix bug","findings":[{"severity":"major","message":"Fix nil deref"}]}`})}, nil
+					}
+					return microvm.Result{ID: id, State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Code approved"}`})}, nil
+				case "implement":
+					return microvm.Result{ID: id, State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: "Fixed bug"})}, nil
+				case "push-pr":
+					if call.Cycle > 2 {
+						t.Fatalf("salvage pass must NOT push commits (got push-pr:%d)", call.Cycle)
+					}
+					return microvm.Result{ID: id, State: "completed", Stdout: "HEAD_SHA=sha2\n"}, nil
+				case "verify-ci":
+					if call.Cycle > 1 {
+						t.Fatalf("salvage pass must NOT re-run CI (got verify-ci:%d)", call.Cycle)
+					}
+					return microvm.Result{ID: id, State: "completed"}, nil
+				case "demo-run":
+					if call.Cycle == 2 {
+						return microvm.Result{ID: id, State: "failed", Stderr: "SC2086 warning in run.sh"}, errors.New("exit 1")
+					}
+					return microvm.Result{ID: id, State: "completed"}, nil
+				case "demo-salvage":
+					salvagePrompt = flowtest.ExtractDecodedPromptFromAgyCmd(t, call.Req.Command)
+					return microvm.Result{ID: id, State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: "Fixed $HATCHERY_SCRATCH_DIR/demo/run.sh"})}, nil
+				case "demo-salvage-guard":
+					guardCmd = call.Req.Command
+					return microvm.Result{ID: id, State: "completed"}, nil
+				case "demo-verify":
+					demoVerifyCalls++
+					return microvm.Result{ID: id, State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Demo salvaged and verified"}`})}, nil
+				default:
+					t.Fatalf("unexpected stage %s:%d", call.Stage, call.Cycle)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := workflowrt.Runtime{
+			Sandbox: sb,
+			Prompts: flowtest.MustTestPrompts(t),
+			Forge:   func(_, _ string) (forge.Provider, error) { return &flowtest.FakeForgeProvider{}, nil },
+		}
+		in := workflowrt.DevFlowInput{
+			IssueID:       "SAC-537",
+			MaxImplCycles: 2,
+			CIMode:        "local",
+			VerifyCommand: "go test ./...",
+		}.WithDefaults()
+		state := &workflowrt.DevFlowState{
+			IssueID:        "SAC-537",
+			Title:          "Demo salvage success",
+			Repo:           "sachin/hatchery-test",
+			BaseBranch:     "main",
+			Branch:         "hatchery/sac-537",
+			ChangeDir:      "openspec/changes/sac-537",
+			HeadSHA:        "sha1",
+			CIMode:         "local",
+			VerifyCommand:  "go test ./...",
+			WorkspaceJobID: "job-apply-1",
+			ImplCycles:     1,
+		}
+
+		if err := runCodeReviewAndReviseLoop(&flowtest.FakeDurableContext{}, rt, in, state); err != nil {
+			t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+		}
+		wantStages := []string{
+			"code-review:1", "implement:2", "push-pr:2", "verify-ci:1",
+			"code-review:2", "demo-run:2",
+			"demo-salvage:2", "demo-salvage-guard:2", "demo-run:3", "demo-verify:3",
+		}
+		if !slices.Equal(stages, wantStages) {
+			t.Fatalf("stages = %v, want %v", stages, wantStages)
+		}
+		if !state.DemoSalvageUsed || state.MaxImplCyclesReached || state.DemoFailureReason != "" {
+			t.Fatalf("unexpected salvage state: used=%v maxReached=%v reason=%q", state.DemoSalvageUsed, state.MaxImplCyclesReached, state.DemoFailureReason)
+		}
+		if state.ImplCycles != 2 || state.DemoVerdict != "approve" || demoVerifyCalls != 1 {
+			t.Fatalf("unexpected post-salvage state: implCycles=%d demoVerdict=%q demoVerifyCalls=%d", state.ImplCycles, state.DemoVerdict, demoVerifyCalls)
+		}
+		if !strings.Contains(salvagePrompt, "$HATCHERY_SCRATCH_DIR/demo/run.sh") || !strings.Contains(salvagePrompt, "ZERO edits") {
+			t.Fatalf("salvage prompt missing strict demo-only scope:\n%s", salvagePrompt)
+		}
+		if !strings.Contains(guardCmd, "git status --porcelain") || !strings.Contains(guardCmd, "sha2") {
+			t.Fatalf("salvage guard missing git status / HEAD check:\n%s", guardCmd)
+		}
+		if !slices.Contains(state.Trace, "demo-salvage:2:pass") {
+			t.Fatalf("trace missing demo-salvage:2:pass: %v", state.Trace)
+		}
+	})
+
+	t.Run("stops after 1 salvage attempt when salvaged demo still fails", func(t *testing.T) {
+		t.Parallel()
+		var stages []string
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				stages = append(stages, fmt.Sprintf("%s:%d", call.Stage, call.Cycle))
+				id := fmt.Sprintf("job-%s-%d", call.Stage, call.Cycle)
+				switch call.Stage {
+				case "code-review":
+					return microvm.Result{ID: id, State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Code looks solid"}`})}, nil
+				case "demo-run":
+					return microvm.Result{ID: id, State: "completed"}, nil
+				case "demo-verify":
+					return microvm.Result{ID: id, State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"revise","summary":"Screenshot is blank white","feedback":"Capture failed to render main view"}`})}, nil
+				case "demo-salvage":
+					return microvm.Result{ID: id, State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: "Retried capture timing"})}, nil
+				case "demo-salvage-guard":
+					return microvm.Result{ID: id, State: "completed"}, nil
+				default:
+					t.Fatalf("unexpected stage %s:%d (expected at most 1 salvage pass)", call.Stage, call.Cycle)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := workflowrt.Runtime{Sandbox: sb, Prompts: flowtest.MustTestPrompts(t)}
+		in := workflowrt.DevFlowInput{IssueID: "SAC-537", MaxImplCycles: 1}.WithDefaults()
+		state := &workflowrt.DevFlowState{
+			IssueID:        "SAC-537",
+			Title:          "Demo salvage exhausted",
+			Repo:           "sachin/hatchery-test",
+			HeadSHA:        "sha1",
+			WorkspaceJobID: "job-apply-1",
+			ImplCycles:     1,
+		}
+
+		if err := runCodeReviewAndReviseLoop(&flowtest.FakeDurableContext{}, rt, in, state); err != nil {
+			t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+		}
+		wantStages := []string{
+			"code-review:1", "demo-run:1", "demo-verify:1",
+			"demo-salvage:1", "demo-salvage-guard:1", "demo-run:2", "demo-verify:2",
+		}
+		if !slices.Equal(stages, wantStages) {
+			t.Fatalf("stages = %v, want %v", stages, wantStages)
+		}
+		if !state.DemoSalvageUsed || !state.MaxImplCyclesReached || state.DemoVerdict != "revise" {
+			t.Fatalf("unexpected failed-salvage state: used=%v maxReached=%v demoVerdict=%q", state.DemoSalvageUsed, state.MaxImplCyclesReached, state.DemoVerdict)
+		}
+		if !strings.Contains(state.DemoFailureReason, "1-shot demo-only salvage pass") || !strings.Contains(state.DemoFailureReason, "Screenshot is blank white") {
+			t.Fatalf("unexpected DemoFailureReason: %q", state.DemoFailureReason)
+		}
+		if !slices.Contains(state.Trace, "demo-salvage:1:fail") || !slices.Contains(state.Trace, "code-review:1:max-cycles-exhausted") {
+			t.Fatalf("unexpected trace: %v", state.Trace)
+		}
+	})
+
+	t.Run("never grants a second salvage pass when DemoSalvageUsed is already true", func(t *testing.T) {
+		t.Parallel()
+		var stages []string
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				stages = append(stages, call.Stage)
+				switch call.Stage {
+				case "code-review":
+					return microvm.Result{ID: "cr-1", State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`})}, nil
+				case "demo-run":
+					return microvm.Result{ID: "dr-1", State: "failed", Stderr: "demo crashed"}, errors.New("exit 1")
+				default:
+					t.Fatalf("unexpected stage %q (must not run demo-salvage twice)", call.Stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := workflowrt.Runtime{Sandbox: sb, Prompts: flowtest.MustTestPrompts(t)}
+		in := workflowrt.DevFlowInput{IssueID: "SAC-537", MaxImplCycles: 1}.WithDefaults()
+		state := &workflowrt.DevFlowState{
+			IssueID:         "SAC-537",
+			Repo:            "sachin/hatchery-test",
+			HeadSHA:         "sha1",
+			WorkspaceJobID:  "job-apply-1",
+			ImplCycles:      1,
+			DemoSalvageUsed: true,
+		}
+		if err := runCodeReviewAndReviseLoop(&flowtest.FakeDurableContext{}, rt, in, state); err != nil {
+			t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+		}
+		if !slices.Equal(stages, []string{"code-review", "demo-run"}) || !state.MaxImplCyclesReached {
+			t.Fatalf("stages=%v maxReached=%v", stages, state.MaxImplCyclesReached)
+		}
+	})
+
+	t.Run("rejects salvage and restores workspace when agent edits repo files", func(t *testing.T) {
+		t.Parallel()
+		var stages []string
+		sb := &flowtest.FakeSandboxRunner{
+			RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+				stages = append(stages, call.Stage)
+				switch call.Stage {
+				case "code-review":
+					return microvm.Result{ID: "job-cr-1", State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: `{"verdict":"approve","summary":"Clean"}`})}, nil
+				case "demo-run":
+					return microvm.Result{ID: "job-dr-1", State: "failed", Stderr: "missing screenshot"}, errors.New("exit 1")
+				case "demo-salvage":
+					return microvm.Result{ID: "job-dirty-salvage", State: "completed", Stdout: flowtest.MustJSON(t, workflowrt.AgyJSONOutput{Status: "SUCCESS", Response: "Edited app.go too"})}, nil
+				case "demo-salvage-guard":
+					return microvm.Result{ID: "job-guard-1", State: "failed", Stderr: "demo-salvage modified repository files (forbidden):\n M app.go"}, errors.New("exit 1")
+				default:
+					t.Fatalf("unexpected stage %q (dirty salvage must not run demo-run, push, or CI)", call.Stage)
+					return microvm.Result{}, nil
+				}
+			},
+		}
+
+		rt := workflowrt.Runtime{Sandbox: sb, Prompts: flowtest.MustTestPrompts(t)}
+		in := workflowrt.DevFlowInput{IssueID: "SAC-537", MaxImplCycles: 1}.WithDefaults()
+		state := &workflowrt.DevFlowState{
+			IssueID:        "SAC-537",
+			Repo:           "sachin/hatchery-test",
+			HeadSHA:        "sha1",
+			WorkspaceJobID: "job-apply-1",
+			ImplCycles:     1,
+		}
+		if err := runCodeReviewAndReviseLoop(&flowtest.FakeDurableContext{}, rt, in, state); err != nil {
+			t.Fatalf("runCodeReviewAndReviseLoop: %v", err)
+		}
+		wantStages := []string{"code-review", "demo-run", "demo-salvage", "demo-salvage-guard"}
+		if !slices.Equal(stages, wantStages) {
+			t.Fatalf("stages = %v, want %v", stages, wantStages)
+		}
+		if state.WorkspaceJobID != "job-dr-1" {
+			t.Fatalf("WorkspaceJobID = %q, want pre-salvage job-dr-1", state.WorkspaceJobID)
+		}
+		if !state.DemoSalvageUsed || !state.MaxImplCyclesReached || !slices.Contains(state.Trace, "demo-salvage:1:repo-dirty") {
+			t.Fatalf("unexpected dirty-salvage state: used=%v maxReached=%v trace=%v", state.DemoSalvageUsed, state.MaxImplCyclesReached, state.Trace)
+		}
+		if !strings.Contains(state.DemoFailureReason, "repository files were modified") {
+			t.Fatalf("expected repo-modified failure reason, got %q", state.DemoFailureReason)
+		}
+	})
+
+	t.Run("zero-repo-edits guard shell command passes clean repo and fails+reverts dirty repo", func(t *testing.T) {
+		t.Parallel()
+		repoDir, headSHA := initDemoTestGitRepo(t)
+		guardCmd := buildDemoSalvageZeroRepoEditsGuardCommand(headSHA)
+
+		// Clean repo passes even if scratch demo/run.sh changes outside the repo.
+		cmd := exec.Command("/bin/sh", "-c", guardCmd)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("expected clean repo to pass guard: %v\n%s", err, out)
+		}
+
+		// Modified tracked file + untracked file fails and cleans working tree.
+		if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("mutated\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "rogue.txt"), []byte("untracked\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dirtyCmd := exec.Command("/bin/sh", "-c", guardCmd)
+		dirtyCmd.Dir = repoDir
+		out, err := dirtyCmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "modified repository files (forbidden)") {
+			t.Fatalf("expected guard failure on dirty repo, got err=%v out=%s", err, out)
+		}
+		statusOut, err := exec.Command("git", "-C", repoDir, "status", "--porcelain").CombinedOutput()
+		if err != nil || strings.TrimSpace(string(statusOut)) != "" {
+			t.Fatalf("expected guard to revert dirty repo files, got status=%q err=%v", string(statusOut), err)
+		}
+
+		// Unauthorized git commit fails and resets HEAD back to expectedHeadSHA.
+		if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("committed\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", "README.md"}, {"commit", "-m", "unauthorized"}} {
+			c := exec.Command("git", args...)
+			c.Dir = repoDir
+			if out, err := c.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		headCmd := exec.Command("/bin/sh", "-c", guardCmd)
+		headCmd.Dir = repoDir
+		out, err = headCmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "changed git HEAD") {
+			t.Fatalf("expected guard failure on changed HEAD, got err=%v out=%s", err, out)
+		}
+		gotHead, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").CombinedOutput()
+		if err != nil || strings.TrimSpace(string(gotHead)) != headSHA {
+			t.Fatalf("expected HEAD reset to %s, got %q (err=%v)", headSHA, strings.TrimSpace(string(gotHead)), err)
+		}
+	})
 }

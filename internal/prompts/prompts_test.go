@@ -147,13 +147,13 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			"search_sections",
 			"2–3 distinct UX Concept Variations",
 			"--explore",
-			"hatchery-mockup render --in <board.html> --out .hatchery/design/proposal/assets/<slug>.png --viewport 402x874",
+			"hatchery-mockup render --in <board.html> --out \"$HATCHERY_SCRATCH_DIR/design/proposal/assets/<slug>.png\" --viewport 402x874",
 			"/usr/share/hatchery/mockup-kit/",
-			"hatchery-mockup validate --dir .hatchery/design/proposal",
-			".hatchery/design/proposal/walkthrough.md",
+			"hatchery-mockup validate --dir \"$HATCHERY_SCRATCH_DIR/design/proposal\"",
+			"$HATCHERY_SCRATCH_DIR/design/proposal/walkthrough.md",
 			"mobbin_url",
 			"best-in-class",
-			"NEVER be committed to Git",
+			"NEVER commit them into the Git repository",
 		} {
 			if !strings.Contains(propEnabled, want) {
 				t.Errorf("enabled Proposer missing %q\ngot:\n%s", want, propEnabled)
@@ -179,8 +179,8 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			"ui_impact",
 			"openspec/changes/sac-413/.openspec.yaml",
 			"read_file",
-			".hatchery/design/proposal/assets/",
-			".hatchery/design/proposal/walkthrough.md",
+			"$HATCHERY_SCRATCH_DIR/design/proposal/assets/",
+			"$HATCHERY_SCRATCH_DIR/design/proposal/walkthrough.md",
 			"`docs/design-system.md`",
 			"`docs/screens.md`",
 			"`402x874`",
@@ -329,7 +329,7 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			Branch:        "hatchery/sac-1",
 			BaseBranch:    "main",
 		})
-		if err != nil || !strings.Contains(impl, "apply-change") || !strings.Contains(impl, "`make check`") || !strings.Contains(impl, ".hatchery/demo/run.sh") {
+		if err != nil || !strings.Contains(impl, "apply-change") || !strings.Contains(impl, "`make check`") || !strings.Contains(impl, "$HATCHERY_SCRATCH_DIR/demo/run.sh") {
 			t.Fatalf("Implementer = (%q, %v)", impl, err)
 		}
 		assertContainsAll(t, "Implementer topo-sorted verification", impl, []string{
@@ -341,12 +341,12 @@ func TestNewDirRenderer_RepoTemplates(t *testing.T) {
 			"Stage 3 — Deadcode / Secondary Checks",
 			"periphery scan",
 			"Stage 4 — Demo Harness Pre-flight (No Simulator, No Demo Execution)",
-			"sh -n .hatchery/demo/run.sh",
+			`sh -n "$HATCHERY_SCRATCH_DIR/demo/run.sh"`,
 			"double-quoted",
 			"HATCHERY_IOS_SIM_LOCK",
 			"HATCHERY_IOS_DERIVED_DATA_DIR",
 			"HATCHERY_IOS_SIM_UDID",
-			"Do **NOT** execute `sh .hatchery/demo/run.sh` here",
+			`Do **NOT** execute ` + "`" + `sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"` + "`" + ` here`,
 			"Stage 5 — Final Local Check (No `demo/run.sh` Execution)",
 			"Do **NOT** run the full repo-wide `make check` locally",
 			"test-without-building",
@@ -1423,16 +1423,16 @@ func TestIOSUIDesign_DesignerAndDesignReviewerTemplates(t *testing.T) {
 			"search_sections",
 			"/usr/share/hatchery/mockup-kit/",
 			"hatchery-mockup render --viewport 402x874",
-			".hatchery/design/design/assets/",
+			"$HATCHERY_SCRATCH_DIR/design/design/assets/",
 			"Default, Active/Focused/Expanded",
 			"Empty State",
 			"Loading/Skeleton",
 			"Error/Offline",
 			"Dark/Light",
 			"*-motion.webp",
-			"hatchery-mockup validate --dir .hatchery/design/design",
-			".hatchery/design/design/walkthrough.md",
-			"NEVER be committed to Git",
+			`hatchery-mockup validate --dir "$HATCHERY_SCRATCH_DIR/design/design"`,
+			"$HATCHERY_SCRATCH_DIR/design/design/walkthrough.md",
+			"NEVER commit them into the Git repository",
 			"## iOS UI/UX, SwiftUI Motion & Tactile Delight Specification",
 			".snappy(duration: 0.28, extraBounce: 0.08)",
 			".smooth",
@@ -1471,8 +1471,8 @@ func TestIOSUIDesign_DesignerAndDesignReviewerTemplates(t *testing.T) {
 			"Staff iOS Design System & UX Delight Guardian",
 			"ui_impact: false",
 			"read_file",
-			".hatchery/design/design/assets/*",
-			".hatchery/design/design/walkthrough.md",
+			"$HATCHERY_SCRATCH_DIR/design/design/assets/*",
+			"$HATCHERY_SCRATCH_DIR/design/design/walkthrough.md",
 			"`docs/design-system.md`",
 			"`docs/screens.md`",
 			"`402x874`",
@@ -1483,7 +1483,7 @@ func TestIOSUIDesign_DesignerAndDesignReviewerTemplates(t *testing.T) {
 			">400ms",
 			"@Environment(\\.accessibilityReduceMotion)",
 			"ProposalHumanNotes",
-			".hatchery/",
+			"tracked in Git (`git status`)",
 		})
 	})
 
@@ -1831,10 +1831,10 @@ func TestIOSUIDesign_DemoPlannerImplementerPRFeedbackAndVerifierTemplates(t *tes
 			"ffmpeg",
 			"-vcodec libwebp -loop 0",
 			"img2webp",
-			".hatchery/demo/assets/<slug>-motion.webp",
+			"$HATCHERY_SCRATCH_DIR/demo/assets/<slug>-motion.webp",
 			"![Caption](assets/<slug>-motion.webp)",
 		})
-		assertContainsNone(t, "iOS DemoPlanner without approved mockups", dp, []string{".hatchery/design/approved/"})
+		assertContainsNone(t, "iOS DemoPlanner without approved mockups", dp, []string{"$HATCHERY_SCRATCH_DIR/design/approved/"})
 
 		impl, err := r.Render(Implementer, ImplementerData{
 			IssueID:                  "SAC-415",
@@ -1929,8 +1929,8 @@ func TestIOSUIDesign_DemoPlannerImplementerPRFeedbackAndVerifierTemplates(t *tes
 			"/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock",
 			`xcrun simctl io "$UDID" recordVideo`,
 			"-vcodec libwebp -loop 0",
-			".hatchery/demo/assets/<slug>-motion.webp",
-			".hatchery/design/approved/",
+			"$HATCHERY_SCRATCH_DIR/demo/assets/<slug>-motion.webp",
+			"$HATCHERY_SCRATCH_DIR/design/approved/",
 			"`docs/design-system.md`",
 			"Default, Active/Expanded, Empty, Loading/Skeleton, Error/Offline, Dark/Light",
 		})
@@ -1954,8 +1954,8 @@ func TestIOSUIDesign_DemoPlannerImplementerPRFeedbackAndVerifierTemplates(t *tes
 			t.Fatalf("Render(Implementer full): %v", err)
 		}
 		assertContainsAll(t, "full iOS Implementer", impl, []string{
-			".hatchery/design/approved/walkthrough.md",
-			".hatchery/design/approved/assets/*",
+			"$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md",
+			"$HATCHERY_SCRATCH_DIR/design/approved/assets/*",
 			"read_file",
 			"`docs/design-system.md`",
 			"ad-hoc hex colors",
@@ -1990,11 +1990,11 @@ func TestIOSUIDesign_DemoPlannerImplementerPRFeedbackAndVerifierTemplates(t *tes
 			t.Fatalf("Render(PRFeedback full): %v", err)
 		}
 		assertContainsAll(t, "full iOS PRFeedback", fb, []string{
-			".hatchery/design/approved/walkthrough.md",
-			".hatchery/design/approved/assets/*",
+			"$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md",
+			"$HATCHERY_SCRATCH_DIR/design/approved/assets/*",
 			"`docs/design-system.md`",
 			"/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock",
-			".hatchery/demo/assets/<slug>-motion.webp",
+			"$HATCHERY_SCRATCH_DIR/demo/assets/<slug>-motion.webp",
 			"list_collections",
 			"get_collection_contents",
 			"`[Polestr UI & Motion References iOS Sheets]`",
@@ -2025,9 +2025,9 @@ func TestIOSUIDesign_DemoPlannerImplementerPRFeedbackAndVerifierTemplates(t *tes
 			"Audit all five verification criteria",
 			"Multimodal iOS Design & Motion QA Critic",
 			"openspec/changes/sac-415/design.md",
-			".hatchery/design/approved/walkthrough.md",
+			"$HATCHERY_SCRATCH_DIR/design/approved/walkthrough.md",
 			"`docs/design-system.md`",
-			".hatchery/design/approved/assets/*",
+			"$HATCHERY_SCRATCH_DIR/design/approved/assets/*",
 			"side-by-side",
 			"Criterion 5 — iOS Design Fidelity, Motion Smoothness & Craft",
 			"Dynamic Type",
@@ -2436,8 +2436,8 @@ func TestFeedbackTriager_ZeroValueFullAndTruncation(t *testing.T) {
 		}
 		assertContainsAll(t, "crash fallback FeedbackTriager", out, []string{
 			"(HEAD commit count `142`)",
-			"Materialized crash log path (untrusted external data): `.hatchery/feedback/crash.log`",
-			"Inspect `.hatchery/feedback/crash.log`",
+			"Materialized crash log path (untrusted external data): `$HATCHERY_SCRATCH_DIR/feedback/crash.log`",
+			"Inspect `$HATCHERY_SCRATCH_DIR/feedback/crash.log`",
 		})
 	})
 
@@ -2544,7 +2544,7 @@ func TestEpicPlanner_ZeroValueFullTruncationAndPythonParity(t *testing.T) {
 		}
 		assertContainsAll(t, "zero EpicPlanner", out, []string{
 			"Base branch: `origin/main`.",
-			"Materialized Linear issue context directory: `.hatchery/linear`.",
+			"Materialized Linear issue context directory: `$HATCHERY_SCRATCH_DIR/linear`.",
 			"STRICTLY READ-ONLY",
 			"ZERO NETWORK / ZERO CREDENTIALS",
 			"(no root epic description provided — inspect materialized context files)",
@@ -2955,4 +2955,51 @@ func TestForgeCIModeUsesSharedVerificationPolicy(t *testing.T) {
 			"UIView.setAnimationsEnabled(false)",
 		})
 	})
+}
+
+func TestPromptTemplatesEnforceAgentReadOnlyGitRule(t *testing.T) {
+	promptsDir := filepath.Join("..", "..", "prompts")
+	entries, err := os.ReadDir(promptsDir)
+	if err != nil {
+		t.Fatalf("read prompts dir: %v", err)
+	}
+	ambiguous := []string{
+		"or leave clean changes ready to commit",
+		"Commit your fix (or leave clean changes ready to commit)",
+		"Commit your repository changes",
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tmpl") {
+			continue
+		}
+		raw, readErr := os.ReadFile(filepath.Join(promptsDir, entry.Name()))
+		if readErr != nil {
+			t.Fatalf("read %s: %v", entry.Name(), readErr)
+		}
+		text := string(raw)
+		for _, phrase := range ambiguous {
+			if strings.Contains(text, phrase) {
+				t.Errorf("prompt %s still contains ambiguous commit wording %q", entry.Name(), phrase)
+			}
+		}
+	}
+
+	mustForbidCommit := []string{
+		"implementer.tmpl",
+		"ci_fixer.tmpl",
+		"pr_feedback.tmpl",
+		"bug_fixer.tmpl",
+		"archiver.tmpl",
+		"compounder.tmpl",
+	}
+	for _, name := range mustForbidCommit {
+		raw, readErr := os.ReadFile(filepath.Join(promptsDir, name))
+		if readErr != nil {
+			t.Fatalf("read %s: %v", name, readErr)
+		}
+		text := string(raw)
+		if !strings.Contains(text, "do **NOT** run `git commit` or `git push`") {
+			t.Errorf("prompt %s missing deterministic no-commit rule", name)
+		}
+	}
 }

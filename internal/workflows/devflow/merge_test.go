@@ -15,10 +15,21 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
 	"hatchery/internal/workflowrt"
 	"hatchery/internal/workflowrt/flowtest"
 )
+
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "git" {
+		os.Exit(gitctrl.RunCLI(os.Args[2:]))
+	}
+	if exe, err := os.Executable(); err == nil {
+		_ = os.Setenv(workflowrt.EnvGitBin, exe)
+	}
+	os.Exit(m.Run())
+}
 
 func TestIsMergeConflictOrOutOfDateErrorAndOutcomeParser(t *testing.T) {
 	conflictErrs := []error{
@@ -720,12 +731,14 @@ func TestMergeCommandsRealGitExecution(t *testing.T) {
 		flowtest.WriteRepoFile(t, seedDir, "pkg/routes.go", "package pkg\n\nfunc Routes() []string {\n\treturn []string{\"health\"}\n}\n")
 		flowtest.RunTestShell(t, seedDir, "git add -A && git commit -m 'seed' && git push -u origin main")
 
-		// Slice B opens PR branch hatchery/sac-475 touching pkg/routes.go.
+		// Slice B opens PR branch hatchery/sac-475 touching pkg/routes.go, with out-of-repo scratch demo script.
+		scratchDir := filepath.Join(tmp, "scratch")
+		t.Setenv(microvm.EnvScratchDir, scratchDir)
 		flowtest.RunTestShell(t, tmp, "git clone --branch main "+workflowrt.ShellQuote(bareDir)+" "+workflowrt.ShellQuote(sliceBDir))
 		flowtest.RunTestShell(t, sliceBDir, "git checkout -B hatchery/sac-475")
 		flowtest.WriteRepoFile(t, sliceBDir, "pkg/routes.go", "package pkg\n\nfunc Routes() []string {\n\treturn []string{\"health\", \"metrics\"}\n}\n")
-		flowtest.WriteRepoFile(t, sliceBDir, ".hatchery/demo/run.sh", "#!/bin/sh\nmkdir -p .hatchery/demo/assets\nprintf '# Demo\\n![ok](assets/ok.png)\\n' > .hatchery/demo/demo.md\nprintf 'png' > .hatchery/demo/assets/ok.png\n")
-		flowtest.RunTestShell(t, sliceBDir, workflowrt.ExcludeHatcheryDirLine()+" && git add pkg/routes.go && git commit -m 'feat(SAC-475): metrics route' && git push -u origin hatchery/sac-475")
+		flowtest.WriteRepoFile(t, scratchDir, "demo/run.sh", "#!/bin/sh\nmkdir -p \"$HATCHERY_SCRATCH_DIR/demo/assets\"\nprintf '# Demo\\n![ok](assets/ok.png)\\n' > \"$HATCHERY_SCRATCH_DIR/demo/demo.md\"\nprintf 'png' > \"$HATCHERY_SCRATCH_DIR/demo/assets/ok.png\"\n")
+		flowtest.RunTestShell(t, sliceBDir, "git add pkg/routes.go && git commit -m 'feat(SAC-475): metrics route' && git push -u origin hatchery/sac-475")
 		origPRSHA := strings.TrimSpace(flowtest.RunTestShell(t, sliceBDir, "git rev-parse HEAD"))
 
 		// Sibling Slice A lands a conflicting edit to pkg/routes.go on origin/main.
@@ -734,7 +747,7 @@ func TestMergeCommandsRealGitExecution(t *testing.T) {
 		flowtest.RunTestShell(t, sliceADir, "git add -A && git commit -m 'feat(SAC-474): epic route' && git push origin main")
 		mainSHA := strings.TrimSpace(flowtest.RunTestShell(t, sliceADir, "git rev-parse HEAD"))
 
-		// 1. buildMergeBaseIntoBranchCommand detects conflict and lists pkg/routes.go while preserving .hatchery/.
+		// 1. buildMergeBaseIntoBranchCommand detects conflict and lists pkg/routes.go while scratch stays out-of-repo.
 		syncOut := flowtest.RunTestShell(t, sliceBDir, buildMergeBaseIntoBranchCommand("main", "hatchery/sac-475", "Hatchery Bot", "bot@example.com"))
 		parsed := parseMergeSyncOutcome(syncOut)
 		if parsed.status != mergeStatusConflict || !slices.Equal(parsed.conflictFiles, []string{"pkg/routes.go"}) {
@@ -764,7 +777,7 @@ func TestMergeCommandsRealGitExecution(t *testing.T) {
 		flowtest.RunTestShell(t, sliceBDir, fmt.Sprintf("git merge-base --is-ancestor %s %s && git merge-base --is-ancestor %s %s",
 			workflowrt.ShellQuote(origPRSHA), workflowrt.ShellQuote(mergedSHA), workflowrt.ShellQuote(mainSHA), workflowrt.ShellQuote(mergedSHA)))
 
-		// 4. Post-merge demo replay runs preserved .hatchery/demo/run.sh and emits DEMO_REPLAYED=true.
+		// 4. Post-merge demo replay runs preserved $HATCHERY_SCRATCH_DIR/demo/run.sh and emits DEMO_REPLAYED=true.
 		demoOut := flowtest.RunTestShell(t, sliceBDir, buildPostMergeDemoReplayCommand())
 		if !workflowrt.ParseBoolMarker(demoOut, postMergeDemoReplayedMarker) {
 			t.Fatalf("expected DEMO_REPLAYED=true, got:\n%s", demoOut)
@@ -1036,13 +1049,10 @@ func (c *forbidWaitForDurableContext) WaitFor(_ hatchet.Condition) (*hatchet.Wai
 }
 
 func TestWaitForPendingCI_PRReviewUsesNonDurablePolling(t *testing.T) {
-	orig := ciNonDurablePollInterval
-	ciNonDurablePollInterval = 5 * time.Millisecond
-	t.Cleanup(func() { ciNonDurablePollInterval = orig })
-
 	fg := &flowtest.FakeForgeProvider{
 		CiResponses: []forge.CIStatus{
-			{State: forge.CIStatePending, Summary: "still running"},
+			{State: forge.CIStatePending, Summary: "still running", Jobs: []forge.CheckJob{{Name: "ios", Status: "running"}}},
+			{State: forge.CIStatePending, Summary: "still running", Jobs: []forge.CheckJob{{Name: "ios", Status: "running"}}},
 			{State: forge.CIStateSuccess, Summary: "all checks green"},
 		},
 	}
@@ -1051,12 +1061,16 @@ func TestWaitForPendingCI_PRReviewUsesNonDurablePolling(t *testing.T) {
 		waitErr: errors.New("forbidden durable WaitFor called during PR Review CI poll"),
 	}
 	st := &workflowrt.DevFlowState{IssueID: "SAC-522", Repo: "sachin/polestr"}
+	flow := New(
+		workflowrt.Runtime{},
+		workflowrt.WithCIWaitPolicy(workflowrt.CIWaitPolicy{SafetyInterval: 5 * time.Millisecond}),
+	)
 
-	status, waitErr, statusErr := waitForPendingCI(dctx, workflowrt.Runtime{}, st, fg, "sachin/polestr", "sha123", "PR Review", forge.CIStatus{State: forge.CIStatePending})
-	if waitErr != nil || statusErr != nil {
-		t.Fatalf("waitForPendingCI(PR Review) = (%+v, waitErr=%v, statusErr=%v), want clean non-durable poll success", status, waitErr, statusErr)
+	passed, summary, _, err := flow.observeCIOnce(dctx, st, fg, "sachin/polestr", "sha123", "PR Review")
+	if err != nil {
+		t.Fatalf("observeCIOnce(PR Review) error = %v, want clean non-durable poll success", err)
 	}
-	if status.State != forge.CIStateSuccess {
-		t.Fatalf("status.State = %q, want %q", status.State, forge.CIStateSuccess)
+	if !passed || summary != "all checks green" {
+		t.Fatalf("observeCIOnce(PR Review) = (passed=%t, summary=%q), want (true, all checks green)", passed, summary)
 	}
 }

@@ -26,8 +26,7 @@ import (
 )
 
 const (
-	LinearContextDirPath             = ".hatchery/linear"
-	linearContextPartFile            = LinearContextDirPath + "/.bundle.b64.part"
+	LinearContextDirPath             = "$" + EnvScratchDir + "/" + ScratchSubpathLinear
 	linearContextBundlesSubdir       = "linear-context"
 	LinearContextMaterializedTrace   = "linear:context-materialized"
 	LinearContextMacOSMaterialized   = "linear:context-materialized-macos"
@@ -36,6 +35,11 @@ const (
 	MaxLinearContextFiles            = 60
 	MaxIssueCommentsBytes            = 24000
 	MaxRelatedIssueFileBytes         = 64000
+)
+
+var (
+	linearContextDirShellExpr  = ScratchShellPath(ScratchSubpathLinear)
+	linearContextPartShellExpr = ScratchShellPath(ScratchSubpathLinear, ".bundle.b64.part")
 )
 
 type issueContextFetcher interface {
@@ -243,7 +247,7 @@ func FormatLinearRelatedLinks(ic linear.IssueContext) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("Full details for each linked issue are saved locally under `.hatchery/linear/<ID>.md` — read those files if you need their full description, acceptance criteria, or comments.\n")
+	b.WriteString("Full details for each linked issue are saved locally under `" + LinearContextDirPath + "/<ID>.md` — read those files if you need their full description, acceptance criteria, or comments.\n")
 	for _, entry := range entries {
 		filename := LinearIssueContextFilename(entry.issue)
 		if filename == "" {
@@ -732,15 +736,15 @@ func BuildMaterializeLinearContextCommand(rawB64 string) string {
 	trimmedB64 := strings.TrimSpace(rawB64)
 	lines := []string{
 		"set -eu",
-		ExcludeHatcheryDirLine(),
+		`: ` + ScratchShellPath(),
 		`pre_status=$(git status --porcelain)`,
 		`tmp_tar="${TMPDIR:-/tmp}/hatchery-linear-context-$$.tar.gz"`,
 		`trap 'rm -f "$tmp_tar"' EXIT`,
-		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, ShellQuote(LinearContextDirPath), ShellQuote(LinearContextDirPath)),
+		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, linearContextDirShellExpr, linearContextDirShellExpr),
 		`base64 -d <<'HATCHERY_LINEAR_CONTEXT_EOF' > "$tmp_tar"`,
 		trimmedB64,
 		`HATCHERY_LINEAR_CONTEXT_EOF`,
-		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, ShellQuote(LinearContextDirPath)),
+		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, linearContextDirShellExpr),
 		`post_status=$(git status --porcelain)`,
 		`if [ "$pre_status" != "$post_status" ]; then echo "linear context materialization modified tracked git status:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
 	}
@@ -761,10 +765,9 @@ func MaterializeLinearContextChunkCommand(chunks []string, idx int) string {
 func buildMaterializeLinearContextChunkStartCommand(chunk string) string {
 	lines := []string{
 		"set -eu",
-		ExcludeHatcheryDirLine(),
 		`pre_status=$(git status --porcelain)`,
-		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, ShellQuote(LinearContextDirPath), ShellQuote(LinearContextDirPath)),
-		fmt.Sprintf(`cat <<'HATCHERY_LINEAR_CONTEXT_EOF' > %s`, ShellQuote(linearContextPartFile)),
+		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, linearContextDirShellExpr, linearContextDirShellExpr),
+		fmt.Sprintf(`cat <<'HATCHERY_LINEAR_CONTEXT_EOF' > %s`, linearContextPartShellExpr),
 		chunk,
 		`HATCHERY_LINEAR_CONTEXT_EOF`,
 		`post_status=$(git status --porcelain)`,
@@ -776,7 +779,7 @@ func buildMaterializeLinearContextChunkStartCommand(chunk string) string {
 func buildMaterializeLinearContextChunkAppendCommand(chunk string) string {
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf(`cat <<'HATCHERY_LINEAR_CONTEXT_EOF' >> %s`, ShellQuote(linearContextPartFile)),
+		fmt.Sprintf(`cat <<'HATCHERY_LINEAR_CONTEXT_EOF' >> %s`, linearContextPartShellExpr),
 		chunk,
 		`HATCHERY_LINEAR_CONTEXT_EOF`,
 	}
@@ -786,16 +789,17 @@ func buildMaterializeLinearContextChunkAppendCommand(chunk string) string {
 func buildMaterializeLinearContextChunkFinishCommand(chunk string) string {
 	lines := []string{
 		"set -eu",
+		`: ` + ScratchShellPath(),
 		`pre_status=$(git status --porcelain)`,
 		`tmp_tar="${TMPDIR:-/tmp}/hatchery-linear-context-$$.tar.gz"`,
-		fmt.Sprintf(`part_file=%s`, ShellQuote(linearContextPartFile)),
+		fmt.Sprintf(`part_file=%s`, linearContextPartShellExpr),
 		`trap 'rm -f "$tmp_tar" "$part_file"' EXIT`,
-		fmt.Sprintf(`cat <<'HATCHERY_LINEAR_CONTEXT_EOF' >> %s`, ShellQuote(linearContextPartFile)),
+		fmt.Sprintf(`cat <<'HATCHERY_LINEAR_CONTEXT_EOF' >> %s`, linearContextPartShellExpr),
 		chunk,
 		`HATCHERY_LINEAR_CONTEXT_EOF`,
-		fmt.Sprintf(`tr -d '\r\n' < %s | base64 -d > "$tmp_tar"`, ShellQuote(linearContextPartFile)),
-		fmt.Sprintf(`rm -f %s`, ShellQuote(linearContextPartFile)),
-		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, ShellQuote(LinearContextDirPath)),
+		fmt.Sprintf(`tr -d '\r\n' < %s | base64 -d > "$tmp_tar"`, linearContextPartShellExpr),
+		fmt.Sprintf(`rm -f %s`, linearContextPartShellExpr),
+		fmt.Sprintf(`tar -xzf "$tmp_tar" -C %s`, linearContextDirShellExpr),
 		`post_status=$(git status --porcelain)`,
 		`if [ "$pre_status" != "$post_status" ]; then echo "linear context materialization modified tracked git status:" >&2; printf '%s\n' "$post_status" >&2; exit 1; fi`,
 	}

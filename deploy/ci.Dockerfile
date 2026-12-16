@@ -4,13 +4,24 @@ FROM golang:1.26-bookworm
 
 ARG GOLANGCI_LINT_VERSION=v2.15.0
 ARG SONAR_SCANNER_VERSION=8.5.0.16571
+ARG SHELLCHECK_VERSION=v0.10.0
+ARG SHELLCHECK_SHA256=6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87
 
 # Node.js runtime required by Forgejo/GitHub JS actions (e.g. actions/checkout).
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends jq unzip \
+    && apt-get install -y --no-install-recommends jq unzip xz-utils \
     && rm -rf /var/lib/apt/lists/*
+
+# Install pinned static ShellCheck binary matching Firecracker guest rootfs version.
+RUN curl -fsSL --proto '=https' --tlsv1.2 \
+        "https://github.com/koalaman/shellcheck/releases/download/${SHELLCHECK_VERSION}/shellcheck-${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
+        -o /tmp/shellcheck.tar.xz \
+    && printf '%s  %s\n' "${SHELLCHECK_SHA256}" /tmp/shellcheck.tar.xz | sha256sum -c - \
+    && tar -xJf /tmp/shellcheck.tar.xz -C /tmp \
+    && install -m 0755 "/tmp/shellcheck-${SHELLCHECK_VERSION}/shellcheck" /usr/local/bin/shellcheck \
+    && rm -rf /tmp/shellcheck.tar.xz "/tmp/shellcheck-${SHELLCHECK_VERSION}"
 
 # Install golangci-lint, complexity reporting tools, and Go security scanners.
 RUN curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b /usr/local/bin "${GOLANGCI_LINT_VERSION}" \

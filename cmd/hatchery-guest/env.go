@@ -1,16 +1,44 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"strings"
+
+	"hatchery/internal/gitctrl"
+	"hatchery/internal/microvm"
 )
 
 const (
 	defaultImageEnvPath = "/etc/hatchery/image.env"
 	defaultGuestPath    = "/usr/local/go/bin:/usr/local/bin:/go/bin:/usr/bin:/bin"
+	workDir             = "/work/workspace"
 	toolDir             = "/work/.hatchery"
+	scratchDir          = microvm.GuestScratchDir
+	guestGitBin         = "/init"
 	busyboxPath         = "/bin/busybox"
 )
+
+func guestWorkDirs() []string {
+	return []string{workDir, toolDir, scratchDir}
+}
+
+func ensureGuestDirs(
+	dirs []string,
+	uid, gid int,
+	mkdirFn func(string, os.FileMode) error,
+	lchownFn func(string, int, int) error,
+) error {
+	for _, dir := range dirs {
+		if err := mkdirFn(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if err := lchownFn(dir, uid, gid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 type envEntry struct {
 	key   string
@@ -20,6 +48,9 @@ type envEntry struct {
 var reservedGuestEnvKeys = map[string]struct{}{
 	"HOME":                {},
 	"TMPDIR":              {},
+	microvm.EnvScratchDir: {},
+	gitctrl.EnvGitBin:     {},
+	gitctrl.EnvAgentTurn:  {},
 	"SSL_CERT_FILE":       {},
 	"GIT_EXEC_PATH":       {},
 	"GIT_SSL_CAINFO":      {},
@@ -59,6 +90,8 @@ func buildGuestEnv(imageEnvPath string, fileExists func(string) bool) []string {
 		"PATH=" + mergeGuestPath(defaultGuestPath, imageValues["PATH"]),
 		"HOME=" + toolDir,
 		"TMPDIR=" + toolDir,
+		microvm.EnvScratchDir + "=" + scratchDir,
+		gitctrl.EnvGitBin + "=" + guestGitBin,
 		"GOCACHE=" + toolDir + "/cache",
 		"GOPATH=" + toolDir + "/go",
 		"GOMODCACHE=" + toolDir + "/go/pkg/mod",

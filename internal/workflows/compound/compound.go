@@ -25,6 +25,7 @@ import (
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
 
 	"hatchery/internal/forge"
+	"hatchery/internal/gitctrl"
 	"hatchery/internal/langfuse"
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
@@ -166,34 +167,47 @@ func resolveCompoundCronForEnv(workerEnv, raw string) (string, bool) {
 	return resolveCompoundCron(raw)
 }
 
+type Flow struct {
+	workflowrt.BaseFlow
+}
+
+func New(rt workflowrt.Runtime, opts ...workflowrt.BaseFlowOption) Flow {
+	return Flow{BaseFlow: workflowrt.NewBaseFlow(rt, opts...)}
+}
+
 func Register(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBase {
+	return New(rt).Register(client)
+}
+
+func (f Flow) Register(client *hatchet.Client) hatchet.WorkflowBase {
+	rt := f.Runtime
 	opts := []hatchet.WorkflowOption{
 		hatchet.WithWorkflowConcurrency(compoundFlowConcurrency()),
 	}
-	if cronExpr, enabled := resolveCompoundCronForEnv(rt.EffectiveWorkerEnv(), os.Getenv(compoundCronEnv)); enabled {
+	if cronExpr, enabled := resolveCompoundCronForEnv(f.EffectiveWorkerEnv(), os.Getenv(compoundCronEnv)); enabled {
 		opts = append(opts, hatchet.WithWorkflowCron(cronExpr))
 	}
 	wf := client.NewWorkflow(compoundFlowWorkflowName, opts...)
 
 	mineTraces := wf.NewDurableTask("mine-traces", func(ctx hatchet.DurableContext, raw compoundFlowInput) (compoundFlowState, error) {
 		return handleMineTraces(ctx, raw, rt)
-	}, workflowrt.SandboxTaskOpts()...)
+	}, f.SandboxTaskOpts()...)
 
 	proposeCompound := wf.NewDurableTask("propose-compound", func(ctx hatchet.DurableContext, raw compoundFlowInput) (compoundFlowState, error) {
 		return handleProposeCompound(ctx, raw, mineTraces, rt)
-	}, workflowrt.SandboxTaskOpts(mineTraces)...)
+	}, f.SandboxTaskOpts(mineTraces)...)
 
 	evalGate := wf.NewDurableTask("eval-gate", func(ctx hatchet.DurableContext, raw compoundFlowInput) (compoundFlowState, error) {
 		return handleEvalGate(ctx, raw, proposeCompound, rt)
-	}, workflowrt.SandboxTaskOpts(proposeCompound)...)
+	}, f.SandboxTaskOpts(proposeCompound)...)
 
 	openCompoundPR := wf.NewDurableTask("open-compound-pr", func(ctx hatchet.DurableContext, raw compoundFlowInput) (compoundFlowState, error) {
 		return handleOpenCompoundPR(ctx, raw, evalGate, rt)
-	}, workflowrt.SandboxTaskOpts(evalGate)...)
+	}, f.SandboxTaskOpts(evalGate)...)
 
 	wf.NewDurableTask("ci-and-fix", func(ctx hatchet.DurableContext, raw compoundFlowInput) (compoundFlowState, error) {
-		return handleCompoundCIAndFix(ctx, raw, openCompoundPR, rt)
-	}, workflowrt.SandboxTaskOpts(openCompoundPR)...)
+		return f.handleCompoundCIAndFix(ctx, raw, openCompoundPR)
+	}, f.SandboxTaskOpts(openCompoundPR)...)
 
 	return wf
 }
@@ -555,23 +569,19 @@ func buildCompoundCheckoutCommand(cloneURL, baseBranch, compoundBranch, authorNa
 	tasksDir := cmp.Or(strings.TrimSpace(evalTasksDir), linear.DefaultCompoundEvalTasksDir)
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf("git clone --branch %s %s .", workflowrt.ShellQuote(baseBranch), workflowrt.ShellQuote(cloneURL)),
-		fmt.Sprintf("git checkout -B %s", workflowrt.ShellQuote(compoundBranch)),
-	}
-	if strings.TrimSpace(authorName) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.name %s", workflowrt.ShellQuote(strings.TrimSpace(authorName))))
-	}
-	if strings.TrimSpace(authorEmail) != "" {
-		lines = append(lines, fmt.Sprintf("git config user.email %s", workflowrt.ShellQuote(strings.TrimSpace(authorEmail))))
-	}
-	lines = append(lines,
+		workflowrt.GitControllerLine(gitctrl.CloneArgs(gitctrl.CloneOptions{
+			URL:         cloneURL,
+			BaseBranch:  baseBranch,
+			Branch:      compoundBranch,
+			AuthorName:  authorName,
+			AuthorEmail: authorEmail,
+		})...),
 		`digest_path="${TMPDIR:-/tmp}/hatchery-friction-digest.json"`,
 		`mkdir -p "$(dirname "$digest_path")"`,
 		fmt.Sprintf(`printf '%%s' %s | base64 -d > "$digest_path"`, workflowrt.ShellQuote(b64Digest)),
 		fmt.Sprintf(`if [ -d %s ] && find %s -maxdepth 2 -name task.toml -type f 2>/dev/null | grep -q .; then echo "HAS_EVALS_DIR=true"; else echo "HAS_EVALS_DIR=false"; fi`, workflowrt.ShellQuote(tasksDir), workflowrt.ShellQuote(tasksDir)),
 		`if [ -d prompts ] && [ -d internal/prompts ]; then echo "IS_HATCHERY_REPO=true"; else echo "IS_HATCHERY_REPO=false"; fi`,
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	)
+	}
 	return strings.Join(lines, "\n")
 }
 
@@ -620,9 +630,11 @@ func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int,
 
 	lines := []string{
 		"set -eu",
-		fmt.Sprintf("git checkout %s", workflowrt.ShellQuote(compoundBranch)),
-		`git add -A`,
-		fmt.Sprintf(`if ! git diff --cached --quiet; then git commit -m %s; fi`, workflowrt.ShellQuote(msg)),
+		workflowrt.GitControllerLine(gitctrl.CommitPushArgs(gitctrl.CommitPushOptions{
+			Branch:  compoundBranch,
+			Message: msg,
+			NoPush:  true,
+		})...),
 		`echo "CHANGED_FILES_START"`,
 		fmt.Sprintf(`git diff --name-only %s..HEAD`, workflowrt.ShellQuote(baseRef)),
 		`echo "CHANGED_FILES_END"`,
@@ -636,7 +648,6 @@ func buildCompoundInspectCommand(baseBranch, compoundBranch string, attempt int,
 		`printf 'BASELINE_TAR_B64=%s\n' "$(tar -czf - -C "$base_dir" . | base64 | tr -d '\n')"`,
 		`printf 'CANDIDATE_TAR_B64=%s\n' "$(tar -czf - -C "$cand_dir" . | base64 | tr -d '\n')"`,
 		`rm -rf "$base_dir" "$cand_dir"`,
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
 	}
 	return strings.Join(lines, "\n")
 }
@@ -1169,7 +1180,12 @@ func openPRForCompoundTarget(
 	return nil
 }
 
+//nolint:unparam // preserves task handler signature for package unit tests
 func handleCompoundCIAndFix(ctx hatchet.DurableContext, raw compoundFlowInput, parent *hatchet.Task, rt workflowrt.Runtime) (compoundFlowState, error) {
+	return New(rt).handleCompoundCIAndFix(ctx, raw, parent)
+}
+
+func (f Flow) handleCompoundCIAndFix(ctx hatchet.DurableContext, raw compoundFlowInput, parent *hatchet.Task) (compoundFlowState, error) {
 	state, err := readCompoundParentState(ctx, parent)
 	if err != nil {
 		return compoundFlowState{}, err
@@ -1186,7 +1202,7 @@ func handleCompoundCIAndFix(ctx hatchet.DurableContext, raw compoundFlowInput, p
 	workflowRunID := workflowrt.SafeWorkflowRunID(ctx, "")
 	var ciErrs []error
 	for i := range state.Targets {
-		if err := verifyAndPublishCompoundTargetCI(ctx, rt, in, state.RunDate, workflowRunID, &state.Targets[i], &state.Trace); err != nil {
+		if err := f.verifyAndPublishCompoundTargetCI(ctx, in, state.RunDate, workflowRunID, &state.Targets[i], &state.Trace); err != nil {
 			ciErrs = append(ciErrs, err)
 		}
 	}
@@ -1201,18 +1217,28 @@ func verifyAndPublishCompoundTargetCI(
 	target *compoundTargetState,
 	trace *[]string,
 ) error {
+	return New(rt).verifyAndPublishCompoundTargetCI(ctx, in, runDate, workflowRunID, target, trace)
+}
+
+func (f Flow) verifyAndPublishCompoundTargetCI(
+	ctx hatchet.DurableContext,
+	in compoundFlowInput,
+	runDate, workflowRunID string,
+	target *compoundTargetState,
+	trace *[]string,
+) error {
 	if target.PRNumber <= 0 || !target.EvalPassed {
 		*trace = append(*trace, fmt.Sprintf("ci-and-fix:%s:skipped", target.Repo))
 		return nil
 	}
-	if rt.Forge == nil {
+	if f.Forge == nil {
 		return errors.New("ci-and-fix: forge provider is not configured")
 	}
-	cfg, ok := rt.Projects[target.Project]
+	cfg, ok := f.Projects[target.Project]
 	if !ok {
 		return fmt.Errorf("ci-and-fix: unknown project %q", target.Project)
 	}
-	provider, err := rt.Forge(cfg.GitProvider, cfg.GitRemote)
+	provider, err := f.Forge(cfg.GitProvider, cfg.GitRemote)
 	if err != nil {
 		return fmt.Errorf("ci-and-fix: init forge provider: %w", err)
 	}
@@ -1223,7 +1249,7 @@ func verifyAndPublishCompoundTargetCI(
 		Input:        in,
 		PRNumber:     target.PRNumber,
 	}
-	if err := runCompoundCIAndFix(ctx, rt, cfg, provider, opts, target, trace); err != nil {
+	if err := f.runCompoundCIAndFix(ctx, cfg, provider, opts, target, trace); err != nil {
 		return fmt.Errorf("ci-and-fix %s#%d: %w", target.Repo, target.PRNumber, err)
 	}
 	if target.CIPassed {
@@ -1420,13 +1446,12 @@ func resolveCompoundReviewers(cfg linear.ProjectConfig, repo string) []string {
 }
 
 func buildCompoundPushCommand(branch string) string {
-	return strings.Join([]string{
-		"set -eu",
-		fmt.Sprintf("git checkout %s", workflowrt.ShellQuote(branch)),
-		fmt.Sprintf("git fetch origin %s >/dev/null 2>&1 || true", workflowrt.ShellQuote(branch)),
-		fmt.Sprintf("git push --force-with-lease -u origin %s", workflowrt.ShellQuote(branch)),
-		`printf 'HEAD_SHA=%s\n' "$(git rev-parse HEAD)"`,
-	}, "\n")
+	return workflowrt.BuildGitCommitPushCommand(gitctrl.CommitPushOptions{
+		Branch:         branch,
+		NoStage:        true,
+		ForceWithLease: true,
+		SetUpstream:    true,
+	})
 }
 
 func renderCompoundPRBody(target compoundTargetState, runDate string) string {

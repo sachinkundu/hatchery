@@ -153,24 +153,29 @@ func TestMaterializeApprovedDesignBundle_MacOSAndFirecracker(t *testing.T) {
 			t.Fatalf("CodeWorkspaceJobID = %q, want mac-push-pr-1", state.CodeWorkspaceJobID)
 		}
 
-		// Execute the exact generated shell command inside a real git repo and verify extracted files + clean git status.
+		// Execute the exact generated shell command inside a real git repo with sibling scratch dir and verify extracted files + clean git status.
 		repoDir := initTestGitRepo(t)
+		scratchDir := t.TempDir()
 		cmd := exec.Command("/bin/sh", "-c", matCall.Req.Command)
 		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+scratchDir)
 		if out, runErr := cmd.CombinedOutput(); runErr != nil {
 			t.Fatalf("materialize shell command failed: %v\n%s", runErr, string(out))
 		}
-		mdBytes, readErr := os.ReadFile(filepath.Join(repoDir, ".hatchery", "design", "approved", "walkthrough.md"))
+		mdBytes, readErr := os.ReadFile(filepath.Join(scratchDir, "design", "approved", "walkthrough.md"))
 		if readErr != nil || !strings.Contains(string(mdBytes), "## Approved iOS Mockups") {
 			t.Fatalf("walkthrough.md read=(%q, %v)", string(mdBytes), readErr)
 		}
-		pngBytes, readErr := os.ReadFile(filepath.Join(repoDir, ".hatchery", "design", "approved", "assets", "states-grid.png"))
+		pngBytes, readErr := os.ReadFile(filepath.Join(scratchDir, "design", "approved", "assets", "states-grid.png"))
 		if readErr != nil || string(pngBytes) != "png-states-bytes" {
 			t.Fatalf("states-grid.png read=(%q, %v)", string(pngBytes), readErr)
 		}
-		webpBytes, readErr := os.ReadFile(filepath.Join(repoDir, ".hatchery", "design", "approved", "assets", "sheet-spring-motion.webp"))
+		webpBytes, readErr := os.ReadFile(filepath.Join(scratchDir, "design", "approved", "assets", "sheet-spring-motion.webp"))
 		if readErr != nil || string(webpBytes) != "webp-spring-bytes" {
 			t.Fatalf("sheet-spring-motion.webp read=(%q, %v)", string(webpBytes), readErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(repoDir, ".hatchery")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected zero .hatchery dir in git repo, got err=%v", statErr)
 		}
 		statusOut, statusErr := exec.Command("git", "-C", repoDir, "status", "--porcelain").CombinedOutput()
 		if statusErr != nil || strings.TrimSpace(string(statusOut)) != "" {
@@ -468,11 +473,11 @@ func TestBuildMaterializeApprovedDesignCommand_GitStatusCleanCheck(t *testing.T)
 	}
 
 	script := workflowrt.BuildMaterializeApprovedDesignCommand(b64)
+	approvedDirShell := workflowrt.ScratchShellPath(workflowrt.ScratchSubpathDesign, "approved")
 	for _, want := range []string{
 		"set -eu",
-		workflowrt.ExcludeHatcheryDirLine(),
 		`pre_status=$(git status --porcelain)`,
-		`rm -rf '.hatchery/design/approved' && mkdir -p '.hatchery/design/approved'`,
+		fmt.Sprintf(`rm -rf %s && mkdir -p %s`, approvedDirShell, approvedDirShell),
 		"base64 -d",
 		`post_status=$(git status --porcelain)`,
 		`if [ "$pre_status" != "$post_status" ]`,
@@ -481,10 +486,23 @@ func TestBuildMaterializeApprovedDesignCommand_GitStatusCleanCheck(t *testing.T)
 			t.Errorf("materialize command missing %q:\n%s", want, script)
 		}
 	}
+	for _, forbidden := range []string{".git/info/exclude", ".hatchery/"} {
+		if strings.Contains(script, forbidden) {
+			t.Errorf("materialize command contains forbidden %q:\n%s", forbidden, script)
+		}
+	}
 
-	// Prove the command fails if .hatchery/design/approved/walkthrough.md is already tracked in git and modified.
+	// Prove the command fails closed when HATCHERY_SCRATCH_DIR is unset.
 	repoDir := initTestGitRepo(t)
-	trackedPath := filepath.Join(repoDir, ".hatchery", "design", "approved", "walkthrough.md")
+	unsetCmd := exec.Command("/bin/sh", "-c", script)
+	unsetCmd.Dir = repoDir
+	unsetCmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	if out, runErr := unsetCmd.CombinedOutput(); runErr == nil || !strings.Contains(string(out), microvm.EnvScratchDir) {
+		t.Fatalf("expected failure when %s unset, got err=%v out=%s", microvm.EnvScratchDir, runErr, string(out))
+	}
+
+	// Prove the command fails if scratch accidentally points inside a tracked git repo and mutates a tracked file.
+	trackedPath := filepath.Join(repoDir, "design", "approved", "walkthrough.md")
 	if err := os.MkdirAll(filepath.Dir(trackedPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -492,8 +510,8 @@ func TestBuildMaterializeApprovedDesignCommand_GitStatusCleanCheck(t *testing.T)
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
-		{"add", "-f", ".hatchery/design/approved/walkthrough.md"},
-		{"commit", "-m", "track hatchery file"},
+		{"add", "-f", "design/approved/walkthrough.md"},
+		{"commit", "-m", "track file"},
 	} {
 		cmd := exec.Command("git", args...)
 		cmd.Dir = repoDir
@@ -504,9 +522,10 @@ func TestBuildMaterializeApprovedDesignCommand_GitStatusCleanCheck(t *testing.T)
 
 	cmd := exec.Command("/bin/sh", "-c", script)
 	cmd.Dir = repoDir
+	cmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+repoDir)
 	out, runErr := cmd.CombinedOutput()
 	if runErr == nil || !strings.Contains(string(out), "modified tracked git status") {
-		t.Fatalf("expected failure when tracked .hatchery file is mutated, got err=%v out=%s", runErr, string(out))
+		t.Fatalf("expected failure when tracked file is mutated, got err=%v out=%s", runErr, string(out))
 	}
 }
 
@@ -713,17 +732,19 @@ func TestMaterializeApprovedDesignBundle_OutOfBandAndChunked(t *testing.T) {
 				t.Fatalf("expected ApprovedDesignBundleB64 cleared, got %d bytes", len(state.ApprovedDesignBundleB64))
 			}
 
-			// Execute every chunk script sequentially in a real temp git repo and verify exact materialization.
+			// Execute every chunk script sequentially in a real temp git repo with sibling scratch dir and verify exact materialization.
 			repoDir := initTestGitRepo(t)
+			scratchDir := t.TempDir()
 			for i, c := range calls {
 				cmd := exec.Command("/bin/sh", "-c", c.Req.Command)
 				cmd.Dir = repoDir
+				cmd.Env = append(os.Environ(), microvm.EnvScratchDir+"="+scratchDir)
 				if out, runErr := cmd.CombinedOutput(); runErr != nil {
 					t.Fatalf("chunk %d/%d shell command failed: %v\n%s", i+1, len(calls), runErr, string(out))
 				}
 			}
 
-			approvedDir := filepath.Join(repoDir, ".hatchery", "design", "approved")
+			approvedDir := filepath.Join(scratchDir, "design", "approved")
 			if _, statErr := os.Stat(filepath.Join(approvedDir, ".bundle.b64.part")); !os.IsNotExist(statErr) {
 				t.Fatalf("expected .bundle.b64.part to be removed, got stat err=%v", statErr)
 			}

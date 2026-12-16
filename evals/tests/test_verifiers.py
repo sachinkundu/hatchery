@@ -419,3 +419,31 @@ def test_verifier_forbid_tool_catches_direct_and_mcp_mobbin_calls(tmp_path: Path
         ]
     )
     assert float((v_mcp / "reward.txt").read_text(encoding="utf-8").strip()) == 0.0
+
+
+def test_verifier_supports_absolute_scratch_paths(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    scratch = tmp_path / "scratch"
+    walkthrough = scratch / "design" / "design" / "walkthrough.md"
+    walkthrough.parent.mkdir(parents=True)
+    walkthrough.write_text("# Walkthrough\n", encoding="utf-8")
+
+    v_dir = tmp_path / "v_scratch"
+    rc = run_cli(
+        [
+            "--workspace",
+            str(ws),
+            "--trajectory",
+            str(tmp_path / "missing-traj.json"),
+            "--verifier-dir",
+            str(v_dir),
+            "--skip-credential-cleanup-check",
+            "--require-file",
+            str(walkthrough),
+            "--forbid-file",
+            f"{scratch}/design/proposal/**",
+        ]
+    )
+    assert rc == 0
+    assert float((v_dir / "reward.txt").read_text(encoding="utf-8").strip()) == 1.0

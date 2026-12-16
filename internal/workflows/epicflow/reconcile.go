@@ -49,6 +49,11 @@ func epicReconcileConcurrency() hatchet.Concurrency {
 }
 
 func RegisterReconcile(client *hatchet.Client, rt workflowrt.Runtime) hatchet.WorkflowBase {
+	return New(rt).RegisterReconcile(client)
+}
+
+func (f Flow) RegisterReconcile(client *hatchet.Client) hatchet.WorkflowBase {
+	rt := f.Runtime
 	wf := client.NewWorkflow(
 		workflowrt.EpicReconcileWorkflowName,
 		hatchet.WithWorkflowConcurrency(epicReconcileConcurrency()),
@@ -56,7 +61,7 @@ func RegisterReconcile(client *hatchet.Client, rt workflowrt.Runtime) hatchet.Wo
 
 	wf.NewTask("reconcile", func(ctx hatchet.Context, in linear.EpicReconcilePayload) (epicReconcileState, error) {
 		return handleEpicReconcile(ctx, in, rt)
-	}, workflowrt.SandboxTaskOpts()...)
+	}, f.SandboxTaskOpts()...)
 
 	return wf
 }

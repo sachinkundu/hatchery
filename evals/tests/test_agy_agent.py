@@ -32,8 +32,10 @@ class FakeSandboxEnvironment(BaseEnvironment):
         self.root.mkdir(parents=True, exist_ok=True)
         self.agy_behavior = agy_behavior
         self.commands_run: list[str] = []
+        self.envs_seen: list[dict[str, str] | None] = []
         self.files: dict[str, bytes] = {}
         self.token_seen_during_agy = False
+        self.prompt_seen_during_agy = ""
 
         trial_dir = tmp_path / "trial"
         trial_paths = TrialPaths(trial_dir=trial_dir)
@@ -95,6 +97,7 @@ class FakeSandboxEnvironment(BaseEnvironment):
         user: str | int | None = None,
     ) -> ExecResult:
         self.commands_run.append(command)
+        self.envs_seen.append(dict(env) if env is not None else None)
 
         if "agy --version" in command:
             return ExecResult(return_code=0, stdout="agy 1.2.6\n", stderr="")
@@ -114,6 +117,9 @@ class FakeSandboxEnvironment(BaseEnvironment):
         if "--output-format stream-json" in command:
             token_bytes = self.files.get("/dev/shm/.hatchery-agy-token", b"")
             self.token_seen_during_agy = bool(token_bytes)
+            self.prompt_seen_during_agy = self.files.get("/dev/shm/.hatchery-prompt.txt", b"").decode(
+                "utf-8", errors="ignore"
+            )
             leaked_tok = token_bytes.decode("utf-8", errors="ignore")
 
             if self.agy_behavior == "auth_error":
@@ -285,6 +291,8 @@ async def test_agy_agent_stages_skills_overrides_and_wipes_shm_token_on_success(
 
     # Token existed while agy ran, never appeared in any shell command, and was wiped before exit!
     assert env.token_seen_during_agy is True
+    assert any(e and e.get("HATCHERY_SCRATCH_DIR") == "/scratch" for e in env.envs_seen)
+    assert any('--add-dir "$HATCHERY_SCRATCH_DIR"' in cmd for cmd in env.commands_run)
     assert all(secret_val not in cmd for cmd in env.commands_run)
     assert "/dev/shm/.hatchery-agy-token" not in env.files
     assert "/home/hatchery/.gemini/antigravity-cli/antigravity-oauth-token" not in env.files
@@ -415,3 +423,25 @@ async def test_agy_agent_stages_resolved_prompt_template_into_runtime_prompts(tm
     instruction = '<!-- hatchery:prompt_template=proposer.tmpl -->\n{"IssueID": "SAC-912", "IOSUIDesignEnabled": false}'
     await agent.run(instruction, env, AgentContext())
     assert env.files["/runtime/prompts/proposer.tmpl"].decode("utf-8") == tmpl_body
+
+
+@pytest.mark.asyncio
+async def test_agy_agent_resolves_scratch_paths_for_read_file_and_exports_env(tmp_path: Path) -> None:
+    oauth_file = tmp_path / "agy-oauth-token"
+    oauth_file.write_text("synthetic_tok_scratch_resolve", encoding="utf-8")
+
+    env = FakeSandboxEnvironment(tmp_path, agy_behavior="success")
+    agent = AgyAgent(
+        logs_dir=tmp_path / "logs",
+        oauth_token_file=str(oauth_file),
+    )
+    instruction = (
+        "Inspect `$HATCHERY_SCRATCH_DIR/demo/assets/` via `read_file` after running "
+        '`sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"`.'
+    )
+    await agent.run(instruction, env, AgentContext())
+
+    assert "Runtime scratch directory ($HATCHERY_SCRATCH_DIR): /scratch" in env.prompt_seen_during_agy
+    assert "`/scratch/demo/assets/`" in env.prompt_seen_during_agy
+    assert '`sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"`' in env.prompt_seen_during_agy
+    assert any(e and e.get("HATCHERY_SCRATCH_DIR") == "/scratch" for e in env.envs_seen)
