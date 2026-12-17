@@ -1954,6 +1954,7 @@ func escalateAuthGateWithComment(
 		return err
 	}
 	if gate.Action == "abort" {
+		rt.RollbackIncludedIssues(ctx, state, "auth escalation aborted")
 		return fmt.Errorf("dev-flow aborted at auth escalation: %s", gate.Feedback)
 	}
 	if restoreState != "" {
@@ -1989,6 +1990,7 @@ func (s DevFlowState) ProposerPromptData(feedback string) prompts.ProposerData {
 		IssueDescription:  s.IssueDescription,
 		IssueComments:     s.IssueComments,
 		IssueLinks:        s.IssueLinks,
+		IncludedIssues:    s.IncludedIssuesSummary,
 		Repo:              s.Repo,
 		BaseBranch:        s.BaseBranch,
 		ProposalBranch:    s.ProposalBranch,
@@ -2015,6 +2017,7 @@ func (s DevFlowState) ProposalReviewerPromptData() prompts.ProposalReviewerData 
 		IssueDescription:  s.IssueDescription,
 		IssueComments:     s.IssueComments,
 		IssueLinks:        s.IssueLinks,
+		IncludedIssues:    s.IncludedIssuesSummary,
 		BaseBranch:        s.BaseBranch,
 		ChangeID:          s.ChangeID,
 		ChangeDir:         s.ChangeDir,
@@ -2036,6 +2039,7 @@ func (s DevFlowState) DesignerPromptData(feedback string) prompts.DesignerData {
 		IssueDescription:   s.IssueDescription,
 		IssueComments:      s.IssueComments,
 		IssueLinks:         s.IssueLinks,
+		IncludedIssues:     s.IncludedIssuesSummary,
 		Repo:               s.Repo,
 		BaseBranch:         s.BaseBranch,
 		DesignBranch:       s.DesignBranch,
@@ -2063,6 +2067,7 @@ func (s DevFlowState) DesignReviewerPromptData() prompts.DesignReviewerData {
 		IssueDescription:   s.IssueDescription,
 		IssueComments:      s.IssueComments,
 		IssueLinks:         s.IssueLinks,
+		IncludedIssues:     s.IncludedIssuesSummary,
 		BaseBranch:         s.BaseBranch,
 		ChangeID:           s.ChangeID,
 		ChangeDir:          s.ChangeDir,
@@ -2085,6 +2090,7 @@ func (s DevFlowState) SpecTasksPromptData(feedback string) prompts.SpecTasksData
 		IssueDescription:   s.IssueDescription,
 		IssueComments:      s.IssueComments,
 		IssueLinks:         s.IssueLinks,
+		IncludedIssues:     s.IncludedIssuesSummary,
 		Repo:               s.Repo,
 		BaseBranch:         s.BaseBranch,
 		ChangeID:           s.ChangeID,
@@ -2114,6 +2120,7 @@ func (s DevFlowState) SpecTasksReviewerPromptData() prompts.SpecTasksReviewerDat
 		IssueDescription:   s.IssueDescription,
 		IssueComments:      s.IssueComments,
 		IssueLinks:         s.IssueLinks,
+		IncludedIssues:     s.IncludedIssuesSummary,
 		BaseBranch:         s.BaseBranch,
 		ChangeID:           s.ChangeID,
 		ChangeDir:          s.ChangeDir,
@@ -2137,6 +2144,7 @@ func (s DevFlowState) DemoPlannerPromptData(feedback string) prompts.DemoPlanner
 		IssueDescription:         s.IssueDescription,
 		IssueComments:            s.IssueComments,
 		IssueLinks:               s.IssueLinks,
+		IncludedIssues:           s.IncludedIssuesSummary,
 		Repo:                     s.Repo,
 		BaseBranch:               s.BaseBranch,
 		ChangeID:                 s.ChangeID,
@@ -2165,6 +2173,7 @@ func (s DevFlowState) DemoVerifierPromptData(cycle int) prompts.DemoVerifierData
 		IssueDescription:         s.IssueDescription,
 		IssueComments:            s.IssueComments,
 		IssueLinks:               s.IssueLinks,
+		IncludedIssues:           s.IncludedIssuesSummary,
 		Repo:                     s.Repo,
 		Branch:                   s.Branch,
 		BaseBranch:               s.BaseBranch,
@@ -2198,6 +2207,7 @@ func (s DevFlowState) ImplementerPromptData(feedback string) prompts.Implementer
 		IssueDescription:         s.IssueDescription,
 		IssueComments:            s.IssueComments,
 		IssueLinks:               s.IssueLinks,
+		IncludedIssues:           s.IncludedIssuesSummary,
 		ChangeID:                 s.ChangeID,
 		ChangeDir:                s.ChangeDir,
 		DemoPlanFile:             demoPlanFile,
@@ -2230,6 +2240,7 @@ func (s DevFlowState) CodeReviewerPromptData(cycle int) prompts.CodeReviewerData
 		IssueDescription:   s.IssueDescription,
 		IssueComments:      s.IssueComments,
 		IssueLinks:         s.IssueLinks,
+		IncludedIssues:     s.IncludedIssuesSummary,
 		Repo:               s.Repo,
 		PRNumber:           s.PRNumber,
 		PRURL:              s.PRURL,
@@ -2296,6 +2307,7 @@ func (s DevFlowState) PRFeedbackPromptData(prFeedback, reviewFeedback, demoFeedb
 		IssueDescription:         s.IssueDescription,
 		IssueComments:            s.IssueComments,
 		IssueLinks:               s.IssueLinks,
+		IncludedIssues:           s.IncludedIssuesSummary,
 		ChangeID:                 s.ChangeID,
 		ChangeDir:                s.ChangeDir,
 		DemoPlanFile:             demoPlanFile,

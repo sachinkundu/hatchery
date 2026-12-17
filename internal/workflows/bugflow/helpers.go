@@ -10,6 +10,7 @@ import (
 
 	"hatchery/internal/forge"
 	"hatchery/internal/gitctrl"
+	"hatchery/internal/linear"
 	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt"
 )
@@ -63,19 +64,20 @@ func resolveBugCloneURL(in workflowrt.DevFlowInput, state workflowrt.DevFlowStat
 	return cloneURL, nil
 }
 
-func hydrateBugLinearIssue(ctx hatchet.Context, rt workflowrt.Runtime, state *workflowrt.DevFlowState) error {
+func hydrateBugLinearIssue(ctx hatchet.Context, rt workflowrt.Runtime, state *workflowrt.DevFlowState) ([]linear.IssueContext, error) {
 	lin := rt.LinearFor(state.SkipLinear)
 	if lin == nil {
-		return nil
+		return nil, nil
 	}
 	ic, err := workflowrt.FetchLinearIssueContext(ctx, lin, state.IssueID)
 	if err != nil {
-		return fmt.Errorf("intake: fetch linear issue %s: %w", state.IssueID, err)
+		return nil, fmt.Errorf("intake: fetch linear issue %s: %w", state.IssueID, err)
 	}
-	if err := workflowrt.ApplyLinearIssueContext(ctx, rt, state, ic); err != nil {
-		return fmt.Errorf("intake: prepare linear context %s: %w", state.IssueID, err)
+	admitted, err := workflowrt.ApplyLinearIssueContextWithIncluded(ctx, rt, state, ic)
+	if err != nil {
+		return nil, fmt.Errorf("intake: prepare linear context %s: %w", state.IssueID, err)
 	}
-	return nil
+	return admitted, nil
 }
 
 func resolveBugForgeProvider(rt workflowrt.Runtime, state workflowrt.DevFlowState) (forge.Provider, bool, error) {
@@ -187,6 +189,7 @@ func bugReproducerPromptData(s workflowrt.DevFlowState, humanGuidance string) pr
 		IssueDescription: s.IssueDescription,
 		IssueComments:    s.IssueComments,
 		IssueLinks:       s.IssueLinks,
+		IncludedIssues:   s.IncludedIssuesSummary,
 		Repo:             s.Repo,
 		Branch:           s.Branch,
 		BaseBranch:       cmp.Or(strings.TrimSpace(s.BaseBranch), "main"),
@@ -203,6 +206,7 @@ func bugFixerPromptData(s workflowrt.DevFlowState, feedback string) prompts.BugF
 		IssueDescription:  s.IssueDescription,
 		IssueComments:     s.IssueComments,
 		IssueLinks:        s.IssueLinks,
+		IncludedIssues:    s.IncludedIssuesSummary,
 		Repo:              s.Repo,
 		Branch:            s.Branch,
 		BaseBranch:        cmp.Or(strings.TrimSpace(s.BaseBranch), "main"),
@@ -225,6 +229,7 @@ func bugReviewerPromptData(s workflowrt.DevFlowState, cycle int) prompts.BugRevi
 		IssueDescription: s.IssueDescription,
 		IssueComments:    s.IssueComments,
 		IssueLinks:       s.IssueLinks,
+		IncludedIssues:   s.IncludedIssuesSummary,
 		Repo:             s.Repo,
 		PRNumber:         s.PRNumber,
 		PRURL:            s.PRURL,
@@ -256,6 +261,11 @@ func buildBugDraftPRBody(state workflowrt.DevFlowState) string {
 	}
 	if excerpt := strings.TrimSpace(state.FailureExcerpt); excerpt != "" {
 		fmt.Fprintf(&b, "\n**Failing Test Excerpt:**\n```\n%s\n```\n", workflowrt.TruncateText(excerpt, 1500))
+	}
+	if included := workflowrt.FormatIncludedIssuesPRSection(state); included != "" {
+		b.WriteString("\n")
+		b.WriteString(included)
+		b.WriteByte('\n')
 	}
 	return b.String()
 }
@@ -308,6 +318,9 @@ func formatBugFlowCompletionReport(state workflowrt.DevFlowState) string {
 		fmt.Fprintf(&b, "- **Issue:** `%s` — %s\n", state.IssueID, title)
 	} else {
 		fmt.Fprintf(&b, "- **Issue:** `%s`\n", state.IssueID)
+	}
+	if line := workflowrt.FormatIncludedIssuesReportLine(state); line != "" {
+		b.WriteString(line)
 	}
 	if sha := strings.TrimSpace(state.HeadSHA); sha != "" {
 		fmt.Fprintf(&b, "- **Repository:** `%s` (`%s`, HEAD `%s`)\n", state.Repo, baseBranch, sha)

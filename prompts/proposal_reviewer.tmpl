@@ -14,6 +14,13 @@ Issue comments:
 Linear context (related issues, documents & attachments):
 {{ .IssueLinks }}
 {{- end }}
+{{- if .IncludedIssues }}
+
+## Included Issues — Mandatory Acceptance Criteria
+{{ .IncludedIssues }}
+
+Every included issue above is **mandatory scope** (unless explicitly excluded or overridden in the primary issue description). Read each local file under `$HATCHERY_SCRATCH_DIR/linear/` and return `"revise"` with a **blocking** finding if any included issue ID is unaddressed or silently dropped from `proposal.md`.
+{{- end }}
 
 OpenSpec change ID: `{{ .ChangeID }}` (`{{ .ChangeDir }}/proposal.md`, base branch `{{ .BaseBranch }}`).
 

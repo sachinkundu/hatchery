@@ -453,12 +453,7 @@ func classifyCompletionReconcile(
 }
 
 func isCompletedOrCanceledWorkflowState(st WorkflowState) bool {
-	stType := strings.ToLower(strings.TrimSpace(st.Type))
-	if stType != "" {
-		return stType == "completed" || stType == "canceled"
-	}
-	stName := strings.ToLower(strings.TrimSpace(st.Name))
-	return stName == "done" || stName == "canceled" || stName == "cancelled"
+	return IsTerminalState(st)
 }
 
 func incompleteBlockerIDs(blockedBy []RelatedIssue) []string {

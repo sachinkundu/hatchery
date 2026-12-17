@@ -685,6 +685,11 @@ type DevFlowState struct {
 	IssueComments              string                `json:"issue_comments,omitempty"`
 	IssueLinks                 string                `json:"issue_links,omitempty"`
 	IssueURL                   string                `json:"issue_url,omitempty"`
+	IncludedIssueIDs           []string              `json:"included_issue_ids,omitempty"`
+	IncludedIssuesStarted      []string              `json:"included_issues_started,omitempty"`
+	IncludedIssuesSummary      string                `json:"included_issues_summary,omitempty"`
+	IncludedIssueProject       string                `json:"included_issue_project,omitempty"`
+	IncludedIssueTeam          string                `json:"included_issue_team,omitempty"`
 	Title                      string                `json:"title"`
 	GitProvider                string                `json:"git_provider,omitempty"`
 	GitRemote                  string                `json:"git_remote,omitempty"`

@@ -835,6 +835,11 @@ func formatMaxImplCyclesHandoffPRBody(state workflowrt.DevFlowState) string {
 	if detail := selectHandoffFailureDetail(state); detail != "" {
 		fmt.Fprintf(&b, "\n### Last Verification Details\n\n%s\n", workflowrt.TruncateText(detail, 2500))
 	}
+	if included := workflowrt.FormatIncludedIssuesPRSection(state); included != "" {
+		b.WriteString("\n")
+		b.WriteString(included)
+		b.WriteByte('\n')
+	}
 
 	if footer := formatPRReferenceFooter(state); footer != "" {
 		b.WriteString("\n---\n")

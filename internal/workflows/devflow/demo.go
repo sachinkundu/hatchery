@@ -710,6 +710,11 @@ func formatDemoPRBody(state workflowrt.DevFlowState, demoMarkdown string) string
 		}
 	}
 
+	if included := workflowrt.FormatIncludedIssuesPRSection(state); included != "" {
+		b.WriteString("\n\n")
+		b.WriteString(included)
+	}
+
 	if footer := formatPRReferenceFooter(state); footer != "" {
 		b.WriteString("\n\n---\n")
 		b.WriteString(footer)

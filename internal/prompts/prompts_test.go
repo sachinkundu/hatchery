@@ -2396,6 +2396,55 @@ func TestAllIssuePrompts_IncludeCommentsAndRelatedLinks(t *testing.T) {
 				"Linear context (related issues, documents & attachments):",
 				".hatchery/linear/SAC-400.md",
 			})
+			if strings.Contains(out, "## Included Issues — Mandatory Acceptance Criteria") {
+				t.Errorf("%s rendered Included Issues section when empty", tc.name)
+			}
+		})
+	}
+}
+
+func TestAllIssuePrompts_RenderIncludedIssuesMandatorySection(t *testing.T) {
+	promptsDir := filepath.Join("..", "..", "prompts")
+	r, err := NewDirRenderer(promptsDir)
+	if err != nil {
+		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
+	}
+
+	const included = "- **`SAC-564`** — Remove subtitle (`Backlog`; labels: `User Feedback`) — `$HATCHERY_SCRATCH_DIR/linear/SAC-564.md`"
+
+	cases := []struct {
+		name      Name
+		data      any
+		wantExtra string
+	}{
+		{Proposer, ProposerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "proposal.md"},
+		{ProposalReviewer, ProposalReviewerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "**blocking**"},
+		{Designer, DesignerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "design.md"},
+		{DesignReviewer, DesignReviewerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "**blocking**"},
+		{SpecTasks, SpecTasksData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "tasks.md"},
+		{SpecTasksReviewer, SpecTasksReviewerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "**blocking**"},
+		{DemoPlanner, DemoPlannerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "demo verification"},
+		{Implementer, ImplementerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "**mandatory scope**"},
+		{CodeReviewer, CodeReviewerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "**blocking**"},
+		{DemoVerifier, DemoVerifierData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "**blocking**"},
+		{PRFeedback, PRFeedbackData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "**mandatory scope**"},
+		{BugReproducer, BugReproducerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "**mandatory scope**"},
+		{BugFixer, BugFixerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "**mandatory scope**"},
+		{BugReviewer, BugReviewerData{IssueID: "SAC-569", Title: "T", IncludedIssues: included}, "**blocking**"},
+	}
+
+	for _, tc := range cases {
+		t.Run(string(tc.name), func(t *testing.T) {
+			out, err := r.Render(tc.name, tc.data)
+			if err != nil {
+				t.Fatalf("Render(%s): %v", tc.name, err)
+			}
+			assertContainsAll(t, string(tc.name), out, []string{
+				"## Included Issues — Mandatory Acceptance Criteria",
+				"SAC-564",
+				"$HATCHERY_SCRATCH_DIR/linear/SAC-564.md",
+				tc.wantExtra,
+			})
 		})
 	}
 }

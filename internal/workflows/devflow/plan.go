@@ -858,6 +858,7 @@ func observeArtifactPRSurface(
 		case prActionClosed:
 			state.Trace = append(state.Trace, fmt.Sprintf("%s-pr:closed", cfg.kind))
 			_ = rt.MoveLinear(ctx, state.IssueID, "Canceled", "", "")
+			rt.RollbackIncludedIssues(ctx, &state, fmt.Sprintf("%s PR #%d closed without merging", cfg.kind, prNumber))
 			return state, fmt.Errorf("dev-flow aborted: %s PR #%d closed without merging", cfg.kind, prNumber)
 		case prActionApproved:
 			recordArtifactApprovalNotes(&state, cfg, decision.ApprovalNotes)

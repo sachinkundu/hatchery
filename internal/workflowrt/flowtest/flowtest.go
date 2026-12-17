@@ -121,12 +121,16 @@ type FakeLinearUpload struct {
 }
 
 type FakeLinearClient struct {
-	Issue        linear.Issue
-	IssueContext *linear.IssueContext
-	GetErr       error
-	GetCalls     int
-	MoveErr      error
-	Moves        []RecordedLinearMove
+	Issue             linear.Issue
+	IssueContext      *linear.IssueContext
+	IssuesByID        map[string]linear.Issue
+	IssueContextsByID map[string]linear.IssueContext
+	GetErr            error
+	GetErrByID        map[string]error
+	GetCalls          int
+	MoveErr           error
+	MoveErrByID       map[string]error
+	Moves             []RecordedLinearMove
 
 	Uploads          map[string]FakeLinearUpload
 	DownloadUploadFn func(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error)
@@ -135,11 +139,12 @@ type FakeLinearClient struct {
 	ProjectIssuesFn func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error)
 	ListFilters     []linear.ListProjectIssuesFilter
 
-	CommentsByIssue  map[string][]linear.Comment
-	ListCommentsErr  error
-	CommentQueries   []string
-	CreatedComments  []linear.CommentInput
-	CreateCommentErr error
+	CommentsByIssue      map[string][]linear.Comment
+	ListCommentsErr      error
+	CommentQueries       []string
+	CreatedComments      []linear.CommentInput
+	CreateCommentErr     error
+	CreateCommentErrByID map[string]error
 
 	ProjectTargets map[string]linear.ProjectTarget
 	ResolveProjErr error
@@ -153,10 +158,40 @@ type FakeLinearClient struct {
 	CreateErr     error
 }
 
+func lookupByID[T any](m map[string]T, id string) (T, bool) {
+	var zero T
+	if len(m) == 0 {
+		return zero, false
+	}
+	if v, ok := m[id]; ok {
+		return v, true
+	}
+	if v, ok := m[strings.ToUpper(strings.TrimSpace(id))]; ok {
+		return v, true
+	}
+	return zero, false
+}
+
 func (f *FakeLinearClient) GetIssue(_ context.Context, idOrIdentifier string) (linear.Issue, error) {
 	f.GetCalls++
+	if err, ok := lookupByID(f.GetErrByID, idOrIdentifier); ok && err != nil {
+		return linear.Issue{}, err
+	}
 	if f.GetErr != nil {
 		return linear.Issue{}, f.GetErr
+	}
+	if iss, ok := lookupByID(f.IssuesByID, idOrIdentifier); ok {
+		if iss.Identifier == "" {
+			iss.Identifier = idOrIdentifier
+		}
+		return iss, nil
+	}
+	if ic, ok := lookupByID(f.IssueContextsByID, idOrIdentifier); ok {
+		iss := ic.Issue
+		if iss.Identifier == "" {
+			iss.Identifier = idOrIdentifier
+		}
+		return iss, nil
 	}
 	if f.Issue.Identifier == "" {
 		f.Issue.Identifier = idOrIdentifier
@@ -165,6 +200,30 @@ func (f *FakeLinearClient) GetIssue(_ context.Context, idOrIdentifier string) (l
 }
 
 func (f *FakeLinearClient) GetIssueContext(ctx context.Context, idOrIdentifier string) (linear.IssueContext, error) {
+	if err, ok := lookupByID(f.GetErrByID, idOrIdentifier); ok && err != nil {
+		f.GetCalls++
+		return linear.IssueContext{}, err
+	}
+	if ic, ok := lookupByID(f.IssueContextsByID, idOrIdentifier); ok {
+		f.GetCalls++
+		if f.GetErr != nil {
+			return linear.IssueContext{}, f.GetErr
+		}
+		if ic.Issue.Identifier == "" {
+			ic.Issue.Identifier = idOrIdentifier
+		}
+		return ic, nil
+	}
+	if iss, ok := lookupByID(f.IssuesByID, idOrIdentifier); ok {
+		f.GetCalls++
+		if f.GetErr != nil {
+			return linear.IssueContext{}, f.GetErr
+		}
+		if iss.Identifier == "" {
+			iss.Identifier = idOrIdentifier
+		}
+		return linear.IssueContext{Issue: iss}, nil
+	}
 	if f.IssueContext != nil {
 		f.GetCalls++
 		if f.GetErr != nil {
@@ -202,6 +261,9 @@ func (f *FakeLinearClient) DownloadUpload(ctx context.Context, rawURL string, ma
 }
 
 func (f *FakeLinearClient) MoveAndComment(_ context.Context, issueIDOrIdentifier, stateName string, comment linear.CommentInput) error {
+	if err, ok := lookupByID(f.MoveErrByID, issueIDOrIdentifier); ok && err != nil {
+		return err
+	}
 	if f.MoveErr != nil {
 		return f.MoveErr
 	}
@@ -233,6 +295,9 @@ func (f *FakeLinearClient) ListIssueComments(_ context.Context, issueIDOrIdentif
 }
 
 func (f *FakeLinearClient) CreateComment(_ context.Context, input linear.CommentInput) (linear.Comment, error) {
+	if err, ok := lookupByID(f.CreateCommentErrByID, input.IssueID); ok && err != nil {
+		return linear.Comment{}, err
+	}
 	if f.CreateCommentErr != nil {
 		return linear.Comment{}, f.CreateCommentErr
 	}

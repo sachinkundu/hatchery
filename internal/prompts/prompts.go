@@ -109,6 +109,7 @@ type ProposerData struct {
 	IssueDescription  string
 	IssueComments     string
 	IssueLinks        string
+	IncludedIssues    string
 	Repo              string
 	BaseBranch        string
 	ProposalBranch    string
@@ -132,6 +133,7 @@ type ProposalReviewerData struct {
 	IssueDescription  string
 	IssueComments     string
 	IssueLinks        string
+	IncludedIssues    string
 	BaseBranch        string
 	ChangeID          string
 	ChangeDir         string
@@ -150,6 +152,7 @@ type DesignerData struct {
 	IssueDescription   string
 	IssueComments      string
 	IssueLinks         string
+	IncludedIssues     string
 	Repo               string
 	BaseBranch         string
 	DesignBranch       string
@@ -174,6 +177,7 @@ type DesignReviewerData struct {
 	IssueDescription   string
 	IssueComments      string
 	IssueLinks         string
+	IncludedIssues     string
 	BaseBranch         string
 	ChangeID           string
 	ChangeDir          string
@@ -193,6 +197,7 @@ type SpecTasksData struct {
 	IssueDescription   string
 	IssueComments      string
 	IssueLinks         string
+	IncludedIssues     string
 	Repo               string
 	BaseBranch         string
 	ChangeID           string
@@ -219,6 +224,7 @@ type SpecTasksReviewerData struct {
 	IssueDescription   string
 	IssueComments      string
 	IssueLinks         string
+	IncludedIssues     string
 	BaseBranch         string
 	ChangeID           string
 	ChangeDir          string
@@ -239,6 +245,7 @@ type DemoPlannerData struct {
 	IssueDescription         string
 	IssueComments            string
 	IssueLinks               string
+	IncludedIssues           string
 	Repo                     string
 	BaseBranch               string
 	ChangeID                 string
@@ -264,6 +271,7 @@ type ImplementerData struct {
 	IssueDescription         string
 	IssueComments            string
 	IssueLinks               string
+	IncludedIssues           string
 	ChangeID                 string
 	ChangeDir                string
 	DemoPlanFile             string
@@ -294,6 +302,7 @@ type CodeReviewerData struct {
 	IssueDescription   string
 	IssueComments      string
 	IssueLinks         string
+	IncludedIssues     string
 	Repo               string
 	PRNumber           int
 	PRURL              string
@@ -318,6 +327,7 @@ type DemoVerifierData struct {
 	IssueDescription         string
 	IssueComments            string
 	IssueLinks               string
+	IncludedIssues           string
 	Repo                     string
 	Branch                   string
 	BaseBranch               string
@@ -375,6 +385,7 @@ type PRFeedbackData struct {
 	IssueDescription         string
 	IssueComments            string
 	IssueLinks               string
+	IncludedIssues           string
 	ChangeID                 string
 	ChangeDir                string
 	DemoPlanFile             string
@@ -405,6 +416,7 @@ type BugReproducerData struct {
 	IssueDescription string
 	IssueComments    string
 	IssueLinks       string
+	IncludedIssues   string
 	Repo             string
 	Branch           string
 	BaseBranch       string
@@ -420,6 +432,7 @@ type BugFixerData struct {
 	IssueDescription  string
 	IssueComments     string
 	IssueLinks        string
+	IncludedIssues    string
 	Repo              string
 	Branch            string
 	BaseBranch        string
@@ -441,6 +454,7 @@ type BugReviewerData struct {
 	IssueDescription string
 	IssueComments    string
 	IssueLinks       string
+	IncludedIssues   string
 	Repo             string
 	PRNumber         int
 	PRURL            string
