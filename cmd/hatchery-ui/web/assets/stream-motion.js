@@ -515,12 +515,94 @@
     }
   }
 
+  const SYNTHESIZED_WRAPPER_TITLES = new Set([
+    'Proposal & adversary review',
+    'Design & adversary review',
+    'Author specs & tasks',
+    'Author demo plan',
+    'Open WIP Draft PR',
+    'Implement changes',
+    'Verify CI',
+    'Final PR review',
+    'Implement bug fix',
+    'Open bug fix PR',
+    'Auto-merge PR',
+  ]);
+
+  // Placeholder titles that also match live streamed step titles: only prune
+  // while still pending (never prune an active/done streamed step).
+  const SYNTHESIZED_PENDING_TITLES = new Set([
+    'Adversary code review',
+    'Reproduce bug',
+  ]);
+
+  const COMPLETED_WRAPPER_BY_STEP_ID = Object.freeze({
+    propose: 'Drafted proposal.md',
+    design: 'Drafted design.md',
+    'specs-tasks': 'Authored specs & tasks',
+    'plan-demo': 'Authored demo-plan.md',
+    implement: 'Implemented changes',
+    'ci-and-fix': 'Passed CI verification',
+    'code-review': 'Completed adversary code review',
+    reproduce: 'Reproduced bug with failing test',
+    'fix-bug': 'Implemented bug fix',
+  });
+
+  function isSynthesizedWrapperStep(step, incomingStepId) {
+    if (!step || typeof step !== 'object') {
+      return false;
+    }
+    if (Number(step.cost_usd) > 0) {
+      return false;
+    }
+    if (Array.isArray(step.findings) && step.findings.length > 0) {
+      return false;
+    }
+    if (String(step.failure_summary || '').trim() !== '') {
+      return false;
+    }
+    const title = String(step.title || '').trim();
+    if (SYNTHESIZED_WRAPPER_TITLES.has(title)) {
+      return true;
+    }
+    const state = normalizeStepState(step.state);
+    if (state === 'pending' && SYNTHESIZED_PENDING_TITLES.has(title)) {
+      return true;
+    }
+    const normalizedId = String(incomingStepId || '').trim().toLowerCase();
+    const replacedCompleted = normalizedId ? COMPLETED_WRAPPER_BY_STEP_ID[normalizedId] : '';
+    return Boolean(replacedCompleted) && title === replacedCompleted;
+  }
+
+  function pruneSynthesizedWrapperSteps(steps, incomingStepId) {
+    if (!Array.isArray(steps) || steps.length === 0) {
+      return [];
+    }
+    return steps.filter((step) => !isSynthesizedWrapperStep(step, incomingStepId));
+  }
+
+  function promotePriorPhasesDone(phases, activeKey) {
+    if (!Array.isArray(phases) || !activeKey) {
+      return;
+    }
+    const target = String(activeKey).trim().toLowerCase();
+    for (const p of phases) {
+      if (String(p.key || '').trim().toLowerCase() === target) {
+        return;
+      }
+      if (normalizeStepState(p.status) !== 'failed') {
+        p.status = 'done';
+      }
+    }
+  }
+
   function unlatchWaitingGateOnActiveStep(nextDetail, phase, stepState) {
     if (stepState !== 'active') {
       return;
     }
     phase.status = 'active';
     nextDetail.active_phase = phase.key;
+    promotePriorPhasesDone(nextDetail.phases, phase.key);
     if (nextDetail.run_state === 'needs_you') {
       nextDetail.run_state = 'active';
     }
@@ -538,6 +620,7 @@
     }
     const stepState = normalizeStepState(ls.state);
     const stepId = String(ls.step_id || ls.title || '').trim();
+    phase.steps = pruneSynthesizedWrapperSteps(phase.steps, stepId);
     const existing = findMatchingStep(phase.steps, stepId, ls.title);
 
     if (existing) {
@@ -617,6 +700,7 @@
   }
 
   function upsertWaitingGateStep(phase, pt) {
+    phase.steps = pruneSynthesizedWrapperSteps(phase.steps, '');
     const gateId = `gate-wait-${phase.key}`;
     const title = String(pt.status || 'Awaiting Approval').trim();
     let subtitle = '';
@@ -655,6 +739,7 @@
     if (rawState === 'waiting') {
       phase.status = 'active';
       nextDetail.active_phase = phase.key;
+      promotePriorPhasesDone(nextDetail.phases, phase.key);
       nextDetail.run_state = 'needs_you';
       nextDetail.heartbeat_state = 'idle';
       nextDetail.heartbeat_age_seconds = 0;
@@ -671,6 +756,7 @@
     }
     if (state === 'active') {
       nextDetail.active_phase = phase.key;
+      promotePriorPhasesDone(nextDetail.phases, phase.key);
       if (nextDetail.run_state === 'needs_you') {
         nextDetail.run_state = 'active';
       }

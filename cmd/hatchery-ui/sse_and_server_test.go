@@ -1839,3 +1839,188 @@ func TestApplyAdversaryFindingsAutoApprovedMinor(t *testing.T) {
 		t.Fatalf("step.Title = %q, want minor findings ignored label", step.Title)
 	}
 }
+
+func TestFoldStreamEvents_BuildPhasePrunesPlaceholdersAndPreservesRealSteps(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	mustJSON := func(v any) []byte {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return b
+	}
+
+	// Case 1: All 4 build placeholders are pending when implement starts.
+	pendingDetail := cockpit.RunDetail{
+		RunID:       "run-build-pending",
+		ActivePhase: "specs",
+		Phases: []cockpit.PhaseDetail{
+			{Key: "proposal", Label: "PROPOSAL", Status: "done"},
+			{Key: "design", Label: "DESIGN", Status: "done"},
+			{Key: "specs", Label: "SPECS", Status: "active"},
+			{
+				Key:    "build",
+				Label:  "BUILD",
+				Status: "pending",
+				Steps: []cockpit.LedgerStepView{
+					{ID: "open-wip-pr", Title: "Open WIP Draft PR", State: "pending"},
+					{ID: "apply-change", Title: "Implement changes", State: "pending"},
+					{ID: "ci-and-fix", Title: "Verify CI", State: "pending"},
+					{ID: "code-review", Title: "Adversary code review", State: "pending"},
+				},
+			},
+		},
+	}
+
+	foldStreamEvents(&pendingDetail, []StreamRecord{
+		{
+			Cursor: "1",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:          cockpit.EventLedgerStep,
+				WorkflowRunID: "run-build-pending",
+				Phase:         "build",
+				Timestamp:     now,
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:  "build",
+					StepID: "implement",
+					Title:  "Implement change",
+					State:  "running",
+					Model:  "gemini-4-hydrogen-high",
+				},
+			}),
+		},
+		{
+			Cursor: "2",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:          cockpit.EventCostUpdate,
+				WorkflowRunID: "run-build-pending",
+				Phase:         "build",
+				Timestamp:     now.Add(time.Second),
+				CostUpdate: &cockpit.CostUpdatePayload{
+					Phase:       "build",
+					StepID:      "implement",
+					Model:       "gemini-4-hydrogen-high",
+					StepCostUSD: 0.40,
+					TotalTokens: 12000,
+				},
+			}),
+		},
+	}, now)
+
+	if pendingDetail.ActivePhase != "build" || pendingDetail.Phases[2].Status != "done" || pendingDetail.Phases[3].Status != "active" {
+		t.Fatalf("unexpected phase statuses: active=%q specs=%q build=%q",
+			pendingDetail.ActivePhase, pendingDetail.Phases[2].Status, pendingDetail.Phases[3].Status)
+	}
+	if len(pendingDetail.Phases[3].Steps) != 1 {
+		t.Fatalf("build steps = %+v, want only 1 active implement step", pendingDetail.Phases[3].Steps)
+	}
+	gotStep := pendingDetail.Phases[3].Steps[0]
+	if gotStep.ID != "implement" || gotStep.Title != "Implement change" || gotStep.State != "active" || gotStep.CostUSD != 0.40 {
+		t.Fatalf("unexpected implement step: %+v", gotStep)
+	}
+
+	// Case 2: Page reload mid-BUILD preserves completed Opened WIP Draft PR,
+	// replaces completed Implemented changes / Passed CI verification wrappers,
+	// and preserves streamed Adversary code review when demo-run arrives.
+	reloadDetail := cockpit.RunDetail{
+		RunID:       "run-build-reload",
+		ActivePhase: "build",
+		Phases: []cockpit.PhaseDetail{
+			{
+				Key:    "build",
+				Label:  "BUILD",
+				Status: "active",
+				Steps: []cockpit.LedgerStepView{
+					{ID: "t-wip", Title: "Opened WIP Draft PR", State: "done"},
+					{ID: "t-apply", Title: "Implemented changes", State: "done"},
+					{ID: "t-ci", Title: "Passed CI verification", State: "done"},
+					{ID: "t-review", Title: "Adversary code review", State: "active"},
+				},
+			},
+		},
+	}
+
+	foldStreamEvents(&reloadDetail, []StreamRecord{
+		{
+			Cursor: "10",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:          cockpit.EventLedgerStep,
+				WorkflowRunID: "run-build-reload",
+				Phase:         "build",
+				Timestamp:     now,
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:   "build",
+					StepID:  "implement",
+					Title:   "Implement change",
+					State:   "done",
+					Model:   "gemini-4-hydrogen-high",
+					CostUSD: 0.40,
+				},
+			}),
+		},
+		{
+			Cursor: "11",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:          cockpit.EventLedgerStep,
+				WorkflowRunID: "run-build-reload",
+				Phase:         "build",
+				Timestamp:     now.Add(time.Minute),
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:  "build",
+					StepID: "ci-and-fix",
+					Title:  "CI verification",
+					State:  "done",
+				},
+			}),
+		},
+		{
+			Cursor: "12",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:          cockpit.EventLedgerStep,
+				WorkflowRunID: "run-build-reload",
+				Phase:         "build",
+				Timestamp:     now.Add(2 * time.Minute),
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:  "build",
+					StepID: "code-review",
+					Title:  "Adversary code review",
+					State:  "running",
+					Model:  "melious/glm-5.3",
+				},
+			}),
+		},
+		{
+			Cursor: "13",
+			Payload: mustJSON(cockpit.StreamEnvelope{
+				Type:          cockpit.EventLedgerStep,
+				WorkflowRunID: "run-build-reload",
+				Phase:         "build",
+				Timestamp:     now.Add(3 * time.Minute),
+				LedgerStep: &cockpit.LedgerStepPayload{
+					Phase:  "build",
+					StepID: "demo-run",
+					Title:  "Replay visual demo",
+					State:  "running",
+				},
+			}),
+		},
+	}, now)
+
+	wantTitles := []string{
+		"Opened WIP Draft PR",
+		"Implement change",
+		"CI verification",
+		"Adversary code review",
+		"Replay visual demo",
+	}
+	if len(reloadDetail.Phases[0].Steps) != len(wantTitles) {
+		t.Fatalf("reload build steps = %+v, want titles %v", reloadDetail.Phases[0].Steps, wantTitles)
+	}
+	for i, want := range wantTitles {
+		if reloadDetail.Phases[0].Steps[i].Title != want {
+			t.Fatalf("step[%d].Title = %q, want %q (all=%+v)", i, reloadDetail.Phases[0].Steps[i].Title, want, reloadDetail.Phases[0].Steps)
+		}
+	}
+}
