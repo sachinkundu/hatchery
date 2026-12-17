@@ -10,6 +10,7 @@ requires_tools:
   - img2webp
   - axe
   - lockf
+  - hatchery-sim
 conventions:
   agents_md: AGENTS.md
   openspec_config: openspec/config.yaml

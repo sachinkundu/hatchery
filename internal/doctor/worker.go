@@ -147,6 +147,8 @@ func toolRemediation(tool string) string {
 		return "Install Xcode and select it with `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`."
 	case "sips", "lockf":
 		return "Ensure macOS system utilities (/usr/bin) are present on the LaunchAgent PATH."
+	case "hatchery-sim":
+		return "Install hatchery-macos and symlink ~/.local/bin/hatchery-sim -> ~/.local/bin/hatchery-macos (and run `hatchery-sim init`)."
 	default:
 		return fmt.Sprintf("Install %q and ensure it is available on the target worker PATH.", tool)
 	}

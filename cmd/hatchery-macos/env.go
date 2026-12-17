@@ -21,6 +21,7 @@ import (
 	"hatchery/internal/forge"
 	"hatchery/internal/gitctrl"
 	"hatchery/internal/microvm"
+	"hatchery/internal/simpool"
 )
 
 const (
@@ -139,15 +140,16 @@ func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir, scratchDir str
 	return env, microvm.RedactValues(secrets), nil
 }
 
-// applySlotEnv injects per-slot Simulator lock, DerivedData, and optional UDID
-// environment variables so concurrent local jobs do not collide.
+// applySlotEnv injects per-slot DerivedData and optional explicit Simulator UDID
+// environment variables so concurrent local jobs do not collide. When explicit
+// UDIDs are not configured, Simulator locking and UDID selection are handled
+// dynamically per command by `hatchery-sim` against the shared host pool.
 func applySlotEnv(env []string, cacheDir string, slot int) ([]string, error) {
 	if slot < 0 {
 		slot = 0
 	}
 	slotStr := strconv.Itoa(slot)
 	env = setEnvVar(env, "HATCHERY_IOS_SLOT", slotStr)
-	env = setEnvVar(env, "HATCHERY_IOS_SIM_LOCK", fmt.Sprintf("/tmp/hatchery-ios-sim-slot-%d.lock", slot))
 
 	if strings.TrimSpace(cacheDir) != "" {
 		derivedDataDir := filepath.Join(cacheDir, "slot-"+slotStr, "DerivedData")
@@ -159,6 +161,7 @@ func applySlotEnv(env []string, cacheDir string, slot int) ([]string, error) {
 
 	if udid := resolveSlotSimUDID(slot); udid != "" {
 		env = setEnvVar(env, "HATCHERY_IOS_SIM_UDID", udid)
+		env = setEnvVar(env, "HATCHERY_IOS_SIM_LOCK", simpool.SlotLockPath("", slot))
 	}
 	return env, nil
 }
@@ -709,5 +712,9 @@ func unsetEnvVar(env []string, key string) []string {
 func shutdownBootedSimulators() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_ = exec.CommandContext(ctx, "/usr/bin/xcrun", "simctl", "shutdown", "all").Run()
+	cfg, err := simpool.ResolveConfigFromEnv()
+	if err != nil {
+		return
+	}
+	_ = simpool.ShutdownUnlockedPoolSimulators(ctx, cfg, simpool.ExecSimctl{})
 }

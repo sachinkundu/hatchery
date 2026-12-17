@@ -73,7 +73,7 @@ func TestNewEmbeddedLoaderAndBuiltInPacks(t *testing.T) {
 	if iosPack.Config.UIDesignProvider != UIDesignProviderMobbin {
 		t.Fatalf("ios ui_design_provider = %q, want %q", iosPack.Config.UIDesignProvider, UIDesignProviderMobbin)
 	}
-	wantTools := []string{"xcodebuild", "xcrun", "sips", "img2webp", "axe", "lockf"}
+	wantTools := []string{"xcodebuild", "xcrun", "sips", "img2webp", "axe", "lockf", "hatchery-sim"}
 	if !slices.Equal(iosPack.Config.RequiresTools, wantTools) {
 		t.Fatalf("ios requires_tools = %v, want %v", iosPack.Config.RequiresTools, wantTools)
 	}
@@ -712,6 +712,8 @@ func TestBuiltInIOSPackGuideContent(t *testing.T) {
 	for _, required := range []string{
 		"HATCHERY_IOS_DERIVED_DATA_DIR",
 		"CODE_SIGNING_ALLOWED=NO",
+		"hatchery-sim",
+		"SIMULATOR_DESTINATION",
 		"/usr/bin/lockf -k -t 1800",
 		"HATCHERY_IOS_SIM_LOCK",
 		"HATCHERY_IOS_SIM_UDID",
@@ -721,7 +723,7 @@ func TestBuiltInIOSPackGuideContent(t *testing.T) {
 		"libwebp",
 		"img2webp -loop 0 -d 42 -lossy -q 75",
 		"axe",
-		"axe describe-ui",
+		"axe describe-ui --agent",
 		"-test-timeouts-enabled YES -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 90",
 		"bound",
 	} {
@@ -751,8 +753,10 @@ func TestBuiltInIOSPackGuideContent(t *testing.T) {
 
 	qa := iosPack.HatGuide(HatQA)
 	for _, required := range []string{
+		"hatchery-sim",
+		"SIMULATOR_DESTINATION",
 		"axe",
-		"axe describe-ui",
+		"axe describe-ui --agent",
 		"xcrun simctl",
 		"/usr/bin/lockf -k -t 1800",
 		"-test-timeouts-enabled YES -default-test-execution-time-allowance 60 -maximum-test-execution-time-allowance 90",
