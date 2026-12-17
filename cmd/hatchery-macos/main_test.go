@@ -861,18 +861,18 @@ func TestResolveWorkerIdentity(t *testing.T) {
 }
 
 func TestResolveMaxConcurrentRuns(t *testing.T) {
-	t.Run("default 1", func(t *testing.T) {
+	t.Run("default 4 for local + cloud burst", func(t *testing.T) {
 		t.Setenv("HATCHERY_IOS_MAX_CONCURRENT_RUNS", "")
-		got, err := resolveMaxConcurrentRuns()
-		if err != nil || got != 1 {
-			t.Fatalf("got (%d, %v), want (1, nil)", got, err)
-		}
-	})
-	t.Run("valid 4", func(t *testing.T) {
-		t.Setenv("HATCHERY_IOS_MAX_CONCURRENT_RUNS", "4")
 		got, err := resolveMaxConcurrentRuns()
 		if err != nil || got != 4 {
 			t.Fatalf("got (%d, %v), want (4, nil)", got, err)
+		}
+	})
+	t.Run("valid 2", func(t *testing.T) {
+		t.Setenv("HATCHERY_IOS_MAX_CONCURRENT_RUNS", "2")
+		got, err := resolveMaxConcurrentRuns()
+		if err != nil || got != 2 {
+			t.Fatalf("got (%d, %v), want (2, nil)", got, err)
 		}
 	})
 	for _, bad := range []string{"0", "-1", "9", "abc"} {
@@ -1433,7 +1433,7 @@ func TestMacSlotAllocatorAndEnvIsolation(t *testing.T) {
 
 	lock0, _ := envLookup(env0, "HATCHERY_IOS_SIM_LOCK")
 	lock1, _ := envLookup(env1, "HATCHERY_IOS_SIM_LOCK")
-	if lock0 != "/tmp/hatchery-ios-sim-slot-0.lock" || lock1 != "/tmp/hatchery-ios-sim-slot-1.lock" || lock0 == lock1 {
+	if lock0 != "/tmp/hatchery-ios-sim-pool/slot-0.lock" || lock1 != "/tmp/hatchery-ios-sim-pool/slot-1.lock" || lock0 == lock1 {
 		t.Fatalf("per-slot sim locks = (%q, %q)", lock0, lock1)
 	}
 
@@ -1460,7 +1460,8 @@ func TestMacSlotAllocatorAndEnvIsolation(t *testing.T) {
 		t.Fatalf("slot-1 HATCHERY_IOS_SIM_UDID = (%q, %v), want UDID-OVERRIDE-1", udid1, ok1)
 	}
 
-	// Without UDID env vars, HATCHERY_IOS_SIM_UDID is omitted.
+	// Without explicit UDID env vars, HATCHERY_IOS_SIM_UDID and HATCHERY_IOS_SIM_LOCK
+	// are omitted so `hatchery-sim` dynamically leases from the shared host pool.
 	t.Setenv("HATCHERY_IOS_SIM_UDIDS", "")
 	t.Setenv("HATCHERY_IOS_SIM_UDID_1", "")
 	envNoUDID, err := applySlotEnv([]string{"PATH=/usr/bin"}, cacheDir, 1)
@@ -1469,5 +1470,8 @@ func TestMacSlotAllocatorAndEnvIsolation(t *testing.T) {
 	}
 	if v, ok := envLookup(envNoUDID, "HATCHERY_IOS_SIM_UDID"); ok {
 		t.Fatalf("expected HATCHERY_IOS_SIM_UDID unset, got %q", v)
+	}
+	if v, ok := envLookup(envNoUDID, "HATCHERY_IOS_SIM_LOCK"); ok {
+		t.Fatalf("expected HATCHERY_IOS_SIM_LOCK unset without explicit UDID, got %q", v)
 	}
 }

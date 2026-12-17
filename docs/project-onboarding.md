@@ -47,16 +47,10 @@ Every repository managed by Hatchery should satisfy these local conventions befo
    - For Go Linux jobs running on `homedesktop` (`hatchery-ci:go1.26`), mount the runner-allowlisted named cache volumes (`ci-gocache:/root/.cache/go-build`, `ci-gomod:/go/pkg/mod`, `ci-golangci:/root/.cache/golangci-lint`, `ci-trivy:/root/.cache/trivy`, `ci-sonar:/root/.sonar/cache`) under `container.volumes`.
    - Pass `-Dsonar.qualitygate.wait=true` to `sonar-scanner` and include an `if: failure()` step that prints exact failing Quality Gate conditions and `file:line [rule] (severity) message` issues to stdout so Hatchery's `ci-and-fix` loop can parse and fix failures automatically.
    - Verify `main` is green before onboarding.
-2. **Single-Mac Cross-Daemon Simulator FIFO Lock (for Hybrid macOS/iOS + `ci_mode: "forge"`):**
-   - When `com.hatchery.ios-worker` (`MaxRuns: 1` on Hatchet) and `com.forgejo.macos-runner` (`capacity: 1` on Forgejo) run on the **same Mac**, pushing from `apply-change` triggers Forgejo CI (`xcodebuild test`) at the same time `code-review` runs `demo-run` (`xcrun simctl` screenshots).
-   - Avoid cloning a second Simulator (which doubles Xcode/Simulator RAM & CPU usage). Instead, serialize both daemons onto the **single existing Simulator** (`iPhone 16`) with macOS's built-in `/usr/bin/lockf`:
-     ```makefile
-     SIMULATOR_LOCK ?= /tmp/hatchery-ios-sim.lock
-     SIMULATOR_LOCK_TIMEOUT ?= 1800
-     SIM_LOCK ?= /usr/bin/lockf -k -t $(SIMULATOR_LOCK_TIMEOUT) "$(SIMULATOR_LOCK)"
-     ```
-   - Wrap Simulator-bound targets (`make deadcode`, `make test`) with `$(SIM_LOCK)` and instruct agents in `AGENTS.md` / `openspec/config.yaml` to wrap direct `xcodebuild` / `xcrun simctl` calls in `.hatchery/demo/run.sh` with `/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock`.
-   - Note: `-k` keeps the lock file so BSD `flock(2)` guarantees FIFO lock ordering without unlink races, and `lockf` propagates the wrapped command's exact exit code (or returns `75` / `EX_TEMPFAIL` on timeout).
+2. **Shared 2-Simulator Cross-Daemon Lease Pool (`hatchery-sim`, for Hybrid macOS/iOS + `ci_mode: "forge"`):**
+   - When `com.hatchery.ios-worker` (`2` slots), `com.hatchery.ios-worker-staging`, `com.forgejo.macos-runner` (`capacity: 2`), and local developer runs share the **same Mac**, use Hatchery's multicall `hatchery-sim` lease pool (`~/.local/bin/hatchery-sim -> ~/.local/bin/hatchery-macos`, initialized via `hatchery-sim init` to provision `Hatchery-iPhone-0` and `Hatchery-iPhone-1` under `/tmp/hatchery-ios-sim-pool/slot-{0,1}.lock`).
+   - `hatchery-sim run -- <cmd>` and `hatchery-sim sh --boot -- [args...] <<'EOF'` acquire the first free Simulator slot via OS kernel `flock(2)`, inject `HATCHERY_IOS_SIM_UDID`, `HATCHERY_IOS_SIM_SLOT`, `HATCHERY_IOS_SIM_LOCK`, `HATCHERY_IOS_SIM_LEASE_ACTIVE=1`, and `SIMULATOR_DESTINATION=platform=iOS Simulator,id=<UDID>` (re-entrant for nested calls), and release automatically on exit or `SIGKILL`.
+   - Wrap Simulator-bound targets (`make deadcode`, `make test`, `make test-unit`, `make test-ui`) with `hatchery-sim run -- sh -euo pipefail -c '...'` (expanding `$SIMULATOR_DESTINATION` and slot-isolated `DERIVED_DATA_PATH` *inside* the leased shell, with `/usr/bin/lockf -k -t 1800 /tmp/hatchery-ios-sim.lock` fallback when `hatchery-sim` is absent). Instruct agents in `AGENTS.md` / `openspec/config.yaml` to use `hatchery-sim sh --boot -- ... <<'EOF'` in `.hatchery/demo/run.sh`.
 
 ### Layer 3 — Git Host Permissions & Forgejo Webhook
 

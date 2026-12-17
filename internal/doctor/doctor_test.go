@@ -165,12 +165,13 @@ func healthyForgeProber() fakeForgeProber {
 func allIOSToolsProber() fakeToolProber {
 	return fakeToolProber{
 		results: map[string]ToolProbeResult{
-			"xcodebuild": {Found: true, Path: "/usr/bin/xcodebuild"},
-			"xcrun":      {Found: true, Path: "/usr/bin/xcrun"},
-			"sips":       {Found: true, Path: "/usr/bin/sips"},
-			"img2webp":   {Found: true, Path: "/opt/homebrew/bin/img2webp"},
-			"axe":        {Found: true, Path: "/opt/homebrew/bin/axe"},
-			"lockf":      {Found: true, Path: "/usr/bin/lockf"},
+			"xcodebuild":   {Found: true, Path: "/usr/bin/xcodebuild"},
+			"xcrun":        {Found: true, Path: "/usr/bin/xcrun"},
+			"sips":         {Found: true, Path: "/usr/bin/sips"},
+			"img2webp":     {Found: true, Path: "/opt/homebrew/bin/img2webp"},
+			"axe":          {Found: true, Path: "/opt/homebrew/bin/axe"},
+			"lockf":        {Found: true, Path: "/usr/bin/lockf"},
+			"hatchery-sim": {Found: true, Path: "/Users/sachin/.local/bin/hatchery-sim"},
 		},
 	}
 }

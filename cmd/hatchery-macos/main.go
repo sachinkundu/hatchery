@@ -31,30 +31,38 @@ import (
 	"hatchery/internal/microvm"
 	"hatchery/internal/models"
 	"hatchery/internal/otel"
+	"hatchery/internal/simpool"
 	"hatchery/internal/trajectory"
 )
 
 const (
-	workerName              = "software-factory-worker-ios"
-	workerTierLocal         = "local"
-	workerTierCloud         = "cloud"
-	defaultServerURL        = "https://homedesktop.tailde98db.ts.net:8450"
-	defaultGRPCHostPort     = "homedesktop.tailde98db.ts.net:8451"
-	defaultTLSStrategy      = "tls"
-	defaultProfile          = "default"
-	iosScheduleTimeout      = 48 * time.Hour
-	iosExecutionTimeout     = 24*time.Hour + 10*time.Minute
-	defaultCommandLimit     = 24 * time.Hour
-	defaultIdleTimeout      = 20 * time.Minute
-	macStreamPublishTimeout = 3 * time.Second
-	macStreamHeartbeatTick  = 2 * time.Second
-	macStreamQueueBuffer    = 128
-	macStreamSlotName       = "macos_ios"
-	defaultMacSlots         = 2
-	maxMacSlots             = 8
+	workerName               = "software-factory-worker-ios"
+	workerTierLocal          = "local"
+	workerTierCloud          = "cloud"
+	defaultServerURL         = "https://homedesktop.tailde98db.ts.net:8450"
+	defaultGRPCHostPort      = "homedesktop.tailde98db.ts.net:8451"
+	defaultTLSStrategy       = "tls"
+	defaultProfile           = "default"
+	iosScheduleTimeout       = 48 * time.Hour
+	iosExecutionTimeout      = 24*time.Hour + 10*time.Minute
+	defaultCommandLimit      = 24 * time.Hour
+	defaultIdleTimeout       = 20 * time.Minute
+	macStreamPublishTimeout  = 3 * time.Second
+	macStreamHeartbeatTick   = 2 * time.Second
+	macStreamQueueBuffer     = 128
+	macStreamSlotName        = "macos_ios"
+	defaultMacSlots          = 2
+	defaultMaxConcurrentRuns = 4
+	maxMacSlots              = 8
 )
 
 func main() {
+	if filepath.Base(os.Args[0]) == "hatchery-sim" {
+		os.Exit(simpool.RunCLI(context.Background(), os.Args[1:], simpool.ExecSimctl{}, os.Stdin, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "sim" {
+		os.Exit(simpool.RunCLI(context.Background(), os.Args[2:], simpool.ExecSimctl{}, os.Stdin, os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "git" {
 		os.Exit(gitctrl.RunCLI(os.Args[2:]))
 	}
@@ -165,13 +173,13 @@ func sanitizeWorkerHost(raw string) string {
 func resolveMaxConcurrentRuns() (int32, error) {
 	raw := strings.TrimSpace(os.Getenv("HATCHERY_IOS_MAX_CONCURRENT_RUNS"))
 	if raw == "" {
-		return 1, nil
+		return defaultMaxConcurrentRuns, nil
 	}
 	n, err := strconv.Atoi(raw)
-	if err != nil || n < 1 || n > 8 {
-		return 0, fmt.Errorf("invalid HATCHERY_IOS_MAX_CONCURRENT_RUNS %q (want integer in 1..8)", raw)
+	if err != nil || n < 1 || n > maxMacSlots {
+		return 0, fmt.Errorf("invalid HATCHERY_IOS_MAX_CONCURRENT_RUNS %q (want integer in 1..%d)", raw, maxMacSlots)
 	}
-	return int32(n), nil //nolint:gosec // n verified in 1..8 above
+	return int32(n), nil //nolint:gosec // n verified in 1..maxMacSlots above
 }
 
 func resolveMacSlots(flagSlots int) (int, error) {
@@ -246,7 +254,9 @@ func runWorker(ctx context.Context, flagSlots int) error {
 		return err
 	}
 	if strings.TrimSpace(os.Getenv("HATCHERY_IOS_MAX_CONCURRENT_RUNS")) == "" {
-		maxRuns = int32(slots) //nolint:gosec // slots is bounded to 1..maxMacSlots
+		// Allow local + cloud burst workers to run concurrently while keeping per-worker slots capped via WithSlots(slots).
+		burstTotal := min(max(slots*2, defaultMaxConcurrentRuns), maxMacSlots)
+		maxRuns = int32(burstTotal)
 	}
 
 	client, err := hatchet.NewClient()

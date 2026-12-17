@@ -126,6 +126,7 @@ func TestBootstrapCloudWorkerKeepsSecretsOutOfArgv(t *testing.T) {
 		`export HOMEBREW_CACHE="$DRIVE_DIR/brew-cache"`,
 		"HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cameroncooke/axe/axe",
 		"axe binary not found on PATH after bootstrap",
+		`ln -sf "$DRIVE_DIR/bin/hatchery-macos" "$DRIVE_DIR/bin/hatchery-sim"`,
 		"hatchery-macos",
 		"pgrep -f hatchery-macos",
 	} {

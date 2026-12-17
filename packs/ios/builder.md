@@ -5,13 +5,19 @@
   - Run `make generate` when project files need regeneration, iterate with `make check-fast` plus targeted unit classes (`-only-testing:<Target>/<TestClass>`), and do NOT run the full repo-wide `make check` locally when `ci_mode: forge` (Forge CI runs the full authoritative suite in `ci-and-fix`).
 - **Warm `DerivedData` reuse:**
   - Always pass `-derivedDataPath "${HATCHERY_IOS_DERIVED_DATA_DIR:-${HATCHERY_CACHE_DIR:-$TMPDIR}/DerivedData}" CODE_SIGNING_ALLOWED=NO` to `xcodebuild` builds and tests so incremental compiles stay warm and `xcuserdata/` stays out of Git (`git status --porcelain` remains clean).
-- **Single-Simulator locking & UDID resolution:**
-  - Wrap every Simulator build/boot/install/launch/capture flow in `/usr/bin/lockf -k -t 1800 "${HATCHERY_IOS_SIM_LOCK:-/tmp/hatchery-ios-sim.lock}"` so `com.hatchery.ios-worker` and Forgejo macOS runners serialize cleanly onto the single Simulator.
-  - Honor `"$HATCHERY_IOS_SIM_UDID"` when set; otherwise pick an already-booted or available iPhone Simulator UDID and boot it with `xcrun simctl boot "$UDID" 2>/dev/null || true && xcrun simctl bootstatus "$UDID" -b`.
+- **Shared 2-Simulator pool leasing (`hatchery-sim`) & UDID resolution:**
+  - Lease a Simulator per command using `hatchery-sim` (host-wide 2-slot `flock` pool shared across Prod/Staging `com.hatchery.ios-worker`, `com.forgejo.macos-runner`, and local shells):
+    - For single commands: `hatchery-sim run -- sh -euo pipefail -c 'xcodebuild test ... -destination "$SIMULATOR_DESTINATION"'` (always expand `$SIMULATOR_DESTINATION` / `$HATCHERY_IOS_SIM_UDID` *inside* the leased command, never in the outer shell where `$HATCHERY_IOS_SIM_UDID` may be unset and cause `xcodebuild` exit `64`).
+    - For multi-step shell scripts / heredocs: `hatchery-sim sh --boot -- "$ARG1" "$ARG2" <<'EOF'` (invokes `bash -euo pipefail -s --`, preventing `exit 126: is a directory` when passing positional args with a heredoc).
+    - Nested `hatchery-sim` calls inside an already-leased shell are re-entrant and reuse the same Simulator without deadlocking.
+    - Only if `hatchery-sim` is unavailable on the host, fall back to `/usr/bin/lockf -k -t 1800 "${HATCHERY_IOS_SIM_LOCK:-/tmp/hatchery-ios-sim.lock}"` (and pass `-s --` before positional args if invoking `bash` with a heredoc).
+  - Honor `"$HATCHERY_IOS_SIM_UDID"` and `"$SIMULATOR_DESTINATION"` set by `hatchery-sim`; only fall back to picking an available iPhone Simulator UDID when `"$HATCHERY_IOS_SIM_UDID"` is unset, and boot with `xcrun simctl boot "$UDID" 2>/dev/null || true && xcrun simctl bootstatus "$UDID" -b` (or pass `--boot` to `hatchery-sim`).
 - **Live interactive Simulator probing with `axe`:**
-  - Prefer `axe` (`axe describe-ui`, `axe tap`, `axe swipe`, `axe touch` / long-press, `axe type`) alongside `xcrun simctl` to inspect the live accessibility tree and drive real UI interactions in `<1s` without creating throwaway XCUITest targets or projects.
+  - Prefer `axe` (`axe describe-ui --agent --udid "$UDID"` for compact refs, `axe tap --id <id> --udid "$UDID"`, `axe swipe`, `axe touch` / long-press, `axe type`) alongside `xcrun simctl` to inspect the live accessibility tree and drive real UI interactions in `<1s` without creating throwaway XCUITest targets or projects.
+  - Never pipe `axe describe-ui` into `head` under `set -euo pipefail` (causes `exit 141` SIGPIPE); write full JSON to a temp file and verify it is non-empty before parsing with `python3`/`jq`.
+  - Prefer `--id <accessibility-id>` over ambiguous `--label` or fragile manual `-x`/`-y` coordinate scraping.
 - **Visual demo harness (`$HATCHERY_SCRATCH_DIR/demo/run.sh`):**
-  - Keep `$HATCHERY_SCRATCH_DIR/demo/run.sh` POSIX `sh`-compatible (`sh -n`), double-quote all paths, and honor `$HATCHERY_IOS_SIM_LOCK`, `$HATCHERY_IOS_DERIVED_DATA_DIR`, and `$HATCHERY_IOS_SIM_UDID`. Never copy scratch artifacts into the Git repository.
+  - Keep `$HATCHERY_SCRATCH_DIR/demo/run.sh` POSIX `sh`-compatible (`sh -n`), double-quote all paths, and honor `hatchery-sim` (with `$HATCHERY_IOS_SIM_LOCK` fallback), `$HATCHERY_IOS_DERIVED_DATA_DIR`, `$SIMULATOR_DESTINATION`, and `$HATCHERY_IOS_SIM_UDID`. Never copy scratch artifacts into the Git repository.
   - Capture change-scoped `.png` stills via `xcrun simctl io "$UDID" screenshot "$HATCHERY_SCRATCH_DIR/demo/assets/<slug>.png"` and downscale Retina 3x images with `sips -Z 1280 "$HATCHERY_SCRATCH_DIR/demo/assets/<slug>.png" >/dev/null`.
   - For planned SwiftUI motion clips, record via `xcrun simctl io "$UDID" recordVideo` and transcode into `"$HATCHERY_SCRATCH_DIR/demo/assets/<slug>-motion.webp"` (`<= 8 MiB`, embedded as `![Caption](assets/<slug>-motion.webp)` in `$HATCHERY_SCRATCH_DIR/demo/demo.md`):
     - Use `ffmpeg -vcodec libwebp -loop 0 -r 24 -q:v 75 -an` when `ffmpeg -hide_banner -encoders` supports `libwebp`.

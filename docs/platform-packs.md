@@ -116,7 +116,7 @@ Nightly repository compounding (`compound-flow`) evolves instructions and guardr
 The built-in `ios` pack (`packs/ios/{architect,builder,reviewer,qa}.md`) codifies Hatchery's proven macOS/iOS engineering practices:
 
 - **Unit-first CI pyramid:** Fast unit tests cover domain, persistence, navigation, and view-model logic (`make check-fast` + `-only-testing:<Target>/<TestClass>` locally when `ci_mode: forge`, letting Forgejo CI run the full suite).
-- **Warm `DerivedData` & single-Simulator lock:** Pass `-derivedDataPath "${HATCHERY_IOS_DERIVED_DATA_DIR:-${HATCHERY_CACHE_DIR:-$TMPDIR}/DerivedData}" CODE_SIGNING_ALLOWED=NO` and serialize Simulator operations with `/usr/bin/lockf -k -t 1800 "${HATCHERY_IOS_SIM_LOCK:-/tmp/hatchery-ios-sim.lock}"`.
+- **Warm `DerivedData` & shared 2-Simulator pool (`hatchery-sim`):** Pass `-derivedDataPath "${HATCHERY_IOS_DERIVED_DATA_DIR:-${HATCHERY_CACHE_DIR:-$TMPDIR}/DerivedData}" CODE_SIGNING_ALLOWED=NO` and lease a Simulator per command via `hatchery-sim run -- ...` / `hatchery-sim sh --boot -- ...` (host-wide 2-slot `flock` pool `/tmp/hatchery-ios-sim-pool/slot-{0,1}.lock` managing `Hatchery-iPhone-{0,1}`, with `/usr/bin/lockf -k -t 1800 "${HATCHERY_IOS_SIM_LOCK:-/tmp/hatchery-ios-sim.lock}"` fallback).
 - **Live interactive Simulator driving with `axe`:** Prefer `axe` (`brew install cameroncooke/axe/axe` — `axe describe-ui`, `axe tap`, `axe swipe`, `axe touch`, `axe type`) paired with `xcrun simctl` to inspect the live accessibility tree and drive real UI flows in `<1s` without creating throwaway XCUITest targets.
 - **Fail-fast guardrails for scratch `xcodebuild test` fallbacks:** Whenever a temporary scratch `xcodebuild test` run is unavoidable, agents **must** pass:
   ```sh

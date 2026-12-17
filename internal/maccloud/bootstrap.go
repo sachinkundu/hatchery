@@ -195,6 +195,7 @@ func buildBootstrapScript(session HostSession, cfg BootstrapConfig) string {
 		`if ! grep -qF "$HOMEDESKTOP_TS_IP $HOMEDESKTOP_TS_HOST" /etc/hosts; then`,
 		`  printf '%s %s\n' "$HOMEDESKTOP_TS_IP" "$HOMEDESKTOP_TS_HOST" | sudo tee -a /etc/hosts >/dev/null`,
 		`fi`,
+		`ln -sf "$DRIVE_DIR/bin/hatchery-macos" "$DRIVE_DIR/bin/hatchery-sim"`,
 		`if ! pgrep -f hatchery-macos >/dev/null 2>&1; then`,
 		`  nohup "$DRIVE_DIR/bin/hatchery-macos" >/tmp/hatchery-macos.log 2>&1 </dev/null &`,
 		`  sleep 1`,
