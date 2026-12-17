@@ -274,5 +274,10 @@ func formatFastTrackNoDemoPRBody(state workflowrt.DevFlowState) string {
 	if summary := strings.TrimSpace(state.Diff); summary != "" {
 		fmt.Fprintf(&b, "\n### Summary\n\n%s\n", workflowrt.TruncateText(summary, 4000))
 	}
+	if included := workflowrt.FormatIncludedIssuesPRSection(state); included != "" {
+		b.WriteString("\n")
+		b.WriteString(included)
+		b.WriteByte('\n')
+	}
 	return strings.TrimSpace(b.String()) + "\n"
 }

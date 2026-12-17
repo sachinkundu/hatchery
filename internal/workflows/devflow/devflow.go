@@ -353,17 +353,22 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 	}
 
 	rt = rt.WithLinearFor(state.SkipLinear)
-	var fetchedIssue linear.IssueContext
+	var (
+		fetchedIssue     linear.IssueContext
+		admittedIncluded []linear.IssueContext
+	)
 	hasFetchedIssue := false
 	if lin := rt.LinearFor(state.SkipLinear); lin != nil {
 		ic, err := workflowrt.FetchLinearIssueContext(ctx, lin, in.IssueID)
 		if err != nil {
 			return workflowrt.DevFlowState{}, fmt.Errorf("intake: fetch linear issue %s: %w", in.IssueID, err)
 		}
-		if err := workflowrt.ApplyLinearIssueContext(ctx, rt, &state, ic); err != nil {
+		admitted, err := workflowrt.ApplyLinearIssueContextWithIncluded(ctx, rt, &state, ic)
+		if err != nil {
 			return workflowrt.DevFlowState{}, fmt.Errorf("intake: prepare linear context %s: %w", in.IssueID, err)
 		}
 		fetchedIssue = ic
+		admittedIncluded = admitted
 		hasFetchedIssue = true
 	} else if state.SkipLinear {
 		ctx.Log(fmt.Sprintf("[linear] skip_linear=true; skipping Linear API calls for %s", state.IssueID))
@@ -387,6 +392,7 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 	if err := announceIntakeLinearStart(ctx, rt, in, &state, fetchedIssue.Issue); err != nil {
 		return state, err
 	}
+	rt.MirrorIncludedIssuesOnIntake(ctx, &state, admittedIncluded)
 	return state, nil
 }
 
@@ -573,6 +579,11 @@ func buildDraftPRBody(state workflowrt.DevFlowState) string {
 	if state.DesignPRURL != "" {
 		fmt.Fprintf(&b, "- **Design PR:** %s\n", state.DesignPRURL)
 	}
+	if included := workflowrt.FormatIncludedIssuesPRSection(state); included != "" {
+		b.WriteString("\n")
+		b.WriteString(included)
+		b.WriteByte('\n')
+	}
 	return b.String()
 }
 
@@ -730,6 +741,7 @@ func escalateCIFailure(
 		return "", err
 	}
 	if gate.Action == "abort" {
+		rt.RollbackIncludedIssues(ctx, state, "CI escalation aborted")
 		return "", fmt.Errorf("dev-flow aborted at CI escalation: %s", gate.Feedback)
 	}
 	if state.PRNumber > 0 && provider != nil {
@@ -1085,6 +1097,7 @@ func ObservePRSurface(
 		case prActionClosed:
 			state.Trace = append(state.Trace, "pr:closed")
 			_ = rt.MoveLinear(ctx, state.IssueID, "Canceled", "", "")
+			rt.RollbackIncludedIssues(ctx, &state, "PR closed without merging")
 			return state, errors.New("dev-flow aborted: PR closed without merging")
 		case prActionApproved:
 			state.PRHumanNotes = decision.ApprovalNotes
@@ -1274,6 +1287,7 @@ func HandleConclude(ctx hatchet.DurableContext, raw workflowrt.DevFlowInput, par
 	if err := rt.MoveLinear(ctx, state.IssueID, "Done", "Hatchery Concluder", state.Report); err != nil {
 		return state, fmt.Errorf("conclude: move issue to Done: %w", err)
 	}
+	rt.ConcludeIncludedIssues(ctx, &state, "Done", "Hatchery Concluder")
 	if !state.SkipLinear {
 		workflowrt.MaybeTriggerEpicReconcileAfterDone(ctx, rt, state.IssueID, state.Repo, "conclude:"+state.IssueID)
 	}
@@ -1297,6 +1311,9 @@ func formatDevFlowCompletionReport(state workflowrt.DevFlowState) string {
 		fmt.Fprintf(&b, "- **Delivered:** `%s` — %s\n", state.IssueID, title)
 	} else {
 		fmt.Fprintf(&b, "- **Delivered:** `%s`\n", state.IssueID)
+	}
+	if line := workflowrt.FormatIncludedIssuesReportLine(state); line != "" {
+		b.WriteString(line)
 	}
 	if sha := strings.TrimSpace(state.HeadSHA); sha != "" {
 		fmt.Fprintf(&b, "- **Repository:** `%s` (`%s`, HEAD `%s`)\n", state.Repo, baseBranch, sha)

@@ -14,6 +14,13 @@ Issue comments:
 Linear context (related issues, documents & attachments):
 {{ .IssueLinks }}
 {{- end }}
+{{- if .IncludedIssues }}
+
+## Included Issues — Mandatory Acceptance Criteria
+{{ .IncludedIssues }}
+
+Every included issue above is **mandatory scope** (unless explicitly excluded or overridden in the primary issue description). Read each local file under `$HATCHERY_SCRATCH_DIR/linear/` and treat any unaddressed or untested included issue as a **blocking** (`high`/`major`) finding so none of the bundled items can be silently dropped.
+{{- end }}
 
 Repository: {{ .Repo }} (PR{{- if .PRNumber }} #{{ .PRNumber }}{{- end }}{{- if .PRURL }}: {{ .PRURL }}{{- end }}, branch `{{ .Branch }}` → base `{{ .BaseBranch }}`{{- if .HeadSHA }}, HEAD `{{ .HeadSHA }}`{{- end }}).
 {{- if .FastTrack }}

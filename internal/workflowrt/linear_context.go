@@ -84,6 +84,16 @@ func resolveLinearContextTransferLimits(rt Runtime) linearContextTransferLimits 
 }
 
 func ApplyLinearIssueContext(ctx context.Context, rt Runtime, state *DevFlowState, ic linear.IssueContext) error {
+	_, err := ApplyLinearIssueContextWithIncluded(ctx, rt, state, ic)
+	return err
+}
+
+func ApplyLinearIssueContextWithIncluded(
+	ctx context.Context,
+	rt Runtime,
+	state *DevFlowState,
+	ic linear.IssueContext,
+) ([]linear.IssueContext, error) {
 	if strings.TrimSpace(ic.Issue.Title) != "" {
 		state.Title = ic.Issue.Title
 	}
@@ -96,7 +106,11 @@ func ApplyLinearIssueContext(ctx context.Context, rt Runtime, state *DevFlowStat
 		logFn = logger.Log
 	}
 
-	base := collectLinearContextBase(ic)
+	lin := rt.LinearFor(state.SkipLinear)
+	admitted, skippedIncluded := resolveIncludedIssues(ctx, lin, ic.Issue, state.IssueID, logFn)
+	applyIncludedIssuesState(state, ic.Issue, admitted, skippedIncluded)
+
+	base := collectLinearContextBase(ic, admitted...)
 	files := base.files
 	limits := resolveLinearContextTransferLimits(rt)
 
@@ -104,9 +118,9 @@ func ApplyLinearIssueContext(ctx context.Context, rt Runtime, state *DevFlowStat
 		downloaded []MaterializedLinearAttachment
 		skipped    []SkippedLinearAttachment
 	)
-	if lin := rt.LinearFor(state.SkipLinear); lin != nil {
+	if lin != nil {
 		if dl, ok := lin.(linearUploadDownloader); ok {
-			candidates := collectLinearUploadCandidates(ic, base.docs)
+			candidates := collectLinearUploadCandidates(ic, base.docs, admitted...)
 			var attFiles map[string][]byte
 			downloaded, skipped, attFiles = downloadLinearAttachments(ctx, dl, candidates, linearAttachmentDownloadBudget{
 				MaxCount:      MaxLinearContextFiles - len(files),
@@ -120,34 +134,62 @@ func ApplyLinearIssueContext(ctx context.Context, rt Runtime, state *DevFlowStat
 
 	rawTarGz, downloaded, skipped, err := packLinearContextWithAttachmentTrim(files, downloaded, skipped, limits.MaxBundleBytes, limits.Label, logFn)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	state.IssueLinks = FormatLinearContextIndex(ic, base.metas, downloaded, skipped)
+	var skippedOnly []SkippedIncludedIssue
+	if len(admitted) == 0 && len(skippedIncluded) > 0 {
+		skippedOnly = skippedIncluded
+	}
+	state.IssueLinks = formatLinearContextIndexWithIncluded(ic, admitted, skippedOnly, base.metas, downloaded, skipped)
 
 	if len(files) == 0 {
 		state.HasLinearContextFiles = false
 		state.LinearContextBundleKey = ""
 		state.LinearContextBundleB64 = ""
-		return nil
+		return admitted, nil
 	}
 
 	if dir := strings.TrimSpace(rt.TrajectoryDir); dir != "" {
 		key, saveErr := SaveLinearContextBundleFile(dir, rawTarGz)
 		if saveErr != nil {
-			return fmt.Errorf("save linear context bundle: %w", saveErr)
+			return nil, fmt.Errorf("save linear context bundle: %w", saveErr)
 		}
 		state.LinearContextBundleKey = key
 		state.LinearContextBundleB64 = ""
 	} else {
 		if int64(len(rawTarGz)) > MaxInlineLinearContextBundleBytes {
-			return fmt.Errorf("inline linear context bundle exceeds %d byte limit (%d bytes)", MaxInlineLinearContextBundleBytes, len(rawTarGz))
+			return nil, fmt.Errorf("inline linear context bundle exceeds %d byte limit (%d bytes)", MaxInlineLinearContextBundleBytes, len(rawTarGz))
 		}
 		state.LinearContextBundleKey = ""
 		state.LinearContextBundleB64 = base64.StdEncoding.EncodeToString(rawTarGz)
 	}
 	state.HasLinearContextFiles = true
-	return nil
+	return admitted, nil
+}
+
+func applyIncludedIssuesState(
+	state *DevFlowState,
+	primary linear.Issue,
+	admitted []linear.IssueContext,
+	skipped []SkippedIncludedIssue,
+) {
+	if len(admitted) == 0 {
+		state.IncludedIssueIDs = nil
+		state.IncludedIssuesSummary = ""
+		state.IncludedIssueProject = ""
+		state.IncludedIssueTeam = ""
+		return
+	}
+	ids := make([]string, 0, len(admitted))
+	for _, item := range admitted {
+		if id := strings.ToUpper(cmp.Or(strings.TrimSpace(item.Issue.Identifier), strings.TrimSpace(item.Issue.ID))); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	state.IncludedIssueIDs = ids
+	state.IncludedIssuesSummary = FormatIncludedIssuesSummary(admitted, skipped)
+	state.IncludedIssueProject, state.IncludedIssueTeam = extractPrimaryScope(primary)
 }
 
 func packLinearContextWithAttachmentTrim(
@@ -345,9 +387,9 @@ type linearContextBase struct {
 	metas []MaterializedLinearDoc
 }
 
-func collectLinearContextBase(ic linear.IssueContext) linearContextBase {
-	files := buildRelatedIssueContextFiles(ic)
-	docs, docFiles := collectLinearDocuments(ic, MaxLinearContextFiles-len(files))
+func collectLinearContextBase(ic linear.IssueContext, included ...linear.IssueContext) linearContextBase {
+	files := buildRelatedIssueContextFiles(ic, included...)
+	docs, docFiles := collectLinearDocuments(ic, MaxLinearContextFiles-len(files), included...)
 	maps.Copy(files, docFiles)
 	metas := make([]MaterializedLinearDoc, 0, len(docs))
 	for _, d := range docs {
@@ -429,8 +471,15 @@ func BuildLinearContextFiles(ic linear.IssueContext) map[string][]byte {
 	return base.files
 }
 
-func buildRelatedIssueContextFiles(ic linear.IssueContext) map[string][]byte {
-	entries := collectLinkedIssueEntries(ic)
+func buildRelatedIssueContextFiles(ic linear.IssueContext, included ...linear.IssueContext) map[string][]byte {
+	entries := make([]linkedIssueEntry, 0, len(included)+len(ic.Related)+2)
+	for _, inc := range included {
+		entries = append(entries, linkedIssueEntry{
+			label: includedIssueRelationLabel,
+			issue: includedIssueToRelated(inc),
+		})
+	}
+	entries = append(entries, collectLinkedIssueEntries(ic)...)
 	if len(entries) == 0 {
 		return make(map[string][]byte)
 	}
@@ -468,7 +517,7 @@ func mergeLinearContextEntry(byFile map[string]*mergedRelatedIssue, entry linked
 	if strings.TrimSpace(existing.issue.Description) == "" && strings.TrimSpace(entry.issue.Description) != "" {
 		existing.issue.Description = entry.issue.Description
 	}
-	if len(existing.issue.Comments) == 0 && len(entry.issue.Comments) > 0 {
+	if len(entry.issue.Comments) > len(existing.issue.Comments) {
 		existing.issue.Comments = entry.issue.Comments
 	}
 	if len(existing.issue.Labels) == 0 && len(entry.issue.Labels) > 0 {

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -174,7 +175,7 @@ type linearDocSource struct {
 	docs   []linear.LinearDocument
 }
 
-func linearDocSources(ic linear.IssueContext) []linearDocSource {
+func linearDocSources(ic linear.IssueContext, included ...linear.IssueContext) []linearDocSource {
 	ownID := cmp.Or(strings.TrimSpace(ic.Issue.Identifier), strings.TrimSpace(ic.Issue.ID))
 	sources := []linearDocSource{{source: ownID, docs: ic.Documents}}
 	if ic.Epic != nil {
@@ -189,10 +190,19 @@ func linearDocSources(ic linear.IssueContext) []linearDocSource {
 			docs:   ic.Parent.Documents,
 		})
 	}
+	for _, inc := range included {
+		if len(inc.Documents) == 0 {
+			continue
+		}
+		sources = append(sources, linearDocSource{
+			source: cmp.Or(strings.TrimSpace(inc.Issue.Identifier), strings.TrimSpace(inc.Issue.ID)),
+			docs:   inc.Documents,
+		})
+	}
 	return sources
 }
 
-func collectLinearDocuments(ic linear.IssueContext, maxDocs int) ([]collectedLinearDoc, map[string][]byte) {
+func collectLinearDocuments(ic linear.IssueContext, maxDocs int, included ...linear.IssueContext) ([]collectedLinearDoc, map[string][]byte) {
 	if maxDocs <= 0 {
 		return nil, nil
 	}
@@ -202,7 +212,7 @@ func collectLinearDocuments(ic linear.IssueContext, maxDocs int) ([]collectedLin
 		collected []collectedLinearDoc
 		files     map[string][]byte
 	)
-	for _, src := range linearDocSources(ic) {
+	for _, src := range linearDocSources(ic, included...) {
 		for _, doc := range src.docs {
 			if len(collected) >= maxDocs {
 				return collected, files
@@ -312,7 +322,7 @@ func renderLinearDocumentMarkdown(doc linear.LinearDocument, sourceIssue string)
 	return TruncateText(b.String(), MaxLinearDocumentFileBytes)
 }
 
-func collectExternalLinearAttachments(ic linear.IssueContext) []externalLinearAttachment {
+func collectExternalLinearAttachments(ic linear.IssueContext, included ...linear.IssueContext) []externalLinearAttachment {
 	type attSource struct {
 		source      string
 		attachments []linear.IssueAttachment
@@ -329,6 +339,15 @@ func collectExternalLinearAttachments(ic linear.IssueContext) []externalLinearAt
 		sources = append(sources, attSource{
 			source:      cmp.Or(strings.TrimSpace(ic.Parent.Identifier), strings.TrimSpace(ic.Parent.ID)),
 			attachments: ic.Parent.Attachments,
+		})
+	}
+	for _, inc := range included {
+		if len(inc.Attachments) == 0 {
+			continue
+		}
+		sources = append(sources, attSource{
+			source:      cmp.Or(strings.TrimSpace(inc.Issue.Identifier), strings.TrimSpace(inc.Issue.ID)),
+			attachments: inc.Attachments,
 		})
 	}
 
@@ -355,7 +374,7 @@ func collectExternalLinearAttachments(ic linear.IssueContext) []externalLinearAt
 	return out
 }
 
-func collectLinearUploadCandidates(ic linear.IssueContext, docs []collectedLinearDoc) []linearUploadCandidate {
+func collectLinearUploadCandidates(ic linear.IssueContext, docs []collectedLinearDoc, included ...linear.IssueContext) []linearUploadCandidate {
 	seen := make(map[string]struct{})
 	var out []linearUploadCandidate
 	addURL := func(rawURL, nameHint, source string) {
@@ -408,6 +427,9 @@ func collectLinearUploadCandidates(ic linear.IssueContext, docs []collectedLinea
 	}
 	if ic.Parent != nil {
 		addFromRelated(*ic.Parent)
+	}
+	for _, inc := range included {
+		addFromRelated(includedIssueToRelated(inc))
 	}
 	for _, rel := range ic.Related {
 		addFromRelated(rel)
@@ -746,18 +768,40 @@ func FormatLinearContextIndex(
 	attachments []MaterializedLinearAttachment,
 	skipped []SkippedLinearAttachment,
 ) string {
+	return formatLinearContextIndexWithIncluded(ic, nil, nil, docs, attachments, skipped)
+}
+
+func formatLinearContextIndexWithIncluded(
+	ic linear.IssueContext,
+	included []linear.IssueContext,
+	skippedIncluded []SkippedIncludedIssue,
+	docs []MaterializedLinearDoc,
+	attachments []MaterializedLinearAttachment,
+	skipped []SkippedLinearAttachment,
+) string {
 	var sections []string
 
 	if related := formatRelatedIssuesSection(ic); related != "" {
 		sections = append(sections, related)
 	}
-	if docSec := formatLinearDocsSection(docs, ic.DocumentsTruncated, ic.DocumentWarnings); docSec != "" {
+	if skippedSec := formatSkippedIncludedIssuesList(skippedIncluded); skippedSec != "" {
+		sections = append(sections, "### Skipped Bundled Issue Directives\n"+skippedSec)
+	}
+	docsTruncated := ic.DocumentsTruncated
+	attTruncated := ic.AttachmentsTruncated
+	docWarnings := slices.Clone(ic.DocumentWarnings)
+	for _, inc := range included {
+		docsTruncated = docsTruncated || inc.DocumentsTruncated
+		attTruncated = attTruncated || inc.AttachmentsTruncated
+		docWarnings = append(docWarnings, inc.DocumentWarnings...)
+	}
+	if docSec := formatLinearDocsSection(docs, docsTruncated, docWarnings); docSec != "" {
 		sections = append(sections, docSec)
 	}
-	if attSec := formatLinearAttachmentsSection(attachments, skipped, ic.AttachmentsTruncated); attSec != "" {
+	if attSec := formatLinearAttachmentsSection(attachments, skipped, attTruncated); attSec != "" {
 		sections = append(sections, attSec)
 	}
-	if extSec := formatExternalAttachmentsSection(collectExternalLinearAttachments(ic)); extSec != "" {
+	if extSec := formatExternalAttachmentsSection(collectExternalLinearAttachments(ic, included...)); extSec != "" {
 		sections = append(sections, extSec)
 	}
 	return strings.Join(sections, "\n\n")

@@ -98,7 +98,8 @@ func handleBugIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workfl
 	if err != nil {
 		return workflowrt.DevFlowState{}, err
 	}
-	if err := hydrateBugLinearIssue(ctx, codeRT, &state); err != nil {
+	admittedIncluded, err := hydrateBugLinearIssue(ctx, codeRT, &state)
+	if err != nil {
 		return workflowrt.DevFlowState{}, err
 	}
 
@@ -131,6 +132,7 @@ func handleBugIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workfl
 		return state, fmt.Errorf("intake: move linear issue to In Progress: %w", err)
 	}
 	state.Trace = append(state.Trace, "linear:In Progress")
+	codeRT.MirrorIncludedIssuesOnIntake(ctx, &state, admittedIncluded)
 	return state, nil
 }
 
@@ -265,6 +267,7 @@ func escalateBugReproGate(
 	if gate.Action == "abort" {
 		_ = codeRT.MoveLinear(ctx, state.IssueID, "Canceled", "Hatchery Bug Reproducer", formatBugReproAbortComment(gate.Feedback))
 		state.Trace = append(state.Trace, "linear:Canceled")
+		codeRT.RollbackIncludedIssues(ctx, state, "bug reproduction aborted")
 		return "", fmt.Errorf("bug-flow aborted at reproduce gate: %s", cmp.Or(strings.TrimSpace(gate.Feedback), "operator aborted"))
 	}
 	if err := codeRT.MoveLinear(ctx, state.IssueID, "In Progress", "Hatchery Bug Reproducer", "Resuming bug reproduction with operator guidance."); err != nil {
@@ -688,6 +691,7 @@ func HandleBugConclude(ctx hatchet.Context, raw workflowrt.DevFlowInput, parent 
 	if err := rt.MoveLinear(ctx, state.IssueID, "Testing", "Hatchery Concluder", state.Report); err != nil {
 		return state, fmt.Errorf("conclude: move issue to Testing: %w", err)
 	}
+	rt.ConcludeIncludedIssues(ctx, &state, "Testing", "Hatchery Concluder")
 	if !state.SkipLinear {
 		workflowrt.MaybeTriggerEpicBugVerification(ctx, rt, state.IssueID, state.Repo)
 	}
