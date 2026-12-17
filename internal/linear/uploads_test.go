@@ -257,8 +257,8 @@ func TestClient_DownloadUpload_ErrorsAndSizeCap(t *testing.T) {
 	if _, _, err := client.DownloadUpload(context.Background(), "https://uploads.linear.app/org-1/oversize.pdf", 0); err == nil {
 		t.Fatal("expected error for zero maxBytes")
 	}
-	if _, _, err := client.DownloadUpload(context.Background(), "https://uploads.linear.app/org-1/oversize.pdf", 100); err == nil || !strings.Contains(err.Error(), "exceeds 100 byte limit") {
-		t.Fatalf("expected oversize error, got %v", err)
+	if _, _, err := client.DownloadUpload(context.Background(), "https://uploads.linear.app/org-1/oversize.pdf", 100); err == nil || !errors.Is(err, ErrUploadTooLarge) {
+		t.Fatalf("expected ErrUploadTooLarge, got %v", err)
 	}
 	if _, _, err := client.DownloadUpload(context.Background(), "https://uploads.linear.app/org-1/not-found.pdf", 100); err == nil || !strings.Contains(err.Error(), "HTTP 404") {
 		t.Fatalf("expected HTTP 404 error, got %v", err)
@@ -267,3 +267,71 @@ func TestClient_DownloadUpload_ErrorsAndSizeCap(t *testing.T) {
 		t.Fatalf("expected network error, got %v", err)
 	}
 }
+
+func TestClient_DownloadUpload_EarlyContentLengthAnd401Cooldown(t *testing.T) {
+	t.Run("rejects early on Content-Length exceeding maxBytes without reading body", func(t *testing.T) {
+		bodyRead := false
+		client, _ := NewClient(ClientConfig{
+			TokenSource: &rotatingTokenSource{tokens: []string{"tok"}},
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						ContentLength: 5000,
+						Header:        make(http.Header),
+						Body: io.NopCloser(readerFunc(func(_ []byte) (int, error) {
+							bodyRead = true
+							return 0, io.EOF
+						})),
+						Request: r,
+					}, nil
+				}),
+			},
+		})
+		_, _, err := client.DownloadUpload(context.Background(), "https://uploads.linear.app/org/large.pdf", 100)
+		if !errors.Is(err, ErrUploadTooLarge) {
+			t.Fatalf("err = %v, want ErrUploadTooLarge", err)
+		}
+		if bodyRead {
+			t.Fatal("expected body not to be read when Content-Length exceeds maxBytes")
+		}
+	})
+
+	t.Run("caps 401 OAuth token invalidations within cooldown window", func(t *testing.T) {
+		tokens := &rotatingTokenSource{tokens: []string{"t1", "t2", "t3", "t4"}}
+		httpCalls := 0
+		client, _ := NewClient(ClientConfig{
+			TokenSource: tokens,
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					httpCalls++
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("unauthorized")),
+						Request:    r,
+					}, nil
+				}),
+			},
+		})
+
+		// First call gets 401 -> invalidates once and retries once (2 HTTP calls).
+		_, _, err1 := client.DownloadUpload(context.Background(), "https://uploads.linear.app/foreign/a.pdf", 1024)
+		if !errors.Is(err1, ErrUploadUnauthorized) {
+			t.Fatalf("err1 = %v, want ErrUploadUnauthorized", err1)
+		}
+		// Second & third calls inside cooldown get 401 -> do NOT invalidate/retry again (1 HTTP call each).
+		_, _, err2 := client.DownloadUpload(context.Background(), "https://uploads.linear.app/foreign/b.pdf", 1024)
+		_, _, err3 := client.DownloadUpload(context.Background(), "https://uploads.linear.app/foreign/c.pdf", 1024)
+		if !errors.Is(err2, ErrUploadUnauthorized) || !errors.Is(err3, ErrUploadUnauthorized) {
+			t.Fatalf("err2=%v err3=%v, want ErrUploadUnauthorized", err2, err3)
+		}
+		if httpCalls != 4 {
+			t.Fatalf("httpCalls = %d, want 4 (2 on first call + 1 each on cooled-down calls)", httpCalls)
+		}
+	})
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

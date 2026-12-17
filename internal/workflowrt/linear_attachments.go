@@ -14,38 +14,27 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"hatchery/internal/linear"
+	"hatchery/internal/microvm"
 )
 
 const (
-	linearContextDocsSubdir        = "docs"
-	linearContextAttachmentsSubdir = "attachments"
-	MaxLinearAttachmentFileBytes   = 10 << 20
-	MaxLinearAttachmentsTotalBytes = 25 << 20
-	MaxLinearAttachmentCount       = 20
-	MaxLinearDocumentFileBytes     = 256 << 10
-	maxLinearSlugLen               = 64
+	linearContextDocsSubdir                 = microvm.LinearContextDocsSubdir
+	linearContextAttachmentsSubdir          = microvm.LinearContextAttachmentsSubdir
+	MaxLinearAttachmentFileBytes            = 10 << 20
+	MaxLinearAttachmentsTotalBytes          = 25 << 20
+	MaxLinearAttachmentCount                = 20
+	MaxLinearDocumentFileBytes              = 256 << 10
+	DefaultLinearAttachmentsDownloadTimeout = 2 * time.Minute
+	maxLinearSlugLen                        = 64
 )
 
 var (
-	linearUploadURLRe = regexp.MustCompile("(?i)https://uploads\\.linear\\.app(?::443)?/[^\\s<>'\"`]+")
-
-	allowedLinearAttachmentExts = map[string]string{
-		".pdf":  "application/pdf",
-		".png":  "image/png",
-		".jpg":  "image/jpeg",
-		".jpeg": "image/jpeg",
-		".webp": "image/webp",
-		".gif":  "image/gif",
-		".svg":  "image/svg+xml",
-		".md":   "text/markdown",
-		".txt":  "text/plain",
-		".csv":  "text/csv",
-		".json": "application/json",
-		".yaml": "application/yaml",
-		".yml":  "application/yaml",
-	}
+	linearUploadURLRe                = regexp.MustCompile("(?i)https://uploads\\.linear\\.app(?::443)?/[^\\s<>'\"`]+")
+	opaqueUUIDStemRe                 = regexp.MustCompile("(?i)^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$")
+	linearAttachmentsDownloadTimeout = DefaultLinearAttachmentsDownloadTimeout
 
 	mimeToLinearAttachmentExt = map[string]string{
 		"application/pdf":    ".pdf",
@@ -119,6 +108,13 @@ type collectedLinearDoc struct {
 	content string
 }
 
+type linearAttachmentDownloadBudget struct {
+	MaxCount      int
+	MaxFileBytes  int64
+	MaxTotalBytes int64
+	BudgetLabel   string
+}
+
 // ExtractLinearUploadURLs extracts unique, validated https://uploads.linear.app/... URLs
 // from Markdown or plain text in deterministic first-seen order.
 func ExtractLinearUploadURLs(text string) []string {
@@ -146,7 +142,7 @@ func trimTrailingURLPunctuation(raw string) string {
 	for len(raw) > 0 {
 		last := raw[len(raw)-1]
 		switch last {
-		case '.', ',', ';', ':', '!', '?':
+		case '.', ',', ';', ':', '!', '?', '*', '~', '_':
 			raw = raw[:len(raw)-1]
 		case ')':
 			if strings.Count(raw, "(") < strings.Count(raw, ")") {
@@ -432,17 +428,32 @@ func stripURLFragment(rawURL string) string {
 	return u.String()
 }
 
+func normalizeDownloadBudget(budget linearAttachmentDownloadBudget) (int, int64, int64) {
+	limitCount := max(min(budget.MaxCount, MaxLinearAttachmentCount), 0)
+	maxFileBytes := budget.MaxFileBytes
+	if maxFileBytes <= 0 || maxFileBytes > MaxLinearAttachmentFileBytes {
+		maxFileBytes = MaxLinearAttachmentFileBytes
+	}
+	maxTotalBytes := budget.MaxTotalBytes
+	if maxTotalBytes <= 0 || maxTotalBytes > MaxLinearAttachmentsTotalBytes {
+		maxTotalBytes = MaxLinearAttachmentsTotalBytes
+	}
+	return limitCount, maxFileBytes, maxTotalBytes
+}
+
 func downloadLinearAttachments(
 	ctx context.Context,
 	downloader linearUploadDownloader,
 	candidates []linearUploadCandidate,
-	maxCount int,
+	budget linearAttachmentDownloadBudget,
 	logFn func(string),
 ) ([]MaterializedLinearAttachment, []SkippedLinearAttachment, map[string][]byte) {
 	if len(candidates) == 0 || downloader == nil {
 		return nil, nil, nil
 	}
-	limitCount := max(min(maxCount, MaxLinearAttachmentCount), 0)
+	limitCount, maxFileBytes, maxTotalBytes := normalizeDownloadBudget(budget)
+	dlCtx, cancel := context.WithTimeout(ctx, linearAttachmentsDownloadTimeout)
+	defer cancel()
 
 	usedNames := make(map[string]struct{})
 	files := make(map[string][]byte)
@@ -451,83 +462,127 @@ func downloadLinearAttachments(
 		skipped    []SkippedLinearAttachment
 		totalBytes int64
 	)
-	recordSkip := func(c linearUploadCandidate, reason string) {
-		label := candidateDisplayLabel(c)
-		skipped = append(skipped, SkippedLinearAttachment{
-			Label:       label,
-			SourceIssue: c.SourceIssue,
-			URL:         c.URL,
-			Reason:      reason,
-		})
-		if logFn != nil {
-			logFn(fmt.Sprintf("[linear] skipped attachment %q (%s): %s", label, c.SourceIssue, reason))
-		}
-	}
 
 	for _, c := range candidates {
-		rawBase := urlPathBasename(c.URL)
-		urlExt := strings.ToLower(path.Ext(rawBase))
-		if isDisallowedExplicitExt(urlExt) {
-			recordSkip(c, fmt.Sprintf("unsupported file extension %q", urlExt))
+		att, relPath, data, skipReason := downloadSingleLinearAttachment(
+			dlCtx, downloader, c, len(downloaded), limitCount, maxFileBytes, maxTotalBytes, totalBytes, budget.BudgetLabel, usedNames,
+		)
+		if skipReason != "" {
+			label := candidateDisplayLabel(c)
+			skipped = append(skipped, SkippedLinearAttachment{
+				Label:       label,
+				SourceIssue: c.SourceIssue,
+				URL:         c.URL,
+				Reason:      skipReason,
+			})
+			if logFn != nil {
+				logFn(fmt.Sprintf("[linear] skipped attachment %q (%s): %s", label, c.SourceIssue, skipReason))
+			}
 			continue
 		}
-		if len(downloaded) >= limitCount {
-			recordSkip(c, fmt.Sprintf("max attachment count (%d) reached", limitCount))
-			continue
-		}
-		remaining := int64(MaxLinearAttachmentsTotalBytes) - totalBytes
-		if remaining <= 0 {
-			recordSkip(c, fmt.Sprintf("total attachment size cap (%s) reached", formatHumanByteSize(MaxLinearAttachmentsTotalBytes)))
-			continue
-		}
-
-		perReqCap := min(int64(MaxLinearAttachmentFileBytes), remaining)
-		data, headerCT, err := downloader.DownloadUpload(ctx, c.URL, perReqCap)
-		if err != nil {
-			recordSkip(c, classifyDownloadError(err, perReqCap, remaining))
-			continue
-		}
-		if len(data) == 0 {
-			recordSkip(c, "empty attachment body")
-			continue
-		}
-
-		ext, mimeType, ok := resolveAttachmentExtAndMIME(urlExt, c.NameHint, headerCT, data)
-		if !ok {
-			ctLabel := cmp.Or(normalizeMediaType(headerCT), "unknown")
-			recordSkip(c, fmt.Sprintf("unsupported content type %q", ctLabel))
-			continue
-		}
-
-		filename := uniqueLinearAttachmentFilename(rawBase, c.NameHint, ext, c.URL, usedNames)
-		relPath := linearContextAttachmentsSubdir + "/" + filename
-		if !IsSafeLinearContextFilename(relPath) {
-			recordSkip(c, "unsafe sanitized attachment filename")
-			continue
-		}
-
 		files[relPath] = data
-		totalBytes += int64(len(data))
-		downloaded = append(downloaded, MaterializedLinearAttachment{
-			Filename:    filename,
-			ContentType: mimeType,
-			SizeBytes:   int64(len(data)),
-			SourceIssue: c.SourceIssue,
-			URL:         c.URL,
-		})
+		totalBytes += att.SizeBytes
+		downloaded = append(downloaded, att)
 	}
 	return downloaded, skipped, files
 }
 
-func classifyDownloadError(err error, perReqCap, remaining int64) string {
-	msg := err.Error()
-	if strings.Contains(msg, "byte limit") {
-		if remaining < MaxLinearAttachmentFileBytes && perReqCap == remaining {
-			return fmt.Sprintf("exceeds remaining total attachment budget (%s cap)", formatHumanByteSize(MaxLinearAttachmentsTotalBytes))
-		}
-		return fmt.Sprintf("exceeds per-file limit (%s)", formatHumanByteSize(MaxLinearAttachmentFileBytes))
+func downloadSingleLinearAttachment(
+	dlCtx context.Context,
+	downloader linearUploadDownloader,
+	c linearUploadCandidate,
+	downloadedCount, limitCount int,
+	maxFileBytes, maxTotalBytes, totalBytes int64,
+	budgetLabel string,
+	usedNames map[string]struct{},
+) (MaterializedLinearAttachment, string, []byte, string) {
+	if dlCtx.Err() != nil {
+		return MaterializedLinearAttachment{}, "", nil, "download time budget exceeded"
 	}
-	return fmt.Sprintf("download failed: %s", TruncateText(strings.TrimSpace(msg), 160))
+	rawBase := urlPathBasename(c.URL)
+	urlExt := strings.ToLower(path.Ext(rawBase))
+	if isDisallowedExplicitExt(urlExt) {
+		return MaterializedLinearAttachment{}, "", nil, fmt.Sprintf("unsupported file extension %q", urlExt)
+	}
+	if downloadedCount >= limitCount {
+		return MaterializedLinearAttachment{}, "", nil, fmt.Sprintf("max attachment count (%d) reached", limitCount)
+	}
+	remaining := maxTotalBytes - totalBytes
+	if remaining <= 0 {
+		return MaterializedLinearAttachment{}, "", nil, fmt.Sprintf("exceeds %s", cmp.Or(budgetLabel, formatHumanByteSize(maxTotalBytes)+" cap"))
+	}
+
+	perReqCap := min(maxFileBytes, remaining)
+	data, headerCT, err := downloader.DownloadUpload(dlCtx, c.URL, perReqCap)
+	if err != nil {
+		return MaterializedLinearAttachment{}, "", nil, classifyDownloadError(err, perReqCap, maxFileBytes, maxTotalBytes, budgetLabel)
+	}
+	if len(data) == 0 {
+		return MaterializedLinearAttachment{}, "", nil, "empty attachment body"
+	}
+
+	ext, mimeType, skipReason := resolveAndValidateAttachment(urlExt, c.NameHint, headerCT, data)
+	if skipReason != "" {
+		return MaterializedLinearAttachment{}, "", nil, skipReason
+	}
+
+	filename := uniqueLinearAttachmentFilename(rawBase, c.NameHint, ext, c.URL, usedNames)
+	relPath := linearContextAttachmentsSubdir + "/" + filename
+	if !IsSafeLinearContextFilename(relPath) {
+		return MaterializedLinearAttachment{}, "", nil, "unsafe sanitized attachment filename"
+	}
+	return MaterializedLinearAttachment{
+		Filename:    filename,
+		ContentType: mimeType,
+		SizeBytes:   int64(len(data)),
+		SourceIssue: c.SourceIssue,
+		URL:         c.URL,
+	}, relPath, data, ""
+}
+
+func resolveAndValidateAttachment(urlExt, nameHint, headerCT string, data []byte) (string, string, string) {
+	ext, mimeType, ok := resolveAttachmentExtAndMIME(urlExt, nameHint, headerCT, data)
+	if !ok {
+		ctLabel := cmp.Or(normalizeMediaType(headerCT), "unknown")
+		return "", "", fmt.Sprintf("unsupported content type %q", ctLabel)
+	}
+	if !matchesExpectedBinaryMagic(ext, data) {
+		return "", "", fmt.Sprintf("file content does not match %s format", ext)
+	}
+	return ext, mimeType, ""
+}
+
+func matchesExpectedBinaryMagic(ext string, data []byte) bool {
+	switch ext {
+	case ".pdf":
+		return bytes.HasPrefix(data, []byte("%PDF-"))
+	case ".png":
+		return bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	case ".jpg", ".jpeg":
+		return len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff
+	case ".gif":
+		return bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a"))
+	case ".webp":
+		return len(data) >= 12 && bytes.Equal(data[0:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP"))
+	default:
+		return true
+	}
+}
+
+func classifyDownloadError(err error, perReqCap, maxFileBytes, maxTotalBytes int64, budgetLabel string) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "download time budget exceeded"
+	}
+	if errors.Is(err, linear.ErrUploadTooLarge) {
+		if perReqCap < maxFileBytes {
+			return fmt.Sprintf("exceeds remaining %s", cmp.Or(budgetLabel, formatHumanByteSize(maxTotalBytes)+" total cap"))
+		}
+		if budgetLabel != "" && maxFileBytes < MaxLinearAttachmentFileBytes {
+			return fmt.Sprintf("exceeds %s", budgetLabel)
+		}
+		return fmt.Sprintf("exceeds per-file limit (%s)", formatHumanByteSize(maxFileBytes))
+	}
+	return fmt.Sprintf("download failed: %s", TruncateText(strings.TrimSpace(err.Error()), 160))
 }
 
 func candidateDisplayLabel(c linearUploadCandidate) string {
@@ -559,7 +614,7 @@ func isDisallowedExplicitExt(ext string) bool {
 	if ext == "" {
 		return false
 	}
-	if _, ok := allowedLinearAttachmentExts[ext]; ok {
+	if _, ok := microvm.LinearAttachmentAllowedExtMIME(ext); ok {
 		return false
 	}
 	return isLikelyFileExt(ext)
@@ -579,7 +634,7 @@ func isLikelyFileExt(ext string) bool {
 
 func resolveAttachmentExtAndMIME(urlExt, nameHint, headerContentType string, data []byte) (string, string, bool) {
 	normHeader := normalizeMediaType(headerContentType)
-	if defaultMIME, ok := allowedLinearAttachmentExts[urlExt]; ok {
+	if defaultMIME, ok := microvm.LinearAttachmentAllowedExtMIME(urlExt); ok {
 		if normHeader != "" && normHeader != "application/octet-stream" {
 			return urlExt, normHeader, true
 		}
@@ -587,7 +642,7 @@ func resolveAttachmentExtAndMIME(urlExt, nameHint, headerContentType string, dat
 	}
 
 	hintExt := strings.ToLower(path.Ext(strings.TrimSpace(nameHint)))
-	if hintMIME, ok := allowedLinearAttachmentExts[hintExt]; ok {
+	if hintMIME, ok := microvm.LinearAttachmentAllowedExtMIME(hintExt); ok {
 		if normHeader == "" || normHeader == "application/octet-stream" || normHeader == "text/plain" {
 			return hintExt, hintMIME, true
 		}
@@ -621,13 +676,11 @@ func normalizeMediaType(raw string) string {
 }
 
 func uniqueLinearAttachmentFilename(rawBase, nameHint, ext, rawURL string, used map[string]struct{}) string {
-	sourceName := rawBase
-	if sourceName == "" {
-		sourceName = nameHint
-	}
-	stemRaw := strings.TrimSuffix(sourceName, path.Ext(sourceName))
-	if stemRaw == "" && nameHint != "" {
-		stemRaw = strings.TrimSuffix(nameHint, path.Ext(nameHint))
+	urlStem := strings.TrimSuffix(rawBase, path.Ext(rawBase))
+	hintStem := strings.TrimSuffix(strings.TrimSpace(nameHint), path.Ext(strings.TrimSpace(nameHint)))
+	stemRaw := urlStem
+	if (stemRaw == "" || opaqueUUIDStemRe.MatchString(stemRaw)) && hintStem != "" {
+		stemRaw = hintStem
 	}
 	stem := sanitizeLinearSlug(stemRaw)
 	if stem == "" {
@@ -698,10 +751,10 @@ func FormatLinearContextIndex(
 	if related := formatRelatedIssuesSection(ic); related != "" {
 		sections = append(sections, related)
 	}
-	if docSec := formatLinearDocsSection(docs); docSec != "" {
+	if docSec := formatLinearDocsSection(docs, ic.DocumentsTruncated, ic.DocumentWarnings); docSec != "" {
 		sections = append(sections, docSec)
 	}
-	if attSec := formatLinearAttachmentsSection(attachments, skipped); attSec != "" {
+	if attSec := formatLinearAttachmentsSection(attachments, skipped, ic.AttachmentsTruncated); attSec != "" {
 		sections = append(sections, attSec)
 	}
 	if extSec := formatExternalAttachmentsSection(collectExternalLinearAttachments(ic)); extSec != "" {
@@ -710,67 +763,104 @@ func FormatLinearContextIndex(
 	return strings.Join(sections, "\n\n")
 }
 
-func formatLinearDocsSection(docs []MaterializedLinearDoc) string {
-	if len(docs) == 0 {
+func formatLinearDocsSection(docs []MaterializedLinearDoc, truncated bool, warnings []string) string {
+	var parts []string
+	if len(docs) > 0 {
+		var b strings.Builder
+		fmt.Fprintf(&b, "Full Linear Documents are saved locally under `%s/%s/` — read them directly for full product specs and architectural notes.", LinearContextDirPath, linearContextDocsSubdir)
+		for _, doc := range docs {
+			b.WriteByte('\n')
+			b.WriteString(formatSingleLinearDocLine(doc))
+		}
+		parts = append(parts, b.String())
+	}
+	if truncated {
+		parts = append(parts, "_Note: Additional Linear Documents exist beyond the fetched page limit._")
+	}
+	if len(warnings) > 0 {
+		var b strings.Builder
+		b.WriteString("Documents with fetch warnings:")
+		for _, w := range warnings {
+			fmt.Fprintf(&b, "\n- %s", w)
+		}
+		parts = append(parts, b.String())
+	}
+	if len(parts) == 0 {
 		return ""
 	}
+	return "### Linear Documents\n" + strings.Join(parts, "\n\n")
+}
+
+func formatSingleLinearDocLine(doc MaterializedLinearDoc) string {
 	var b strings.Builder
-	b.WriteString("### Linear Documents\n")
-	fmt.Fprintf(&b, "Full Linear Documents are saved locally under `%s/%s/` — read them directly for full product specs and architectural notes.", LinearContextDirPath, linearContextDocsSubdir)
-	for _, doc := range docs {
-		fmt.Fprintf(&b, "\n- **%s**", doc.Title)
-		var meta []string
-		if doc.SourceIssue != "" {
-			meta = append(meta, fmt.Sprintf("from `%s`", doc.SourceIssue))
-		}
-		if ts := formatLinearTimestamp(doc.UpdatedAt); ts != "" {
-			meta = append(meta, "updated "+ts)
-		}
-		if len(meta) > 0 {
-			fmt.Fprintf(&b, " (%s)", strings.Join(meta, ", "))
-		}
-		fmt.Fprintf(&b, " — `%s/%s/%s`", LinearContextDirPath, linearContextDocsSubdir, doc.Filename)
-		if doc.URL != "" {
-			fmt.Fprintf(&b, " ([Linear](%s))", doc.URL)
-		}
+	fmt.Fprintf(&b, "- **%s**", doc.Title)
+	var meta []string
+	if doc.SourceIssue != "" {
+		meta = append(meta, fmt.Sprintf("from `%s`", doc.SourceIssue))
+	}
+	if ts := formatLinearTimestamp(doc.UpdatedAt); ts != "" {
+		meta = append(meta, "updated "+ts)
+	}
+	if len(meta) > 0 {
+		fmt.Fprintf(&b, " (%s)", strings.Join(meta, ", "))
+	}
+	fmt.Fprintf(&b, " — `%s/%s/%s`", LinearContextDirPath, linearContextDocsSubdir, doc.Filename)
+	if doc.URL != "" {
+		fmt.Fprintf(&b, " ([Linear](%s))", doc.URL)
 	}
 	return b.String()
 }
 
-func formatLinearAttachmentsSection(attachments []MaterializedLinearAttachment, skipped []SkippedLinearAttachment) string {
-	if len(attachments) == 0 && len(skipped) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("### Attached Files\n")
+func formatLinearAttachmentsSection(
+	attachments []MaterializedLinearAttachment,
+	skipped []SkippedLinearAttachment,
+	truncated bool,
+) string {
+	var parts []string
 	if len(attachments) > 0 {
+		var b strings.Builder
 		fmt.Fprintf(&b, "Raw Linear attachments are saved locally at full fidelity under `%s/%s/` — `.pdf` and image attachments are full-fidelity raw files; multimodal agents MUST inspect them directly with `read_file` (do NOT run `cat`/`strings` or ad-hoc lossy text-extraction scripts on binary PDFs) and capture all relevant requirements and visual details into OpenSpec artifacts and implementation.", LinearContextDirPath, linearContextAttachmentsSubdir)
 		for _, att := range attachments {
-			var meta []string
-			if att.ContentType != "" {
-				meta = append(meta, fmt.Sprintf("`%s`", att.ContentType))
-			}
-			meta = append(meta, formatHumanByteSize(att.SizeBytes))
-			if att.SourceIssue != "" {
-				meta = append(meta, fmt.Sprintf("from `%s`", att.SourceIssue))
-			}
-			fmt.Fprintf(&b, "\n- `%s` (%s) — `%s/%s/%s`", att.Filename, strings.Join(meta, ", "), LinearContextDirPath, linearContextAttachmentsSubdir, att.Filename)
+			b.WriteByte('\n')
+			b.WriteString(formatSingleLinearAttachmentLine(att))
 		}
+		parts = append(parts, b.String())
 	}
 	if len(skipped) > 0 {
-		if len(attachments) > 0 {
-			b.WriteString("\n\n")
-		}
+		var b strings.Builder
 		b.WriteString("Skipped attachments (not downloaded):")
 		for _, s := range skipped {
-			if s.SourceIssue != "" {
-				fmt.Fprintf(&b, "\n- `%s` (from `%s`): %s", s.Label, s.SourceIssue, s.Reason)
-			} else {
-				fmt.Fprintf(&b, "\n- `%s`: %s", s.Label, s.Reason)
-			}
+			b.WriteByte('\n')
+			b.WriteString(formatSingleSkippedAttachmentLine(s))
 		}
+		parts = append(parts, b.String())
 	}
-	return b.String()
+	if truncated {
+		parts = append(parts, "_Note: Additional issue attachments exist in Linear beyond the fetched page limit._")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "### Attached Files\n" + strings.Join(parts, "\n\n")
+}
+
+func formatSingleLinearAttachmentLine(att MaterializedLinearAttachment) string {
+	var meta []string
+	if att.ContentType != "" {
+		meta = append(meta, fmt.Sprintf("`%s`", att.ContentType))
+	}
+	meta = append(meta, formatHumanByteSize(att.SizeBytes))
+	if att.SourceIssue != "" {
+		meta = append(meta, fmt.Sprintf("from `%s`", att.SourceIssue))
+	}
+	return fmt.Sprintf("- `%s` (%s) — `%s/%s/%s`", att.Filename, strings.Join(meta, ", "), LinearContextDirPath, linearContextAttachmentsSubdir, att.Filename)
+}
+
+func formatSingleSkippedAttachmentLine(s SkippedLinearAttachment) string {
+	if s.SourceIssue != "" {
+		return fmt.Sprintf("- `%s` (from `%s`): %s", s.Label, s.SourceIssue, s.Reason)
+	}
+	return fmt.Sprintf("- `%s`: %s", s.Label, s.Reason)
 }
 
 func formatExternalAttachmentsSection(exts []externalLinearAttachment) string {

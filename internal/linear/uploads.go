@@ -12,9 +12,17 @@ import (
 )
 
 const (
-	linearUploadsHost            = "uploads.linear.app"
-	maxUploadDownloadRedirects   = 5
-	defaultUploadDownloadTimeout = 60 * time.Second
+	linearUploadsHost                   = "uploads.linear.app"
+	maxUploadDownloadRedirects          = 5
+	defaultUploadDownloadTimeout        = 60 * time.Second
+	defaultUploadAuthInvalidateCooldown = 30 * time.Second
+)
+
+var (
+	// ErrUploadTooLarge indicates a Linear upload exceeded the caller's maxBytes limit.
+	ErrUploadTooLarge = errors.New("linear: upload exceeds byte limit")
+	// ErrUploadUnauthorized indicates Linear rejected an upload download with HTTP 401.
+	ErrUploadUnauthorized = errors.New("linear: upload download unauthorized")
 )
 
 // ValidateLinearUploadURL validates that rawURL is an HTTPS URL hosted strictly on
@@ -53,9 +61,9 @@ func IsLinearUploadURL(rawURL string) bool {
 }
 
 // DownloadUpload fetches a private Linear-hosted file from https://uploads.linear.app/...
-// using the client's authenticated actor=app TokenSource (with 401 token invalidation retry),
-// strict HTTPS/same-host redirect checks to prevent SSRF and Bearer token leakage, and a
-// bounded per-file byte limit.
+// using the client's authenticated actor=app TokenSource (with cooldown-bounded 401 token
+// invalidation retry), strict HTTPS/same-host redirect checks to prevent SSRF and Bearer
+// token leakage, early Content-Length checks, and a bounded per-file byte limit.
 func (c *Client) DownloadUpload(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
 	parsed, err := ValidateLinearUploadURL(rawURL)
 	if err != nil {
@@ -71,7 +79,7 @@ func (c *Client) DownloadUpload(ctx context.Context, rawURL string, maxBytes int
 		return nil, "", err
 	}
 	if status == http.StatusUnauthorized {
-		if inv, ok := c.tokenSource.(InvalidatableTokenSource); ok {
+		if inv, ok := c.tokenSource.(InvalidatableTokenSource); ok && c.allowUploadAuthInvalidate() {
 			inv.Invalidate()
 			status, data, contentType, err = c.executeUploadDownload(ctx, downloadClient, parsed.String(), maxBytes)
 			if err != nil {
@@ -79,10 +87,28 @@ func (c *Client) DownloadUpload(ctx context.Context, rawURL string, maxBytes int
 			}
 		}
 	}
+	if status == http.StatusUnauthorized {
+		return nil, "", fmt.Errorf("%w (HTTP 401)", ErrUploadUnauthorized)
+	}
 	if status < http.StatusOK || status >= http.StatusMultipleChoices {
 		return nil, "", fmt.Errorf("linear: upload download returned HTTP %d", status)
 	}
 	return data, contentType, nil
+}
+
+func (c *Client) allowUploadAuthInvalidate() bool {
+	cooldown := c.uploadAuthInvalidateCooldown
+	if cooldown <= 0 {
+		cooldown = defaultUploadAuthInvalidateCooldown
+	}
+	now := time.Now()
+	c.uploadAuthMu.Lock()
+	defer c.uploadAuthMu.Unlock()
+	if !c.lastUploadAuthInvalidate.IsZero() && now.Sub(c.lastUploadAuthInvalidate) < cooldown {
+		return false
+	}
+	c.lastUploadAuthInvalidate = now
+	return true
 }
 
 func (c *Client) uploadDownloadHTTPClient() *http.Client {
@@ -132,13 +158,16 @@ func (c *Client) executeUploadDownload(
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return resp.StatusCode, nil, "", nil
 	}
+	if resp.ContentLength > maxBytes {
+		return resp.StatusCode, nil, "", fmt.Errorf("%w (%d > %d bytes)", ErrUploadTooLarge, resp.ContentLength, maxBytes)
+	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return resp.StatusCode, nil, "", fmt.Errorf("linear: read upload download body: %w", err)
 	}
 	if int64(len(data)) > maxBytes {
-		return resp.StatusCode, nil, "", fmt.Errorf("linear: upload exceeds %d byte limit", maxBytes)
+		return resp.StatusCode, nil, "", fmt.Errorf("%w (%d byte limit)", ErrUploadTooLarge, maxBytes)
 	}
 	return resp.StatusCode, data, strings.TrimSpace(resp.Header.Get("Content-Type")), nil
 }

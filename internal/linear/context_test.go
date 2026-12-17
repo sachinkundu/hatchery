@@ -10,10 +10,27 @@ import (
 )
 
 func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
+	var docQueries []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req graphQLRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Fatalf("decode graphql request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "query GetDocumentContent") {
+			id, _ := req.Variables["id"].(string)
+			docQueries = append(docQueries, id)
+			switch id {
+			case "doc-1":
+				_, _ = w.Write([]byte(`{"data":{"document":{"id":"doc-1","title":"Sync Queue PRD","content":"# Sync PRD\nDetails here.","url":"https://linear.app/team/document/sync-prd","updatedAt":"2026-12-12T05:00:00Z"}}}`))
+			case "pdoc-1":
+				_, _ = w.Write([]byte(`{"data":{"document":{"id":"pdoc-1","title":"Feature Spec","content":"Feature details","url":"https://linear.app/team/document/feat","updatedAt":"2026-12-11T08:00:00Z"}}}`))
+			case "edoc-1":
+				_, _ = w.Write([]byte(`{"data":{"document":{"id":"edoc-1","title":"Epic Architecture","content":"Epic RFC","url":"https://linear.app/team/document/epic","updatedAt":"2026-12-09T08:00:00Z"}}}`))
+			default:
+				_, _ = w.Write([]byte(`{"data":{"document":null}}`))
+			}
+			return
 		}
 		if !strings.Contains(req.Query, "query GetIssueContext") {
 			t.Fatalf("unexpected query: %s", req.Query)
@@ -21,7 +38,6 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 		if req.Variables["id"] != "SAC-500" {
 			t.Fatalf("unexpected id variable: %v", req.Variables["id"])
 		}
-		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"data": {
 				"issue": {
@@ -39,12 +55,14 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 						"nodes": [
 							{"id": "att-1", "title": "Figma Spec", "subtitle": "Checkout flow", "url": "https://www.figma.com/file/xyz"},
 							{"id": "att-2", "title": "Wireframe.pdf", "url": "https://uploads.linear.app/org/wireframe.pdf"}
-						]
+						],
+						"pageInfo": {"hasNextPage": true}
 					},
 					"documents": {
 						"nodes": [
-							{"id": "doc-1", "title": "Sync Queue PRD", "content": "# Sync PRD\nDetails here.", "url": "https://linear.app/team/document/sync-prd", "updatedAt": "2026-12-12T05:00:00Z"}
-						]
+							{"id": "doc-1", "title": "Sync Queue PRD", "url": "https://linear.app/team/document/sync-prd", "updatedAt": "2026-12-12T05:00:00Z"}
+						],
+						"pageInfo": {"hasNextPage": false}
 					},
 					"comments": {
 						"nodes": [
@@ -67,8 +85,9 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 						},
 						"documents": {
 							"nodes": [
-								{"id": "pdoc-1", "title": "Feature Spec", "content": "Feature details", "url": "https://linear.app/team/document/feat", "updatedAt": "2026-12-11T08:00:00Z"}
-							]
+								{"id": "pdoc-1", "title": "Feature Spec", "url": "https://linear.app/team/document/feat", "updatedAt": "2026-12-11T08:00:00Z"}
+							],
+							"pageInfo": {"hasNextPage": true}
 						},
 						"comments": {
 							"nodes": [
@@ -91,7 +110,7 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 							},
 							"documents": {
 								"nodes": [
-									{"id": "edoc-1", "title": "Epic Architecture", "content": "Epic RFC", "url": "https://linear.app/team/document/epic", "updatedAt": "2026-12-09T08:00:00Z"}
+									{"id": "edoc-1", "title": "Epic Architecture", "url": "https://linear.app/team/document/epic", "updatedAt": "2026-12-09T08:00:00Z"}
 								]
 							},
 							"comments": {
@@ -145,6 +164,12 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 	}
 	if len(got.Documents) != 1 || got.Documents[0].Title != "Sync Queue PRD" || got.Documents[0].Content != "# Sync PRD\nDetails here." {
 		t.Fatalf("unexpected issue documents: %+v", got.Documents)
+	}
+	if !got.AttachmentsTruncated || !got.DocumentsTruncated {
+		t.Fatalf("expected truncated flags propagated, got att=%v docs=%v", got.AttachmentsTruncated, got.DocumentsTruncated)
+	}
+	if len(docQueries) != 3 {
+		t.Fatalf("expected 3 secondary GetDocumentContent calls, got %v", docQueries)
 	}
 	if got.Parent == nil || got.Parent.Identifier != "SAC-490" || got.Parent.RelationKind != RelationParent {
 		t.Fatalf("unexpected parent: %+v", got.Parent)
@@ -287,5 +312,70 @@ func TestClient_GetIssueContext_ErrorsAndEdgeCases(t *testing.T) {
 	}
 	if got.Related[0].RelationKind != "similar" || got.Related[1].RelationKind != "inverse_custom" {
 		t.Fatalf("unexpected custom relation kinds: %+v", got.Related)
+	}
+}
+
+func TestClient_GraphQLResponseOverflowAndGracefulDocumentFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req graphQLRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(req.Query, "query GetDocumentContent") {
+			id, _ := req.Variables["id"].(string)
+			switch id {
+			case "doc-huge":
+				// Oversized GraphQL response > maxGraphQLResponseSize must trigger explicit overflow error
+				// and degrade gracefully in GetIssueContext without aborting intake.
+				_, _ = w.Write([]byte(`{"data":{"document":{"id":"doc-huge","content":"` + strings.Repeat("X", maxGraphQLResponseSize+128) + `"}}}`))
+			case "doc-ok":
+				_, _ = w.Write([]byte(`{"data":{"document":{"id":"doc-ok","title":"Healthy Doc","content":"Works cleanly"}}}`))
+			}
+			return
+		}
+		if req.Variables["id"] == "OVERFLOW-ISSUE" {
+			_, _ = w.Write([]byte(`{"data":{"issue":{"id":"big","description":"` + strings.Repeat("Y", maxGraphQLResponseSize+128) + `"}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"data": {
+				"issue": {
+					"id": "iss-doc",
+					"identifier": "SAC-DOC",
+					"title": "Doc resilience",
+					"documents": {
+						"nodes": [
+							{"id": "doc-huge", "title": "Giant RFC"},
+							{"id": "doc-ok", "title": "Healthy Doc"}
+						]
+					}
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(ClientConfig{
+		Endpoint:    srv.URL,
+		TokenSource: &rotatingTokenSource{tokens: []string{"tok"}},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// Oversized primary GraphQL response fails with explicit limit error (not opaque JSON EOF)
+	if _, err := client.GetIssueContext(context.Background(), "OVERFLOW-ISSUE"); err == nil || !strings.Contains(err.Error(), "exceeds") || !strings.Contains(err.Error(), "byte limit") {
+		t.Fatalf("expected explicit graphql response size limit error, got: %v", err)
+	}
+
+	// Oversized secondary document degrades gracefully into DocumentWarnings while healthy doc still hydrates
+	got, err := client.GetIssueContext(context.Background(), "SAC-DOC")
+	if err != nil {
+		t.Fatalf("GetIssueContext should degrade gracefully on oversized doc, got: %v", err)
+	}
+	if len(got.DocumentWarnings) != 1 || !strings.Contains(got.DocumentWarnings[0], "Giant RFC") || !strings.Contains(got.DocumentWarnings[0], "byte limit") {
+		t.Fatalf("expected DocumentWarnings for Giant RFC, got: %+v", got.DocumentWarnings)
+	}
+	if len(got.Documents) != 2 || got.Documents[1].Content != "Works cleanly" {
+		t.Fatalf("expected healthy doc hydrated alongside warning, got: %+v", got.Documents)
 	}
 }

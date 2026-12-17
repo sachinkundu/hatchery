@@ -242,6 +242,54 @@ func TestMaterializeMacStreamBundles_RejectsUnsafeArchiveAndMissingDesignMD(t *t
 		}
 	})
 
+	t.Run("rejects disallowed linear context filenames and symlinks", func(t *testing.T) {
+		t.Parallel()
+		badNames := []string{
+			".hidden.md",
+			"attachments/.env",
+			"attachments/evil.sh",
+			"attachments/sub/nested.png",
+			"docs/sub/nested.md",
+			"other/file.md",
+		}
+		for _, badName := range badNames {
+			scratchDir := t.TempDir()
+			tr := newFakeMacStreamTransport()
+			topic, _ := microvm.BundleStreamTopic(microvm.StreamBundleKindLinear, "badname-1234567")
+			badTar := buildTestTarGz(t, map[string][]byte{badName: []byte("nope")})
+			_ = microvm.PublishStreamBytes(context.Background(), tr, topic, badTar, false)
+			err := materializeMacStreamBundles(context.Background(), tr, scratchDir, []microvm.StreamBundle{
+				{Kind: microvm.StreamBundleKindLinear, Topic: topic, TargetDir: microvm.StreamBundleTargetLinear},
+			})
+			if err == nil || !strings.Contains(err.Error(), "disallowed entry") {
+				t.Errorf("badName=%q: err = %v, want disallowed entry", badName, err)
+			}
+		}
+
+		// Symlink entry inside linear bundle must also be rejected.
+		scratchDir := t.TempDir()
+		tr := newFakeMacStreamTransport()
+		topic, _ := microvm.BundleStreamTopic(microvm.StreamBundleKindLinear, "symlink-1234567")
+		var symBuf bytes.Buffer
+		gz := gzip.NewWriter(&symBuf)
+		tw := tar.NewWriter(gz)
+		_ = tw.WriteHeader(&tar.Header{
+			Name:     "attachments/link.pdf",
+			Typeflag: tar.TypeSymlink,
+			Linkname: "/etc/passwd",
+			Mode:     0777,
+		})
+		_ = tw.Close()
+		_ = gz.Close()
+		_ = microvm.PublishStreamBytes(context.Background(), tr, topic, symBuf.Bytes(), false)
+		err := materializeMacStreamBundles(context.Background(), tr, scratchDir, []microvm.StreamBundle{
+			{Kind: microvm.StreamBundleKindLinear, Topic: topic, TargetDir: microvm.StreamBundleTargetLinear},
+		})
+		if err == nil || !strings.Contains(err.Error(), "non-regular entry") {
+			t.Fatalf("symlink err = %v, want non-regular entry", err)
+		}
+	})
+
 	t.Run("rejects design bundle without walkthrough.md", func(t *testing.T) {
 		t.Parallel()
 		workDir := t.TempDir()

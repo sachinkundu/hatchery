@@ -196,7 +196,7 @@ func (f *FakeLinearClient) DownloadUpload(ctx context.Context, rawURL string, ma
 		return nil, "", up.Err
 	}
 	if maxBytes > 0 && int64(len(up.Data)) > maxBytes {
-		return nil, "", fmt.Errorf("linear: upload exceeds %d byte limit", maxBytes)
+		return nil, "", fmt.Errorf("%w (%d byte limit)", linear.ErrUploadTooLarge, maxBytes)
 	}
 	return append([]byte(nil), up.Data...), up.ContentType, nil
 }

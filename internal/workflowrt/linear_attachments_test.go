@@ -16,8 +16,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"hatchery/internal/linear"
+	"hatchery/internal/microvm"
 	"hatchery/internal/workflowrt/flowtest"
 )
 
@@ -27,6 +29,9 @@ See ![Mockup](https://uploads.linear.app/org/u1/Screen%20Shot.png) and [Spec PDF
 Also bare link: https://uploads.linear.app/org/u3/data.csv, and duplicate https://uploads.linear.app/org/u1/Screen%20Shot.png.
 Angle link: <https://uploads.linear.app/org/u4/diagram.svg>
 Explicit port 443: https://uploads.linear.app:443/org/u5/notes.md!
+Markdown bold: **https://uploads.linear.app/org/u6/bold.pdf**
+Markdown italic: *https://uploads.linear.app/org/u7/italic.png* and _https://uploads.linear.app/org/u8/under.webp_
+Markdown strikethrough: ~~https://uploads.linear.app/org/u9/strike.txt~~
 Ignore spoofed host: https://uploads.linear.app.evil.com/org/bad.pdf
 Ignore HTTP: http://uploads.linear.app/org/insecure.png
 Ignore external: https://example.com/a.pdf
@@ -38,6 +43,10 @@ Ignore external: https://example.com/a.pdf
 		"https://uploads.linear.app/org/u3/data.csv",
 		"https://uploads.linear.app/org/u4/diagram.svg",
 		"https://uploads.linear.app:443/org/u5/notes.md",
+		"https://uploads.linear.app/org/u6/bold.pdf",
+		"https://uploads.linear.app/org/u7/italic.png",
+		"https://uploads.linear.app/org/u8/under.webp",
+		"https://uploads.linear.app/org/u9/strike.txt",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ExtractLinearUploadURLs =\n%#v\nwant:\n%#v", got, want)
@@ -97,6 +106,9 @@ func TestIsSafeLinearContextFilename(t *testing.T) {
 
 func TestApplyLinearIssueContext_DocsAttachmentsGracefulDegradationAndIndex(t *testing.T) {
 	ic := sampleLinearIssueContext()
+	ic.AttachmentsTruncated = true
+	ic.DocumentsTruncated = true
+	ic.DocumentWarnings = []string{"Giant RFC: linear: graphql response exceeds 4194304 byte limit"}
 	ic.Issue.Description = strings.Join([]string{
 		"Build the sync queue per [Architecture PDF](https://uploads.linear.app/org/a1/Design%20Spec.pdf).",
 		"Duplicate name in another folder: https://uploads.linear.app/org/a2/Design%20Spec.pdf",
@@ -105,6 +117,7 @@ func TestApplyLinearIssueContext_DocsAttachmentsGracefulDegradationAndIndex(t *t
 		"Failing download: https://uploads.linear.app/org/a5/missing.png",
 		"Oversize pdf: https://uploads.linear.app/org/a6/huge.pdf",
 		"Bad MIME upload: https://uploads.linear.app/org/a7/unknown-bin",
+		"HTML disguised as PDF: https://uploads.linear.app/org/a8/login-error.pdf",
 	}, "\n")
 	ic.Comments = append(ic.Comments, linear.Comment{
 		ID:   "c-img",
@@ -113,6 +126,7 @@ func TestApplyLinearIssueContext_DocsAttachmentsGracefulDegradationAndIndex(t *t
 	ic.Attachments = []linear.IssueAttachment{
 		{ID: "att-ext", Title: "Figma Flow", Subtitle: "iOS Checkout", URL: "https://www.figma.com/file/checkout"},
 		{ID: "att-up", Title: "Inline Upload.csv", URL: "https://uploads.linear.app/org/att1/metrics"},
+		{ID: "att-uuid", Title: "Checkout Wireframe.pdf", URL: "https://uploads.linear.app/org/550e8400-e29b-41d4-a716-446655440000.pdf"},
 	}
 	ic.Documents = []linear.LinearDocument{
 		{
@@ -163,11 +177,15 @@ func TestApplyLinearIssueContext_DocsAttachmentsGracefulDegradationAndIndex(t *t
 				Err: errors.New("linear: upload download returned HTTP 404"),
 			},
 			"https://uploads.linear.app/org/a6/huge.pdf": {
-				Err: fmt.Errorf("linear: upload exceeds %d byte limit", MaxLinearAttachmentFileBytes),
+				Err: fmt.Errorf("%w (%d byte limit)", linear.ErrUploadTooLarge, MaxFirecrackerLinearContextBundleBytes),
 			},
 			"https://uploads.linear.app/org/a7/unknown-bin": {
 				Data:        []byte{0x00, 0x01, 0x02, 0x03},
 				ContentType: "application/zip",
+			},
+			"https://uploads.linear.app/org/a8/login-error.pdf": {
+				Data:        []byte("<!DOCTYPE html><html><body>Please sign in</body></html>"),
+				ContentType: "application/pdf",
 			},
 			"https://uploads.linear.app/org/c1/error.png": {
 				Data:        []byte("\x89PNG\r\n\x1a\npng-data"),
@@ -176,6 +194,10 @@ func TestApplyLinearIssueContext_DocsAttachmentsGracefulDegradationAndIndex(t *t
 			"https://uploads.linear.app/org/att1/metrics": {
 				Data:        []byte("col1,col2\n1,2\n"),
 				ContentType: "text/plain",
+			},
+			"https://uploads.linear.app/org/550e8400-e29b-41d4-a716-446655440000.pdf": {
+				Data:        []byte("%PDF-1.7 wireframe bytes"),
+				ContentType: "application/pdf",
 			},
 			"https://uploads.linear.app/org/d1/flow.svg": {
 				Data:        []byte("<svg></svg>"),
@@ -246,6 +268,14 @@ func TestApplyLinearIssueContext_DocsAttachmentsGracefulDegradationAndIndex(t *t
 	if got := string(entries["attachments/design-spec.pdf"]); got != "%PDF-1.7 primary spec bytes" {
 		t.Fatalf("attachments/design-spec.pdf = %q", got)
 	}
+	// Opaque UUID basename should prefer sanitized NameHint stem ("checkout-wireframe.pdf")
+	if got := string(entries["attachments/checkout-wireframe.pdf"]); got != "%PDF-1.7 wireframe bytes" {
+		t.Fatalf("expected UUID attachment to use NameHint stem checkout-wireframe.pdf, got keys=%v", sortedKeys(entries))
+	}
+	// HTML disguised as PDF must NOT be packed into archive
+	if _, exists := entries["attachments/login-error.pdf"]; exists {
+		t.Fatalf("expected HTML disguised as PDF to be rejected, got %v", sortedKeys(entries))
+	}
 	hasCollisionPDF := false
 	for k, v := range entries {
 		if strings.HasPrefix(k, "attachments/design-spec-") && strings.HasSuffix(k, ".pdf") && string(v) == "%PDF-1.7 second spec bytes" {
@@ -271,15 +301,19 @@ func TestApplyLinearIssueContext_DocsAttachmentsGracefulDegradationAndIndex(t *t
 		t.Fatalf("attachments/testflight-crash.webp = %q", got)
 	}
 
-	// Verify prompt index includes docs, attachments, raw-file read_file guidance, skipped warnings, and external links
+	// Verify prompt index includes docs, truncation notices, warnings, attachments, read_file guidance, skipped warnings, and external links
 	for _, want := range []string{
 		"### Linear Documents",
 		"$HATCHERY_SCRATCH_DIR/linear/docs/offline-sync-prd.md",
+		"Additional Linear Documents exist beyond the fetched page limit",
+		"Documents with fetch warnings:",
+		"Giant RFC",
 		"### Attached Files",
 		"full-fidelity raw files",
 		"MUST inspect them directly with `read_file`",
 		"do NOT run `cat`/`strings`",
 		"$HATCHERY_SCRATCH_DIR/linear/attachments/design-spec.pdf",
+		"$HATCHERY_SCRATCH_DIR/linear/attachments/checkout-wireframe.pdf",
 		"`application/pdf`",
 		"$HATCHERY_SCRATCH_DIR/linear/attachments/testflight-crash.webp",
 		"Skipped attachments (not downloaded):",
@@ -288,9 +322,12 @@ func TestApplyLinearIssueContext_DocsAttachmentsGracefulDegradationAndIndex(t *t
 		"missing.png",
 		"HTTP 404",
 		"huge.pdf",
-		"exceeds per-file limit",
+		"Firecracker transfer budget",
 		"unknown-bin",
 		"unsupported content type",
+		"login-error.pdf",
+		"does not match .pdf format",
+		"Additional issue attachments exist in Linear beyond the fetched page limit",
 		"### External Attachment Links (metadata only — not fetched)",
 		"**Figma Flow** — iOS Checkout (from `SAC-500`) — https://www.figma.com/file/checkout",
 	} {
@@ -300,7 +337,7 @@ func TestApplyLinearIssueContext_DocsAttachmentsGracefulDegradationAndIndex(t *t
 	}
 }
 
-func TestDownloadLinearAttachments_CountAndTotalCaps(t *testing.T) {
+func TestDownloadLinearAttachments_CountTotalCapsAndAggregateDeadline(t *testing.T) {
 	var candidates []linearUploadCandidate
 	for i := range 23 {
 		candidates = append(candidates, linearUploadCandidate{
@@ -308,12 +345,18 @@ func TestDownloadLinearAttachments_CountAndTotalCaps(t *testing.T) {
 			SourceIssue: "SAC-1",
 		})
 	}
+	validPNG := []byte("\x89PNG\r\n\x1a\npng-body")
 	lin := &flowtest.FakeLinearClient{
 		DownloadUploadFn: func(_ context.Context, _ string, _ int64) ([]byte, string, error) {
-			return []byte("png"), "image/png", nil
+			return validPNG, "image/png", nil
 		},
 	}
-	downloaded, skipped, files := downloadLinearAttachments(context.Background(), lin, candidates, MaxLinearAttachmentCount, nil)
+	streamBudget := linearAttachmentDownloadBudget{
+		MaxCount:      MaxLinearAttachmentCount,
+		MaxFileBytes:  MaxLinearAttachmentFileBytes,
+		MaxTotalBytes: MaxLinearAttachmentsTotalBytes,
+	}
+	downloaded, skipped, files := downloadLinearAttachments(context.Background(), lin, candidates, streamBudget, nil)
 	if len(downloaded) != MaxLinearAttachmentCount || len(files) != MaxLinearAttachmentCount {
 		t.Fatalf("got %d downloaded / %d files, want %d", len(downloaded), len(files), MaxLinearAttachmentCount)
 	}
@@ -325,11 +368,11 @@ func TestDownloadLinearAttachments_CountAndTotalCaps(t *testing.T) {
 	}
 
 	// Test total bytes cap (3 files x 9 MiB -> third exceeds 25 MiB remaining budget)
-	bigPayload := bytes.Repeat([]byte("P"), 9<<20)
+	bigPayload := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("P"), (9<<20)-9)...)
 	bigLin := &flowtest.FakeLinearClient{
 		DownloadUploadFn: func(_ context.Context, _ string, maxBytes int64) ([]byte, string, error) {
 			if int64(len(bigPayload)) > maxBytes {
-				return nil, "", fmt.Errorf("linear: upload exceeds %d byte limit", maxBytes)
+				return nil, "", fmt.Errorf("%w (%d byte limit)", linear.ErrUploadTooLarge, maxBytes)
 			}
 			return bigPayload, "application/pdf", nil
 		},
@@ -339,12 +382,149 @@ func TestDownloadLinearAttachments_CountAndTotalCaps(t *testing.T) {
 		{URL: "https://uploads.linear.app/org/part2.pdf", SourceIssue: "SAC-2"},
 		{URL: "https://uploads.linear.app/org/part3.pdf", SourceIssue: "SAC-2"},
 	}
-	dlBig, skipBig, _ := downloadLinearAttachments(context.Background(), bigLin, bigCandidates, MaxLinearAttachmentCount, nil)
+	dlBig, skipBig, _ := downloadLinearAttachments(context.Background(), bigLin, bigCandidates, streamBudget, nil)
 	if len(dlBig) != 2 || len(skipBig) != 1 {
 		t.Fatalf("got %d downloaded / %d skipped, want 2 / 1", len(dlBig), len(skipBig))
 	}
-	if !strings.Contains(skipBig[0].Reason, "remaining total attachment budget") {
+	if !strings.Contains(skipBig[0].Reason, "exceeds remaining") {
 		t.Fatalf("unexpected total cap skip reason: %q", skipBig[0].Reason)
+	}
+
+	// Test aggregate download deadline skips remaining candidates cleanly without extra HTTP calls
+	origTimeout := linearAttachmentsDownloadTimeout
+	linearAttachmentsDownloadTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { linearAttachmentsDownloadTimeout = origTimeout })
+
+	slowCalls := 0
+	slowLin := &flowtest.FakeLinearClient{
+		DownloadUploadFn: func(ctx context.Context, _ string, _ int64) ([]byte, string, error) {
+			slowCalls++
+			select {
+			case <-ctx.Done():
+				return nil, "", ctx.Err()
+			case <-time.After(80 * time.Millisecond):
+				return validPNG, "image/png", nil
+			}
+		},
+	}
+	timeoutCandidates := []linearUploadCandidate{
+		{URL: "https://uploads.linear.app/org/slow1.png", SourceIssue: "SAC-3"},
+		{URL: "https://uploads.linear.app/org/slow2.png", SourceIssue: "SAC-3"},
+		{URL: "https://uploads.linear.app/org/slow3.png", SourceIssue: "SAC-3"},
+	}
+	dlSlow, skipSlow, _ := downloadLinearAttachments(context.Background(), slowLin, timeoutCandidates, streamBudget, nil)
+	if len(dlSlow) != 0 || len(skipSlow) != 3 {
+		t.Fatalf("expected all 3 skipped on timeout, got dl=%d skip=%d", len(dlSlow), len(skipSlow))
+	}
+	if slowCalls != 1 {
+		t.Fatalf("expected only 1 HTTP attempt before aggregate deadline aborted loop, got %d", slowCalls)
+	}
+	for _, s := range skipSlow {
+		if !strings.Contains(s.Reason, "download time budget exceeded") {
+			t.Errorf("unexpected timeout skip reason: %q", s.Reason)
+		}
+	}
+}
+
+type fakeStreamPublisherSandbox struct {
+	flowtest.FakeSandboxRunner
+}
+
+var _ MacStreamBundlePublisher = (*fakeStreamPublisherSandbox)(nil)
+
+func (f *fakeStreamPublisherSandbox) SupportsStreamBundles(string) bool { return true }
+func (f *fakeStreamPublisherSandbox) PublishStreamBundle(_ context.Context, kind, targetDir string, _ []byte, maxBytes int64) (microvm.StreamBundle, error) {
+	return microvm.StreamBundle{Kind: kind, Topic: "ios:bundle:linear:12345678", TargetDir: targetDir, MaxBytes: maxBytes}, nil
+}
+
+func TestApplyLinearIssueContext_FirecrackerAndInlineBudgets(t *testing.T) {
+	// 1. Firecracker budget (3 MiB): 4 MiB PDF is gracefully skipped with clear Firecracker budget reason,
+	// while a small 100 KiB PDF succeeds and stays well within chunk limits.
+	smallPDF := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("S"), 1024)...)
+	fourMiBPDF := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("L"), (4<<20)-9)...)
+	ic := linear.IssueContext{
+		Issue: linear.Issue{
+			Identifier:  "SAC-900",
+			Title:       "Budget test",
+			Description: "Small: https://uploads.linear.app/org/small.pdf\nLarge: https://uploads.linear.app/org/four-mib.pdf",
+		},
+	}
+	lin := &flowtest.FakeLinearClient{
+		Uploads: map[string]flowtest.FakeLinearUpload{
+			"https://uploads.linear.app/org/small.pdf":    {Data: smallPDF, ContentType: "application/pdf"},
+			"https://uploads.linear.app/org/four-mib.pdf": {Data: fourMiBPDF, ContentType: "application/pdf"},
+		},
+	}
+
+	trajDir := t.TempDir()
+	var fcState DevFlowState
+	fcRT := Runtime{Sandbox: &flowtest.FakeSandboxRunner{}, Linear: lin, TrajectoryDir: trajDir}
+	if err := ApplyLinearIssueContext(context.Background(), fcRT, &fcState, ic); err != nil {
+		t.Fatalf("ApplyLinearIssueContext (Firecracker): %v", err)
+	}
+	if !strings.Contains(fcState.IssueLinks, "$HATCHERY_SCRATCH_DIR/linear/attachments/small.pdf") {
+		t.Fatalf("expected small.pdf hydrated on Firecracker, got:\n%s", fcState.IssueLinks)
+	}
+	if !strings.Contains(fcState.IssueLinks, "four-mib.pdf") || !strings.Contains(fcState.IssueLinks, "Firecracker transfer budget") {
+		t.Fatalf("expected four-mib.pdf skipped with Firecracker transfer budget warning, got:\n%s", fcState.IssueLinks)
+	}
+
+	// 2. Stream-capable macOS sandbox gets the full 25 MiB stream budget and downloads the 4 MiB PDF cleanly.
+	var macState DevFlowState
+	macRT := Runtime{Sandbox: &fakeStreamPublisherSandbox{}, Linear: lin, TrajectoryDir: trajDir}
+	if err := ApplyLinearIssueContext(context.Background(), macRT, &macState, ic); err != nil {
+		t.Fatalf("ApplyLinearIssueContext (macOS stream): %v", err)
+	}
+	if !strings.Contains(macState.IssueLinks, "$HATCHERY_SCRATCH_DIR/linear/attachments/four-mib.pdf") {
+		t.Fatalf("expected four-mib.pdf hydrated on stream-capable sandbox, got:\n%s", macState.IssueLinks)
+	}
+
+	// 3. Empty TrajectoryDir caps inline DevFlowState.LinearContextBundleB64 at 1 MiB raw (~1.33 MiB b64).
+	twoMiBPDF := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("I"), (2<<20)-9)...)
+	inlineIC := linear.IssueContext{
+		Issue: linear.Issue{
+			Identifier:  "SAC-901",
+			Title:       "Inline budget test",
+			Description: "Small: https://uploads.linear.app/org/small.pdf\nMedium: https://uploads.linear.app/org/two-mib.pdf",
+		},
+	}
+	lin.Uploads["https://uploads.linear.app/org/two-mib.pdf"] = flowtest.FakeLinearUpload{Data: twoMiBPDF, ContentType: "application/pdf"}
+	var inlineState DevFlowState
+	inlineRT := Runtime{Sandbox: &flowtest.FakeSandboxRunner{}, Linear: lin, TrajectoryDir: ""}
+	if err := ApplyLinearIssueContext(context.Background(), inlineRT, &inlineState, inlineIC); err != nil {
+		t.Fatalf("ApplyLinearIssueContext (empty TrajectoryDir): %v", err)
+	}
+	if !strings.Contains(inlineState.IssueLinks, "inline Hatchet state budget") {
+		t.Fatalf("expected two-mib.pdf skipped under inline Hatchet state budget, got:\n%s", inlineState.IssueLinks)
+	}
+	if exactBase64DecodedLen(inlineState.LinearContextBundleB64) > MaxInlineLinearContextBundleBytes {
+		t.Fatalf("inline bundle exceeded %d bytes", MaxInlineLinearContextBundleBytes)
+	}
+
+	// 4. runMaterializeLinearContextSteps fails closed BEFORE booting any VMs when given > MaxFirecrackerLinearContextBundleBytes.
+	rng := rand.New(rand.NewPCG(19, 23))
+	oversizeRand := make([]byte, MaxFirecrackerLinearContextBundleBytes+(256<<10))
+	for i := range oversizeRand {
+		oversizeRand[i] = byte(rng.Uint32())
+	}
+	oversizeTar, err := PackLinearContextBundleBytes(map[string][]byte{"attachments/huge.pdf": oversizeRand})
+	if err != nil {
+		t.Fatalf("PackLinearContextBundleBytes: %v", err)
+	}
+	fcSandbox := &flowtest.FakeSandboxRunner{}
+	err = runMaterializeLinearContextSteps(
+		newFakeHatchetContext(context.Background(), "run-fc-guard"),
+		Runtime{Sandbox: fcSandbox},
+		&DevFlowState{WorkspaceJobID: "ws-1"},
+		base64.StdEncoding.EncodeToString(oversizeTar),
+		false,
+		"",
+	)
+	if err == nil || !strings.Contains(err.Error(), "Firecracker transfer budget") {
+		t.Fatalf("expected Firecracker transfer budget guard error, got: %v", err)
+	}
+	if len(fcSandbox.Calls) != 0 {
+		t.Fatalf("expected 0 sandbox calls when chunked bundle exceeds Firecracker budget, got %d", len(fcSandbox.Calls))
 	}
 }
 
@@ -449,6 +629,29 @@ func TestLinearAttachmentEdgeCases_MIMEAndDocDedupAndTrim(t *testing.T) {
 		t.Fatalf("PNG magic detection = (%q, %q, %v)", ext, ct, ok)
 	}
 
+	// Binary magic cross-check rejects spoofed HTML bodies for PDF/images while accepting valid magic headers
+	for _, tc := range []struct {
+		ext  string
+		data []byte
+		want bool
+	}{
+		{".pdf", []byte("%PDF-1.4\n"), true},
+		{".pdf", []byte("<html>nope</html>"), false},
+		{".png", pngHeader, true},
+		{".png", []byte("not-a-png"), false},
+		{".jpg", []byte{0xff, 0xd8, 0xff, 0xe0}, true},
+		{".jpeg", []byte("not-a-jpg"), false},
+		{".gif", []byte("GIF89a..."), true},
+		{".gif", []byte("not-a-gif"), false},
+		{".webp", []byte("RIFF1234WEBP"), true},
+		{".webp", []byte("RIFF1234WAVE"), false},
+		{".txt", []byte("plain text"), true},
+	} {
+		if got := matchesExpectedBinaryMagic(tc.ext, tc.data); got != tc.want {
+			t.Errorf("matchesExpectedBinaryMagic(%q, %q) = %v, want %v", tc.ext, string(tc.data), got, tc.want)
+		}
+	}
+
 	// Bracket/brace punctuation trimming
 	urls := ExtractLinearUploadURLs("[link](https://uploads.linear.app/org/a.pdf]) {https://uploads.linear.app/org/b.png}")
 	want := []string{
@@ -479,7 +682,7 @@ func TestLinearAttachmentEdgeCases_MIMEAndDocDedupAndTrim(t *testing.T) {
 		t.Fatalf("expected empty content placeholder, got %q", string(docFiles["docs/no-content-only-title.md"]))
 	}
 
-	// Compressed bundle trim drops trailing incompressible attachment gracefully
+	// Compressed bundle trim drops trailing incompressible attachment gracefully under custom budget
 	rng := rand.New(rand.NewPCG(7, 11))
 	makeRand := func(n int) []byte {
 		b := make([]byte, n)
@@ -488,28 +691,28 @@ func TestLinearAttachmentEdgeCases_MIMEAndDocDedupAndTrim(t *testing.T) {
 		}
 		return b
 	}
-	chunk9MiB := makeRand(9 << 20)
-	chunk8MiB := makeRand(8 << 20)
-	chunk9MiB2 := makeRand(9 << 20) // total 26 MiB incompressible > 25 MiB compressed limit
+	chunk1 := makeRand(1400 << 10)
+	chunk2 := makeRand(1400 << 10)
+	chunk3 := makeRand(1400 << 10) // total ~4.2 MiB incompressible > 3 MiB Firecracker budget
 	files := map[string][]byte{
 		"SAC-800.md":            []byte("# Related\n"),
-		"attachments/part1.pdf": chunk9MiB,
-		"attachments/part2.pdf": chunk8MiB,
-		"attachments/part3.pdf": chunk9MiB2,
+		"attachments/part1.pdf": chunk1,
+		"attachments/part2.pdf": chunk2,
+		"attachments/part3.pdf": chunk3,
 	}
 	downloaded := []MaterializedLinearAttachment{
-		{Filename: "part1.pdf", ContentType: "application/pdf", SizeBytes: int64(len(chunk9MiB)), SourceIssue: "SAC-800"},
-		{Filename: "part2.pdf", ContentType: "application/pdf", SizeBytes: int64(len(chunk8MiB)), SourceIssue: "SAC-800"},
-		{Filename: "part3.pdf", ContentType: "application/pdf", SizeBytes: int64(len(chunk9MiB2)), SourceIssue: "SAC-800"},
+		{Filename: "part1.pdf", ContentType: "application/pdf", SizeBytes: int64(len(chunk1)), SourceIssue: "SAC-800"},
+		{Filename: "part2.pdf", ContentType: "application/pdf", SizeBytes: int64(len(chunk2)), SourceIssue: "SAC-800"},
+		{Filename: "part3.pdf", ContentType: "application/pdf", SizeBytes: int64(len(chunk3)), SourceIssue: "SAC-800"},
 	}
 	var logged []string
-	rawTarGz, kept, skipped, err := packLinearContextWithAttachmentTrim(files, downloaded, nil, func(s string) {
+	rawTarGz, kept, skipped, err := packLinearContextWithAttachmentTrim(files, downloaded, nil, MaxFirecrackerLinearContextBundleBytes, "Firecracker transfer budget (3.0 MiB)", func(s string) {
 		logged = append(logged, s)
 	})
 	if err != nil {
 		t.Fatalf("packLinearContextWithAttachmentTrim: %v", err)
 	}
-	if len(rawTarGz) == 0 || int64(len(rawTarGz)) > MaxLinearContextBundleBytes {
+	if len(rawTarGz) == 0 || int64(len(rawTarGz)) > MaxFirecrackerLinearContextBundleBytes {
 		t.Fatalf("unexpected packed size: %d", len(rawTarGz))
 	}
 	if len(kept) != 2 || len(skipped) != 1 || skipped[0].Label != "part3.pdf" {
