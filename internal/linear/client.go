@@ -18,7 +18,7 @@ import (
 const (
 	// DefaultGraphQLEndpoint is Linear's GraphQL API endpoint.
 	DefaultGraphQLEndpoint     = "https://api.linear.app/graphql"
-	maxGraphQLResponseSize     = 2 * 1024 * 1024
+	maxGraphQLResponseSize     = 4 * 1024 * 1024
 	maxMarkerCommentScanIssues = 25
 )
 

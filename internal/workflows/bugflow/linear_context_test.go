@@ -97,7 +97,16 @@ func sampleLinearIssueContext() linear.IssueContext {
 
 func TestHandleBugIntake_HydratesAndMaterializesLinearContext(t *testing.T) {
 	ic := sampleLinearIssueContext()
-	lin := &flowtest.FakeLinearClient{IssueContext: &ic}
+	ic.Related[0].Description = "Linked TestFlight crash: ![Crash](https://uploads.linear.app/org/crash.png)"
+	lin := &flowtest.FakeLinearClient{
+		IssueContext: &ic,
+		Uploads: map[string]flowtest.FakeLinearUpload{
+			"https://uploads.linear.app/org/crash.png": {
+				Data:        []byte("\x89PNG\r\n\x1a\ncrash"),
+				ContentType: "image/png",
+			},
+		},
+	}
 	sandbox := &flowtest.FakeSandboxRunner{}
 	trajDir := t.TempDir()
 	rt := workflowrt.Runtime{
@@ -143,12 +152,18 @@ func TestHandleBugIntake_HydratesAndMaterializesLinearContext(t *testing.T) {
 		}
 	}
 
-	// Verify bug reproducer prompt includes comments and links
+	// Verify bug reproducer prompt includes comments, links, and attached screenshots
 	reproPrompt, err := rt.RenderPrompt(prompts.BugReproducer, bugReproducerPromptData(state, ""))
 	if err != nil {
 		t.Fatalf("render bug_reproducer prompt: %v", err)
 	}
-	if !strings.Contains(reproPrompt, "Issue comments:") || !strings.Contains(reproPrompt, "Related Linear issues:") {
-		t.Fatalf("bug_reproducer prompt missing enriched linear context:\n%s", reproPrompt)
+	for _, want := range []string{
+		"Issue comments:",
+		"Linear context (related issues, documents & attachments):",
+		"$HATCHERY_SCRATCH_DIR/linear/attachments/crash.png",
+	} {
+		if !strings.Contains(reproPrompt, want) {
+			t.Fatalf("bug_reproducer prompt missing %q:\n%s", want, reproPrompt)
+		}
 	}
 }

@@ -72,7 +72,7 @@ func hydrateBugLinearIssue(ctx hatchet.Context, rt workflowrt.Runtime, state *wo
 	if err != nil {
 		return fmt.Errorf("intake: fetch linear issue %s: %w", state.IssueID, err)
 	}
-	if err := workflowrt.ApplyLinearIssueContext(rt, state, ic); err != nil {
+	if err := workflowrt.ApplyLinearIssueContext(ctx, rt, state, ic); err != nil {
 		return fmt.Errorf("intake: prepare linear context %s: %w", state.IssueID, err)
 	}
 	return nil

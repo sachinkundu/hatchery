@@ -35,6 +35,17 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 					"team": {"id": "tm-1", "key": "SAC", "name": "Sachin"},
 					"project": {"id": "pr-1", "name": "hatchery-test"},
 					"labels": {"nodes": [{"id": "l-1", "name": "Backend"}]},
+					"attachments": {
+						"nodes": [
+							{"id": "att-1", "title": "Figma Spec", "subtitle": "Checkout flow", "url": "https://www.figma.com/file/xyz"},
+							{"id": "att-2", "title": "Wireframe.pdf", "url": "https://uploads.linear.app/org/wireframe.pdf"}
+						]
+					},
+					"documents": {
+						"nodes": [
+							{"id": "doc-1", "title": "Sync Queue PRD", "content": "# Sync PRD\nDetails here.", "url": "https://linear.app/team/document/sync-prd", "updatedAt": "2026-12-12T05:00:00Z"}
+						]
+					},
 					"comments": {
 						"nodes": [
 							{"id": "c-2", "body": "Second comment", "createdAt": "2026-12-12T06:00:00Z", "user": {"id": "u-1", "name": "Sachin"}},
@@ -49,6 +60,16 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 						"url": "https://linear.app/team/issue/SAC-490",
 						"state": {"id": "st-2", "name": "In Progress", "type": "started"},
 						"labels": {"nodes": [{"id": "l-2", "name": "Feature"}]},
+						"attachments": {
+							"nodes": [
+								{"id": "patt-1", "title": "Parent Asset", "url": "https://uploads.linear.app/org/parent.png"}
+							]
+						},
+						"documents": {
+							"nodes": [
+								{"id": "pdoc-1", "title": "Feature Spec", "content": "Feature details", "url": "https://linear.app/team/document/feat", "updatedAt": "2026-12-11T08:00:00Z"}
+							]
+						},
 						"comments": {
 							"nodes": [
 								{"id": "pc-2", "body": "Later parent note", "createdAt": "2026-12-11T09:00:00Z", "user": {"id": "u-1", "name": "Sachin"}},
@@ -63,6 +84,16 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 							"url": "https://linear.app/team/issue/SAC-400",
 							"state": {"id": "st-2", "name": "In Progress", "type": "started"},
 							"labels": {"nodes": [{"id": "l-3", "name": "Epic"}]},
+							"attachments": {
+								"nodes": [
+									{"id": "eatt-1", "title": "Epic Diagram", "url": "https://uploads.linear.app/org/epic.svg"}
+								]
+							},
+							"documents": {
+								"nodes": [
+									{"id": "edoc-1", "title": "Epic Architecture", "content": "Epic RFC", "url": "https://linear.app/team/document/epic", "updatedAt": "2026-12-09T08:00:00Z"}
+								]
+							},
 							"comments": {
 								"nodes": [
 									{"id": "ec-1", "body": "Epic decision", "createdAt": "2026-12-09T09:00:00Z", "user": {"id": "u-1", "name": "Sachin"}}
@@ -80,7 +111,7 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 					},
 					"inverseRelations": {
 						"nodes": [
-							{"type": "blocks", "issue": {"id": "iss-498", "identifier": "SAC-498", "title": "Define sync schema", "description": "Schema", "url": "https://linear.app/team/issue/SAC-498", "state": {"id": "st-5", "name": "Done", "type": "completed"}}},
+							{"type": "blocks", "issue": {"id": "iss-498", "identifier": "SAC-498", "title": "Define sync schema", "description": "Schema", "url": "https://linear.app/team/issue/SAC-498", "state": {"id": "st-5", "name": "Done", "type": "completed"}, "comments": {"nodes": [{"id": "rc-2", "body": "Later rel note", "createdAt": "2026-12-11T02:00:00Z"}, {"id": "rc-1", "body": "Earlier rel note", "createdAt": "2026-12-11T01:00:00Z"}]}}},
 							{"type": "related", "issue": {"id": "iss-505", "identifier": "SAC-505", "title": "Sync telemetry", "description": "Metrics", "url": "https://linear.app/team/issue/SAC-505", "state": {"id": "st-3", "name": "Backlog", "type": "backlog"}}},
 							{"type": "duplicate", "issue": {"id": "iss-510", "identifier": "SAC-510", "title": "Dup report", "description": "", "url": "https://linear.app/team/issue/SAC-510", "state": {"id": "st-4", "name": "Canceled", "type": "canceled"}}}
 						]
@@ -109,17 +140,32 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 	if len(got.Comments) != 2 || got.Comments[0].ID != "c-1" || got.Comments[1].ID != "c-2" {
 		t.Fatalf("expected chronological own comments, got: %+v", got.Comments)
 	}
+	if len(got.Attachments) != 2 || got.Attachments[0].Title != "Figma Spec" || got.Attachments[1].URL != "https://uploads.linear.app/org/wireframe.pdf" {
+		t.Fatalf("unexpected issue attachments: %+v", got.Attachments)
+	}
+	if len(got.Documents) != 1 || got.Documents[0].Title != "Sync Queue PRD" || got.Documents[0].Content != "# Sync PRD\nDetails here." {
+		t.Fatalf("unexpected issue documents: %+v", got.Documents)
+	}
 	if got.Parent == nil || got.Parent.Identifier != "SAC-490" || got.Parent.RelationKind != RelationParent {
 		t.Fatalf("unexpected parent: %+v", got.Parent)
 	}
 	if len(got.Parent.Comments) != 2 || got.Parent.Comments[0].ID != "pc-1" {
 		t.Fatalf("expected chronological parent comments, got: %+v", got.Parent.Comments)
 	}
+	if len(got.Parent.Attachments) != 1 || len(got.Parent.Documents) != 1 || got.Parent.Documents[0].Title != "Feature Spec" {
+		t.Fatalf("unexpected parent attachments/documents: att=%+v docs=%+v", got.Parent.Attachments, got.Parent.Documents)
+	}
 	if got.Epic == nil || got.Epic.Identifier != "SAC-400" || got.Epic.RelationKind != RelationEpic {
 		t.Fatalf("unexpected epic: %+v", got.Epic)
 	}
 	if len(got.Epic.Comments) != 1 || got.Epic.Comments[0].Body != "Epic decision" {
 		t.Fatalf("unexpected epic comments: %+v", got.Epic.Comments)
+	}
+	if len(got.Epic.Attachments) != 1 || len(got.Epic.Documents) != 1 || got.Epic.Documents[0].Title != "Epic Architecture" {
+		t.Fatalf("unexpected epic attachments/documents: att=%+v docs=%+v", got.Epic.Attachments, got.Epic.Documents)
+	}
+	if got.Issue.Parent == nil || len(got.Issue.Parent.Documents) != 0 || len(got.Issue.Parent.Attachments) != 0 {
+		t.Fatalf("expected lightweight Issue.Parent without heavy fields, got: %+v", got.Issue.Parent)
 	}
 
 	// Expected order: blocked_by (SAC-498), blocks (SAC-502), related (SAC-505 deduped), duplicates (SAC-499), duplicated_by (SAC-510)
@@ -140,6 +186,9 @@ func TestClient_GetIssueContext_FullHierarchyAndRelations(t *testing.T) {
 		if got.Related[i].Identifier != w.id || got.Related[i].RelationKind != w.kind {
 			t.Fatalf("related[%d] = (%s, %s), want (%s, %s)", i, got.Related[i].Identifier, got.Related[i].RelationKind, w.id, w.kind)
 		}
+	}
+	if len(got.Related[0].Comments) != 2 || got.Related[0].Comments[0].ID != "rc-1" || got.Related[0].Comments[1].ID != "rc-2" {
+		t.Fatalf("expected chronological related comments on SAC-498, got: %+v", got.Related[0].Comments)
 	}
 }
 

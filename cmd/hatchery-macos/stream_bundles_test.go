@@ -138,7 +138,8 @@ func TestMaterializeMacStreamBundles_DesignAndLinearRoundTrip(t *testing.T) {
 	})
 	linearTar := buildTestTarGz(t, map[string][]byte{
 		"SAC-349.md":           []byte("# Linear Context\n"),
-		"attachments/spec.pdf": []byte("pdf-bytes"),
+		"docs/prd.md":          []byte("# Product Spec\n"),
+		"attachments/spec.pdf": []byte("%PDF-1.7 pdf-bytes"),
 	})
 
 	if err := microvm.PublishStreamBytes(context.Background(), tr, designTopic, designTar, false); err != nil {
@@ -167,6 +168,14 @@ func TestMaterializeMacStreamBundles_DesignAndLinearRoundTrip(t *testing.T) {
 	gotLinear, err := os.ReadFile(filepath.Join(scratchDir, microvm.StreamBundleTargetLinear, "SAC-349.md"))
 	if err != nil || string(gotLinear) != "# Linear Context\n" {
 		t.Fatalf("linear = %q, err=%v", gotLinear, err)
+	}
+	gotDoc, err := os.ReadFile(filepath.Join(scratchDir, microvm.StreamBundleTargetLinear, "docs", "prd.md"))
+	if err != nil || string(gotDoc) != "# Product Spec\n" {
+		t.Fatalf("doc = %q, err=%v", gotDoc, err)
+	}
+	gotPDF, err := os.ReadFile(filepath.Join(scratchDir, microvm.StreamBundleTargetLinear, "attachments", "spec.pdf"))
+	if err != nil || string(gotPDF) != "%PDF-1.7 pdf-bytes" {
+		t.Fatalf("pdf = %q, err=%v", gotPDF, err)
 	}
 
 	// Verify the git workspace has zero .hatchery/ pollution and no .git/info/exclude hack.
@@ -205,6 +214,31 @@ func TestMaterializeMacStreamBundles_RejectsUnsafeArchiveAndMissingDesignMD(t *t
 		})
 		if err == nil || !strings.Contains(err.Error(), "unsafe archive path") {
 			t.Fatalf("err = %v, want unsafe archive path", err)
+		}
+	})
+
+	t.Run("allows compressible linear bundle up to 40 MiB uncompressed", func(t *testing.T) {
+		t.Parallel()
+		scratchDir := t.TempDir()
+		tr := newFakeMacStreamTransport()
+		topic, _ := microvm.BundleStreamTopic(microvm.StreamBundleKindLinear, "large-12345678")
+		// 3 x 10 MiB highly compressible files = 30 MiB uncompressed (> 25 MiB compressed limit, < 40 MiB uncompressed limit).
+		bigChunk := bytes.Repeat([]byte("A"), 10<<20)
+		largeTar := buildTestTarGz(t, map[string][]byte{
+			"docs/part1.md":        bigChunk,
+			"docs/part2.md":        bigChunk,
+			"attachments/part3.md": bigChunk,
+		})
+		_ = microvm.PublishStreamBytes(context.Background(), tr, topic, largeTar, false)
+		err := materializeMacStreamBundles(context.Background(), tr, scratchDir, []microvm.StreamBundle{
+			{Kind: microvm.StreamBundleKindLinear, Topic: topic, TargetDir: microvm.StreamBundleTargetLinear, MaxBytes: 25 << 20},
+		})
+		if err != nil {
+			t.Fatalf("expected 30 MiB uncompressed linear bundle to extract cleanly, got: %v", err)
+		}
+		info, statErr := os.Stat(filepath.Join(scratchDir, microvm.StreamBundleTargetLinear, "attachments", "part3.md"))
+		if statErr != nil || info.Size() != 10<<20 {
+			t.Fatalf("part3.md stat = %v (err=%v), want 10 MiB", info, statErr)
 		}
 	})
 

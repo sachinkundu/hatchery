@@ -114,6 +114,12 @@ type RecordedEnsureState struct {
 	StateType string
 }
 
+type FakeLinearUpload struct {
+	Data        []byte
+	ContentType string
+	Err         error
+}
+
 type FakeLinearClient struct {
 	Issue        linear.Issue
 	IssueContext *linear.IssueContext
@@ -121,6 +127,10 @@ type FakeLinearClient struct {
 	GetCalls     int
 	MoveErr      error
 	Moves        []RecordedLinearMove
+
+	Uploads          map[string]FakeLinearUpload
+	DownloadUploadFn func(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error)
+	DownloadedURLs   []string
 
 	ProjectIssuesFn func(filter linear.ListProjectIssuesFilter) ([]linear.Issue, error)
 	ListFilters     []linear.ListProjectIssuesFilter
@@ -171,6 +181,24 @@ func (f *FakeLinearClient) GetIssueContext(ctx context.Context, idOrIdentifier s
 		return linear.IssueContext{}, err
 	}
 	return linear.IssueContext{Issue: issue}, nil
+}
+
+func (f *FakeLinearClient) DownloadUpload(ctx context.Context, rawURL string, maxBytes int64) ([]byte, string, error) {
+	f.DownloadedURLs = append(f.DownloadedURLs, rawURL)
+	if f.DownloadUploadFn != nil {
+		return f.DownloadUploadFn(ctx, rawURL, maxBytes)
+	}
+	up, ok := f.Uploads[rawURL]
+	if !ok {
+		return nil, "", fmt.Errorf("linear: upload %q not found", rawURL)
+	}
+	if up.Err != nil {
+		return nil, "", up.Err
+	}
+	if maxBytes > 0 && int64(len(up.Data)) > maxBytes {
+		return nil, "", fmt.Errorf("linear: upload exceeds %d byte limit", maxBytes)
+	}
+	return append([]byte(nil), up.Data...), up.ContentType, nil
 }
 
 func (f *FakeLinearClient) MoveAndComment(_ context.Context, issueIDOrIdentifier, stateName string, comment linear.CommentInput) error {

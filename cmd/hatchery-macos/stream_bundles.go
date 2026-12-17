@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	macStreamTransferTimeout = 2 * time.Minute
-	macStreamMaxBundleFiles  = 256
-	macStreamMaxFileBytes    = 16 << 20
-	macDesignWalkthroughFile = microvm.StreamBundleDesignWalkthroughFile
+	macStreamTransferTimeout      = 2 * time.Minute
+	macStreamMaxBundleFiles       = 256
+	macStreamMaxFileBytes         = 16 << 20
+	macStreamMaxUncompressedBytes = 40 << 20
+	macDesignWalkthroughFile      = microvm.StreamBundleDesignWalkthroughFile
 )
 
 type hatchetRawStreamTransport struct {
@@ -118,7 +119,11 @@ func extractSingleMacStreamBundle(
 		return fmt.Errorf("create bundle target %s: %w", b.TargetDir, err)
 	}
 
-	if err := extractSafeBundleTarGz(targetPath, tarGzBytes, maxBytes); err != nil {
+	maxUncompressed := maxBytes
+	if b.Kind == microvm.StreamBundleKindLinear && maxUncompressed < macStreamMaxUncompressedBytes {
+		maxUncompressed = macStreamMaxUncompressedBytes
+	}
+	if err := extractSafeBundleTarGz(targetPath, tarGzBytes, maxUncompressed); err != nil {
 		return fmt.Errorf("extract %s bundle into %s: %w", b.Kind, b.TargetDir, err)
 	}
 	if b.Kind == microvm.StreamBundleKindDesign {
