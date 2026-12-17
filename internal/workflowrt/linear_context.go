@@ -75,14 +75,6 @@ func resolveLinearContextTransferLimits(rt Runtime) linearContextTransferLimits 
 			Label:               fmt.Sprintf("inline Hatchet state budget (%s)", formatHumanByteSize(MaxInlineLinearContextBundleBytes)),
 		}
 	}
-	if pub, ok := rt.Sandbox.(MacStreamBundlePublisher); ok && pub.SupportsStreamBundles("") {
-		return linearContextTransferLimits{
-			MaxBundleBytes:      MaxLinearContextBundleBytes,
-			MaxAttachTotalBytes: MaxLinearAttachmentsTotalBytes,
-			MaxAttachFileBytes:  MaxLinearAttachmentFileBytes,
-			Label:               fmt.Sprintf("stream bundle budget (%s)", formatHumanByteSize(MaxLinearContextBundleBytes)),
-		}
-	}
 	return linearContextTransferLimits{
 		MaxBundleBytes:      MaxFirecrackerLinearContextBundleBytes,
 		MaxAttachTotalBytes: MaxFirecrackerLinearContextBundleBytes,

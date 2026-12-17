@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"hatchery/internal/linear"
-	"hatchery/internal/microvm"
 	"hatchery/internal/workflowrt/flowtest"
 )
 
@@ -426,20 +425,9 @@ func TestDownloadLinearAttachments_CountTotalCapsAndAggregateDeadline(t *testing
 	}
 }
 
-type fakeStreamPublisherSandbox struct {
-	flowtest.FakeSandboxRunner
-}
-
-var _ MacStreamBundlePublisher = (*fakeStreamPublisherSandbox)(nil)
-
-func (f *fakeStreamPublisherSandbox) SupportsStreamBundles(string) bool { return true }
-func (f *fakeStreamPublisherSandbox) PublishStreamBundle(_ context.Context, kind, targetDir string, _ []byte, maxBytes int64) (microvm.StreamBundle, error) {
-	return microvm.StreamBundle{Kind: kind, Topic: "ios:bundle:linear:12345678", TargetDir: targetDir, MaxBytes: maxBytes}, nil
-}
-
 func TestApplyLinearIssueContext_FirecrackerAndInlineBudgets(t *testing.T) {
 	// 1. Firecracker budget (3 MiB): 4 MiB PDF is gracefully skipped with clear Firecracker budget reason,
-	// while a small 100 KiB PDF succeeds and stays well within chunk limits.
+	// while a small 1 KiB PDF succeeds and stays well within chunk limits.
 	smallPDF := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("S"), 1024)...)
 	fourMiBPDF := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("L"), (4<<20)-9)...)
 	ic := linear.IssueContext{
@@ -469,17 +457,7 @@ func TestApplyLinearIssueContext_FirecrackerAndInlineBudgets(t *testing.T) {
 		t.Fatalf("expected four-mib.pdf skipped with Firecracker transfer budget warning, got:\n%s", fcState.IssueLinks)
 	}
 
-	// 2. Stream-capable macOS sandbox gets the full 25 MiB stream budget and downloads the 4 MiB PDF cleanly.
-	var macState DevFlowState
-	macRT := Runtime{Sandbox: &fakeStreamPublisherSandbox{}, Linear: lin, TrajectoryDir: trajDir}
-	if err := ApplyLinearIssueContext(context.Background(), macRT, &macState, ic); err != nil {
-		t.Fatalf("ApplyLinearIssueContext (macOS stream): %v", err)
-	}
-	if !strings.Contains(macState.IssueLinks, "$HATCHERY_SCRATCH_DIR/linear/attachments/four-mib.pdf") {
-		t.Fatalf("expected four-mib.pdf hydrated on stream-capable sandbox, got:\n%s", macState.IssueLinks)
-	}
-
-	// 3. Empty TrajectoryDir caps inline DevFlowState.LinearContextBundleB64 at 1 MiB raw (~1.33 MiB b64).
+	// 2. Empty TrajectoryDir caps inline DevFlowState.LinearContextBundleB64 at 1 MiB raw (~1.33 MiB b64).
 	twoMiBPDF := append([]byte("%PDF-1.7\n"), bytes.Repeat([]byte("I"), (2<<20)-9)...)
 	inlineIC := linear.IssueContext{
 		Issue: linear.Issue{
@@ -501,7 +479,7 @@ func TestApplyLinearIssueContext_FirecrackerAndInlineBudgets(t *testing.T) {
 		t.Fatalf("inline bundle exceeded %d bytes", MaxInlineLinearContextBundleBytes)
 	}
 
-	// 4. runMaterializeLinearContextSteps fails closed BEFORE booting any VMs when given > MaxFirecrackerLinearContextBundleBytes.
+	// 3. runMaterializeLinearContextSteps fails closed BEFORE booting any VMs when given > MaxFirecrackerLinearContextBundleBytes.
 	rng := rand.New(rand.NewPCG(19, 23))
 	oversizeRand := make([]byte, MaxFirecrackerLinearContextBundleBytes+(256<<10))
 	for i := range oversizeRand {
