@@ -17,6 +17,11 @@ Related Linear issues:
 
 Repository: {{ .Repo }} (branch: {{ .DesignBranch }}, base: {{ .BaseBranch }}{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}{{- if .VerifyCommand }}, verify command: `{{ .VerifyCommand }}`{{- end }}).
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
+{{- if .ProposalHumanNotes }}
+
+Human proposal PR approval notes (MUST be incorporated into `{{ .ChangeDir }}/design.md` and all design outputs, overriding earlier proposal text where they specify adjustments):
+{{ .ProposalHumanNotes }}
+{{- end }}
 {{- if .Feedback }}
 
 Feedback to address:
@@ -36,12 +41,7 @@ UI/UX Design, Mockups & Motion/Interaction Specification:
 Check `ui_impact` in `{{ .ChangeDir }}/.openspec.yaml` first. If `ui_impact: false` (pure persistence, networking, parser, or headless domain logic), skip UI research, mockup rendering, and UI/UX interaction sections completely with zero overhead and do NOT create `$HATCHERY_SCRATCH_DIR/design/design/`.
 
 If `ui_impact` is not `false`, execute the UI/UX design & visual mockup workflow:
-1. Lock and honor the approved direction in `{{ .ChangeDir }}/proposal.md`{{- if .ProposalHumanNotes }} AND the human proposal approval notes below{{- end }}. Read {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system guide{{ end }}{{- if .ScreensPath }} and `{{ .ScreensPath }}`{{- end }} first to freeze semantic color, typography, spacing, corner-radius, elevation tokens, shared UI components, appearance policy, and baseline screens.
-{{- if .ProposalHumanNotes }}
-
-   Human proposal approval notes to honor:
-   {{ .ProposalHumanNotes }}
-{{- end }}
+1. Lock and honor the approved direction in `{{ .ChangeDir }}/proposal.md`{{- if .ProposalHumanNotes }} AND the human proposal PR approval notes above{{- end }}. Read {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system guide{{ end }}{{- if .ScreensPath }} and `{{ .ScreensPath }}`{{- end }} first to freeze semantic color, typography, spacing, corner-radius, elevation tokens, shared UI components, appearance policy, and baseline screens.
 2. Consult platform pack UX research guidance for targeted interaction micro-states when helpful{{- if .MobbinCollections }} (configured reference collections: `{{ .MobbinCollections }}`){{- end }}.
 3. Render high-fidelity design-token boards strictly in the repo's {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}design-system{{ end }} tokens using offline HTML/CSS (zero external `http://`/`https://` imports) into `$HATCHERY_SCRATCH_DIR/design/design/assets/` via `hatchery-mockup render --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`:
    - **Change-Scoped Screen States:** Cover ONLY the screen states genuinely affected by the change and supported by the project's design system (never inventing synthetic loading skeletons, artificial storage-failure hacks, or unsupported appearance modes) (e.g. `hatchery-mockup render --in <board.html> --out "$HATCHERY_SCRATCH_DIR/design/design/assets/<slug>.png" --viewport {{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`).

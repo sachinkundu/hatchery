@@ -1325,10 +1325,9 @@ func TestIOSUIDesign_DesignerAndDesignReviewerTemplates(t *testing.T) {
 		"SwiftUI Motion",
 		"sensoryFeedback",
 		"accessibilityReduceMotion",
-		"Go with Option B",
 	}
 
-	t.Run("disabled omits all iOS UI/UX and ProposalHumanNotes blocks", func(t *testing.T) {
+	t.Run("disabled omits all iOS UI/UX blocks while preserving ProposalHumanNotes", func(t *testing.T) {
 		desDisabled, err := r.Render(Designer, DesignerData{
 			IssueID:            "SAC-414",
 			Title:              "Non-iOS backend service",
@@ -1349,6 +1348,10 @@ func TestIOSUIDesign_DesignerAndDesignReviewerTemplates(t *testing.T) {
 			t.Fatalf("Render(Designer disabled) error: %v", err)
 		}
 		assertContainsNone(t, "disabled Designer", desDisabled, forbiddenWhenDisabled)
+		assertContainsAll(t, "disabled Designer preserves ProposalHumanNotes", desDisabled, []string{
+			"Human proposal PR approval notes",
+			"@sachin (approval): Go with Option B",
+		})
 
 		revDisabled, err := r.Render(DesignReviewer, DesignReviewerData{
 			IssueID:            "SAC-414",
@@ -1367,6 +1370,10 @@ func TestIOSUIDesign_DesignerAndDesignReviewerTemplates(t *testing.T) {
 			t.Fatalf("Render(DesignReviewer disabled) error: %v", err)
 		}
 		assertContainsNone(t, "disabled DesignReviewer", revDisabled, forbiddenWhenDisabled)
+		assertContainsAll(t, "disabled DesignReviewer preserves ProposalHumanNotes", revDisabled, []string{
+			"Human proposal PR approval notes",
+			"@sachin (approval): Go with Option B",
+		})
 	})
 
 	t.Run("enabled renders full iOS states, motion spec, review criteria and ProposalHumanNotes", func(t *testing.T) {
@@ -1480,7 +1487,7 @@ func TestIOSUIDesign_DesignerAndDesignReviewerTemplates(t *testing.T) {
 			t.Fatalf("Render(Designer minimal enabled) error: %v", err)
 		}
 		assertContainsAll(t, "minimal enabled Designer", desMin, []string{"--viewport 393x852"})
-		assertContainsNone(t, "minimal enabled Designer", desMin, []string{"configured reference collections:", "Human proposal approval notes"})
+		assertContainsNone(t, "minimal enabled Designer", desMin, []string{"configured reference collections:", "Human proposal PR approval notes"})
 
 		revMin, err := r.Render(DesignReviewer, DesignReviewerData{
 			IssueID:         "SAC-414",
@@ -1494,7 +1501,7 @@ func TestIOSUIDesign_DesignerAndDesignReviewerTemplates(t *testing.T) {
 			t.Fatalf("Render(DesignReviewer minimal enabled) error: %v", err)
 		}
 		assertContainsAll(t, "minimal enabled DesignReviewer", revMin, []string{"`393x852`"})
-		assertContainsNone(t, "minimal enabled DesignReviewer", revMin, []string{"configured reference collections:", "Human proposal approval notes"})
+		assertContainsNone(t, "minimal enabled DesignReviewer", revMin, []string{"configured reference collections:", "Human proposal PR approval notes"})
 	})
 
 	if err := r.Validate(); err != nil {
@@ -1520,10 +1527,9 @@ func TestIOSUIDesign_SpecTasksAndReviewerTemplates(t *testing.T) {
 		"SwiftUI Motion",
 		"sensoryFeedback",
 		"accessibilityReduceMotion",
-		"Keep Option B compact chip height",
 	}
 
-	t.Run("disabled omits all iOS UI/UX and ProposalHumanNotes blocks", func(t *testing.T) {
+	t.Run("disabled omits all iOS UI/UX blocks while preserving ProposalHumanNotes and DesignHumanNotes", func(t *testing.T) {
 		stDisabled, err := r.Render(SpecTasks, SpecTasksData{
 			IssueID:            "SAC-414",
 			Title:              "Non-iOS backend service",
@@ -1538,11 +1544,18 @@ func TestIOSUIDesign_SpecTasksAndReviewerTemplates(t *testing.T) {
 			MobbinCollections:  []string{"Should Not Leak"},
 			MockupViewport:     "393x852",
 			ProposalHumanNotes: "@sachin (approval): Keep Option B compact chip height",
+			DesignHumanNotes:   "@sachin (review comment): Split retry helper into separate package",
 		})
 		if err != nil {
 			t.Fatalf("Render(SpecTasks disabled) error: %v", err)
 		}
 		assertContainsNone(t, "disabled SpecTasks", stDisabled, forbiddenWhenDisabled)
+		assertContainsAll(t, "disabled SpecTasks preserves human approval notes", stDisabled, []string{
+			"Human proposal PR approval notes",
+			"@sachin (approval): Keep Option B compact chip height",
+			"Human design PR approval notes",
+			"@sachin (review comment): Split retry helper into separate package",
+		})
 
 		revDisabled, err := r.Render(SpecTasksReviewer, SpecTasksReviewerData{
 			IssueID:            "SAC-414",
@@ -1556,11 +1569,18 @@ func TestIOSUIDesign_SpecTasksAndReviewerTemplates(t *testing.T) {
 			MobbinCollections:  []string{"Should Not Leak"},
 			MockupViewport:     "393x852",
 			ProposalHumanNotes: "@sachin (approval): Keep Option B compact chip height",
+			DesignHumanNotes:   "@sachin (review comment): Split retry helper into separate package",
 		})
 		if err != nil {
 			t.Fatalf("Render(SpecTasksReviewer disabled) error: %v", err)
 		}
 		assertContainsNone(t, "disabled SpecTasksReviewer", revDisabled, forbiddenWhenDisabled)
+		assertContainsAll(t, "disabled SpecTasksReviewer preserves human approval notes", revDisabled, []string{
+			"Human proposal PR approval notes",
+			"@sachin (approval): Keep Option B compact chip height",
+			"Human design PR approval notes",
+			"@sachin (review comment): Split retry helper into separate package",
+		})
 	})
 
 	t.Run("enabled enforces non-droppable iOS states, tokens, motion, haptics and ProposalHumanNotes", func(t *testing.T) {
@@ -3007,4 +3027,111 @@ func TestPromptTemplatesEnforceAgentReadOnlyGitRule(t *testing.T) {
 			t.Errorf("prompt %s missing deterministic no-commit rule", name)
 		}
 	}
+}
+
+func TestHumanApprovalNotes_DownstreamTemplates(t *testing.T) {
+	promptsDir := filepath.Join("..", "..", "prompts")
+	r, err := NewDirRenderer(promptsDir)
+	if err != nil {
+		t.Fatalf("NewDirRenderer(%q) failed: %v", promptsDir, err)
+	}
+
+	propNotes := "@sachin (approval): Prefer compact header layout"
+	designNotes := "@sachin (review comment):\n- `openspec/changes/sac-600/design.md:14`: Rename Save button to Apply"
+	prNotes := "@sachin (approval): Mention offline mode in capabilities.md"
+
+	dp, err := r.Render(DemoPlanner, DemoPlannerData{
+		IssueID:            "SAC-600",
+		Title:              "Universal PR notes",
+		Repo:               "sachin/hatchery-test",
+		BaseBranch:         "main",
+		ChangeID:           "sac-600",
+		ChangeDir:          "openspec/changes/sac-600",
+		UIDesignEnabled:    false,
+		ProposalHumanNotes: propNotes,
+		DesignHumanNotes:   designNotes,
+	})
+	if err != nil {
+		t.Fatalf("Render(DemoPlanner): %v", err)
+	}
+	assertContainsAll(t, "DemoPlanner", dp, []string{propNotes, designNotes})
+
+	impl, err := r.Render(Implementer, ImplementerData{
+		IssueID:            "SAC-600",
+		Title:              "Universal PR notes",
+		Branch:             "hatchery/sac-600",
+		BaseBranch:         "main",
+		ChangeID:           "sac-600",
+		ChangeDir:          "openspec/changes/sac-600",
+		UIDesignEnabled:    false,
+		ProposalHumanNotes: propNotes,
+		DesignHumanNotes:   designNotes,
+	})
+	if err != nil {
+		t.Fatalf("Render(Implementer): %v", err)
+	}
+	assertContainsAll(t, "Implementer", impl, []string{propNotes, designNotes})
+
+	cr, err := r.Render(CodeReviewer, CodeReviewerData{
+		IssueID:            "SAC-600",
+		Title:              "Universal PR notes",
+		Repo:               "sachin/hatchery-test",
+		Branch:             "hatchery/sac-600",
+		BaseBranch:         "main",
+		ChangeID:           "sac-600",
+		ChangeDir:          "openspec/changes/sac-600",
+		Cycle:              1,
+		ProposalHumanNotes: propNotes,
+		DesignHumanNotes:   designNotes,
+	})
+	if err != nil {
+		t.Fatalf("Render(CodeReviewer): %v", err)
+	}
+	assertContainsAll(t, "CodeReviewer", cr, []string{propNotes, designNotes})
+
+	dv, err := r.Render(DemoVerifier, DemoVerifierData{
+		IssueID:            "SAC-600",
+		Title:              "Universal PR notes",
+		Repo:               "sachin/hatchery-test",
+		Branch:             "hatchery/sac-600",
+		BaseBranch:         "main",
+		ChangeID:           "sac-600",
+		ChangeDir:          "openspec/changes/sac-600",
+		Cycle:              1,
+		UIDesignEnabled:    false,
+		ProposalHumanNotes: propNotes,
+		DesignHumanNotes:   designNotes,
+	})
+	if err != nil {
+		t.Fatalf("Render(DemoVerifier): %v", err)
+	}
+	assertContainsAll(t, "DemoVerifier", dv, []string{propNotes, designNotes})
+
+	arch, err := r.Render(Archiver, ArchiverData{
+		IssueID:      "SAC-600",
+		Title:        "Universal PR notes",
+		Repo:         "sachin/hatchery-test",
+		PRURL:        "https://forgejo.local/sachin/hatchery-test/pulls/12",
+		ChangeID:     "sac-600",
+		ChangeDir:    "openspec/changes/sac-600",
+		BaseBranch:   "main",
+		PRHumanNotes: prNotes,
+	})
+	if err != nil {
+		t.Fatalf("Render(Archiver): %v", err)
+	}
+	assertContainsAll(t, "Archiver", arch, []string{prNotes})
+
+	archEmpty, err := r.Render(Archiver, ArchiverData{
+		IssueID:    "SAC-600",
+		Title:      "Universal PR notes",
+		Repo:       "sachin/hatchery-test",
+		ChangeID:   "sac-600",
+		ChangeDir:  "openspec/changes/sac-600",
+		BaseBranch: "main",
+	})
+	if err != nil {
+		t.Fatalf("Render(Archiver empty): %v", err)
+	}
+	assertContainsNone(t, "Archiver empty", archEmpty, []string{"Human Code PR approval notes"})
 }

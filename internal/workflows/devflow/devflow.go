@@ -1087,6 +1087,7 @@ func ObservePRSurface(
 			_ = rt.MoveLinear(ctx, state.IssueID, "Canceled", "", "")
 			return state, errors.New("dev-flow aborted: PR closed without merging")
 		case prActionApproved:
+			state.PRHumanNotes = decision.ApprovalNotes
 			if err := completeApprovedCodePR(ctx, rt, in, provider, &state, activity.PR, decision.Summary); err != nil {
 				return state, err
 			}

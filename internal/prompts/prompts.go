@@ -208,6 +208,7 @@ type SpecTasksData struct {
 	MobbinCollections  []string
 	MockupViewport     string
 	ProposalHumanNotes string
+	DesignHumanNotes   string
 }
 
 // SpecTasksReviewerData holds variables for spec_tasks_reviewer.tmpl.
@@ -227,6 +228,7 @@ type SpecTasksReviewerData struct {
 	MobbinCollections  []string
 	MockupViewport     string
 	ProposalHumanNotes string
+	DesignHumanNotes   string
 }
 
 // DemoPlannerData holds variables for demo_planner.tmpl (independent end-user demo plan).
@@ -250,6 +252,8 @@ type DemoPlannerData struct {
 	FastTrack                bool
 	DemoMode                 string
 	DemoModeReason           string
+	ProposalHumanNotes       string
+	DesignHumanNotes         string
 }
 
 // ImplementerData holds variables for implementer.tmpl (apply-change over tasks.md + demo-plan.md).
@@ -278,28 +282,32 @@ type ImplementerData struct {
 	DemoMode                 string
 	DemoModeReason           string
 	FastTrackDemoPlan        string
+	ProposalHumanNotes       string
+	DesignHumanNotes         string
 }
 
 // CodeReviewerData holds variables for code_reviewer.tmpl (multi-agent review subsystem over PR patch).
 type CodeReviewerData struct {
 	PackContext
-	IssueID           string
-	Title             string
-	IssueDescription  string
-	IssueComments     string
-	IssueLinks        string
-	Repo              string
-	PRNumber          int
-	PRURL             string
-	HeadSHA           string
-	ChangeID          string
-	ChangeDir         string
-	Branch            string
-	BaseBranch        string
-	CIMode            string
-	FastVerifyCommand string
-	Cycle             int
-	FastTrack         bool
+	IssueID            string
+	Title              string
+	IssueDescription   string
+	IssueComments      string
+	IssueLinks         string
+	Repo               string
+	PRNumber           int
+	PRURL              string
+	HeadSHA            string
+	ChangeID           string
+	ChangeDir          string
+	Branch             string
+	BaseBranch         string
+	CIMode             string
+	FastVerifyCommand  string
+	Cycle              int
+	FastTrack          bool
+	ProposalHumanNotes string
+	DesignHumanNotes   string
 }
 
 // DemoVerifierData holds variables for demo_verifier.tmpl (multimodal clean-slate demo verifier).
@@ -324,18 +332,21 @@ type DemoVerifierData struct {
 	FastTrack                bool
 	DemoMode                 string
 	FastTrackDemoPlan        string
+	ProposalHumanNotes       string
+	DesignHumanNotes         string
 }
 
 // ArchiverData holds variables for archiver.tmpl (post-PR-approval openspec archive-change on BaseBranch).
 type ArchiverData struct {
 	PackContext
-	IssueID    string
-	Title      string
-	Repo       string
-	PRURL      string
-	ChangeID   string
-	ChangeDir  string
-	BaseBranch string
+	IssueID      string
+	Title        string
+	Repo         string
+	PRURL        string
+	ChangeID     string
+	ChangeDir    string
+	BaseBranch   string
+	PRHumanNotes string
 }
 
 // CIFixerData holds variables for ci_fixer.tmpl.

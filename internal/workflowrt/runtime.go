@@ -732,6 +732,7 @@ type DevFlowState struct {
 	DesignPRURL                string                `json:"design_pr_url,omitempty"`
 	DesignCycles               int                   `json:"design_cycles,omitempty"`
 	DesignFeedbackCycles       int                   `json:"design_feedback_cycles,omitempty"`
+	DesignHumanNotes           string                `json:"design_human_notes,omitempty"`
 	ApprovedDesignBundleKey    string                `json:"approved_design_bundle_key,omitempty"`
 	ApprovedDesignBundleB64    string                `json:"approved_design_bundle_b64,omitempty"`
 	HasApprovedDesignMockups   bool                  `json:"has_approved_design_mockups,omitempty"`
@@ -763,6 +764,7 @@ type DevFlowState struct {
 	VerifiedLocalCISHA         string                `json:"verified_local_ci_sha,omitempty"`
 	PRApproved                 bool                  `json:"pr_approved,omitempty"`
 	PRFeedbackCycles           int                   `json:"pr_feedback_cycles,omitempty"`
+	PRHumanNotes               string                `json:"pr_human_notes,omitempty"`
 	BugReproStatus             string                `json:"bug_repro_status,omitempty"`
 	RootCause                  string                `json:"root_cause,omitempty"`
 	ReproTestPath              string                `json:"repro_test_path,omitempty"`

@@ -16,20 +16,20 @@ Related Linear issues:
 {{- end }}
 
 OpenSpec change ID: `{{ .ChangeID }}` (`{{ .ChangeDir }}/design.md`, base branch `{{ .BaseBranch }}`).
+{{- if .ProposalHumanNotes }}
+
+Human proposal PR approval notes that `{{ .ChangeDir }}/design.md` (and any design mockups) MUST honor:
+{{ .ProposalHumanNotes }}
+{{- end }}
 
 Inspect `{{ .ChangeDir }}/proposal.md`, `{{ .ChangeDir }}/design.md`, repository architecture guidance (`architecture.md`, `AGENTS.md`, `openspec/config.yaml`), `git status`, and the codebase to verify:
-1. `{{ .ChangeDir }}/design.md` exists, satisfies the approved `proposal.md`, and adheres to repository architecture, boundaries, and conventions.
+1. `{{ .ChangeDir }}/design.md` exists, satisfies the approved `proposal.md`{{- if .ProposalHumanNotes }} and every human proposal PR approval note above (returning `"revise"` if any human note was ignored or contradicted){{- end }}, and adheres to repository architecture, boundaries, and conventions.
 2. Technical decisions, alternatives, error/security boundaries, and trade-offs are concrete and sound, with no unresolved questions that would block writing specs or tasks.
 3. No application source code or out-of-stage files were modified.
 {{- if .UIDesignEnabled }}
 4. UI/UX, Design-Token & Interaction Craft Audit:
    - Check `ui_impact` in `{{ .ChangeDir }}/.openspec.yaml`: when `ui_impact: false` is legitimately set (pure persistence, networking, parser, or headless domain logic), do not require UI research, `$HATCHERY_SCRATCH_DIR/design/design/` mockups, or the UI/UX interaction specification.
    - When `ui_impact` is not `false`, multimodally inspect every image and motion artifact under `$HATCHERY_SCRATCH_DIR/design/design/assets/*` via `read_file` alongside `{{ .ChangeDir }}/design.md`, `$HATCHERY_SCRATCH_DIR/design/design/walkthrough.md`, and {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system guide{{ end }}{{- if .ScreensPath }} (and `{{ .ScreensPath }}`){{- end }} (target viewport `{{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`{{- if .MobbinCollections }}; configured reference collections: `{{ .MobbinCollections }}`{{- end }}).
-{{- if .ProposalHumanNotes }}
-
-     Human proposal approval notes that `design.md` and the mockups MUST honor:
-     {{ .ProposalHumanNotes }}
-{{- end }}
    - Return `"revise"` if any of the following fail:
      - `{{ .ChangeDir }}/design.md` is missing the UI/UX, motion, and interaction specification section or omits exact design-token mapping, transition choreography, accessibility/responsive layout rules, or grounded precedent references.
      - Off-system styling, raw ad-hoc hex colors, or magic spacing numbers were invented instead of strictly using {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system{{ end }} tokens.

@@ -24,6 +24,16 @@ Review the PR patch (`git diff {{ .BaseBranch }}...HEAD` and `git status`) as a 
    - **Requirement & spec alignment (`requirements`)**: Confirm every requirement in the Linear issue description and comments is accurately implemented and covered by deterministic tests, existing `openspec/specs/` or design docs remain coherent (updated in-place only if behavior changed), and no stray `openspec/changes/` files were created.
 {{- else }}
 OpenSpec change ID: `{{ .ChangeID }}` (active change directory: `{{ .ChangeDir }}`).
+{{- if .ProposalHumanNotes }}
+
+Human proposal PR approval notes (verify these were honored):
+{{ .ProposalHumanNotes }}
+{{- end }}
+{{- if .DesignHumanNotes }}
+
+Human design PR approval notes (verify these were honored, taking precedence over earlier design text where they specify adjustments):
+{{ .DesignHumanNotes }}
+{{- end }}
 
 Review the PR patch (`git diff {{ .BaseBranch }}...HEAD` and `git status`) and active OpenSpec artifacts in `{{ .ChangeDir }}/` as a coordinated multi-agent review subsystem:
 1. Fan out specialized sub-agents (when sub-agent delegation is available in your runtime, otherwise execute each pass systematically) across three review dimensions over the patch:

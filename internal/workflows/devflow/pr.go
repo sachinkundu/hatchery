@@ -29,6 +29,7 @@ type prSurfaceDecision struct {
 	Action         prAction
 	Summary        string
 	Feedback       string
+	ApprovalNotes  string
 	Kinds          []string
 	InlineComments []forge.PRReviewComment
 }
@@ -123,9 +124,15 @@ func isBotFeedbackReplyComment(body string) bool {
 
 func evaluatePRActivity(activity forge.PRActivity, botUsername string, seenReviews, seenComments map[int64]bool) prSurfaceDecision {
 	if activity.PR.Merged {
+		reviews := filterUnseenHumanReviews(activity.Reviews, botUsername, seenReviews)
+		comments := filterUnseenHumanComments(activity.Comments, botUsername, seenComments)
+		notes := formatHumanApprovalNotes(reviews, comments, botUsername)
+		markReviewsSeen(reviews, seenReviews)
+		markCommentsSeen(comments, seenComments)
 		return prSurfaceDecision{
-			Action:  prActionApproved,
-			Summary: "PR merged on Git host",
+			Action:        prActionApproved,
+			Summary:       "PR merged on Git host",
+			ApprovalNotes: notes,
 		}
 	}
 	if strings.EqualFold(strings.TrimSpace(activity.PR.State), "closed") {
@@ -142,6 +149,7 @@ func evaluatePRActivity(activity forge.PRActivity, botUsername string, seenRevie
 	}
 
 	if approver, ok := latestApprovalWins(reviews, comments); ok {
+		notes := formatHumanApprovalNotes(reviews, comments, botUsername)
 		markReviewsSeen(reviews, seenReviews)
 		markCommentsSeen(comments, seenComments)
 		summary := "PR approved on Git host"
@@ -149,8 +157,9 @@ func evaluatePRActivity(activity forge.PRActivity, botUsername string, seenRevie
 			summary = fmt.Sprintf("PR approved by @%s", approver)
 		}
 		return prSurfaceDecision{
-			Action:  prActionApproved,
-			Summary: summary,
+			Action:        prActionApproved,
+			Summary:       summary,
+			ApprovalNotes: notes,
 		}
 	}
 
@@ -160,20 +169,20 @@ func evaluatePRActivity(activity forge.PRActivity, botUsername string, seenRevie
 
 	feedbackReviews := make([]forge.PRReview, 0, len(reviews))
 	for _, r := range reviews {
-		if r.State != forge.ReviewStateApproved {
+		if r.State != forge.ReviewStateApproved || reviewHasHumanContent(r, botUsername) {
 			feedbackReviews = append(feedbackReviews, r)
 		}
 	}
 	markReviewsSeen(reviews, seenReviews)
 	markCommentsSeen(comments, seenComments)
 
-	feedback, kinds := formatPRFeedback(feedbackReviews, comments)
+	feedback, kinds := formatPRFeedback(feedbackReviews, comments, botUsername)
 	return prSurfaceDecision{
 		Action:         prActionFeedback,
 		Summary:        strings.Join(kinds, ", "),
 		Feedback:       feedback,
 		Kinds:          kinds,
-		InlineComments: collectInlineCommentsFromReviews(feedbackReviews),
+		InlineComments: collectInlineCommentsFromReviews(feedbackReviews, botUsername),
 	}
 }
 
@@ -287,7 +296,7 @@ func latestApprovalWins(reviews []forge.PRReview, comments []forge.PRComment) (s
 	return approver, true
 }
 
-func formatPRFeedback(reviews []forge.PRReview, comments []forge.PRComment) (string, []string) {
+func formatPRFeedback(reviews []forge.PRReview, comments []forge.PRComment, botUsername string) (string, []string) {
 	var b strings.Builder
 	var kinds []string
 	addKind := func(k string) {
@@ -300,13 +309,13 @@ func formatPRFeedback(reviews []forge.PRReview, comments []forge.PRComment) (str
 		if r.State == forge.ReviewStateRequestChanges {
 			addKind("change_request")
 		}
-		if len(r.Comments) > 0 {
+		if hasHumanInlineComments(r.Comments, botUsername) {
 			addKind("inline_diff_comment")
 		}
-		if r.State == forge.ReviewStateComment && strings.TrimSpace(r.Body) != "" {
+		if (r.State == forge.ReviewStateComment || r.State == forge.ReviewStateApproved) && strings.TrimSpace(r.Body) != "" {
 			addKind("review_comment")
 		}
-		appendReviewSection(&b, r)
+		appendReviewSection(&b, r, botUsername)
 	}
 
 	for _, c := range comments {
@@ -318,21 +327,19 @@ func formatPRFeedback(reviews []forge.PRReview, comments []forge.PRComment) (str
 	return strings.TrimSpace(b.String()), kinds
 }
 
-func appendReviewSection(b *strings.Builder, r forge.PRReview) {
+func appendReviewSection(b *strings.Builder, r forge.PRReview, botUsername string) {
 	author := fallbackAuthor(r.Author)
 	fmt.Fprintf(b, "### PR Review (%s) by @%s\n\n", r.State, author)
 	if body := strings.TrimSpace(r.Body); body != "" {
 		fmt.Fprintf(b, "%s\n\n", body)
 	}
+	wroteInline := false
 	for _, ic := range r.Comments {
-		loc := ic.Path
-		line := ic.Line
-		if line == 0 {
-			line = ic.OriginalLine
+		if isSameUser(ic.Author, botUsername) || strings.TrimSpace(ic.Body) == "" {
+			continue
 		}
-		if line > 0 {
-			loc = fmt.Sprintf("%s:%d", ic.Path, line)
-		}
+		wroteInline = true
+		loc := formatInlineLocation(ic)
 		if ic.ID > 0 {
 			fmt.Fprintf(b, "- Inline comment [#%d] on `%s` by @%s: %s\n", ic.ID, loc, fallbackAuthor(ic.Author), strings.TrimSpace(ic.Body))
 		} else {
@@ -342,9 +349,152 @@ func appendReviewSection(b *strings.Builder, r forge.PRReview) {
 			fmt.Fprintf(b, "  ```diff\n  %s\n  ```\n", workflowrt.TruncateText(hunk, 400))
 		}
 	}
-	if len(r.Comments) > 0 {
+	if wroteInline {
 		b.WriteByte('\n')
 	}
+}
+
+func formatInlineLocation(ic forge.PRReviewComment) string {
+	loc := strings.TrimSpace(ic.Path)
+	line := ic.Line
+	if line == 0 {
+		line = ic.OriginalLine
+	}
+	if loc != "" && line > 0 {
+		return fmt.Sprintf("%s:%d", loc, line)
+	}
+	return loc
+}
+
+func hasHumanInlineComments(comments []forge.PRReviewComment, botUsername string) bool {
+	for _, ic := range comments {
+		if !isSameUser(ic.Author, botUsername) && strings.TrimSpace(ic.Body) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func reviewHasHumanContent(r forge.PRReview, botUsername string) bool {
+	return strings.TrimSpace(r.Body) != "" || hasHumanInlineComments(r.Comments, botUsername)
+}
+
+type humanApprovalNote struct {
+	at   time.Time
+	kind int // 0 = comment, 1 = review
+	id   int64
+	text string
+}
+
+// extractHumanApprovalNotes collects all unhandled non-bot human PR activity
+// (approval reviews, COMMENT reviews, inline diff comments, unseen change
+// requests, and top-level PR comments) since the last bot feedback reply in
+// chronological order so downstream stages honor every human note on approval.
+func extractHumanApprovalNotes(activity forge.PRActivity, botUsername string) string {
+	seenReviews := make(map[int64]bool)
+	seenComments := make(map[int64]bool)
+	seedHandledFeedbackFromBotReplies(activity, botUsername, seenReviews, seenComments)
+	reviews := filterUnseenHumanReviews(activity.Reviews, botUsername, seenReviews)
+	comments := filterUnseenHumanComments(activity.Comments, botUsername, seenComments)
+	return formatHumanApprovalNotes(reviews, comments, botUsername)
+}
+
+func formatHumanApprovalNotes(reviews []forge.PRReview, comments []forge.PRComment, botUsername string) string {
+	notes := make([]humanApprovalNote, 0, len(reviews)+len(comments))
+	for _, r := range reviews {
+		if text := formatReviewApprovalNote(r, botUsername); text != "" {
+			notes = append(notes, humanApprovalNote{
+				at:   r.SubmittedAt,
+				kind: 1,
+				id:   r.ID,
+				text: text,
+			})
+		}
+	}
+	for _, c := range comments {
+		body := strings.TrimSpace(c.Body)
+		if body == "" {
+			continue
+		}
+		notes = append(notes, humanApprovalNote{
+			at:   c.CreatedAt,
+			kind: 0,
+			id:   c.ID,
+			text: fmt.Sprintf("@%s (comment): %s", fallbackAuthor(c.Author), body),
+		})
+	}
+	if len(notes) == 0 {
+		return ""
+	}
+	slices.SortStableFunc(notes, func(a, b humanApprovalNote) int {
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.kind, b.kind); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	parts := make([]string, 0, len(notes))
+	for _, n := range notes {
+		parts = append(parts, n.text)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func reviewApprovalNoteLabel(state forge.ReviewState) string {
+	switch state {
+	case forge.ReviewStateApproved:
+		return "approval"
+	case forge.ReviewStateRequestChanges:
+		return "change request"
+	default:
+		return "review comment"
+	}
+}
+
+func formatReviewApprovalNote(r forge.PRReview, botUsername string) string {
+	body := strings.TrimSpace(r.Body)
+	inline := make([]string, 0, len(r.Comments))
+	for _, ic := range r.Comments {
+		if isSameUser(ic.Author, botUsername) {
+			continue
+		}
+		if line := formatInlineApprovalComment(ic); line != "" {
+			inline = append(inline, line)
+		}
+	}
+	if body == "" && len(inline) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "@%s (%s):", fallbackAuthor(r.Author), reviewApprovalNoteLabel(r.State))
+	if body != "" {
+		b.WriteByte(' ')
+		b.WriteString(body)
+	}
+	for _, entry := range inline {
+		b.WriteByte('\n')
+		b.WriteString(entry)
+	}
+	return b.String()
+}
+
+func formatInlineApprovalComment(ic forge.PRReviewComment) string {
+	icBody := strings.TrimSpace(ic.Body)
+	if icBody == "" {
+		return ""
+	}
+	var b strings.Builder
+	if loc := formatInlineLocation(ic); loc != "" {
+		fmt.Fprintf(&b, "- `%s`: %s", loc, icBody)
+	} else {
+		fmt.Fprintf(&b, "- %s", icBody)
+	}
+	if hunk := strings.TrimSpace(ic.DiffHunk); hunk != "" {
+		fmt.Fprintf(&b, "\n  ```diff\n  %s\n  ```", workflowrt.TruncateText(hunk, 400))
+	}
+	return b.String()
 }
 
 func fallbackAuthor(author string) string {
@@ -438,10 +588,13 @@ func handlePRFeedbackRound(
 	return nil
 }
 
-func collectInlineCommentsFromReviews(reviews []forge.PRReview) []forge.PRReviewComment {
+func collectInlineCommentsFromReviews(reviews []forge.PRReview, botUsername string) []forge.PRReviewComment {
 	var out []forge.PRReviewComment
 	for _, r := range reviews {
 		for _, ic := range r.Comments {
+			if isSameUser(ic.Author, botUsername) || strings.TrimSpace(ic.Body) == "" {
+				continue
+			}
 			if ic.CommitID == "" {
 				ic.CommitID = r.CommitID
 			}
