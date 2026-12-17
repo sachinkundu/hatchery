@@ -18,6 +18,16 @@ Related Linear issues:
 Repository: {{ .Repo }} (base: {{ .BaseBranch }}{{- if .CodeRunner }}, code runner: `{{ .CodeRunner }}`{{- end }}{{- if .VerifyCommand }}, verify command: `{{ .VerifyCommand }}`{{- end }}).
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
 {{- verifyCommandsBlock .CIMode .FastVerifyCommand .VerifyCommand }}
+{{- if .ProposalHumanNotes }}
+
+Human proposal PR approval notes (MUST be preserved across `specs/` and `tasks.md`):
+{{ .ProposalHumanNotes }}
+{{- end }}
+{{- if .DesignHumanNotes }}
+
+Human design PR approval notes (MUST be incorporated into `specs/` and `tasks.md`, overriding earlier design text where they specify adjustments):
+{{ .DesignHumanNotes }}
+{{- end }}
 {{- if .Feedback }}
 
 Feedback / validation errors to address:
@@ -38,11 +48,6 @@ UI/UX, Motion & Interaction OpenSpec Requirements:
 Check `ui_impact` in `{{ .ChangeDir }}/.openspec.yaml` first. If `ui_impact: false`, skip this UI/UX section with zero overhead.
 When `ui_impact` is not `false`:
 1. Cross-check the UI/UX, motion, and interaction specification in `{{ .ChangeDir }}/design.md` against {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the repository's design-system guide{{ end }}{{- if .ScreensPath }} and `{{ .ScreensPath }}`{{- end }} (target viewport `{{ if .MockupViewport }}{{ .MockupViewport }}{{ else }}393x852{{ end }}`{{- if .MobbinCollections }}; configured reference collections: `{{ .MobbinCollections }}`{{- end }}).
-{{- if .ProposalHumanNotes }}
-
-   Human proposal approval notes to preserve across specs and tasks:
-   {{ .ProposalHumanNotes }}
-{{- end }}
 2. Encode every designed change-scoped screen state genuinely affected by the change and supported by the project's design system (never inventing synthetic loading skeletons, artificial storage-failure hacks, or unsupported appearance modes), design-token invariant (strictly using {{ if .DesignSystemPath }}`{{ .DesignSystemPath }}`{{ else }}the design system{{ end }} tokens with zero raw ad-hoc hex colors or magic spacing), transition/motion behavior, tactile/interactive feedback, responsive layout/text-scaling rule, and reduced-motion + accessibility fallback from `{{ .ChangeDir }}/design.md` as testable OpenSpec scenarios (`#### Scenario:` with `- **WHEN**` / `- **THEN**`) in `{{ .ChangeDir }}/specs/<capability>/spec.md`.
 3. Encode every one of those designed change-scoped screen states, design-token invariants, transition/motion behaviors, tactile feedback triggers, and accessibility/reduced-motion fallbacks as explicit, verifiable `- [ ] X.Y` tasks in `{{ .ChangeDir }}/tasks.md` so no visual or interactive polish can be dropped during implementation.
 {{- end }}

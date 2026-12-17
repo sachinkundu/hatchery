@@ -830,7 +830,7 @@ func TestProposerAndReviewerPromptData_IOSUIDesign(t *testing.T) {
 func TestExtractHumanApprovalNotes(t *testing.T) {
 	t0 := time.Date(2026, 12, 10, 16, 0, 0, 0, time.UTC)
 
-	t.Run("captures approval review body, inline comments, and human comments while ignoring bot and non-approval reviews", func(t *testing.T) {
+	t.Run("captures approval, COMMENT reviews, inline diff comments with hunks, and PR comments after last bot reply while excluding prior handled round", func(t *testing.T) {
 		activity := forge.PRActivity{
 			Reviews: []forge.PRReview{
 				{
@@ -858,6 +858,23 @@ func TestExtractHumanApprovalNotes(t *testing.T) {
 				{
 					ID:          4,
 					Author:      "sachin",
+					State:       forge.ReviewStateComment,
+					Body:        "",
+					SubmittedAt: t0.Add(3*time.Minute + 30*time.Second),
+					Comments: []forge.PRReviewComment{
+						{
+							ID:       12,
+							Author:   "sachin",
+							Path:     "openspec/changes/sac-413/proposal.md",
+							Line:     15,
+							DiffHunk: "@@ -12,4 +12,4 @@\n-Use modal sheet\n+Use full screen",
+							Body:     "Make this a compact bottom sheet instead",
+						},
+					},
+				},
+				{
+					ID:          5,
+					Author:      "sachin",
 					State:       forge.ReviewStateApproved,
 					Body:        "Approved — go with Option B, pin bar to bottom",
 					SubmittedAt: t0.Add(4 * time.Minute),
@@ -868,6 +885,7 @@ func TestExtractHumanApprovalNotes(t *testing.T) {
 				},
 			},
 			Comments: []forge.PRComment{
+				{ID: 19, Author: "sachin", Body: "Pre-round comment already addressed", CreatedAt: t0.Add(30 * time.Second)},
 				{ID: 20, Author: "hatchery-bot", Body: "Updated OpenSpec proposal (round 1)", CreatedAt: t0.Add(2 * time.Minute)},
 				{ID: 21, Author: "sachin", Body: "Option B feels clearest on small screens.", CreatedAt: t0.Add(3 * time.Minute)},
 				{ID: 22, Author: "sachin", Body: "   ", CreatedAt: t0.Add(5 * time.Minute)},
@@ -877,6 +895,9 @@ func TestExtractHumanApprovalNotes(t *testing.T) {
 		got := extractHumanApprovalNotes(activity, "hatchery-bot")
 		for _, want := range []string{
 			"@sachin (comment): Option B feels clearest on small screens.",
+			"@sachin (review comment):",
+			"- `openspec/changes/sac-413/proposal.md:15`: Make this a compact bottom sheet instead",
+			"+Use full screen",
 			"@sachin (approval): Approved — go with Option B, pin bar to bottom",
 			"- `openspec/changes/sac-413/proposal.md:22`: Keep compact chip height",
 		} {
@@ -886,6 +907,7 @@ func TestExtractHumanApprovalNotes(t *testing.T) {
 		}
 		for _, unwanted := range []string{
 			"Earlier change request",
+			"Pre-round comment already addressed",
 			"Dismissed approval",
 			"Bot approval",
 			"Updated OpenSpec proposal",
@@ -896,9 +918,40 @@ func TestExtractHumanApprovalNotes(t *testing.T) {
 			}
 		}
 		commentIdx := strings.Index(got, "Option B feels clearest")
+		inlineIdx := strings.Index(got, "Make this a compact bottom sheet")
 		approvalIdx := strings.Index(got, "Approved — go with Option B")
-		if commentIdx < 0 || approvalIdx < 0 || commentIdx >= approvalIdx {
-			t.Errorf("expected chronological ordering (comment before approval), got:\n%s", got)
+		if commentIdx < 0 || inlineIdx < 0 || approvalIdx < 0 || commentIdx >= inlineIdx || inlineIdx >= approvalIdx {
+			t.Errorf("expected chronological ordering (comment -> inline review comment -> approval), got:\n%s", got)
+		}
+	})
+
+	t.Run("captures unhandled change request when approved without an intervening bot round", func(t *testing.T) {
+		activity := forge.PRActivity{
+			Reviews: []forge.PRReview{
+				{
+					ID:          1,
+					Author:      "sachin",
+					State:       forge.ReviewStateRequestChanges,
+					Body:        "Keep timeout configurable",
+					SubmittedAt: t0,
+				},
+				{
+					ID:          2,
+					Author:      "sachin",
+					State:       forge.ReviewStateApproved,
+					Body:        "Actually approve and carry that into design",
+					SubmittedAt: t0.Add(time.Minute),
+				},
+			},
+		}
+		got := extractHumanApprovalNotes(activity, "hatchery-bot")
+		for _, want := range []string{
+			"@sachin (change request): Keep timeout configurable",
+			"@sachin (approval): Actually approve and carry that into design",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("extractHumanApprovalNotes missing %q\ngot:\n%s", want, got)
+			}
 		}
 	})
 
@@ -1042,17 +1095,91 @@ func TestObserveArtifactPRSurface_ProposalHumanNotesCapture(t *testing.T) {
 		}
 	})
 
-	t.Run("Design PR approval leaves ProposalHumanNotes empty", func(t *testing.T) {
+	t.Run("Design PR approval captures DesignHumanNotes from inline COMMENT review and approval while preserving ProposalHumanNotes", func(t *testing.T) {
 		fg := &flowtest.FakeForgeProvider{
 			PRResp: forge.PullRequest{Number: 83, HTMLURL: "https://forgejo.local/sachin/polestr/pulls/83", State: "open"},
 			ActivitySteps: []forge.PRActivity{
 				{
 					PR: forge.PullRequest{Number: 83, State: "open", HeadSHA: "head1"},
 					Comments: []forge.PRComment{
-						{ID: 1, Author: "sachin", Body: "Design comment should not populate ProposalHumanNotes", CreatedAt: t0},
+						{ID: 1, Author: "sachin", Body: "Use smaller section header spacing", CreatedAt: t0},
 					},
 					Reviews: []forge.PRReview{
-						{ID: 2, Author: "sachin", State: forge.ReviewStateApproved, Body: "Design approved!", SubmittedAt: t0.Add(time.Minute)},
+						{
+							ID:          2,
+							Author:      "sachin",
+							State:       forge.ReviewStateComment,
+							SubmittedAt: t0.Add(30 * time.Second),
+							Comments: []forge.PRReviewComment{
+								{ID: 201, Author: "sachin", Path: "openspec/changes/sac-413/design.md", Line: 44, Body: "Drop the secondary badge here"},
+							},
+						},
+						{ID: 3, Author: "sachin", State: forge.ReviewStateApproved, Body: "Design approved with those two tweaks!", SubmittedAt: t0.Add(time.Minute)},
+					},
+				},
+			},
+		}
+		rt := workflowrt.Runtime{
+			Sandbox: newTestSandbox(),
+			Linear:  &flowtest.FakeLinearClient{},
+			Prompts: flowtest.MustTestPrompts(t),
+			Forge:   func(_, _ string) (forge.Provider, error) { return fg, nil },
+		}
+		ctx := &flowtest.FakeDurableContext{
+			ParentState: workflowrt.DevFlowState{
+				IssueID:            "SAC-413",
+				Title:              "Design PR Approval",
+				Repo:               "sachin/polestr",
+				GitProvider:        "forgejo",
+				GitRemote:          "https://forgejo.local/sachin/polestr.git",
+				BaseBranch:         "main",
+				WorkspaceJobID:     "job-prop-1",
+				ProposalHumanNotes: "@sachin (approval): Keep Option B",
+			},
+		}
+
+		state, err := handleDesignAndReview(ctx, workflowrt.DevFlowInput{
+			IssueID:       "SAC-413",
+			BotUsername:   "hatchery-bot",
+			WaitForHuman:  true,
+			MaxPlanCycles: 1,
+		}, nil, rt)
+		if err != nil {
+			t.Fatalf("handleDesignAndReview: %v", err)
+		}
+		if state.ProposalHumanNotes != "@sachin (approval): Keep Option B" {
+			t.Fatalf("Design PR approval mutated ProposalHumanNotes: %q", state.ProposalHumanNotes)
+		}
+		for _, want := range []string{
+			"Use smaller section header spacing",
+			"Drop the secondary badge here",
+			"Design approved with those two tweaks!",
+		} {
+			if !strings.Contains(state.DesignHumanNotes, want) {
+				t.Fatalf("DesignHumanNotes missing %q:\n%s", want, state.DesignHumanNotes)
+			}
+		}
+	})
+
+	t.Run("Direct PR merge captures inline COMMENT review and top-level comments", func(t *testing.T) {
+		fg := &flowtest.FakeForgeProvider{
+			PRResp: forge.PullRequest{Number: 84, HTMLURL: "https://forgejo.local/sachin/polestr/pulls/84", State: "open"},
+			ActivitySteps: []forge.PRActivity{
+				{
+					PR: forge.PullRequest{Number: 84, State: "closed", Merged: true, HeadSHA: "head1"},
+					Comments: []forge.PRComment{
+						{ID: 1, Author: "sachin", Body: "Merged directly — use compact header", CreatedAt: t0},
+					},
+					Reviews: []forge.PRReview{
+						{
+							ID:          2,
+							Author:      "sachin",
+							State:       forge.ReviewStateComment,
+							SubmittedAt: t0.Add(15 * time.Second),
+							Comments: []forge.PRReviewComment{
+								{ID: 202, Author: "sachin", Path: "openspec/changes/sac-413/proposal.md", Line: 12, Body: "Use inline pill"},
+							},
+						},
 					},
 				},
 			},
@@ -1066,26 +1193,31 @@ func TestObserveArtifactPRSurface_ProposalHumanNotesCapture(t *testing.T) {
 		ctx := &flowtest.FakeDurableContext{
 			ParentState: workflowrt.DevFlowState{
 				IssueID:        "SAC-413",
-				Title:          "Design PR Approval",
+				Title:          "Direct Merge Proposal",
 				Repo:           "sachin/polestr",
 				GitProvider:    "forgejo",
 				GitRemote:      "https://forgejo.local/sachin/polestr.git",
 				BaseBranch:     "main",
-				WorkspaceJobID: "job-prop-1",
+				WorkspaceJobID: "job-intake-1",
 			},
 		}
 
-		state, err := handleDesignAndReview(ctx, workflowrt.DevFlowInput{
+		state, err := handleProposeAndReview(ctx, workflowrt.DevFlowInput{
 			IssueID:       "SAC-413",
 			BotUsername:   "hatchery-bot",
 			WaitForHuman:  true,
 			MaxPlanCycles: 1,
 		}, nil, rt)
 		if err != nil {
-			t.Fatalf("handleDesignAndReview: %v", err)
+			t.Fatalf("handleProposeAndReview: %v", err)
 		}
-		if state.ProposalHumanNotes != "" {
-			t.Fatalf("Design PR approval should leave ProposalHumanNotes empty, got %q", state.ProposalHumanNotes)
+		for _, want := range []string{
+			"Merged directly — use compact header",
+			"Use inline pill",
+		} {
+			if !strings.Contains(state.ProposalHumanNotes, want) {
+				t.Fatalf("ProposalHumanNotes missing %q:\n%s", want, state.ProposalHumanNotes)
+			}
 		}
 	})
 }

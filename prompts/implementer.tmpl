@@ -29,6 +29,16 @@ OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
 Demo plan: `{{ .DemoPlanFile }}`.
 {{- end }}
 {{- end }}
+{{- if .ProposalHumanNotes }}
+
+Human proposal PR approval notes (MUST be honored in implementation, tests, and demo):
+{{ .ProposalHumanNotes }}
+{{- end }}
+{{- if .DesignHumanNotes }}
+
+Human design PR approval notes (MUST be honored in implementation, tests, and demo, overriding earlier design text or mockups where they specify adjustments):
+{{ .DesignHumanNotes }}
+{{- end }}
 {{- if .Feedback }}
 
 Review / demo verification feedback to address:

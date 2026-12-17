@@ -2100,6 +2100,7 @@ func (s DevFlowState) SpecTasksPromptData(feedback string) prompts.SpecTasksData
 		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
 		MockupViewport:     s.UIDesign.EffectiveViewport(),
 		ProposalHumanNotes: s.ProposalHumanNotes,
+		DesignHumanNotes:   s.DesignHumanNotes,
 	}
 }
 
@@ -2122,6 +2123,7 @@ func (s DevFlowState) SpecTasksReviewerPromptData() prompts.SpecTasksReviewerDat
 		MobbinCollections:  slices.Clone(s.UIDesign.MobbinCollections),
 		MockupViewport:     s.UIDesign.EffectiveViewport(),
 		ProposalHumanNotes: s.ProposalHumanNotes,
+		DesignHumanNotes:   s.DesignHumanNotes,
 	}
 }
 
@@ -2148,6 +2150,8 @@ func (s DevFlowState) DemoPlannerPromptData(feedback string) prompts.DemoPlanner
 		FastTrack:                s.FastTrack,
 		DemoMode:                 NormalizeDemoMode(s.DemoMode),
 		DemoModeReason:           strings.TrimSpace(s.DemoModeReason),
+		ProposalHumanNotes:       s.ProposalHumanNotes,
+		DesignHumanNotes:         s.DesignHumanNotes,
 	}
 }
 
@@ -2175,6 +2179,8 @@ func (s DevFlowState) DemoVerifierPromptData(cycle int) prompts.DemoVerifierData
 		FastTrack:                s.FastTrack,
 		DemoMode:                 s.EffectiveDemoMode(),
 		FastTrackDemoPlan:        strings.TrimSpace(s.FastTrackDemoPlan),
+		ProposalHumanNotes:       s.ProposalHumanNotes,
+		DesignHumanNotes:         s.DesignHumanNotes,
 	}
 }
 
@@ -2210,44 +2216,49 @@ func (s DevFlowState) ImplementerPromptData(feedback string) prompts.Implementer
 		DemoMode:                 s.EffectiveDemoMode(),
 		DemoModeReason:           strings.TrimSpace(s.DemoModeReason),
 		FastTrackDemoPlan:        strings.TrimSpace(s.FastTrackDemoPlan),
+		ProposalHumanNotes:       s.ProposalHumanNotes,
+		DesignHumanNotes:         s.DesignHumanNotes,
 	}
 }
 
 func (s DevFlowState) CodeReviewerPromptData(cycle int) prompts.CodeReviewerData {
 	s.EnsureOpenSpecDefaults()
 	return prompts.CodeReviewerData{
-		PackContext:       s.promptPackContext(prompts.CodeReviewer),
-		IssueID:           s.IssueID,
-		Title:             s.Title,
-		IssueDescription:  s.IssueDescription,
-		IssueComments:     s.IssueComments,
-		IssueLinks:        s.IssueLinks,
-		Repo:              s.Repo,
-		PRNumber:          s.PRNumber,
-		PRURL:             s.PRURL,
-		HeadSHA:           s.HeadSHA,
-		ChangeID:          s.ChangeID,
-		ChangeDir:         s.ChangeDir,
-		Branch:            s.Branch,
-		BaseBranch:        s.BaseBranch,
-		CIMode:            s.EffectiveCIMode(),
-		FastVerifyCommand: s.FastVerifyCommand,
-		Cycle:             cycle,
-		FastTrack:         s.FastTrack,
+		PackContext:        s.promptPackContext(prompts.CodeReviewer),
+		IssueID:            s.IssueID,
+		Title:              s.Title,
+		IssueDescription:   s.IssueDescription,
+		IssueComments:      s.IssueComments,
+		IssueLinks:         s.IssueLinks,
+		Repo:               s.Repo,
+		PRNumber:           s.PRNumber,
+		PRURL:              s.PRURL,
+		HeadSHA:            s.HeadSHA,
+		ChangeID:           s.ChangeID,
+		ChangeDir:          s.ChangeDir,
+		Branch:             s.Branch,
+		BaseBranch:         s.BaseBranch,
+		CIMode:             s.EffectiveCIMode(),
+		FastVerifyCommand:  s.FastVerifyCommand,
+		Cycle:              cycle,
+		FastTrack:          s.FastTrack,
+		ProposalHumanNotes: s.ProposalHumanNotes,
+		DesignHumanNotes:   s.DesignHumanNotes,
 	}
 }
 
 func (s DevFlowState) ArchiverPromptData() prompts.ArchiverData {
 	s.EnsureOpenSpecDefaults()
 	return prompts.ArchiverData{
-		PackContext: s.promptPackContext(prompts.Archiver),
-		IssueID:     s.IssueID,
-		Title:       s.Title,
-		Repo:        s.Repo,
-		PRURL:       s.PRURL,
-		ChangeID:    s.ChangeID,
-		ChangeDir:   s.ChangeDir,
-		BaseBranch:  s.BaseBranch,
+		PackContext:  s.promptPackContext(prompts.Archiver),
+		IssueID:      s.IssueID,
+		Title:        s.Title,
+		Repo:         s.Repo,
+		PRURL:        s.PRURL,
+		ChangeID:     s.ChangeID,
+		ChangeDir:    s.ChangeDir,
+		BaseBranch:   s.BaseBranch,
+		PRHumanNotes: s.PRHumanNotes,
 	}
 }
 

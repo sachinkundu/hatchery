@@ -26,6 +26,16 @@ Fast-track demo plan:
 {{- else }}
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
 {{- end }}
+{{- if .ProposalHumanNotes }}
+
+Human proposal PR approval notes (authoritative human direction/adjustments — honor these over earlier proposal text/mockups):
+{{ .ProposalHumanNotes }}
+{{- end }}
+{{- if .DesignHumanNotes }}
+
+Human design PR approval notes (authoritative human direction/adjustments — honor these over earlier design text or approved mockups where they specify changes):
+{{ .DesignHumanNotes }}
+{{- end }}
 
 Before launching you, Hatchery wiped `$HATCHERY_SCRATCH_DIR/demo/assets` and `$HATCHERY_SCRATCH_DIR/demo/demo.md` and re-executed `sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"` from scratch so every artifact currently in `$HATCHERY_SCRATCH_DIR/demo/` was freshly produced by the script.
 

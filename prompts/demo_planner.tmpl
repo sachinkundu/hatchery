@@ -24,6 +24,16 @@ Requested demo mode: `{{ .DemoMode }}`{{- if .DemoModeReason }} ({{ .DemoModeRea
 {{- else }}
 OpenSpec change ID: `{{ .ChangeID }}` (change directory: `{{ .ChangeDir }}`).
 {{- end }}
+{{- if .ProposalHumanNotes }}
+
+Human proposal PR approval notes (honor these in the demo plan):
+{{ .ProposalHumanNotes }}
+{{- end }}
+{{- if .DesignHumanNotes }}
+
+Human design PR approval notes (honor these in the demo plan, overriding earlier design text/mockups where they specify adjustments):
+{{ .DesignHumanNotes }}
+{{- end }}
 {{- if .Feedback }}
 
 Validation feedback to address:
