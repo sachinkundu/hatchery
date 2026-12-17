@@ -360,7 +360,7 @@ func handleIntake(ctx hatchet.Context, raw workflowrt.DevFlowInput, rt workflowr
 		if err != nil {
 			return workflowrt.DevFlowState{}, fmt.Errorf("intake: fetch linear issue %s: %w", in.IssueID, err)
 		}
-		if err := workflowrt.ApplyLinearIssueContext(rt, &state, ic); err != nil {
+		if err := workflowrt.ApplyLinearIssueContext(ctx, rt, &state, ic); err != nil {
 			return workflowrt.DevFlowState{}, fmt.Errorf("intake: prepare linear context %s: %w", in.IssueID, err)
 		}
 		fetchedIssue = ic

@@ -18,7 +18,7 @@ import (
 const (
 	// DefaultGraphQLEndpoint is Linear's GraphQL API endpoint.
 	DefaultGraphQLEndpoint     = "https://api.linear.app/graphql"
-	maxGraphQLResponseSize     = 2 * 1024 * 1024
+	maxGraphQLResponseSize     = 4 * 1024 * 1024
 	maxMarkerCommentScanIssues = 25
 )
 
@@ -195,6 +195,10 @@ type Client struct {
 
 	viewerMu sync.Mutex
 	viewer   *Actor
+
+	uploadAuthMu                 sync.Mutex
+	lastUploadAuthInvalidate     time.Time
+	uploadAuthInvalidateCooldown time.Duration
 }
 
 // NewClient constructs a Linear GraphQL API client.
@@ -1111,9 +1115,12 @@ func (c *Client) executeRequest(ctx context.Context, payload []byte) (int, []byt
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGraphQLResponseSize))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGraphQLResponseSize+1))
 	if err != nil {
 		return 0, nil, fmt.Errorf("linear: read graphql response: %w", err)
+	}
+	if int64(len(body)) > maxGraphQLResponseSize {
+		return 0, nil, fmt.Errorf("linear: graphql response exceeds %d byte limit", maxGraphQLResponseSize)
 	}
 	return resp.StatusCode, body, nil
 }

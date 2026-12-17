@@ -97,7 +97,22 @@ func sampleLinearIssueContext() linear.IssueContext {
 
 func TestHandleIntake_HydratesCommentsAndMaterializesLinearContext(t *testing.T) {
 	ic := sampleLinearIssueContext()
-	lin := &flowtest.FakeLinearClient{IssueContext: &ic}
+	ic.Issue.Description = "Build durable offline queue per [Spec](https://uploads.linear.app/org/spec.pdf)."
+	ic.Documents = []linear.LinearDocument{
+		{ID: "doc-1", Title: "Queue Spec", Content: "# Queue Spec\nWAL mode required.", URL: "https://linear.app/team/document/queue"},
+	}
+	ic.Attachments = []linear.IssueAttachment{
+		{ID: "att-1", Title: "Design Deck", URL: "https://www.figma.com/file/deck"},
+	}
+	lin := &flowtest.FakeLinearClient{
+		IssueContext: &ic,
+		Uploads: map[string]flowtest.FakeLinearUpload{
+			"https://uploads.linear.app/org/spec.pdf": {
+				Data:        []byte("%PDF-1.7 queue spec"),
+				ContentType: "application/pdf",
+			},
+		},
+	}
 	sandbox := &flowtest.FakeSandboxRunner{}
 	trajDir := t.TempDir()
 	rt := workflowrt.Runtime{
@@ -143,12 +158,22 @@ func TestHandleIntake_HydratesCommentsAndMaterializesLinearContext(t *testing.T)
 		t.Fatalf("expected materialize command to target %s, got: %s", workflowrt.ScratchShellPath(workflowrt.ScratchSubpathLinear), sandbox.Calls[1].Req.Command)
 	}
 
-	// Verify proposer prompt includes comments + links
+	// Verify proposer prompt includes comments, links, docs, attachments, and external links
 	rendered, err := rt.RenderPrompt(prompts.Proposer, state.ProposerPromptData(""))
 	if err != nil {
 		t.Fatalf("render proposer prompt: %v", err)
 	}
-	for _, want := range []string{"Issue comments:", "exponential backoff", "Related Linear issues:", "$HATCHERY_SCRATCH_DIR/linear/SAC-400.md", "Blocks (unblocked when this issue is done)"} {
+	for _, want := range []string{
+		"Issue comments:",
+		"exponential backoff",
+		"Linear context (related issues, documents & attachments):",
+		"$HATCHERY_SCRATCH_DIR/linear/SAC-400.md",
+		"Blocks (unblocked when this issue is done)",
+		"$HATCHERY_SCRATCH_DIR/linear/docs/queue-spec.md",
+		"$HATCHERY_SCRATCH_DIR/linear/attachments/spec.pdf",
+		"MUST inspect them directly with `read_file`",
+		"https://www.figma.com/file/deck",
+	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("proposer prompt missing %q\n%s", want, rendered)
 		}

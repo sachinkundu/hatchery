@@ -26,15 +26,17 @@ import (
 )
 
 const (
-	LinearContextDirPath             = "$" + EnvScratchDir + "/" + ScratchSubpathLinear
-	linearContextBundlesSubdir       = "linear-context"
-	LinearContextMaterializedTrace   = "linear:context-materialized"
-	LinearContextMacOSMaterialized   = "linear:context-materialized-macos"
-	MaxLinearContextBundleBytes      = 2 << 20
-	maxLinearContextUncompressedSize = 8 << 20
-	MaxLinearContextFiles            = 60
-	MaxIssueCommentsBytes            = 24000
-	MaxRelatedIssueFileBytes         = 64000
+	LinearContextDirPath                   = "$" + EnvScratchDir + "/" + ScratchSubpathLinear
+	linearContextBundlesSubdir             = "linear-context"
+	LinearContextMaterializedTrace         = "linear:context-materialized"
+	LinearContextMacOSMaterialized         = "linear:context-materialized-macos"
+	MaxLinearContextBundleBytes            = 25 << 20
+	MaxFirecrackerLinearContextBundleBytes = 3 << 20
+	MaxInlineLinearContextBundleBytes      = 1 << 20
+	maxLinearContextUncompressedSize       = 40 << 20
+	MaxLinearContextFiles                  = 100
+	MaxIssueCommentsBytes                  = 24000
+	MaxRelatedIssueFileBytes               = 64000
 )
 
 var (
@@ -57,16 +59,72 @@ func FetchLinearIssueContext(ctx context.Context, lin LinearClient, issueID stri
 	return linear.IssueContext{Issue: issue}, nil
 }
 
-func ApplyLinearIssueContext(rt Runtime, state *DevFlowState, ic linear.IssueContext) error {
+type linearContextTransferLimits struct {
+	MaxBundleBytes      int64
+	MaxAttachTotalBytes int64
+	MaxAttachFileBytes  int64
+	Label               string
+}
+
+func resolveLinearContextTransferLimits(rt Runtime) linearContextTransferLimits {
+	if strings.TrimSpace(rt.TrajectoryDir) == "" {
+		return linearContextTransferLimits{
+			MaxBundleBytes:      MaxInlineLinearContextBundleBytes,
+			MaxAttachTotalBytes: MaxInlineLinearContextBundleBytes,
+			MaxAttachFileBytes:  MaxInlineLinearContextBundleBytes,
+			Label:               fmt.Sprintf("inline Hatchet state budget (%s)", formatHumanByteSize(MaxInlineLinearContextBundleBytes)),
+		}
+	}
+	return linearContextTransferLimits{
+		MaxBundleBytes:      MaxFirecrackerLinearContextBundleBytes,
+		MaxAttachTotalBytes: MaxFirecrackerLinearContextBundleBytes,
+		MaxAttachFileBytes:  MaxFirecrackerLinearContextBundleBytes,
+		Label:               fmt.Sprintf("Firecracker transfer budget (%s)", formatHumanByteSize(MaxFirecrackerLinearContextBundleBytes)),
+	}
+}
+
+func ApplyLinearIssueContext(ctx context.Context, rt Runtime, state *DevFlowState, ic linear.IssueContext) error {
 	if strings.TrimSpace(ic.Issue.Title) != "" {
 		state.Title = ic.Issue.Title
 	}
 	state.IssueDescription = ic.Issue.Description
 	state.IssueURL = ic.Issue.URL
 	state.IssueComments = FormatLinearComments(ic.Comments, MaxIssueCommentsBytes)
-	state.IssueLinks = FormatLinearRelatedLinks(ic)
 
-	files := BuildLinearContextFiles(ic)
+	var logFn func(string)
+	if logger, ok := ctx.(contextLogger); ok {
+		logFn = logger.Log
+	}
+
+	base := collectLinearContextBase(ic)
+	files := base.files
+	limits := resolveLinearContextTransferLimits(rt)
+
+	var (
+		downloaded []MaterializedLinearAttachment
+		skipped    []SkippedLinearAttachment
+	)
+	if lin := rt.LinearFor(state.SkipLinear); lin != nil {
+		if dl, ok := lin.(linearUploadDownloader); ok {
+			candidates := collectLinearUploadCandidates(ic, base.docs)
+			var attFiles map[string][]byte
+			downloaded, skipped, attFiles = downloadLinearAttachments(ctx, dl, candidates, linearAttachmentDownloadBudget{
+				MaxCount:      MaxLinearContextFiles - len(files),
+				MaxFileBytes:  limits.MaxAttachFileBytes,
+				MaxTotalBytes: limits.MaxAttachTotalBytes,
+				BudgetLabel:   limits.Label,
+			}, logFn)
+			maps.Copy(files, attFiles)
+		}
+	}
+
+	rawTarGz, downloaded, skipped, err := packLinearContextWithAttachmentTrim(files, downloaded, skipped, limits.MaxBundleBytes, limits.Label, logFn)
+	if err != nil {
+		return err
+	}
+
+	state.IssueLinks = FormatLinearContextIndex(ic, base.metas, downloaded, skipped)
+
 	if len(files) == 0 {
 		state.HasLinearContextFiles = false
 		state.LinearContextBundleKey = ""
@@ -74,10 +132,6 @@ func ApplyLinearIssueContext(rt Runtime, state *DevFlowState, ic linear.IssueCon
 		return nil
 	}
 
-	rawTarGz, err := PackLinearContextBundleBytes(files)
-	if err != nil {
-		return fmt.Errorf("pack linear context bundle: %w", err)
-	}
 	if dir := strings.TrimSpace(rt.TrajectoryDir); dir != "" {
 		key, saveErr := SaveLinearContextBundleFile(dir, rawTarGz)
 		if saveErr != nil {
@@ -86,11 +140,55 @@ func ApplyLinearIssueContext(rt Runtime, state *DevFlowState, ic linear.IssueCon
 		state.LinearContextBundleKey = key
 		state.LinearContextBundleB64 = ""
 	} else {
+		if int64(len(rawTarGz)) > MaxInlineLinearContextBundleBytes {
+			return fmt.Errorf("inline linear context bundle exceeds %d byte limit (%d bytes)", MaxInlineLinearContextBundleBytes, len(rawTarGz))
+		}
 		state.LinearContextBundleKey = ""
 		state.LinearContextBundleB64 = base64.StdEncoding.EncodeToString(rawTarGz)
 	}
 	state.HasLinearContextFiles = true
 	return nil
+}
+
+func packLinearContextWithAttachmentTrim(
+	files map[string][]byte,
+	downloaded []MaterializedLinearAttachment,
+	skipped []SkippedLinearAttachment,
+	maxBundleBytes int64,
+	budgetLabel string,
+	logFn func(string),
+) ([]byte, []MaterializedLinearAttachment, []SkippedLinearAttachment, error) {
+	if len(files) == 0 {
+		return nil, downloaded, skipped, nil
+	}
+	if maxBundleBytes <= 0 || maxBundleBytes > MaxLinearContextBundleBytes {
+		maxBundleBytes = MaxLinearContextBundleBytes
+	}
+	for {
+		rawTarGz, err := packLinearContextBundleWithLimit(files, maxBundleBytes)
+		if err == nil {
+			return rawTarGz, downloaded, skipped, nil
+		}
+		if !errors.Is(err, errLinearBundleTooLarge) || len(downloaded) == 0 {
+			return nil, downloaded, skipped, fmt.Errorf("pack linear context bundle: %w", err)
+		}
+		last := downloaded[len(downloaded)-1]
+		downloaded = downloaded[:len(downloaded)-1]
+		delete(files, linearContextAttachmentsSubdir+"/"+last.Filename)
+		reason := fmt.Sprintf("exceeded %s", cmp.Or(budgetLabel, formatHumanByteSize(maxBundleBytes)+" compressed limit"))
+		skipped = append(skipped, SkippedLinearAttachment{
+			Label:       last.Filename,
+			SourceIssue: last.SourceIssue,
+			URL:         last.URL,
+			Reason:      reason,
+		})
+		if logFn != nil {
+			logFn(fmt.Sprintf("[linear] dropped attachment %q (%s): %s", last.Filename, last.SourceIssue, reason))
+		}
+		if len(files) == 0 {
+			return nil, downloaded, skipped, nil
+		}
+	}
 }
 
 func FormatLinearComments(comments []linear.Comment, maxBytes int) string {
@@ -241,7 +339,33 @@ func relationDisplayLabel(kind string) string {
 	}
 }
 
+type linearContextBase struct {
+	files map[string][]byte
+	docs  []collectedLinearDoc
+	metas []MaterializedLinearDoc
+}
+
+func collectLinearContextBase(ic linear.IssueContext) linearContextBase {
+	files := buildRelatedIssueContextFiles(ic)
+	docs, docFiles := collectLinearDocuments(ic, MaxLinearContextFiles-len(files))
+	maps.Copy(files, docFiles)
+	metas := make([]MaterializedLinearDoc, 0, len(docs))
+	for _, d := range docs {
+		metas = append(metas, d.meta)
+	}
+	return linearContextBase{
+		files: files,
+		docs:  docs,
+		metas: metas,
+	}
+}
+
 func FormatLinearRelatedLinks(ic linear.IssueContext) string {
+	base := collectLinearContextBase(ic)
+	return FormatLinearContextIndex(ic, base.metas, nil, nil)
+}
+
+func formatRelatedIssuesSection(ic linear.IssueContext) string {
 	entries := collectLinkedIssueEntries(ic)
 	if len(entries) == 0 {
 		return ""
@@ -298,9 +422,17 @@ type mergedRelatedIssue struct {
 }
 
 func BuildLinearContextFiles(ic linear.IssueContext) map[string][]byte {
+	base := collectLinearContextBase(ic)
+	if len(base.files) == 0 {
+		return nil
+	}
+	return base.files
+}
+
+func buildRelatedIssueContextFiles(ic linear.IssueContext) map[string][]byte {
 	entries := collectLinkedIssueEntries(ic)
 	if len(entries) == 0 {
-		return nil
+		return make(map[string][]byte)
 	}
 	byFile := make(map[string]*mergedRelatedIssue, len(entries))
 	for _, entry := range entries {
@@ -393,8 +525,15 @@ func renderRelatedIssueMarkdown(rel linear.RelatedIssue, relationships []string)
 }
 
 func PackLinearContextBundleBytes(files map[string][]byte) ([]byte, error) {
+	return packLinearContextBundleWithLimit(files, MaxLinearContextBundleBytes)
+}
+
+func packLinearContextBundleWithLimit(files map[string][]byte, maxBundleBytes int64) ([]byte, error) {
 	if len(files) == 0 {
 		return nil, errors.New("linear context bundle has no files")
+	}
+	if len(files) > MaxLinearContextFiles {
+		return nil, fmt.Errorf("linear context bundle exceeds %d file limit (%d files)", MaxLinearContextFiles, len(files))
 	}
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
@@ -407,9 +546,11 @@ func PackLinearContextBundleBytes(files map[string][]byte) ([]byte, error) {
 		}
 		content := files[name]
 		hdr := &tar.Header{
-			Name: name,
-			Mode: 0o644,
-			Size: int64(len(content)),
+			Typeflag: tar.TypeReg,
+			Name:     name,
+			Mode:     0o644,
+			Size:     int64(len(content)),
+			ModTime:  time.Unix(0, 0).UTC(),
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			_ = tw.Close()
@@ -429,20 +570,14 @@ func PackLinearContextBundleBytes(files map[string][]byte) ([]byte, error) {
 	if err := gz.Close(); err != nil {
 		return nil, fmt.Errorf("close gzip writer: %w", err)
 	}
-	if int64(buf.Len()) > MaxLinearContextBundleBytes {
-		return nil, fmt.Errorf("linear context bundle exceeds %d byte limit (%d bytes)", MaxLinearContextBundleBytes, buf.Len())
+	if int64(buf.Len()) > maxBundleBytes {
+		return nil, fmt.Errorf("%w: %d bytes > %d", errLinearBundleTooLarge, buf.Len(), maxBundleBytes)
 	}
 	return buf.Bytes(), nil
 }
 
 func IsSafeLinearContextFilename(name string) bool {
-	if !strings.HasSuffix(name, ".md") || len(name) <= 3 {
-		return false
-	}
-	if strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
-		return false
-	}
-	return IsSafeFlatArchiveFilename(name)
+	return microvm.IsSafeLinearContextFilename(name)
 }
 
 func SaveLinearContextBundleFile(trajectoryDir string, rawTarGz []byte) (string, error) {
@@ -537,6 +672,9 @@ func ValidateLinearContextArchive(rawB64 string) error {
 	if len(rawBytes) == 0 {
 		return errors.New("linear context bundle is empty")
 	}
+	if int64(len(rawBytes)) > MaxLinearContextBundleBytes {
+		return fmt.Errorf("linear context bundle exceeds %d byte limit", MaxLinearContextBundleBytes)
+	}
 	gz, err := gzip.NewReader(bytes.NewReader(rawBytes))
 	if err != nil {
 		return fmt.Errorf("open linear context gzip: %w", err)
@@ -576,7 +714,7 @@ func ValidateLinearContextArchive(rawB64 string) error {
 		}
 	}
 	if fileCount == 0 {
-		return errors.New("linear context archive contains no markdown files")
+		return errors.New("linear context archive contains no files")
 	}
 	return nil
 }
@@ -690,6 +828,10 @@ func runMaterializeLinearContextSteps(
 	useCodeWorkspace bool,
 	image string,
 ) error {
+	trimmedB64 := strings.TrimSpace(rawB64)
+	if decodedLen := exactBase64DecodedLen(trimmedB64); decodedLen > MaxFirecrackerLinearContextBundleBytes {
+		return fmt.Errorf("materialize-linear-context: chunked bundle (%d bytes) exceeds Firecracker transfer budget (%d bytes)", decodedLen, MaxFirecrackerLinearContextBundleBytes)
+	}
 	resumeID := func() string {
 		if useCodeWorkspace {
 			return state.CodeWorkspaceID()
@@ -730,6 +872,21 @@ func runMaterializeLinearContextSteps(
 		setWorkspaceID(res.ID)
 	}
 	return nil
+}
+
+func exactBase64DecodedLen(b64 string) int64 {
+	n := len(b64)
+	if n == 0 {
+		return 0
+	}
+	pad := 0
+	if b64[n-1] == '=' {
+		pad++
+		if n >= 2 && b64[n-2] == '=' {
+			pad++
+		}
+	}
+	return int64(base64.StdEncoding.DecodedLen(n) - pad)
 }
 
 func BuildMaterializeLinearContextCommand(rawB64 string) string {

@@ -3,8 +3,9 @@ package workflowrt
 import (
 	"archive/tar"
 	"fmt"
-	"strings"
 	"time"
+
+	"hatchery/internal/microvm"
 )
 
 const MaxMaterializeDesignChunkB64Bytes = 96 << 10
@@ -46,21 +47,7 @@ func MaterializeDesignChunkCommand(chunks []string, idx int) string {
 }
 
 func IsSafeFlatArchiveFilename(name string) bool {
-	if name == "" || name != strings.TrimSpace(name) {
-		return false
-	}
-	if name == "." || name == ".." || strings.HasPrefix(name, ".") {
-		return false
-	}
-	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
-		return false
-	}
-	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
-			return false
-		}
-	}
-	return true
+	return microvm.IsSafeFlatArchiveFilename(name)
 }
 
 func WriteCleanTarRegularFile(tw *tar.Writer, name string, data []byte) error {

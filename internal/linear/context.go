@@ -9,27 +9,53 @@ import (
 	"strings"
 )
 
-// RelatedIssue captures a linked Linear issue (parent/epic, blocking, blocked-by, or related).
-type RelatedIssue struct {
-	ID           string        `json:"id"`
-	Identifier   string        `json:"identifier"`
-	Title        string        `json:"title"`
-	Description  string        `json:"description,omitempty"`
-	URL          string        `json:"url,omitempty"`
-	State        WorkflowState `json:"state"`
-	Labels       []IssueLabel  `json:"labels,omitempty"`
-	Comments     []Comment     `json:"comments,omitempty"`
-	RelationKind string        `json:"relation_kind"`
+// IssueAttachment captures an external or uploaded attachment linked on a Linear issue.
+type IssueAttachment struct {
+	ID       string `json:"id"`
+	Title    string `json:"title,omitempty"`
+	Subtitle string `json:"subtitle,omitempty"`
+	URL      string `json:"url"`
 }
 
-// IssueContext holds an issue together with its chronological comments, parent/epic ancestry,
-// and linked issue relations (blocking, blocked-by, related, duplicate).
+// LinearDocument captures a native Linear Document attached to an issue or ancestor.
+type LinearDocument struct {
+	ID        string `json:"id"`
+	Title     string `json:"title,omitempty"`
+	Content   string `json:"content,omitempty"`
+	URL       string `json:"url,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+
+// RelatedIssue captures a linked Linear issue (parent/epic, blocking, blocked-by, or related).
+type RelatedIssue struct {
+	ID                   string            `json:"id"`
+	Identifier           string            `json:"identifier"`
+	Title                string            `json:"title"`
+	Description          string            `json:"description,omitempty"`
+	URL                  string            `json:"url,omitempty"`
+	State                WorkflowState     `json:"state"`
+	Labels               []IssueLabel      `json:"labels,omitempty"`
+	Comments             []Comment         `json:"comments,omitempty"`
+	Attachments          []IssueAttachment `json:"attachments,omitempty"`
+	AttachmentsTruncated bool              `json:"attachments_truncated,omitempty"`
+	Documents            []LinearDocument  `json:"documents,omitempty"`
+	DocumentsTruncated   bool              `json:"documents_truncated,omitempty"`
+	RelationKind         string            `json:"relation_kind"`
+}
+
+// IssueContext holds an issue together with its chronological comments, attachments, documents,
+// parent/epic ancestry, and linked issue relations (blocking, blocked-by, related, duplicate).
 type IssueContext struct {
-	Issue    Issue          `json:"issue"`
-	Comments []Comment      `json:"comments,omitempty"`
-	Parent   *RelatedIssue  `json:"parent,omitempty"`
-	Epic     *RelatedIssue  `json:"epic,omitempty"`
-	Related  []RelatedIssue `json:"related,omitempty"`
+	Issue                Issue             `json:"issue"`
+	Comments             []Comment         `json:"comments,omitempty"`
+	Attachments          []IssueAttachment `json:"attachments,omitempty"`
+	AttachmentsTruncated bool              `json:"attachments_truncated,omitempty"`
+	Documents            []LinearDocument  `json:"documents,omitempty"`
+	DocumentsTruncated   bool              `json:"documents_truncated,omitempty"`
+	DocumentWarnings     []string          `json:"document_warnings,omitempty"`
+	Parent               *RelatedIssue     `json:"parent,omitempty"`
+	Epic                 *RelatedIssue     `json:"epic,omitempty"`
+	Related              []RelatedIssue    `json:"related,omitempty"`
 }
 
 type gqlCommentConnection struct {
@@ -40,25 +66,38 @@ type gqlLabelConnection struct {
 	Nodes []IssueLabel `json:"nodes"`
 }
 
+type gqlAttachmentConnection struct {
+	Nodes    []IssueAttachment `json:"nodes"`
+	PageInfo *gqlPageInfo      `json:"pageInfo,omitempty"`
+}
+
+type gqlDocumentConnection struct {
+	Nodes    []LinearDocument `json:"nodes"`
+	PageInfo *gqlPageInfo     `json:"pageInfo,omitempty"`
+}
+
 type gqlParentIssue struct {
+	ID          string                   `json:"id"`
+	Identifier  string                   `json:"identifier"`
+	Title       string                   `json:"title"`
+	Description string                   `json:"description"`
+	URL         string                   `json:"url"`
+	State       WorkflowState            `json:"state"`
+	Labels      *gqlLabelConnection      `json:"labels"`
+	Attachments *gqlAttachmentConnection `json:"attachments"`
+	Documents   *gqlDocumentConnection   `json:"documents"`
+	Comments    *gqlCommentConnection    `json:"comments"`
+	Parent      *gqlParentIssue          `json:"parent"`
+}
+
+type gqlLinkedIssue struct {
 	ID          string                `json:"id"`
 	Identifier  string                `json:"identifier"`
 	Title       string                `json:"title"`
 	Description string                `json:"description"`
 	URL         string                `json:"url"`
 	State       WorkflowState         `json:"state"`
-	Labels      *gqlLabelConnection   `json:"labels"`
 	Comments    *gqlCommentConnection `json:"comments"`
-	Parent      *gqlParentIssue       `json:"parent"`
-}
-
-type gqlLinkedIssue struct {
-	ID          string        `json:"id"`
-	Identifier  string        `json:"identifier"`
-	Title       string        `json:"title"`
-	Description string        `json:"description"`
-	URL         string        `json:"url"`
-	State       WorkflowState `json:"state"`
 }
 
 type gqlIssueRelation struct {
@@ -88,14 +127,29 @@ type gqlChildConnection struct {
 
 type gqlIssueContext struct {
 	gqlIssue
-	Comments         *gqlCommentConnection  `json:"comments"`
-	Parent           *gqlParentIssue        `json:"parent"`
-	Children         *gqlChildConnection    `json:"children"`
-	Relations        *gqlRelationConnection `json:"relations"`
-	InverseRelations *gqlRelationConnection `json:"inverseRelations"`
+	Attachments      *gqlAttachmentConnection `json:"attachments"`
+	Documents        *gqlDocumentConnection   `json:"documents"`
+	Comments         *gqlCommentConnection    `json:"comments"`
+	Parent           *gqlParentIssue          `json:"parent"`
+	Children         *gqlChildConnection      `json:"children"`
+	Relations        *gqlRelationConnection   `json:"relations"`
+	InverseRelations *gqlRelationConnection   `json:"inverseRelations"`
 }
 
-const getIssueContextQuery = `query GetIssueContext($id: String!) {
+const (
+	maxHydratedLinearDocuments = 20
+
+	getDocumentContentQuery = `query GetDocumentContent($id: String!) {
+	document(id: $id) {
+		id
+		title
+		content
+		url
+		updatedAt
+	}
+}`
+
+	getIssueContextQuery = `query GetIssueContext($id: String!) {
 	issue(id: $id) {
 		id
 		identifier
@@ -108,6 +162,24 @@ const getIssueContextQuery = `query GetIssueContext($id: String!) {
 		project { id name }
 		labels(first: 25) { nodes { id name } }
 		children(first: 250) { nodes { id identifier } }
+		attachments(first: 25) {
+			nodes {
+				id
+				title
+				subtitle
+				url
+			}
+			pageInfo { hasNextPage }
+		}
+		documents(first: 20) {
+			nodes {
+				id
+				title
+				url
+				updatedAt
+			}
+			pageInfo { hasNextPage }
+		}
 		comments(first: 100) {
 			nodes {
 				id
@@ -126,6 +198,24 @@ const getIssueContextQuery = `query GetIssueContext($id: String!) {
 			url
 			state { id name type }
 			labels(first: 20) { nodes { id name } }
+			attachments(first: 15) {
+				nodes {
+					id
+					title
+					subtitle
+					url
+				}
+				pageInfo { hasNextPage }
+			}
+			documents(first: 10) {
+				nodes {
+					id
+					title
+					url
+					updatedAt
+				}
+				pageInfo { hasNextPage }
+			}
 			comments(first: 30) {
 				nodes {
 					id
@@ -144,6 +234,24 @@ const getIssueContextQuery = `query GetIssueContext($id: String!) {
 				url
 				state { id name type }
 				labels(first: 20) { nodes { id name } }
+				attachments(first: 15) {
+					nodes {
+						id
+						title
+						subtitle
+						url
+					}
+					pageInfo { hasNextPage }
+				}
+				documents(first: 10) {
+					nodes {
+						id
+						title
+						url
+						updatedAt
+					}
+					pageInfo { hasNextPage }
+				}
 				comments(first: 30) {
 					nodes {
 						id
@@ -166,6 +274,16 @@ const getIssueContextQuery = `query GetIssueContext($id: String!) {
 					description
 					url
 					state { id name type }
+					comments(first: 10) {
+						nodes {
+							id
+							body
+							url
+							createdAt
+							user { id name }
+							botActor { id name }
+						}
+					}
 				}
 			}
 		}
@@ -179,13 +297,44 @@ const getIssueContextQuery = `query GetIssueContext($id: String!) {
 					description
 					url
 					state { id name type }
+					comments(first: 10) {
+						nodes {
+							id
+							body
+							url
+							createdAt
+							user { id name }
+							botActor { id name }
+						}
+					}
 				}
 			}
 		}
 	}
 }`
+)
+
+// GetDocumentContent fetches a single native Linear Document including its full Markdown content.
+func (c *Client) GetDocumentContent(ctx context.Context, documentID string) (LinearDocument, error) {
+	documentID = strings.TrimSpace(documentID)
+	if documentID == "" {
+		return LinearDocument{}, errors.New("linear: document id is required")
+	}
+	var resp struct {
+		Document *LinearDocument `json:"document"`
+	}
+	if err := c.doGraphQL(ctx, getDocumentContentQuery, map[string]any{"id": documentID}, &resp); err != nil {
+		return LinearDocument{}, err
+	}
+	if resp.Document == nil || strings.TrimSpace(resp.Document.ID) == "" {
+		return LinearDocument{}, fmt.Errorf("linear: document %q not found", documentID)
+	}
+	return *resp.Document, nil
+}
 
 // GetIssueContext fetches an issue by UUID or identifier together with its chronological comments,
+// attachments, native Linear Documents (whose full Markdown bodies are hydrated via bounded
+// secondary queries so oversized documents degrade gracefully instead of aborting intake),
 // parent/epic ancestry (up to two levels), and outbound/inbound issue relations.
 func (c *Client) GetIssueContext(ctx context.Context, idOrIdentifier string) (IssueContext, error) {
 	idOrIdentifier = strings.TrimSpace(idOrIdentifier)
@@ -202,7 +351,66 @@ func (c *Client) GetIssueContext(ctx context.Context, idOrIdentifier string) (Is
 	if resp.Issue == nil || resp.Issue.ID == "" {
 		return IssueContext{}, fmt.Errorf("linear: issue %q not found", idOrIdentifier)
 	}
-	return resp.Issue.toIssueContext(), nil
+	out := resp.Issue.toIssueContext()
+	c.hydrateIssueContextDocuments(ctx, &out)
+	return out, nil
+}
+
+func (c *Client) hydrateIssueContextDocuments(ctx context.Context, ic *IssueContext) {
+	if ic == nil {
+		return
+	}
+	docSlices := []*[]LinearDocument{&ic.Documents}
+	if ic.Epic != nil {
+		docSlices = append(docSlices, &ic.Epic.Documents)
+	}
+	if ic.Parent != nil {
+		docSlices = append(docSlices, &ic.Parent.Documents)
+	}
+
+	fetched := make(map[string]LinearDocument)
+	failed := make(map[string]bool)
+	fetchCount := 0
+	for _, slicePtr := range docSlices {
+		docs := *slicePtr
+		for i := range docs {
+			id := strings.TrimSpace(docs[i].ID)
+			if id == "" || strings.TrimSpace(docs[i].Content) != "" || failed[id] {
+				continue
+			}
+			if cached, ok := fetched[id]; ok {
+				mergeHydratedDocument(&docs[i], cached)
+				continue
+			}
+			if fetchCount >= maxHydratedLinearDocuments {
+				ic.DocumentsTruncated = true
+				continue
+			}
+			fetchCount++
+			full, err := c.GetDocumentContent(ctx, id)
+			if err != nil {
+				failed[id] = true
+				label := cmp.Or(strings.TrimSpace(docs[i].Title), id)
+				ic.DocumentWarnings = append(ic.DocumentWarnings, fmt.Sprintf("%s: %v", label, err))
+				continue
+			}
+			fetched[id] = full
+			mergeHydratedDocument(&docs[i], full)
+		}
+	}
+}
+
+func mergeHydratedDocument(dst *LinearDocument, src LinearDocument) {
+	if strings.TrimSpace(dst.Title) == "" {
+		dst.Title = src.Title
+	}
+	if strings.TrimSpace(dst.URL) == "" {
+		dst.URL = src.URL
+	}
+	if strings.TrimSpace(dst.UpdatedAt) == "" {
+		dst.UpdatedAt = src.UpdatedAt
+	}
+	dst.Content = src.Content
 }
 
 func (g gqlIssueContext) toIssueContext() IssueContext {
@@ -212,18 +420,55 @@ func (g gqlIssueContext) toIssueContext() IssueContext {
 	if g.Comments != nil && len(g.Comments.Nodes) > 0 {
 		out.Comments = sortCommentsChronologically(g.Comments.Nodes)
 	}
+	out.Attachments, out.AttachmentsTruncated = extractAttachmentNodes(g.Attachments)
+	out.Documents, out.DocumentsTruncated = extractDocumentNodes(g.Documents)
 	if g.Parent != nil && (strings.TrimSpace(g.Parent.ID) != "" || strings.TrimSpace(g.Parent.Identifier) != "") {
 		directParent := g.Parent.toRelatedIssue(RelationParent)
 		directParent.Comments = nil
+		directParent.Attachments = nil
+		directParent.Documents = nil
 		out.Issue.Parent = &directParent
 	}
 	if g.Children != nil {
 		out.Issue.ChildCount = len(g.Children.Nodes)
 	}
 	out.Parent, out.Epic = resolveParentAndEpic(g.Parent)
+	propagateAncestorTruncation(&out, out.Parent, out.Epic)
 	out.Related = collectIssueRelations(out.Issue, g.Relations, g.InverseRelations)
 	out.Issue.Blocks, out.Issue.BlockedBy = splitBlockingRelations(out.Issue, g.Relations, g.InverseRelations)
 	return out
+}
+
+func extractAttachmentNodes(conn *gqlAttachmentConnection) ([]IssueAttachment, bool) {
+	if conn == nil {
+		return nil, false
+	}
+	var items []IssueAttachment
+	if len(conn.Nodes) > 0 {
+		items = slices.Clone(conn.Nodes)
+	}
+	return items, conn.PageInfo != nil && conn.PageInfo.HasNextPage
+}
+
+func extractDocumentNodes(conn *gqlDocumentConnection) ([]LinearDocument, bool) {
+	if conn == nil {
+		return nil, false
+	}
+	var items []LinearDocument
+	if len(conn.Nodes) > 0 {
+		items = slices.Clone(conn.Nodes)
+	}
+	return items, conn.PageInfo != nil && conn.PageInfo.HasNextPage
+}
+
+func propagateAncestorTruncation(out *IssueContext, ancestors ...*RelatedIssue) {
+	for _, anc := range ancestors {
+		if anc == nil {
+			continue
+		}
+		out.AttachmentsTruncated = out.AttachmentsTruncated || anc.AttachmentsTruncated
+		out.DocumentsTruncated = out.DocumentsTruncated || anc.DocumentsTruncated
+	}
 }
 
 func resolveParentAndEpic(parent *gqlParentIssue) (*RelatedIssue, *RelatedIssue) {
@@ -269,6 +514,22 @@ func (p gqlParentIssue) toRelatedIssue(kind string) RelatedIssue {
 	if p.Comments != nil && len(p.Comments.Nodes) > 0 {
 		rel.Comments = sortCommentsChronologically(p.Comments.Nodes)
 	}
+	if p.Attachments != nil {
+		if len(p.Attachments.Nodes) > 0 {
+			rel.Attachments = slices.Clone(p.Attachments.Nodes)
+		}
+		if p.Attachments.PageInfo != nil && p.Attachments.PageInfo.HasNextPage {
+			rel.AttachmentsTruncated = true
+		}
+	}
+	if p.Documents != nil {
+		if len(p.Documents.Nodes) > 0 {
+			rel.Documents = slices.Clone(p.Documents.Nodes)
+		}
+		if p.Documents.PageInfo != nil && p.Documents.PageInfo.HasNextPage {
+			rel.DocumentsTruncated = true
+		}
+	}
 	return rel
 }
 
@@ -295,15 +556,7 @@ func collectIssueRelations(
 			return
 		}
 		seen[dedupKey] = struct{}{}
-		related = append(related, RelatedIssue{
-			ID:           target.ID,
-			Identifier:   target.Identifier,
-			Title:        target.Title,
-			Description:  target.Description,
-			URL:          target.URL,
-			State:        target.State,
-			RelationKind: kind,
-		})
+		related = append(related, linkedIssueToRelated(target, kind))
 	}
 
 	if outbound != nil {
@@ -324,6 +577,22 @@ func collectIssueRelations(
 		return strings.Compare(strings.ToUpper(a.Identifier), strings.ToUpper(b.Identifier))
 	})
 	return related
+}
+
+func linkedIssueToRelated(target *gqlLinkedIssue, kind string) RelatedIssue {
+	rel := RelatedIssue{
+		ID:           target.ID,
+		Identifier:   target.Identifier,
+		Title:        target.Title,
+		Description:  target.Description,
+		URL:          target.URL,
+		State:        target.State,
+		RelationKind: kind,
+	}
+	if target.Comments != nil && len(target.Comments.Nodes) > 0 {
+		rel.Comments = sortCommentsChronologically(target.Comments.Nodes)
+	}
+	return rel
 }
 
 func normalizeRelationKind(rawType string, inverse bool) string {

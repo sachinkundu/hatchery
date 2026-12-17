@@ -2393,7 +2393,7 @@ func TestAllIssuePrompts_IncludeCommentsAndRelatedLinks(t *testing.T) {
 			assertContainsAll(t, string(tc.name), out, []string{
 				"Issue comments:",
 				"Keep API backwards compatible.",
-				"Related Linear issues:",
+				"Linear context (related issues, documents & attachments):",
 				".hatchery/linear/SAC-400.md",
 			})
 		})

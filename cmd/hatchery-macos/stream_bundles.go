@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	macStreamTransferTimeout = 2 * time.Minute
-	macStreamMaxBundleFiles  = 256
-	macStreamMaxFileBytes    = 16 << 20
-	macDesignWalkthroughFile = microvm.StreamBundleDesignWalkthroughFile
+	macStreamTransferTimeout      = 2 * time.Minute
+	macStreamMaxBundleFiles       = 256
+	macStreamMaxFileBytes         = 16 << 20
+	macStreamMaxUncompressedBytes = 40 << 20
+	macDesignWalkthroughFile      = microvm.StreamBundleDesignWalkthroughFile
 )
 
 type hatchetRawStreamTransport struct {
@@ -118,7 +119,11 @@ func extractSingleMacStreamBundle(
 		return fmt.Errorf("create bundle target %s: %w", b.TargetDir, err)
 	}
 
-	if err := extractSafeBundleTarGz(targetPath, tarGzBytes, maxBytes); err != nil {
+	maxUncompressed := maxBytes
+	if b.Kind == microvm.StreamBundleKindLinear && maxUncompressed < macStreamMaxUncompressedBytes {
+		maxUncompressed = macStreamMaxUncompressedBytes
+	}
+	if err := extractSafeBundleTarGz(targetPath, b.Kind, tarGzBytes, maxUncompressed); err != nil {
 		return fmt.Errorf("extract %s bundle into %s: %w", b.Kind, b.TargetDir, err)
 	}
 	if b.Kind == microvm.StreamBundleKindDesign {
@@ -130,7 +135,7 @@ func extractSingleMacStreamBundle(
 	return nil
 }
 
-func extractSafeBundleTarGz(targetDir string, tarGz []byte, maxTotalBytes int64) error {
+func extractSafeBundleTarGz(targetDir, bundleKind string, tarGz []byte, maxTotalBytes int64) error {
 	if len(tarGz) == 0 {
 		return errors.New("empty tar.gz archive")
 	}
@@ -159,7 +164,7 @@ func extractSafeBundleTarGz(targetDir string, tarGz []byte, maxTotalBytes int64)
 		if err != nil {
 			return fmt.Errorf("read tar entry: %w", err)
 		}
-		written, counted, err := extractSafeTarEntry(root, hdr, tr, fileCount, totalBytes, maxTotalBytes)
+		written, counted, err := extractSafeTarEntry(root, bundleKind, hdr, tr, fileCount, totalBytes, maxTotalBytes)
 		if err != nil {
 			return err
 		}
@@ -174,12 +179,16 @@ func extractSafeBundleTarGz(targetDir string, tarGz []byte, maxTotalBytes int64)
 
 func extractSafeTarEntry(
 	root *os.Root,
+	bundleKind string,
 	hdr *tar.Header,
 	tr io.Reader,
 	fileCount int,
 	totalBytes, maxTotalBytes int64,
 ) (int64, int, error) {
 	if hdr.Typeflag == tar.TypeDir {
+		if bundleKind == microvm.StreamBundleKindLinear {
+			return 0, 0, fmt.Errorf("linear context archive contains non-regular entry %q", hdr.Name)
+		}
 		return 0, 0, nil
 	}
 	if hdr.Typeflag != tar.TypeReg {
@@ -188,6 +197,9 @@ func extractSafeTarEntry(
 	rel, err := cleanSafeTarRelPath(hdr.Name)
 	if err != nil {
 		return 0, 0, err
+	}
+	if bundleKind == microvm.StreamBundleKindLinear && !microvm.IsSafeLinearContextFilename(rel) {
+		return 0, 0, fmt.Errorf("linear context archive contains disallowed entry %q", hdr.Name)
 	}
 	if fileCount+1 > macStreamMaxBundleFiles {
 		return 0, 0, fmt.Errorf("archive exceeds %d file limit", macStreamMaxBundleFiles)
