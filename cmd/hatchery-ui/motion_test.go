@@ -455,6 +455,149 @@ const resumeRes = m.applyEnvelopeToDetail(
 assert.equal(resumeRes.detail.run_state, 'active');
 assert.equal(resumeRes.detail.phases[0].steps.length, 1);
 
+// 7d. Live SSE build phase prunes synthesized placeholders, promotes prior phases, and preserves streamed shared-title steps
+const buildPendingDetail = {
+  run_id: 'run-build-live',
+  run_state: 'active',
+  active_phase: 'specs',
+  total_cost_usd: 0,
+  total_tokens: 0,
+  total_tokens_label: '0 TOK',
+  phases: [
+    { key: 'proposal', label: 'PROPOSAL', status: 'done', steps: [] },
+    { key: 'design', label: 'DESIGN', status: 'done', steps: [] },
+    { key: 'specs', label: 'SPECS', status: 'active', steps: [] },
+    {
+      key: 'build',
+      label: 'BUILD',
+      status: 'pending',
+      steps: [
+        { id: 'open-wip-pr', title: 'Open WIP Draft PR', state: 'pending' },
+        { id: 'apply-change', title: 'Implement changes', state: 'pending' },
+        { id: 'ci-and-fix', title: 'Verify CI', state: 'pending' },
+        { id: 'code-review', title: 'Adversary code review', state: 'pending' },
+      ],
+    },
+    {
+      key: 'final_pr',
+      label: 'FINAL PR',
+      status: 'pending',
+      steps: [{ id: 'pr-review', title: 'Final PR review', state: 'pending' }],
+    },
+  ],
+};
+
+const implStart = m.applyEnvelopeToDetail(
+  buildPendingDetail,
+  {
+    type: 'ledger_step',
+    phase: 'build',
+    ledger_step: {
+      phase: 'build',
+      step_id: 'implement',
+      title: 'Implement change',
+      state: 'running',
+      model: 'gemini-4-hydrogen-high',
+    },
+  },
+  '40'
+);
+assert.equal(implStart.detail.active_phase, 'build');
+assert.equal(implStart.detail.phases[2].status, 'done', 'prior specs phase promoted to done');
+assert.equal(implStart.detail.phases[3].status, 'active');
+assert.deepEqual(
+  implStart.detail.phases[3].steps.map((s) => [s.id, s.title, s.state]),
+  [['implement', 'Implement change', 'active']]
+);
+
+const reviewStart = m.applyEnvelopeToDetail(
+  implStart.detail,
+  {
+    type: 'ledger_step',
+    phase: 'build',
+    ledger_step: {
+      phase: 'build',
+      step_id: 'code-review',
+      title: 'Adversary code review',
+      state: 'running',
+      model: 'melious/glm-5.3',
+    },
+  },
+  '41'
+);
+const demoStart = m.applyEnvelopeToDetail(
+  reviewStart.detail,
+  {
+    type: 'ledger_step',
+    phase: 'build',
+    ledger_step: {
+      phase: 'build',
+      step_id: 'demo-run',
+      title: 'Replay visual demo',
+      state: 'running',
+    },
+  },
+  '42'
+);
+assert.deepEqual(
+  demoStart.detail.phases[3].steps.map((s) => s.title),
+  ['Implement change', 'Adversary code review', 'Replay visual demo'],
+  'active streamed Adversary code review must not be pruned by later steps'
+);
+
+const finalWait = m.applyEnvelopeToDetail(
+  demoStart.detail,
+  {
+    type: 'phase_transition',
+    phase: 'final_pr',
+    phase_transition: { phase: 'final_pr', state: 'waiting', status: 'Awaiting Final PR Approval', pr_number: 42 },
+  },
+  '43'
+);
+assert.equal(finalWait.detail.phases[3].status, 'done');
+assert.deepEqual(
+  finalWait.detail.phases[4].steps.map((s) => [s.id, s.title, s.state]),
+  [['gate-wait-final_pr', 'Awaiting Final PR Approval', 'pending']],
+  'waiting transition must prune Final PR review placeholder'
+);
+
+// 7e. Opened WIP Draft PR (completed) stays intact while completed Implemented changes wrapper is replaced
+const buildReloadDetail = {
+  run_id: 'run-build-reload',
+  run_state: 'active',
+  active_phase: 'build',
+  phases: [
+    {
+      key: 'build',
+      label: 'BUILD',
+      status: 'active',
+      steps: [
+        { id: 't-wip', title: 'Opened WIP Draft PR', state: 'done' },
+        { id: 't-apply', title: 'Implemented changes', state: 'done' },
+      ],
+    },
+  ],
+};
+const reloadImpl = m.applyEnvelopeToDetail(
+  buildReloadDetail,
+  {
+    type: 'ledger_step',
+    phase: 'build',
+    ledger_step: {
+      phase: 'build',
+      step_id: 'implement',
+      title: 'Implement change',
+      state: 'done',
+      cost_usd: 0.4,
+    },
+  },
+  '50'
+);
+assert.deepEqual(
+  reloadImpl.detail.phases[0].steps.map((s) => s.title),
+  ['Opened WIP Draft PR', 'Implement change']
+);
+
 // 8. Live SSE wiring, cursor reconnect & clean teardown using mock EventSource
 delete require.cache[require.resolve(modPath)];
 const openedSockets = [];

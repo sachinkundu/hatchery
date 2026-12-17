@@ -675,6 +675,7 @@ func foldStreamEvents(detail *cockpit.RunDetail, records []StreamRecord, now tim
 	}
 	stepTokens := make(map[string]int)
 	unclosedWait := make(map[string]cockpit.PhaseTransitionPayload)
+	streamedSteps := make(map[string]bool)
 	for _, rec := range records {
 		if cursor := strings.TrimSpace(rec.Cursor); cursor != "" {
 			detail.LatestCursor = cursor
@@ -686,7 +687,7 @@ func foldStreamEvents(detail *cockpit.RunDetail, records []StreamRecord, now tim
 		if envRunID := strings.TrimSpace(env.WorkflowRunID); envRunID != "" && detail.RunID != "" && envRunID != detail.RunID {
 			continue
 		}
-		applyEnvelopeToRunDetail(detail, env, now, unclosedWait)
+		applyEnvelopeToRunDetail(detail, env, now, unclosedWait, streamedSteps)
 		recordStepTokens(stepTokens, env)
 	}
 	reconcileFoldedTotals(detail, stepTokens)
@@ -744,6 +745,7 @@ func applyEnvelopeToRunDetail(
 	env cockpit.StreamEnvelope,
 	now time.Time,
 	unclosedWait map[string]cockpit.PhaseTransitionPayload,
+	streamedSteps map[string]bool,
 ) {
 	switch env.Type {
 	case cockpit.EventActivity:
@@ -753,11 +755,11 @@ func applyEnvelopeToRunDetail(
 	case cockpit.EventCostUpdate:
 		applyCostEnvelope(detail, env)
 	case cockpit.EventLedgerStep:
-		applyLedgerStepEnvelope(detail, env, unclosedWait)
+		applyLedgerStepEnvelope(detail, env, unclosedWait, streamedSteps)
 	case cockpit.EventAdversaryFindings:
 		applyAdversaryFindingsEnvelope(detail, env)
 	case cockpit.EventPhaseTransition:
-		applyPhaseTransitionEnvelope(detail, env, unclosedWait)
+		applyPhaseTransitionEnvelope(detail, env, unclosedWait, streamedSteps)
 	}
 }
 
@@ -852,6 +854,7 @@ func applyLedgerStepEnvelope(
 	detail *cockpit.RunDetail,
 	env cockpit.StreamEnvelope,
 	unclosedWait map[string]cockpit.PhaseTransitionPayload,
+	streamedSteps map[string]bool,
 ) {
 	if env.LedgerStep == nil {
 		return
@@ -863,16 +866,18 @@ func applyLedgerStepEnvelope(
 	}
 	stepState := normalizeFoldedStepState(ls.State)
 	stepID := cmp.Or(strings.TrimSpace(ls.StepID), strings.TrimSpace(ls.Title))
+	phase.Steps = pruneSynthesizedWrapperSteps(phase.Key, phase.Steps, stepID, streamedSteps)
+
 	updated := false
 	for i := range phase.Steps {
 		if phase.Steps[i].ID == stepID || (stepID != "" && strings.EqualFold(phase.Steps[i].Title, ls.Title)) {
 			updateLedgerStep(&phase.Steps[i], ls, stepState)
+			markStreamedStep(streamedSteps, phase.Key, phase.Steps[i].ID)
 			updated = true
 			break
 		}
 	}
 	if !updated {
-		phase.Steps = pruneSynthesizedWrapperSteps(phase.Steps)
 		phase.Steps = append(phase.Steps, cockpit.LedgerStepView{
 			ID:              stepID,
 			Title:           cockpit.StripRoundClutter(ls.Title),
@@ -882,8 +887,9 @@ func applyLedgerStepEnvelope(
 			Model:           ls.Model,
 			CostUSD:         math.Round(ls.CostUSD*100) / 100,
 		})
+		markStreamedStep(streamedSteps, phase.Key, stepID)
 	}
-	reconcilePostGateLedgerStep(detail, phase, stepState, unclosedWait)
+	reconcilePostGateLedgerStep(detail, phase, stepState, unclosedWait, streamedSteps)
 }
 
 func reconcilePostGateLedgerStep(
@@ -891,10 +897,12 @@ func reconcilePostGateLedgerStep(
 	phase *cockpit.PhaseDetail,
 	stepState string,
 	unclosedWait map[string]cockpit.PhaseTransitionPayload,
+	streamedSteps map[string]bool,
 ) {
 	if stepState == "active" {
 		phase.Status = "active"
 		detail.ActivePhase = phase.Key
+		promotePriorPhasesDone(detail.Phases, phase.Key)
 		if strings.EqualFold(detail.RunState, "needs_you") {
 			detail.RunState = "active"
 		}
@@ -905,7 +913,18 @@ func reconcilePostGateLedgerStep(
 		return
 	}
 	if waitPT, ok := unclosedWait[phase.Key]; ok && !hasActivePhaseStep(phase.Steps) {
-		applyWaitingPhaseTransition(detail, phase, &waitPT)
+		applyWaitingPhaseTransition(detail, phase, &waitPT, streamedSteps)
+	}
+}
+
+func promotePriorPhasesDone(phases []cockpit.PhaseDetail, activeKey string) {
+	for i := range phases {
+		if strings.EqualFold(phases[i].Key, activeKey) {
+			return
+		}
+		if phases[i].Status != "failed" {
+			phases[i].Status = "done"
+		}
 	}
 }
 
@@ -923,21 +942,63 @@ var synthesizedTaskTitles = map[string]bool{
 	"Design & adversary review":   true,
 	"Author specs & tasks":        true,
 	"Author demo plan":            true,
+	"Open WIP Draft PR":           true,
 	"Implement changes":           true,
-	"Adversary code review":       true,
 	"Verify CI":                   true,
 	"Final PR review":             true,
-	"Reproduce bug":               true,
 	"Implement bug fix":           true,
+	"Open bug fix PR":             true,
+	"Auto-merge PR":               true,
 }
 
-func pruneSynthesizedWrapperSteps(steps []cockpit.LedgerStepView) []cockpit.LedgerStepView {
+// synthesizedSharedTitles are projector placeholder titles that also match live
+// streamed step titles; only unstreamed (projector-synthesized) copies are pruned.
+var synthesizedSharedTitles = map[string]bool{
+	"Adversary code review": true,
+	"Reproduce bug":         true,
+}
+
+// completedWrapperByStepID maps a granular streamed step ID to the coarse
+// completed Hatchet task wrapper title it supersedes on page reload.
+var completedWrapperByStepID = map[string]string{
+	"propose":     "Drafted proposal.md",
+	"design":      "Drafted design.md",
+	"specs-tasks": "Authored specs & tasks",
+	"plan-demo":   "Authored demo-plan.md",
+	"implement":   "Implemented changes",
+	"ci-and-fix":  "Passed CI verification",
+	"code-review": "Completed adversary code review",
+	"reproduce":   "Reproduced bug with failing test",
+	"fix-bug":     "Implemented bug fix",
+}
+
+func markStreamedStep(streamedSteps map[string]bool, phaseKey, stepID string) {
+	if streamedSteps == nil || stepID == "" {
+		return
+	}
+	streamedSteps[strings.ToLower(phaseKey)+"\x00"+stepID] = true
+}
+
+func isStreamedStep(streamedSteps map[string]bool, phaseKey, stepID string) bool {
+	if streamedSteps == nil || stepID == "" {
+		return false
+	}
+	return streamedSteps[strings.ToLower(phaseKey)+"\x00"+stepID]
+}
+
+func pruneSynthesizedWrapperSteps(
+	phaseKey string,
+	steps []cockpit.LedgerStepView,
+	incomingStepID string,
+	streamedSteps map[string]bool,
+) []cockpit.LedgerStepView {
 	if len(steps) == 0 {
 		return steps
 	}
+	replacedCompleted := completedWrapperByStepID[strings.ToLower(strings.TrimSpace(incomingStepID))]
 	out := steps[:0]
 	for _, s := range steps {
-		if isSynthesizedWrapperStep(s) {
+		if isSynthesizedWrapperStep(phaseKey, s, replacedCompleted, streamedSteps) {
 			continue
 		}
 		out = append(out, s)
@@ -945,11 +1006,25 @@ func pruneSynthesizedWrapperSteps(steps []cockpit.LedgerStepView) []cockpit.Ledg
 	return out
 }
 
-func isSynthesizedWrapperStep(s cockpit.LedgerStepView) bool {
-	return synthesizedTaskTitles[s.Title] &&
-		s.CostUSD == 0 &&
-		len(s.Findings) == 0 &&
-		s.FailureSummary == ""
+func isSynthesizedWrapperStep(
+	phaseKey string,
+	s cockpit.LedgerStepView,
+	replacedCompleted string,
+	streamedSteps map[string]bool,
+) bool {
+	if isStreamedStep(streamedSteps, phaseKey, s.ID) {
+		return false
+	}
+	if s.CostUSD != 0 || len(s.Findings) != 0 || s.FailureSummary != "" {
+		return false
+	}
+	if synthesizedTaskTitles[s.Title] {
+		return true
+	}
+	if synthesizedSharedTitles[s.Title] {
+		return streamedSteps != nil || s.State == "pending"
+	}
+	return replacedCompleted != "" && s.Title == replacedCompleted
 }
 
 func updateLedgerStep(dst *cockpit.LedgerStepView, src *cockpit.LedgerStepPayload, state string) {
@@ -1020,6 +1095,7 @@ func applyPhaseTransitionEnvelope(
 	detail *cockpit.RunDetail,
 	env cockpit.StreamEnvelope,
 	unclosedWait map[string]cockpit.PhaseTransitionPayload,
+	streamedSteps map[string]bool,
 ) {
 	if env.PhaseTransition == nil {
 		return
@@ -1036,7 +1112,7 @@ func applyPhaseTransitionEnvelope(
 		if unclosedWait != nil {
 			unclosedWait[phase.Key] = *pt
 		}
-		applyWaitingPhaseTransition(detail, phase, pt)
+		applyWaitingPhaseTransition(detail, phase, pt, streamedSteps)
 		return
 	}
 	if unclosedWait != nil {
@@ -1049,6 +1125,7 @@ func applyPhaseTransitionEnvelope(
 	}
 	if state == "active" {
 		detail.ActivePhase = phase.Key
+		promotePriorPhasesDone(detail.Phases, phase.Key)
 		if strings.EqualFold(detail.RunState, "needs_you") {
 			detail.RunState = "active"
 		}
@@ -1069,9 +1146,11 @@ func applyWaitingPhaseTransition(
 	detail *cockpit.RunDetail,
 	phase *cockpit.PhaseDetail,
 	pt *cockpit.PhaseTransitionPayload,
+	streamedSteps map[string]bool,
 ) {
 	phase.Status = "active"
 	detail.ActivePhase = phase.Key
+	promotePriorPhasesDone(detail.Phases, phase.Key)
 	detail.RunState = "needs_you"
 	detail.HeartbeatState = "idle"
 	detail.HeartbeatAgeSeconds = 0
@@ -1079,7 +1158,7 @@ func applyWaitingPhaseTransition(
 	detail.CurrentActionKind = ""
 	detail.ActionAgeSeconds = 0
 
-	phase.Steps = pruneSynthesizedWrapperSteps(phase.Steps)
+	phase.Steps = pruneSynthesizedWrapperSteps(phase.Key, phase.Steps, "", streamedSteps)
 	gateID := "gate-wait-" + phase.Key
 	title := cmp.Or(cockpit.StripRoundClutter(pt.Status), "Awaiting Approval")
 	subtitle := waitingTransitionSubtitle(pt)
