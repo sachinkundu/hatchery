@@ -671,30 +671,32 @@ func hashHarness(h hash.Hash, harnessDir string) error {
 		}
 		writeHashField(h, "harness-"+spec.srcName, digest)
 	}
-	if err := hashOptionalBusybox(h, harnessDir); err != nil {
-		return err
+	for _, name := range []string{"busybox", "shellcheck", "rg", "jq"} {
+		if err := hashOptionalHarnessFile(h, harnessDir, name); err != nil {
+			return err
+		}
 	}
 	return hashOptionalSkills(h, harnessDir)
 }
 
-func hashOptionalBusybox(h hash.Hash, harnessDir string) error {
-	full := filepath.Join(harnessDir, "busybox")
+func hashOptionalHarnessFile(h hash.Hash, harnessDir, name string) error {
+	full := filepath.Join(harnessDir, name)
 	info, err := os.Stat(full)
 	if errors.Is(err, os.ErrNotExist) {
-		writeHashField(h, "harness-busybox", "absent")
+		writeHashField(h, "harness-"+name, "absent")
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("stat optional busybox: %w", err)
+		return fmt.Errorf("stat optional %s: %w", name, err)
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("harness busybox is not a regular file")
+		return fmt.Errorf("harness %s is not a regular file", name)
 	}
 	digest, err := sha256FileHex(full)
 	if err != nil {
-		return fmt.Errorf("hash optional busybox: %w", err)
+		return fmt.Errorf("hash optional %s: %w", name, err)
 	}
-	writeHashField(h, "harness-busybox", digest)
+	writeHashField(h, "harness-"+name, digest)
 	return nil
 }
 

@@ -760,3 +760,91 @@ func TestApplyOverlay_OptionalShellcheck(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyOverlay_OptionalCLITools(t *testing.T) {
+	for _, tool := range []string{"rg", "jq"} {
+		t.Run(tool+"/installs when present", func(t *testing.T) {
+			harness, caFile := setupTestHarness(t, false, false)
+			want := "bin-" + tool
+			if err := os.WriteFile(filepath.Join(harness, tool), []byte(want), 0755); err != nil {
+				t.Fatal(err)
+			}
+			stageRoot := filepath.Join(t.TempDir(), "stage")
+			if err := os.MkdirAll(stageRoot, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+				t.Fatalf("ApplyOverlay: %v", err)
+			}
+			binPath := filepath.Join(stageRoot, "usr/bin", tool)
+			info, err := os.Stat(binPath)
+			if err != nil {
+				t.Fatalf("stat %s: %v", tool, err)
+			}
+			if info.Mode().Perm() != 0755 {
+				t.Errorf("%s perm = %04o, want 0755", tool, info.Mode().Perm())
+			}
+			got, err := os.ReadFile(binPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", tool, err)
+			}
+			if string(got) != want {
+				t.Errorf("%s content = %q, want %q", tool, got, want)
+			}
+		})
+
+		t.Run(tool+"/preserves existing container binary", func(t *testing.T) {
+			harness, caFile := setupTestHarness(t, false, false)
+			if err := os.WriteFile(filepath.Join(harness, tool), []byte("harness-"+tool), 0755); err != nil {
+				t.Fatal(err)
+			}
+			stageRoot := filepath.Join(t.TempDir(), "stage-existing")
+			if err := os.MkdirAll(filepath.Join(stageRoot, "usr/bin"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			existing := filepath.Join(stageRoot, "usr/bin", tool)
+			if err := os.WriteFile(existing, []byte("distro-"+tool), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+				t.Fatalf("ApplyOverlay: %v", err)
+			}
+			got, err := os.ReadFile(existing)
+			if err != nil {
+				t.Fatalf("read %s: %v", tool, err)
+			}
+			if string(got) != "distro-"+tool {
+				t.Errorf("%s content = %q, want distro binary preserved", tool, got)
+			}
+		})
+
+		t.Run(tool+"/skips cleanly when absent", func(t *testing.T) {
+			harness, caFile := setupTestHarness(t, false, false)
+			stageRoot := filepath.Join(t.TempDir(), "stage-absent")
+			if err := os.MkdirAll(stageRoot, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+				t.Fatalf("ApplyOverlay: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(stageRoot, "usr/bin", tool)); !os.IsNotExist(err) {
+				t.Errorf("expected %s absent, got err=%v", tool, err)
+			}
+		})
+
+		t.Run(tool+"/rejects non-regular file fail-closed", func(t *testing.T) {
+			harness, caFile := setupTestHarness(t, false, false)
+			if err := os.MkdirAll(filepath.Join(harness, tool), 0755); err != nil {
+				t.Fatal(err)
+			}
+			stageRoot := filepath.Join(t.TempDir(), "stage-bad")
+			if err := os.MkdirAll(stageRoot, 0755); err != nil {
+				t.Fatal(err)
+			}
+			err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile})
+			if err == nil || !strings.Contains(err.Error(), tool+" in harness directory must be a regular file") {
+				t.Fatalf("expected regular-file error for %s dir, got %v", tool, err)
+			}
+		})
+	}
+}

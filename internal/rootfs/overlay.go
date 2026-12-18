@@ -49,8 +49,8 @@ type OverlayConfig struct {
 
 // ApplyOverlay installs the 5 Hatchery guest harness binaries, optional
 // openspec-skills, mobbin-plugin, hatchery-mockup + mockup-kit, shellcheck,
-// and busybox, runtime mountpoint directories, OCI image.env, UID/GID 1000
-// hatchery account entries, CA bundle, resolv.conf, and hosts.
+// rg, jq, and busybox, runtime mountpoint directories, OCI image.env, UID/GID
+// 1000 hatchery account entries, CA bundle, resolv.conf, and hosts.
 func ApplyOverlay(stageRoot string, cfg OverlayConfig) error {
 	if strings.TrimSpace(cfg.HarnessDir) == "" {
 		return errors.New("harness directory is required")
@@ -68,7 +68,7 @@ func ApplyOverlay(stageRoot string, cfg OverlayConfig) error {
 	if err := installOptionalMockupHarness(cleanRoot, cfg.HarnessDir); err != nil {
 		return err
 	}
-	if err := installOptionalShellcheck(cleanRoot, cfg.HarnessDir); err != nil {
+	if err := installOptionalCLITools(cleanRoot, cfg.HarnessDir); err != nil {
 		return err
 	}
 	if err := installOptionalBusybox(cleanRoot, cfg.HarnessDir); err != nil {
@@ -204,24 +204,52 @@ func installOptionalHarnessTree(stageRoot, harnessDir, srcSubdir, dstRel string)
 	})
 }
 
-func installOptionalShellcheck(stageRoot, harnessDir string) error {
-	src := filepath.Join(harnessDir, "shellcheck")
+type optionalCLIToolSpec struct {
+	srcName          string
+	dstRel           string
+	preserveExisting bool
+}
+
+var optionalCLIToolSpecs = []optionalCLIToolSpec{
+	{srcName: "shellcheck", dstRel: "usr/bin/shellcheck", preserveExisting: false},
+	{srcName: "rg", dstRel: "usr/bin/rg", preserveExisting: true},
+	{srcName: "jq", dstRel: "usr/bin/jq", preserveExisting: true},
+}
+
+func installOptionalCLITools(stageRoot, harnessDir string) error {
+	for _, spec := range optionalCLIToolSpecs {
+		if err := installOptionalCLITool(stageRoot, harnessDir, spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func installOptionalCLITool(stageRoot, harnessDir string, spec optionalCLIToolSpec) error {
+	src := filepath.Join(harnessDir, spec.srcName)
 	info, err := os.Stat(src)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("stat shellcheck: %w", err)
+		return fmt.Errorf("stat %s: %w", spec.srcName, err)
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("shellcheck in harness directory must be a regular file")
+		return fmt.Errorf("%s in harness directory must be a regular file", spec.srcName)
 	}
-	dst, err := resolveSafeParent(stageRoot, "usr/bin/shellcheck")
+	dst, err := resolveSafeParent(stageRoot, spec.dstRel)
 	if err != nil {
-		return fmt.Errorf("resolve shellcheck target: %w", err)
+		return fmt.Errorf("resolve %s target: %w", spec.srcName, err)
+	}
+	if spec.preserveExisting {
+		if _, err := os.Lstat(dst); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stat stage %s: %w", spec.srcName, err)
+		}
 	}
 	if err := copyRegularFile(src, dst, 0755); err != nil {
-		return fmt.Errorf("install optional shellcheck: %w", err)
+		return fmt.Errorf("install optional %s: %w", spec.srcName, err)
 	}
 	return nil
 }

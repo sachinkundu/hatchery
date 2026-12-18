@@ -29,6 +29,7 @@ RUN apt-get update \
         ca-certificates \
         coreutils \
         curl \
+        file \
         git \
         jq \
         make \
