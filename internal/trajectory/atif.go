@@ -82,21 +82,28 @@ type ATIFFinalMetrics struct {
 
 // HatcheryMeta stores Hatchery workflow metadata under ATIF extra.hatchery.
 type HatcheryMeta struct {
-	JobID            string   `json:"job_id,omitempty"`
-	WorkflowRunID    string   `json:"workflow_run_id,omitempty"`
-	IssueID          string   `json:"issue_id,omitempty"`
-	Repo             string   `json:"repo,omitempty"`
-	Stage            string   `json:"stage,omitempty"`
-	Cycle            int      `json:"cycle,omitempty"`
-	PromptName       string   `json:"prompt_name,omitempty"`
-	PromptSHA256     string   `json:"prompt_sha256,omitempty"`
-	Status           string   `json:"status,omitempty"`
-	FinishedReason   string   `json:"finished_reason,omitempty"`
-	DurationSeconds  float64  `json:"duration_seconds,omitempty"`
-	SkillsRead       []string `json:"skills_read,omitempty"`
-	InstructionsRead []string `json:"instructions_read,omitempty"`
-	ToolCallCount    int      `json:"tool_call_count"`
-	ToolErrorCount   int      `json:"tool_error_count"`
+	JobID               string   `json:"job_id,omitempty"`
+	WorkflowRunID       string   `json:"workflow_run_id,omitempty"`
+	IssueID             string   `json:"issue_id,omitempty"`
+	Repo                string   `json:"repo,omitempty"`
+	Stage               string   `json:"stage,omitempty"`
+	Cycle               int      `json:"cycle,omitempty"`
+	PromptName          string   `json:"prompt_name,omitempty"`
+	PromptSHA256        string   `json:"prompt_sha256,omitempty"`
+	Status              string   `json:"status,omitempty"`
+	FinishedReason      string   `json:"finished_reason,omitempty"`
+	DurationSeconds     float64  `json:"duration_seconds,omitempty"`
+	SkillsRead          []string `json:"skills_read,omitempty"`
+	InstructionsRead    []string `json:"instructions_read,omitempty"`
+	ToolCallCount       int      `json:"tool_call_count"`
+	ToolErrorCount      int      `json:"tool_error_count"`
+	CodeGraphCallCount  int      `json:"codegraph_calls,omitempty"`
+	FileReadCallCount   int      `json:"file_read_calls,omitempty"`
+	SearchCallCount     int      `json:"search_calls,omitempty"`
+	PeakTurnInputTokens int      `json:"peak_turn_input_tokens,omitempty"`
+	CodeGraphEnabled    bool     `json:"codegraph_enabled,omitempty"`
+	CodeGraphIndexOK    bool     `json:"codegraph_index_ok,omitempty"`
+	CodeGraphIndexMS    int64    `json:"codegraph_index_ms,omitempty"`
 }
 
 // ATIFExtra holds custom extensions attached to the root ATIF object.
@@ -106,17 +113,20 @@ type ATIFExtra struct {
 
 // BuildOptions configures ATIF document construction from a Parsed trajectory.
 type BuildOptions struct {
-	Model         string
-	Prompt        string
-	StartTime     time.Time
-	JobID         string
-	WorkflowRunID string
-	IssueID       string
-	Repo          string
-	Stage         string
-	Cycle         int
-	PromptName    string
-	PromptSHA256  string
+	Model            string
+	Prompt           string
+	StartTime        time.Time
+	JobID            string
+	WorkflowRunID    string
+	IssueID          string
+	Repo             string
+	Stage            string
+	Cycle            int
+	PromptName       string
+	PromptSHA256     string
+	CodeGraphEnabled bool
+	CodeGraphIndexOK bool
+	CodeGraphIndexMS int64
 }
 
 // BuildATIF converts a sanitized Parsed trajectory into a canonical ATIF-v1.6 document.
@@ -167,21 +177,28 @@ func BuildATIF(p Parsed, opts BuildOptions) ATIF {
 		},
 		Extra: &ATIFExtra{
 			Hatchery: HatcheryMeta{
-				JobID:            Sanitize(opts.JobID),
-				WorkflowRunID:    Sanitize(opts.WorkflowRunID),
-				IssueID:          Sanitize(opts.IssueID),
-				Repo:             Sanitize(opts.Repo),
-				Stage:            Sanitize(opts.Stage),
-				Cycle:            opts.Cycle,
-				PromptName:       Sanitize(opts.PromptName),
-				PromptSHA256:     Sanitize(opts.PromptSHA256),
-				Status:           status,
-				FinishedReason:   finishedReason,
-				DurationSeconds:  p.Summary.DurationSeconds,
-				SkillsRead:       p.Summary.SkillsRead,
-				InstructionsRead: p.Summary.InstructionsRead,
-				ToolCallCount:    p.Summary.ToolCallCount,
-				ToolErrorCount:   p.Summary.ToolErrorCount,
+				JobID:               Sanitize(opts.JobID),
+				WorkflowRunID:       Sanitize(opts.WorkflowRunID),
+				IssueID:             Sanitize(opts.IssueID),
+				Repo:                Sanitize(opts.Repo),
+				Stage:               Sanitize(opts.Stage),
+				Cycle:               opts.Cycle,
+				PromptName:          Sanitize(opts.PromptName),
+				PromptSHA256:        Sanitize(opts.PromptSHA256),
+				Status:              status,
+				FinishedReason:      finishedReason,
+				DurationSeconds:     p.Summary.DurationSeconds,
+				SkillsRead:          p.Summary.SkillsRead,
+				InstructionsRead:    p.Summary.InstructionsRead,
+				ToolCallCount:       p.Summary.ToolCallCount,
+				ToolErrorCount:      p.Summary.ToolErrorCount,
+				CodeGraphCallCount:  p.Summary.CodeGraphCallCount,
+				FileReadCallCount:   p.Summary.FileReadCallCount,
+				SearchCallCount:     p.Summary.SearchCallCount,
+				PeakTurnInputTokens: p.Summary.PeakTurnInputTokens,
+				CodeGraphEnabled:    opts.CodeGraphEnabled,
+				CodeGraphIndexOK:    opts.CodeGraphIndexOK,
+				CodeGraphIndexMS:    opts.CodeGraphIndexMS,
 			},
 		},
 	}

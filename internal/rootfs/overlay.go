@@ -71,6 +71,9 @@ func ApplyOverlay(stageRoot string, cfg OverlayConfig) error {
 	if err := installOptionalCLITools(cleanRoot, cfg.HarnessDir); err != nil {
 		return err
 	}
+	if err := installOptionalCodeGraph(cleanRoot, cfg.HarnessDir); err != nil {
+		return err
+	}
 	if err := installOptionalBusybox(cleanRoot, cfg.HarnessDir); err != nil {
 		return err
 	}
@@ -252,6 +255,87 @@ func installOptionalCLITool(stageRoot, harnessDir string, spec optionalCLIToolSp
 		return fmt.Errorf("install optional %s: %w", spec.srcName, err)
 	}
 	return nil
+}
+
+func installOptionalCodeGraph(stageRoot, harnessDir string) error {
+	srcDir := filepath.Join(harnessDir, "codegraph")
+	info, err := os.Stat(srcDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat codegraph: %w", err)
+	}
+	if !info.IsDir() {
+		return errors.New("codegraph in harness directory must be a directory")
+	}
+	launcherSrc := filepath.Join(srcDir, "bin", "codegraph")
+	launcherInfo, err := os.Stat(launcherSrc)
+	if err != nil {
+		return fmt.Errorf("stat codegraph launcher: %w", err)
+	}
+	if !launcherInfo.Mode().IsRegular() {
+		return errors.New("codegraph/bin/codegraph in harness directory must be a regular file")
+	}
+
+	dstRoot, err := resolveSafePath(stageRoot, "usr/share/hatchery/codegraph")
+	if err != nil {
+		return fmt.Errorf("resolve codegraph target: %w", err)
+	}
+	if err := copyExecutableHarnessTree(srcDir, dstRoot); err != nil {
+		return fmt.Errorf("install optional codegraph: %w", err)
+	}
+	linkPath, err := resolveSafeParent(stageRoot, "usr/bin/codegraph")
+	if err != nil {
+		return fmt.Errorf("resolve codegraph symlink target: %w", err)
+	}
+	if err := os.Remove(linkPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("replace codegraph symlink: %w", err)
+	}
+	if err := os.Symlink("../share/hatchery/codegraph/bin/codegraph", linkPath); err != nil {
+		return fmt.Errorf("create codegraph symlink: %w", err)
+	}
+	return nil
+}
+
+func copyExecutableHarnessTree(srcDir, dstRoot string) error {
+	if err := os.MkdirAll(dstRoot, 0755); err != nil { //nolint:gosec // guest harness tree must be readable by UID 1000
+		return err
+	}
+	if err := os.Chmod(dstRoot, 0755); err != nil { //nolint:gosec // guest harness tree must be traversable by UID 1000
+		return err
+	}
+	return filepath.WalkDir(srcDir, func(srcPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, srcPath)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		dstPath := filepath.Join(dstRoot, rel)
+		if d.IsDir() {
+			if err := os.MkdirAll(dstPath, 0755); err != nil { //nolint:gosec // guest harness subdir must be readable by UID 1000
+				return err
+			}
+			return os.Chmod(dstPath, 0755) //nolint:gosec // guest harness directories must be traversable by UID 1000
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		perm := fs.FileMode(0644)
+		if fi.Mode().Perm()&0111 != 0 {
+			perm = 0755
+		}
+		return copyRegularFile(srcPath, dstPath, perm)
+	})
 }
 
 func installOptionalBusybox(stageRoot, harnessDir string) error {

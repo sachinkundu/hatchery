@@ -428,3 +428,42 @@ func TestParseEdgeCases(t *testing.T) {
 		t.Fatalf("checkpoint source = %q, want system", oddATIF.Steps[0].Source)
 	}
 }
+
+func TestBuildSummary_DiscoveryAndCodeGraphMetrics(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"event":"init","conversation_id":"cg-1","init":{"model":"gemini-4-neon-high"}}`,
+		`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"codegraph_explore","tool_info":{"name":"codegraph_explore","parameters":{"query":"RunStep"},"output":"ok"}}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"codegraph","ToolName":"codegraph_explore"},"output":"ok"}}}`,
+		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/a.go"},"output":"ok"}}}`,
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"grep_search","tool_info":{"name":"grep_search","parameters":{"Query":"foo"},"output":"ok"}}}`,
+		`{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"command":"rg foo internal/ && cat README.md && codegraph affected --stdin"},"output":"ok"}}}`,
+		`{"event":"step_update","step_update":{"step_index":6,"state":"DONE","step_type":"agent_response","text_delta":"part1","usage":{"input_tokens":1200,"output_tokens":50}}}`,
+		`{"event":"step_update","step_update":{"step_index":7,"state":"DONE","step_type":"agent_response","text_delta":"part2","usage":{"input_tokens":4800,"output_tokens":80}}}`,
+		`{"event":"result","result":{"conversation_id":"cg-1","status":"SUCCESS","usage":{"input_tokens":6000,"output_tokens":130,"total_tokens":6130}}}`,
+	}, "\n")
+
+	parsed := Parse(stream)
+	if parsed.Summary.CodeGraphCallCount != 3 {
+		t.Errorf("CodeGraphCallCount = %d, want 3", parsed.Summary.CodeGraphCallCount)
+	}
+	if parsed.Summary.FileReadCallCount != 2 {
+		t.Errorf("FileReadCallCount = %d, want 2", parsed.Summary.FileReadCallCount)
+	}
+	if parsed.Summary.SearchCallCount != 2 {
+		t.Errorf("SearchCallCount = %d, want 2", parsed.Summary.SearchCallCount)
+	}
+	if parsed.Summary.PeakTurnInputTokens != 4800 {
+		t.Errorf("PeakTurnInputTokens = %d, want 4800", parsed.Summary.PeakTurnInputTokens)
+	}
+
+	atif := BuildATIF(parsed, BuildOptions{
+		JobID:            "cg-job-1",
+		CodeGraphEnabled: true,
+		CodeGraphIndexOK: true,
+		CodeGraphIndexMS: 950,
+	})
+	meta := atif.Extra.Hatchery
+	if !meta.CodeGraphEnabled || !meta.CodeGraphIndexOK || meta.CodeGraphIndexMS != 950 || meta.CodeGraphCallCount != 3 || meta.PeakTurnInputTokens != 4800 {
+		t.Fatalf("unexpected ATIF hatchery meta: %+v", meta)
+	}
+}

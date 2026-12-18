@@ -11,11 +11,16 @@ ARG AGY_MANIFEST_ARM64=https://antigravity-cli-auto-updater-974169037036.us-cent
 ARG OPENCODE_METADATA_URL=https://opencode.ai/update/api/latest/cli/npm
 ARG NPM_REGISTRY_URL=https://registry.npmjs.org
 ARG OPENSPEC_INSTALLER_URL=https://raw.githubusercontent.com/Fission-AI/OpenSpec/main/scripts/binary/install.sh
+ARG CODEGRAPH_VERSION=v1.6.7
+ARG CODEGRAPH_SHA256_AMD64=55910bef8053997c5ffd0224e87d6543a498f0ad7ac320458fb33df662217a16
+ARG CODEGRAPH_SHA256_ARM64=bc1628a1c1aed58db08976fcbf7f297c9a166b6a112c09ca08c588549c4e4dec
 
 ENV DEBIAN_FRONTEND=noninteractive \
     OPENSPEC_TELEMETRY=0 \
     OPENSPEC_NO_COMPLETIONS=1 \
     OPENSPEC_NO_UPDATE_CHECK=1 \
+    CODEGRAPH_TELEMETRY=0 \
+    DO_NOT_TRACK=1 \
     NO_COLOR=1 \
     AGY_CLI_DISABLE_AUTO_UPDATE=true \
     PYTHONPATH=/opt/hatchery-evals \
@@ -106,6 +111,28 @@ RUN set -eux; \
     install -m 0755 "${tmp}/unpack/package/bin/opencode" /usr/local/bin/opencode; \
     ln -sf /usr/local/bin/opencode /usr/bin/opencode; \
     /usr/local/bin/opencode --version; \
+    rm -rf "${tmp}"
+
+# Install self-contained CodeGraph CLI + MCP server with SHA-256 verification.
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "${arch}" in \
+        x86_64) target="linux-x64"; expected_sha="${CODEGRAPH_SHA256_AMD64}" ;; \
+        aarch64|arm64) target="linux-arm64"; expected_sha="${CODEGRAPH_SHA256_ARM64}" ;; \
+        *) echo "Unsupported architecture: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    tmp="$(mktemp -d)"; \
+    tarball="codegraph-${target}.tar.gz"; \
+    url="https://github.com/colbymchenry/codegraph/releases/download/${CODEGRAPH_VERSION}/${tarball}"; \
+    curl -fsSL --proto '=https' --tlsv1.2 -o "${tmp}/${tarball}" "${url}"; \
+    printf '%s  %s\n' "${expected_sha}" "${tmp}/${tarball}" | sha256sum -c -; \
+    mkdir -p "${tmp}/unpack" /usr/share/hatchery/codegraph; \
+    tar -xzf "${tmp}/${tarball}" -C "${tmp}/unpack"; \
+    cp -a "${tmp}/unpack/codegraph-${target}/." /usr/share/hatchery/codegraph/; \
+    chmod 0755 /usr/share/hatchery/codegraph/bin/codegraph /usr/share/hatchery/codegraph/node; \
+    ln -sf /usr/share/hatchery/codegraph/bin/codegraph /usr/local/bin/codegraph; \
+    ln -sf /usr/local/bin/codegraph /usr/bin/codegraph; \
+    /usr/local/bin/codegraph --version; \
     rm -rf "${tmp}"
 
 # Install standalone openspec CLI and pre-seed OpenSpec skills identically to deploy/build-guest.sh.

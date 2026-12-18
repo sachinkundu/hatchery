@@ -445,3 +445,23 @@ async def test_agy_agent_resolves_scratch_paths_for_read_file_and_exports_env(tm
     assert "`/scratch/demo/assets/`" in env.prompt_seen_during_agy
     assert '`sh "$HATCHERY_SCRATCH_DIR/demo/run.sh"`' in env.prompt_seen_during_agy
     assert any(e and e.get("HATCHERY_SCRATCH_DIR") == "/scratch" for e in env.envs_seen)
+
+
+@pytest.mark.asyncio
+async def test_agy_agent_enable_codegraph_wires_mcp_and_prompt(tmp_path: Path) -> None:
+    oauth_file = tmp_path / "agy-oauth-token"
+    oauth_file.write_text("synthetic_tok_codegraph_1", encoding="utf-8")
+
+    env = FakeSandboxEnvironment(tmp_path, agy_behavior="success")
+    agent = AgyAgent(
+        logs_dir=tmp_path / "logs",
+        oauth_token_file=str(oauth_file),
+        enable_codegraph=True,
+    )
+    await agent.run("Inspect codebase architecture.", env, AgentContext())
+
+    assert "CodeGraph Semantic Index" in env.prompt_seen_during_agy
+    assert "codegraph_explore" in env.prompt_seen_during_agy
+    assert any("codegraph init --yes --local-only" in cmd for cmd in env.commands_run)
+    assert any("mcp_config.json" in cmd and "codegraph" in cmd for cmd in env.commands_run)
+    assert any(e and e.get("CODEGRAPH_TELEMETRY") == "0" for e in env.envs_seen)

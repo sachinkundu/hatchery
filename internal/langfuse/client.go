@@ -26,10 +26,14 @@ const (
 	IngestionVersion = "4"
 
 	// Score names emitted by dev-flow stages.
-	ScoreStageFirstPass   = "stage_first_pass"
-	ScoreCIFirstPass      = "ci_first_pass"
-	ScoreHumanPRRevisions = "human_pr_revisions"
-	ScoreToolErrorRate    = "tool_error_rate"
+	ScoreStageFirstPass      = "stage_first_pass"
+	ScoreCIFirstPass         = "ci_first_pass"
+	ScoreHumanPRRevisions    = "human_pr_revisions"
+	ScoreToolErrorRate       = "tool_error_rate"
+	ScoreCodeGraphCalls      = "codegraph_calls"
+	ScoreFileReadCalls       = "file_read_calls"
+	ScoreSearchCalls         = "search_calls"
+	ScorePeakTurnInputTokens = "peak_turn_input_tokens" //nolint:gosec // Langfuse numeric score name, not a credential
 
 	defaultHTTPTimeout = 10 * time.Second
 	maxErrorBodyBytes  = 1024

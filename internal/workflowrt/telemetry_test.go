@@ -344,8 +344,127 @@ func TestOpenCodeTelemetryATIFAndLangfuseSpans(t *testing.T) {
 
 	scoreMu.Lock()
 	defer scoreMu.Unlock()
-	if len(scores) != 1 || scores[0]["name"] != langfuse.ScoreToolErrorRate || scores[0]["value"] != 0.25 {
-		t.Fatalf("unexpected Langfuse scores: %+v", scores)
+	scoreByName := make(map[string]float64, len(scores))
+	for _, s := range scores {
+		name, _ := s["name"].(string)
+		val, _ := s["value"].(float64)
+		scoreByName[name] = val
+	}
+	if scoreByName[langfuse.ScoreToolErrorRate] != 0.25 {
+		t.Fatalf("unexpected tool_error_rate score: %+v", scores)
+	}
+	if scoreByName[langfuse.ScoreFileReadCalls] != 2 {
+		t.Fatalf("unexpected file_read_calls score: %+v", scores)
+	}
+	if scoreByName[langfuse.ScorePeakTurnInputTokens] != 1400 {
+		t.Fatalf("unexpected peak_turn_input_tokens score: %+v", scores)
+	}
+}
+
+func TestCodeGraphTelemetryAttributesScoresAndATIF(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+
+	var scoreMu sync.Mutex
+	scoreByName := make(map[string]float64)
+	lfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode score: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		scoreMu.Lock()
+		name, _ := payload["name"].(string)
+		val, _ := payload["value"].(float64)
+		scoreByName[name] = val
+		scoreMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(lfSrv.Close)
+
+	stdout := strings.Join([]string{
+		`{"event":"init","conversation_id":"cg-conv-1","init":{"model":"gemini-4-neon-high"}}`,
+		`{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"codegraph_explore","tool_info":{"name":"codegraph_explore","parameters":{"query":"RunAgyStep"},"output":"ok"}}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"command":"rg foo internal/ && codegraph affected --stdin"},"output":"ok"}}}`,
+		`{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"a","usage":{"input_tokens":800,"output_tokens":50}}}`,
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"b","usage":{"input_tokens":2300,"output_tokens":75}}}`,
+		`{"event":"result","result":{"conversation_id":"cg-conv-1","status":"SUCCESS","usage":{"input_tokens":3100,"output_tokens":125,"total_tokens":3225}}}`,
+	}, "\n")
+
+	trajDir := t.TempDir()
+	lfClient, err := langfuse.NewClient(langfuse.Config{BaseURL: lfSrv.URL, PublicKey: "pk", SecretKey: "sk"})
+	if err != nil {
+		t.Fatalf("langfuse.NewClient: %v", err)
+	}
+	rt := Runtime{
+		Tracer:        tp.Tracer("hatchery-test"),
+		Langfuse:      lfClient,
+		TrajectoryDir: trajDir,
+	}
+	RecordAgyAttemptTelemetry(nil, rt, AgyTelemetryEvent{
+		Spec: AgyStepSpec{
+			Workflow:        "dev-flow",
+			Stage:           "design",
+			Cycle:           1,
+			Model:           "gemini-4-neon-high",
+			Prompt:          "Design feature",
+			IssueID:         "SAC-900",
+			Repo:            "sachin/hatchery-test",
+			WorkflowRunID:   "wf-cg-1",
+			EnableCodeGraph: true,
+		},
+		Runner:    "agy",
+		StartTime: time.Now().Add(-5 * time.Second).UTC(),
+		EndTime:   time.Now().UTC(),
+		Result:    microvm.Result{ID: "job-cg-1"},
+		Stdout:    stdout,
+		Stderr:    "some log\n[hatchery:codegraph] status=ok mode=init duration_ms=1420\n",
+	})
+
+	spans := exporter.GetSpans()
+	if len(spans) == 0 {
+		t.Fatal("expected emitted OTel spans")
+	}
+	var parentAttrs map[string]attribute.Value
+	for _, sp := range spans {
+		if sp.Name == "agy.design" {
+			parentAttrs = make(map[string]attribute.Value, len(sp.Attributes))
+			for _, a := range sp.Attributes {
+				parentAttrs[string(a.Key)] = a.Value
+			}
+		}
+	}
+	if parentAttrs == nil {
+		t.Fatalf("missing agy.design parent span in %d spans", len(spans))
+	}
+	if !parentAttrs["hatchery.codegraph.enabled"].AsBool() {
+		t.Error("expected hatchery.codegraph.enabled=true")
+	}
+	if got := parentAttrs["hatchery.codegraph.calls"].AsInt64(); got != 2 {
+		t.Errorf("hatchery.codegraph.calls = %d, want 2", got)
+	}
+	if !parentAttrs["hatchery.codegraph.index_ok"].AsBool() || parentAttrs["hatchery.codegraph.index_ms"].AsInt64() != 1420 || parentAttrs["hatchery.codegraph.index_mode"].AsString() != "init" {
+		t.Errorf("unexpected index attrs: ok=%v ms=%d mode=%q",
+			parentAttrs["hatchery.codegraph.index_ok"].AsBool(),
+			parentAttrs["hatchery.codegraph.index_ms"].AsInt64(),
+			parentAttrs["hatchery.codegraph.index_mode"].AsString())
+	}
+	if got := parentAttrs["hatchery.tool.search_calls"].AsInt64(); got != 1 {
+		t.Errorf("hatchery.tool.search_calls = %d, want 1", got)
+	}
+	if got := parentAttrs["hatchery.tokens.peak_turn_input"].AsInt64(); got != 2300 {
+		t.Errorf("hatchery.tokens.peak_turn_input = %d, want 2300", got)
+	}
+	if !slices.Contains(parentAttrs["langfuse.trace.tags"].AsStringSlice(), "codegraph:on") {
+		t.Errorf("expected codegraph:on tag, got %v", parentAttrs["langfuse.trace.tags"].AsStringSlice())
+	}
+
+	scoreMu.Lock()
+	defer scoreMu.Unlock()
+	if scoreByName[langfuse.ScoreCodeGraphCalls] != 2 || scoreByName[langfuse.ScoreSearchCalls] != 1 || scoreByName[langfuse.ScorePeakTurnInputTokens] != 2300 {
+		t.Fatalf("unexpected discovery scores: %+v", scoreByName)
 	}
 }
 

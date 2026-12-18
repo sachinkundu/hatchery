@@ -849,3 +849,45 @@ func TestGuestNetConfigAndGuestInputValidate(t *testing.T) {
 		t.Fatal("expected invalid GuestNet to fail GuestInput.Validate()")
 	}
 }
+
+func TestOpenCodeMeliousConfigJSONWithOptions_CodeGraph(t *testing.T) {
+	offRaw, err := OpenCodeMeliousConfigJSONWithOptions(OpenCodeConfigOptions{EnableCodeGraph: false})
+	if err != nil {
+		t.Fatalf("off config: %v", err)
+	}
+	if strings.Contains(string(offRaw), `"mcp"`) {
+		t.Fatalf("expected no mcp block when EnableCodeGraph=false: %s", offRaw)
+	}
+
+	onRaw, err := OpenCodeMeliousConfigJSONWithOptions(OpenCodeConfigOptions{
+		EnableCodeGraph:  true,
+		CodeGraphCommand: "/usr/bin/codegraph",
+	})
+	if err != nil {
+		t.Fatalf("on config: %v", err)
+	}
+	var doc struct {
+		MCP struct {
+			Servers map[string]struct {
+				Type     string   `json:"type"`
+				Command  []string `json:"command"`
+				Disabled bool     `json:"disabled"`
+				CodeMode bool     `json:"codemode"`
+			} `json:"servers"`
+		} `json:"mcp"`
+	}
+	if err := json.Unmarshal(onRaw, &doc); err != nil {
+		t.Fatalf("unmarshal on config: %v", err)
+	}
+	cg, ok := doc.MCP.Servers["codegraph"]
+	if !ok {
+		t.Fatalf("missing mcp.servers.codegraph: %s", onRaw)
+	}
+	if cg.Type != "local" || cg.Disabled || cg.CodeMode {
+		t.Fatalf("unexpected codegraph server config: %+v", cg)
+	}
+	wantCmd := []string{"/usr/bin/codegraph", "serve", "--mcp", "--no-telemetry"}
+	if !slices.Equal(cg.Command, wantCmd) {
+		t.Fatalf("command = %v, want %v", cg.Command, wantCmd)
+	}
+}

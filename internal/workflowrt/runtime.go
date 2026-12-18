@@ -363,6 +363,10 @@ func (rt Runtime) ResolveDevFlowInput(raw DevFlowInput, repoOverride string) (De
 	if plat := rt.ResolveProjectPlatform(targetRepo, in.Platform); plat != "" {
 		in.Platform = plat
 	}
+	if in.CodeGraphEnabled == nil && rt.ResolveProjectCodeGraphEnabled(targetRepo, nil) {
+		enabled := true
+		in.CodeGraphEnabled = &enabled
+	}
 	resolvedModels, _, err := rt.ResolveDevFlowModels(in, repoOverride)
 	if err != nil {
 		return DevFlowInput{}, err
@@ -416,6 +420,19 @@ func (rt Runtime) resolveStateInputPlatform(inputPlatform, statePlatform, repo s
 		return plat
 	}
 	return rt.ResolveProjectPlatform(repo, "")
+}
+
+// ResolveProjectCodeGraphEnabled returns whether CodeGraph indexing & MCP
+// should be enabled for repo, honoring explicit per-run overrides (including
+// explicit false for A/B baselines) before falling back to projects.json.
+func (rt Runtime) ResolveProjectCodeGraphEnabled(repo string, explicit *bool) bool {
+	if explicit != nil {
+		return *explicit
+	}
+	if _, projCfg, ok := rt.LookupProjectForRepo(repo); ok {
+		return projCfg.CodeGraphEnabled
+	}
+	return false
 }
 
 // ResolveProjectPlatform returns the normalized platform for repo, preferring explicit
@@ -673,6 +690,7 @@ type DevFlowInput struct {
 	DeveloperDir            string                `json:"developer_dir,omitempty"`
 	Dockerfile              string                `json:"dockerfile,omitempty"`
 	StagingCD               bool                  `json:"staging_cd,omitempty"`
+	CodeGraphEnabled        *bool                 `json:"codegraph_enabled,omitempty"`
 	UIDesign                linear.UIDesignConfig `json:"ui_design,omitzero"`
 	FastTrack               bool                  `json:"fast_track,omitempty"`
 	FastTrackReason         string                `json:"fast_track_reason,omitempty"`
@@ -711,6 +729,7 @@ type DevFlowState struct {
 	DeveloperDir               string                `json:"developer_dir,omitempty"`
 	Dockerfile                 string                `json:"dockerfile,omitempty"`
 	StagingCD                  bool                  `json:"staging_cd,omitempty"`
+	CodeGraphEnabled           bool                  `json:"codegraph_enabled,omitempty"`
 	UIDesign                   linear.UIDesignConfig `json:"ui_design,omitzero"`
 	FastTrack                  bool                  `json:"fast_track,omitempty"`
 	FastTrackReason            string                `json:"fast_track_reason,omitempty"`

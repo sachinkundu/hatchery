@@ -200,7 +200,7 @@ func cloneFallbackWorkspace(ctx context.Context, workDir string, input microvm.S
 	env := setEnvVar(ensureLocalBinPath(os.Environ()), "GIT_TERMINAL_PROMPT", "0")
 	secrets := make(map[string]string)
 	if spec.cred != "" {
-		env, err = applyMacCredential(env, secrets, spec.cred, authDir)
+		env, err = applyMacCredential(env, secrets, spec.cred, authDir, false)
 		if err != nil {
 			return fmt.Errorf("prepare git fallback credential %q: %w", spec.cred, err)
 		}

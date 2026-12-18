@@ -15,6 +15,7 @@ import (
 
 	"hatchery/internal/linear"
 	"hatchery/internal/microvm"
+	"hatchery/internal/models"
 	"hatchery/internal/packs"
 	"hatchery/internal/prompts"
 	"hatchery/internal/workflowrt/flowtest"
@@ -1114,6 +1115,46 @@ func TestPromptDataBuilders_PackContextCIModeAndUIDesign(t *testing.T) {
 		rtPC := state.StagePackContextWithRuntime(rt, prompts.Proposer)
 		if !strings.Contains(rtPC.PackGuidance, "OVERRIDE_IOS_ARCH") || rtPC.ProjectDelta != "REPO_ARCH_DELTA" {
 			t.Fatalf("unexpected StagePackContextWithRuntime: %+v", rtPC)
+		}
+	})
+}
+
+func TestPrepareAgentStep_CodeGraphWiring(t *testing.T) {
+	t.Run("disabled omits prep and prompt guidance", func(t *testing.T) {
+		prep, err := PrepareAgentStep(Runtime{}, AgyStepSpec{
+			Stage:           "design",
+			Prompt:          "Design feature",
+			EnableCodeGraph: false,
+		})
+		if err != nil {
+			t.Fatalf("PrepareAgentStep: %v", err)
+		}
+		if strings.Contains(prep.Command, "hatchery:codegraph") || strings.Contains(prep.Command, "codegraph init") {
+			t.Fatalf("unexpected codegraph prep in disabled command:\n%s", prep.Command)
+		}
+	})
+
+	t.Run("enabled injects git exclude, index prep, and runner-specific prompt guidance", func(t *testing.T) {
+		prepAgy, err := PrepareAgentStep(Runtime{}, AgyStepSpec{
+			Stage:           "design",
+			Prompt:          "Design feature",
+			EnableCodeGraph: true,
+		})
+		if err != nil {
+			t.Fatalf("PrepareAgentStep agy: %v", err)
+		}
+		if !strings.Contains(prepAgy.Command, "codegraph init --yes --local-only") ||
+			!strings.Contains(prepAgy.Command, "info/exclude") ||
+			!strings.Contains(prepAgy.Command, "[hatchery:codegraph]") {
+			t.Fatalf("missing codegraph prep in agy command:\n%s", prepAgy.Command)
+		}
+		guidedAgy := appendCodeGraphPromptGuidance("Design feature", models.RunnerAgy)
+		if !strings.Contains(guidedAgy, "`codegraph_explore`") {
+			t.Fatalf("expected agy tool name in guidance: %s", guidedAgy)
+		}
+		guidedOC := appendCodeGraphPromptGuidance("Review diff", models.RunnerOpenCode)
+		if !strings.Contains(guidedOC, "`codegraph_codegraph_explore`") {
+			t.Fatalf("expected opencode tool name in guidance: %s", guidedOC)
 		}
 	})
 }

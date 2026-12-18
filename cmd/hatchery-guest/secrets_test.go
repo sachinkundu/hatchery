@@ -510,7 +510,7 @@ func TestMobbinPluginSeedingAndRedaction(t *testing.T) {
 		}
 
 		oauthBundle := `{"client_id":"mobbin-client-id","account_key":"acct-scope-99/mcp-oauth:mobbin:https://api.mobbin.com/mcp","token":{"access_token":"mob-access-secret","refresh_token":"mob-refresh-secret"}}`
-		if err := seedMobbinPluginAndAuth(home, store, oauthBundle); err != nil {
+		if err := seedMobbinPluginAndAuth(home, store, oauthBundle, ""); err != nil {
 			t.Fatalf("seedMobbinPluginAndAuth: %v", err)
 		}
 
@@ -608,6 +608,77 @@ func TestMobbinPluginSeedingAndRedaction(t *testing.T) {
 					t.Fatalf("redactValuesForGuest missing %q: %v", tc.wantToken, redact)
 				}
 			})
+		}
+	})
+}
+
+func TestPrepareRuntimeEnv_CodeGraphMCP(t *testing.T) {
+	origLookPath := lookPathCodeGraph
+	t.Cleanup(func() {
+		lookPathCodeGraph = origLookPath
+	})
+	lookPathCodeGraph = func() string { return "/usr/bin/codegraph" }
+
+	t.Run("writes codegraph stdio entry into global mcp_config.json and opencode.json", func(t *testing.T) {
+		dir := t.TempDir()
+		env, err := prepareRuntimeEnv(dir, microvm.GuestInput{
+			Request: microvm.Request{Command: "agy -p hi", EnableCodeGraph: true},
+			Secrets: map[string]string{
+				"AGY_OAUTH_TOKEN": "tok-agy",
+				"MELIOUS_API_KEY": "tok-mel",
+			},
+		})
+		if err != nil {
+			t.Fatalf("prepareRuntimeEnv: %v", err)
+		}
+		if !slices.Contains(env, "CODEGRAPH_TELEMETRY=0") || !slices.Contains(env, "DO_NOT_TRACK=1") {
+			t.Fatalf("expected telemetry opt-out env vars, got %v", env)
+		}
+		home := filepath.Join(dir, "home")
+		rawMCP, err := os.ReadFile(filepath.Join(home, ".gemini", "config", "mcp_config.json"))
+		if err != nil {
+			t.Fatalf("read global mcp_config.json: %v", err)
+		}
+		var cfg mobbinMCPConfig
+		if err := json.Unmarshal(rawMCP, &cfg); err != nil {
+			t.Fatalf("unmarshal mcp_config.json: %v", err)
+		}
+		cg, ok := cfg.MCPServers["codegraph"]
+		if !ok || cg.Command != "/usr/bin/codegraph" || !slices.Equal(cg.Args, []string{"serve", "--mcp", "--no-telemetry"}) {
+			t.Fatalf("unexpected codegraph mcp entry: %+v", cg)
+		}
+		rawOC, err := os.ReadFile(filepath.Join(home, ".config", "opencode", "opencode.json"))
+		if err != nil {
+			t.Fatalf("read opencode.json: %v", err)
+		}
+		if !strings.Contains(string(rawOC), `"codegraph"`) || !strings.Contains(string(rawOC), `"codemode": false`) {
+			t.Fatalf("opencode.json missing codegraph mcp config: %s", rawOC)
+		}
+	})
+
+	t.Run("coexists with mobbin in global mcp_config.json", func(t *testing.T) {
+		dir := t.TempDir()
+		_, err := prepareRuntimeEnv(dir, microvm.GuestInput{
+			Request: microvm.Request{Command: "agy -p hi", EnableCodeGraph: true},
+			Secrets: map[string]string{"MOBBIN_OAUTH_TOKEN": "mob-tok-1"},
+		})
+		if err != nil {
+			t.Fatalf("prepareRuntimeEnv: %v", err)
+		}
+		home := filepath.Join(dir, "home")
+		rawMCP, err := os.ReadFile(filepath.Join(home, ".gemini", "config", "mcp_config.json"))
+		if err != nil {
+			t.Fatalf("read global mcp_config.json: %v", err)
+		}
+		var cfg mobbinMCPConfig
+		if err := json.Unmarshal(rawMCP, &cfg); err != nil {
+			t.Fatalf("unmarshal mcp_config.json: %v", err)
+		}
+		if _, hasMob := cfg.MCPServers["mobbin"]; !hasMob {
+			t.Fatalf("missing mobbin server: %+v", cfg.MCPServers)
+		}
+		if _, hasCG := cfg.MCPServers["codegraph"]; !hasCG {
+			t.Fatalf("missing codegraph server: %+v", cfg.MCPServers)
 		}
 	})
 }

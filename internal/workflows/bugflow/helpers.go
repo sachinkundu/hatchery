@@ -44,6 +44,7 @@ func NewBugFlowState(in workflowrt.DevFlowInput) workflowrt.DevFlowState {
 		DeveloperDir:      strings.TrimSpace(in.DeveloperDir),
 		Dockerfile:        strings.TrimSpace(in.Dockerfile),
 		StagingCD:         in.StagingCD,
+		CodeGraphEnabled:  in.CodeGraphEnabled != nil && *in.CodeGraphEnabled,
 		SkipLinear:        in.SkipLinear,
 		ResolvedModels:    in.Models,
 	}

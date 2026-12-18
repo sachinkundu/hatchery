@@ -139,6 +139,24 @@ class AgyAgentOptions(InstalledAgentOptions):
         default="30m",
         description="Headless --print-timeout ceiling passed to agy.",
     )
+    enable_codegraph: bool = Field(
+        default=False,
+        description="When true, wire CodeGraph MCP + index the workspace before running agy.",
+    )
+
+
+_CODEGRAPH_PROMPT_GUIDANCE = (
+    "\n\n## CodeGraph Semantic Index\n"
+    "When a `.codegraph/` directory exists at the workspace root, reach for CodeGraph BEFORE `rg`/`grep` "
+    "or multi-file reads for structural questions (how a flow works, callers/callees, blast radius, "
+    "or locating symbols):\n"
+    "- **MCP tool (preferred):** `codegraph_explore` returns verbatim line-numbered source, call paths "
+    "(including dynamic dispatch), and blast radius in one call. "
+    "Treat returned source as already read — do not re-verify with grep/read.\n"
+    "- **CLI fallback / subagents:** `codegraph explore \"<symbol or question>\"`, `codegraph impact <symbol>`, "
+    "or `git diff --name-only | codegraph affected --stdin`.\n"
+    "If `.codegraph/` is absent, skip CodeGraph and use normal search/read tools. Never commit `.codegraph/`.\n"
+)
 
 
 def resolve_scratch_dir_in_prompt(prompt: str, scratch_dir: str) -> str:
@@ -926,6 +944,8 @@ class AgyAgent(BaseInstalledAgent):
             else scratch_dir
         )
         delivered_instruction = resolve_scratch_dir_in_prompt(rendered_instruction, effective_scratch_dir)
+        if self.options.enable_codegraph:
+            delivered_instruction = delivered_instruction.rstrip("\n") + _CODEGRAPH_PROMPT_GUIDANCE
         model_slug = self._effective_model_slug()
         exec_result: Any = None
         captured_stdout = ""
@@ -947,6 +967,29 @@ class AgyAgent(BaseInstalledAgent):
                 f"printf '%s' {settings_escaped} > \"$HOME/.gemini/antigravity-cli/settings.json\""
             )
             await self.exec_as_agent(environment, command=link_cmd)
+            if self.options.enable_codegraph:
+                cg_mcp_json = shlex.quote(
+                    json.dumps(
+                        {
+                            "mcpServers": {
+                                "codegraph": {
+                                    "command": "/usr/local/bin/codegraph",
+                                    "args": ["serve", "--mcp", "--no-telemetry"],
+                                }
+                            }
+                        },
+                        indent=2,
+                    )
+                )
+                cg_setup_cmd = (
+                    'mkdir -p "$HOME/.gemini/config" && '
+                    f"printf '%s\\n' {cg_mcp_json} > \"$HOME/.gemini/config/mcp_config.json\" && "
+                    f"cd {shlex.quote(workdir)} && "
+                    "if command -v codegraph >/dev/null 2>&1; then "
+                    "CODEGRAPH_TELEMETRY=0 DO_NOT_TRACK=1 codegraph init --yes --local-only >/dev/null 2>&1 || true; "
+                    "fi"
+                )
+                await self.exec_as_agent(environment, command=cg_setup_cmd)
 
             cmd_parts = [
                 "agy",
@@ -978,6 +1021,8 @@ class AgyAgent(BaseInstalledAgent):
                     "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
                     "GEMINI_CLI_TRUST_WORKSPACE": "true",
                     "HATCHERY_SCRATCH_DIR": scratch_dir,
+                    "CODEGRAPH_TELEMETRY": "0",
+                    "DO_NOT_TRACK": "1",
                 },
             )
         finally:

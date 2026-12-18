@@ -128,6 +128,7 @@ type TriggerPayload struct {
 	DeveloperDir      string            `json:"developer_dir,omitempty"`
 	Dockerfile        string            `json:"dockerfile,omitempty"`
 	StagingCD         bool              `json:"staging_cd,omitempty"`
+	CodeGraphEnabled  *bool             `json:"codegraph_enabled,omitempty"`
 	UIDesign          UIDesignConfig    `json:"ui_design,omitzero"`
 	FastTrack         bool              `json:"fast_track,omitempty"`
 	FastTrackReason   string            `json:"fast_track_reason,omitempty"`
@@ -544,6 +545,10 @@ func buildTriggerPayload(issueID, title, defaultRepo string, projCfg ProjectConf
 		trigger.DeveloperDir = projCfg.DeveloperDir
 		trigger.Dockerfile = projCfg.Dockerfile
 		trigger.StagingCD = projCfg.StagingCD
+		if projCfg.CodeGraphEnabled {
+			enabled := true
+			trigger.CodeGraphEnabled = &enabled
+		}
 		trigger.UIDesign = projCfg.UIDesign
 		trigger.UIDesign.MobbinCollections = slices.Clone(projCfg.UIDesign.MobbinCollections)
 	}
