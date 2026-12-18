@@ -210,6 +210,57 @@ if [[ -n "$image" ]]; then
     bash_bin="${HATCHERY_BASH:-/bin/bash}"
     install -m 0755 "$bash_bin" "$root/bin/bash"
     copy_elf_deps "$bash_bin"
+
+    # Install file(1) and its compiled magic database for asset/binary inspection.
+    file_bin="${HATCHERY_FILE:-/usr/bin/file}"
+    if [[ ! -x "$file_bin" ]]; then
+        echo "file binary not found: $file_bin" >&2
+        exit 1
+    fi
+    install -m 0755 "$file_bin" "$root/usr/bin/file"
+    copy_elf_deps "$file_bin"
+    magic_src=""
+    for candidate in /usr/lib/file/magic.mgc /usr/share/misc/magic.mgc /usr/share/file/magic.mgc; do
+        if [[ -f "$candidate" ]]; then
+            magic_src="$candidate"
+            break
+        fi
+    done
+    if [[ -z "$magic_src" ]]; then
+        echo "magic.mgc database not found for file(1)" >&2
+        exit 1
+    fi
+    mkdir -p "$root/usr/lib/file" "$root/usr/share/file" "$root/usr/share/misc"
+    cp -L --preserve=mode "$magic_src" "$root/usr/lib/file/magic.mgc"
+    ln -sf ../../lib/file/magic.mgc "$root/usr/share/file/magic.mgc"
+    ln -sf ../../lib/file/magic.mgc "$root/usr/share/misc/magic.mgc"
+
+    # Install python3 and its standard library for JSON/script inspection.
+    python_bin="${HATCHERY_PYTHON3:-/usr/bin/python3}"
+    if [[ ! -x "$python_bin" ]]; then
+        echo "python3 binary not found: $python_bin" >&2
+        exit 1
+    fi
+    python_real=$(readlink -f "$python_bin")
+    python_name=$(basename "$python_real")
+    install -m 0755 "$python_real" "$root/usr/bin/$python_name"
+    if [[ "$python_name" != "python3" ]]; then
+        ln -sf "$python_name" "$root/usr/bin/python3"
+    fi
+    copy_elf_deps "$python_real"
+    python_stdlib=$("$python_real" -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
+    if [[ -z "$python_stdlib" || ! -d "$python_stdlib" ]]; then
+        echo "python3 stdlib directory not found: $python_stdlib" >&2
+        exit 1
+    fi
+    mkdir -p "$root$(dirname "$python_stdlib")"
+    cp -a "$python_stdlib" "$root$python_stdlib"
+    if [[ -d "$python_stdlib/lib-dynload" ]]; then
+        for dynlib in "$python_stdlib"/lib-dynload/*.so; do
+            [[ -f "$dynlib" ]] || continue
+            copy_elf_deps "$dynlib"
+        done
+    fi
 fi
 
 install_openspec() {
@@ -314,6 +365,34 @@ install_mobbin_plugin() {
     find "$dst" -type f -exec chmod 0644 {} +
 }
 
+verify_sha256() {
+    local label="$1"
+    local expected="$2"
+    local file="$3"
+    local url="$4"
+    local skip_flag="$5"
+    local skip_var="$6"
+    local sha_var="$7"
+    if [[ "$skip_flag" == "1" ]]; then
+        echo "WARNING: skipping ${label} SHA-256 verification (${skip_var}=1)" >&2
+        return 0
+    fi
+    local verify_ok=0
+    if command -v sha256sum >/dev/null 2>&1; then
+        if printf '%s  %s\n' "$expected" "$file" | sha256sum -c - >/dev/null; then
+            verify_ok=1
+        fi
+    else
+        if printf '%s  %s\n' "$expected" "$file" | shasum -a 256 -c - >/dev/null; then
+            verify_ok=1
+        fi
+    fi
+    if [[ "$verify_ok" -ne 1 ]]; then
+        echo "${label} SHA-256 verification failed for $url (expected $expected; update ${sha_var} when overriding version or URL)" >&2
+        exit 1
+    fi
+}
+
 install_shellcheck() {
     local dst="$root/usr/bin/shellcheck"
     if [[ -n "${HATCHERY_SHELLCHECK:-}" ]]; then
@@ -329,24 +408,7 @@ install_shellcheck() {
     local expected_sha256="${HATCHERY_SHELLCHECK_SHA256:-6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87}"
     local archive="$stage/shellcheck.tar.xz"
     curl -fsSL --proto '=https' --tlsv1.2 -o "$archive" "$url"
-    if [[ "${HATCHERY_SHELLCHECK_INSECURE_SKIP_SHA256:-0}" == "1" ]]; then
-        echo "WARNING: skipping shellcheck SHA-256 verification (HATCHERY_SHELLCHECK_INSECURE_SKIP_SHA256=1)" >&2
-    else
-        local verify_ok=0
-        if command -v sha256sum >/dev/null 2>&1; then
-            if printf '%s  %s\n' "$expected_sha256" "$archive" | sha256sum -c - >/dev/null; then
-                verify_ok=1
-            fi
-        else
-            if printf '%s  %s\n' "$expected_sha256" "$archive" | shasum -a 256 -c - >/dev/null; then
-                verify_ok=1
-            fi
-        fi
-        if [[ "$verify_ok" -ne 1 ]]; then
-            echo "shellcheck SHA-256 verification failed for $url (expected $expected_sha256; update HATCHERY_SHELLCHECK_SHA256 when overriding version or URL)" >&2
-            exit 1
-        fi
-    fi
+    verify_sha256 "shellcheck" "$expected_sha256" "$archive" "$url" "${HATCHERY_SHELLCHECK_INSECURE_SKIP_SHA256:-0}" "HATCHERY_SHELLCHECK_INSECURE_SKIP_SHA256" "HATCHERY_SHELLCHECK_SHA256"
     mkdir -p "$stage/shellcheck-unpack"
     tar -xJf "$archive" -C "$stage/shellcheck-unpack"
     local bin="$stage/shellcheck-unpack/shellcheck-${version}/shellcheck"
@@ -357,6 +419,54 @@ install_shellcheck() {
         echo "shellcheck binary not found in downloaded archive" >&2
         exit 1
     fi
+    install -m 0755 "$bin" "$dst"
+}
+
+install_ripgrep() {
+    local dst="$root/usr/bin/rg"
+    if [[ -n "${HATCHERY_RG:-}" ]]; then
+        install -m 0755 "$HATCHERY_RG" "$dst"
+        if [[ -n "$image" ]]; then
+            copy_elf_deps "$HATCHERY_RG"
+        fi
+        return
+    fi
+
+    local version="${HATCHERY_RG_VERSION:-16.0.0}"
+    local url="${HATCHERY_RG_URL:-https://github.com/BurntSushi/ripgrep/releases/download/${version}/ripgrep-${version}-x86_64-unknown-linux-musl.tar.gz}"
+    local expected_sha256="${HATCHERY_RG_SHA256:-54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0}"
+    local archive="$stage/ripgrep.tar.gz"
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$archive" "$url"
+    verify_sha256 "ripgrep" "$expected_sha256" "$archive" "$url" "${HATCHERY_RG_INSECURE_SKIP_SHA256:-0}" "HATCHERY_RG_INSECURE_SKIP_SHA256" "HATCHERY_RG_SHA256"
+    mkdir -p "$stage/ripgrep-unpack"
+    tar -xzf "$archive" -C "$stage/ripgrep-unpack"
+    local bin="$stage/ripgrep-unpack/ripgrep-${version}-x86_64-unknown-linux-musl/rg"
+    if [[ ! -f "$bin" ]]; then
+        bin=$(find "$stage/ripgrep-unpack" -maxdepth 2 -type f -name rg | head -n 1)
+    fi
+    if [[ -z "$bin" || ! -f "$bin" ]]; then
+        echo "rg binary not found in downloaded archive" >&2
+        exit 1
+    fi
+    install -m 0755 "$bin" "$dst"
+}
+
+install_jq() {
+    local dst="$root/usr/bin/jq"
+    if [[ -n "${HATCHERY_JQ:-}" ]]; then
+        install -m 0755 "$HATCHERY_JQ" "$dst"
+        if [[ -n "$image" ]]; then
+            copy_elf_deps "$HATCHERY_JQ"
+        fi
+        return
+    fi
+
+    local version="${HATCHERY_JQ_VERSION:-jq-1.8.2}"
+    local url="${HATCHERY_JQ_URL:-https://github.com/jqlang/jq/releases/download/${version}/jq-linux-amd64}"
+    local expected_sha256="${HATCHERY_JQ_SHA256:-b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f}"
+    local bin="$stage/jq-linux-amd64"
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$bin" "$url"
+    verify_sha256 "jq" "$expected_sha256" "$bin" "$url" "${HATCHERY_JQ_INSECURE_SKIP_SHA256:-0}" "HATCHERY_JQ_INSECURE_SKIP_SHA256" "HATCHERY_JQ_SHA256"
     install -m 0755 "$bin" "$dst"
 }
 
@@ -385,6 +495,12 @@ export_harness() {
 
     install -m 0755 "$root/usr/bin/shellcheck" "$dst_dir/shellcheck.next"
     mv -f "$dst_dir/shellcheck.next" "$dst_dir/shellcheck"
+
+    install -m 0755 "$root/usr/bin/rg" "$dst_dir/rg.next"
+    mv -f "$dst_dir/rg.next" "$dst_dir/rg"
+
+    install -m 0755 "$root/usr/bin/jq" "$dst_dir/jq.next"
+    mv -f "$dst_dir/jq.next" "$dst_dir/jq"
 
     install -m 0755 "$root/bin/busybox" "$dst_dir/busybox.next"
     mv -f "$dst_dir/busybox.next" "$dst_dir/busybox"
@@ -432,8 +548,10 @@ install_openspec
 # Install pinned Mobbin plugin metadata and skills bundle.
 install_mobbin_plugin
 
-# Install static Linux shellcheck binary for guest demo/script validation.
+# Install static Linux shellcheck, ripgrep (rg), and jq binaries for guest agents.
 install_shellcheck
+install_ripgrep
+install_jq
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/usr/bin/termshot" ./cmd/hatchery-termshot
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$root/usr/bin/hatchery-mockup" ./cmd/hatchery-mockup

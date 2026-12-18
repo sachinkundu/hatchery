@@ -12,10 +12,14 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update \
         ca-certificates \
         chromium \
         ffmpeg \
+        file \
         fonts-inter \
         fonts-jetbrains-mono \
         fonts-noto-color-emoji \
         git \
+        jq \
+        python3 \
+        ripgrep \
         webp \
     && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*

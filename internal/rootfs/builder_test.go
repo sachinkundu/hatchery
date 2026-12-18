@@ -705,3 +705,32 @@ func TestExecRunnerAndBuilderErrorPaths(t *testing.T) {
 		t.Fatalf("expected zero docker calls when disk space is insufficient, got %+v", noSpaceRunner.calls)
 	}
 }
+
+func TestBuilder_ComputeImageName_InvalidatesOnOptionalCLITools(t *testing.T) {
+	harness, caFile := setupTestHarness(t, false, false)
+	ctxDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ctxDir, "Dockerfile"), []byte("FROM scratch\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	b := &Builder{ImagesDir: t.TempDir(), HarnessDir: harness, CABundlePath: caFile}
+	req := BuildRequest{ContextDir: ctxDir, Dockerfile: "Dockerfile", Repo: "sachin/hatchery"}
+
+	base, err := b.ComputeImageName(req)
+	if err != nil {
+		t.Fatalf("ComputeImageName base: %v", err)
+	}
+	prev := base
+	for _, tool := range []string{"shellcheck", "rg", "jq"} {
+		if err := os.WriteFile(filepath.Join(harness, tool), []byte("v1-"+tool), 0755); err != nil {
+			t.Fatal(err)
+		}
+		next, err := b.ComputeImageName(req)
+		if err != nil {
+			t.Fatalf("ComputeImageName after adding %s: %v", tool, err)
+		}
+		if next == prev {
+			t.Errorf("image name did not change after adding optional harness binary %s (%s)", tool, next)
+		}
+		prev = next
+	}
+}
