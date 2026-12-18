@@ -470,6 +470,56 @@ install_jq() {
     install -m 0755 "$bin" "$dst"
 }
 
+install_codegraph() {
+    local dst="$root/usr/share/hatchery/codegraph"
+    local src_dir=""
+    if [[ -n "${HATCHERY_CODEGRAPH_DIR:-}" ]]; then
+        if [[ ! -d "$HATCHERY_CODEGRAPH_DIR" ]]; then
+            echo "HATCHERY_CODEGRAPH_DIR does not exist: $HATCHERY_CODEGRAPH_DIR" >&2
+            exit 1
+        fi
+        src_dir="$HATCHERY_CODEGRAPH_DIR"
+    else
+        local version="${HATCHERY_CODEGRAPH_VERSION:-v1.6.7}"
+        local url="${HATCHERY_CODEGRAPH_URL:-https://github.com/colbymchenry/codegraph/releases/download/${version}/codegraph-linux-x64.tar.gz}"
+        local expected_sha256="${HATCHERY_CODEGRAPH_SHA256:-55910bef8053997c5ffd0224e87d6543a498f0ad7ac320458fb33df662217a16}"
+        local archive="$stage/codegraph.tar.gz"
+        curl -fsSL --proto '=https' --tlsv1.2 -o "$archive" "$url"
+        verify_sha256 "codegraph" "$expected_sha256" "$archive" "$url" "${HATCHERY_CODEGRAPH_INSECURE_SKIP_SHA256:-0}" "HATCHERY_CODEGRAPH_INSECURE_SKIP_SHA256" "HATCHERY_CODEGRAPH_SHA256"
+        mkdir -p "$stage/codegraph-unpack"
+        tar -xzf "$archive" -C "$stage/codegraph-unpack"
+        src_dir="$stage/codegraph-unpack/codegraph-linux-x64"
+        if [[ ! -d "$src_dir" ]]; then
+            local bin_found
+            bin_found=$(find "$stage/codegraph-unpack" -maxdepth 3 -type f -path '*/bin/codegraph' | head -n 1)
+            if [[ -n "$bin_found" ]]; then
+                src_dir=$(dirname "$(dirname "$bin_found")")
+            fi
+        fi
+    fi
+    if [[ ! -f "$src_dir/bin/codegraph" ]]; then
+        echo "codegraph bundle missing bin/codegraph: $src_dir" >&2
+        exit 1
+    fi
+    rm -rf -- "$dst"
+    mkdir -p "$dst"
+    cp -a "$src_dir/." "$dst/"
+    chmod 0755 "$dst/bin/codegraph"
+    if [[ -f "$dst/node" ]]; then
+        chmod 0755 "$dst/node"
+    fi
+    ln -sf ../share/hatchery/codegraph/bin/codegraph "$root/usr/bin/codegraph"
+    if [[ -n "$image" ]]; then
+        if [[ -f "$dst/node" ]]; then
+            copy_elf_deps "$dst/node"
+        fi
+        while IFS= read -r native_addon; do
+            [[ -f "$native_addon" ]] || continue
+            copy_elf_deps "$native_addon"
+        done < <(find "$dst/lib" -maxdepth 4 -type f -name '*.node' 2>/dev/null || true)
+    fi
+}
+
 export_harness() {
     local dst_dir="$1"
     mkdir -p "$dst_dir"
@@ -534,6 +584,19 @@ export_harness() {
         rm -rf -- "$dst_dir/mockup-kit"
         mv "$dst_dir/mockup-kit.next" "$dst_dir/mockup-kit"
     fi
+
+    if [[ -d "$root/usr/share/hatchery/codegraph" ]]; then
+        rm -rf -- "$dst_dir/codegraph.next"
+        mkdir -p "$dst_dir/codegraph.next"
+        cp -a "$root/usr/share/hatchery/codegraph/." "$dst_dir/codegraph.next/"
+        find "$dst_dir/codegraph.next" -type d -exec chmod 0755 {} +
+        chmod 0755 "$dst_dir/codegraph.next/bin/codegraph"
+        if [[ -f "$dst_dir/codegraph.next/node" ]]; then
+            chmod 0755 "$dst_dir/codegraph.next/node"
+        fi
+        rm -rf -- "$dst_dir/codegraph"
+        mv "$dst_dir/codegraph.next" "$dst_dir/codegraph"
+    fi
 }
 
 # Install agy CLI (static musl build by default, or HATCHERY_AGY override).
@@ -548,10 +611,11 @@ install_openspec
 # Install pinned Mobbin plugin metadata and skills bundle.
 install_mobbin_plugin
 
-# Install static Linux shellcheck, ripgrep (rg), and jq binaries for guest agents.
+# Install static Linux shellcheck, ripgrep (rg), jq, and CodeGraph bundles for guest agents.
 install_shellcheck
 install_ripgrep
 install_jq
+install_codegraph
 
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$root/usr/bin/termshot" ./cmd/hatchery-termshot
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$root/usr/bin/hatchery-mockup" ./cmd/hatchery-mockup
@@ -574,7 +638,7 @@ if [[ -n "$image" ]]; then
     cp -a "$go_root" "$root/go"
     chmod 0755 "$root" "$root/go"
     chmod 1777 "$root/tmp"
-    truncate -s "${HATCHERY_ROOTFS_SIZE:-1536M}" "$stage/rootfs.ext4"
+    truncate -s "${HATCHERY_ROOTFS_SIZE:-2048M}" "$stage/rootfs.ext4"
     mkfs.ext4 -q -F -d "$root" "$stage/rootfs.ext4"
     mv --no-clobber "$stage/rootfs.ext4" "$image"
 fi

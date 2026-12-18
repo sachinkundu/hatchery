@@ -848,3 +848,72 @@ func TestApplyOverlay_OptionalCLITools(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyOverlay_OptionalCodeGraph(t *testing.T) {
+	t.Run("installs tree preserving exec mode and usr/bin/codegraph symlink", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, false)
+		cgBin := filepath.Join(harness, "codegraph", "bin")
+		cgLib := filepath.Join(harness, "codegraph", "lib")
+		if err := os.MkdirAll(cgBin, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(cgLib, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cgBin, "codegraph"), []byte("#!/bin/sh\necho cg\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(harness, "codegraph", "node"), []byte("elf-node"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cgLib, "package.json"), []byte(`{"version":"1.6.7"}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		stageRoot := filepath.Join(t.TempDir(), "stage-cg")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err != nil {
+			t.Fatalf("ApplyOverlay: %v", err)
+		}
+
+		linkTarget, err := os.Readlink(filepath.Join(stageRoot, "usr/bin/codegraph"))
+		if err != nil {
+			t.Fatalf("readlink usr/bin/codegraph: %v", err)
+		}
+		if linkTarget != "../share/hatchery/codegraph/bin/codegraph" {
+			t.Errorf("symlink target = %q, want ../share/hatchery/codegraph/bin/codegraph", linkTarget)
+		}
+		for _, tc := range []struct {
+			rel  string
+			perm os.FileMode
+		}{
+			{"usr/share/hatchery/codegraph/bin/codegraph", 0755},
+			{"usr/share/hatchery/codegraph/node", 0755},
+			{"usr/share/hatchery/codegraph/lib/package.json", 0644},
+		} {
+			fi, err := os.Stat(filepath.Join(stageRoot, filepath.FromSlash(tc.rel)))
+			if err != nil {
+				t.Fatalf("stat %s: %v", tc.rel, err)
+			}
+			if fi.Mode().Perm() != tc.perm {
+				t.Errorf("%s perm = %04o, want %04o", tc.rel, fi.Mode().Perm(), tc.perm)
+			}
+		}
+	})
+
+	t.Run("rejects non-directory or missing launcher fail-closed", func(t *testing.T) {
+		harness, caFile := setupTestHarness(t, false, false)
+		if err := os.WriteFile(filepath.Join(harness, "codegraph"), []byte("not-a-dir"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		stageRoot := filepath.Join(t.TempDir(), "stage-cg-bad")
+		if err := os.MkdirAll(stageRoot, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ApplyOverlay(stageRoot, OverlayConfig{HarnessDir: harness, CABundlePath: caFile}); err == nil {
+			t.Fatal("expected error for non-directory codegraph")
+		}
+	})
+}

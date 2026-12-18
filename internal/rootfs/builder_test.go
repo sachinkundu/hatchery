@@ -733,4 +733,18 @@ func TestBuilder_ComputeImageName_InvalidatesOnOptionalCLITools(t *testing.T) {
 		}
 		prev = next
 	}
+
+	if err := os.MkdirAll(filepath.Join(harness, "codegraph", "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(harness, "codegraph", "bin", "codegraph"), []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	nextCG, err := b.ComputeImageName(req)
+	if err != nil {
+		t.Fatalf("ComputeImageName after adding codegraph: %v", err)
+	}
+	if nextCG == prev {
+		t.Errorf("image name did not change after adding codegraph harness dir (%s)", nextCG)
+	}
 }

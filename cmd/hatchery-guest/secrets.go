@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -46,8 +47,20 @@ type mobbinMCPConfig struct {
 
 type mobbinMCPServer struct {
 	URL       string            `json:"url,omitempty"`
-	ServerURL string            `json:"serverUrl"`
+	ServerURL string            `json:"serverUrl,omitempty"`
 	Headers   map[string]string `json:"headers,omitempty"`
+	Command   string            `json:"command,omitempty"`
+	Args      []string          `json:"args,omitempty"`
+}
+
+var lookPathCodeGraph = func() string {
+	if p, err := exec.LookPath("codegraph"); err == nil {
+		return p
+	}
+	if _, err := os.Stat("/usr/bin/codegraph"); err == nil {
+		return "/usr/bin/codegraph"
+	}
+	return ""
 }
 
 type guestMobbinToken struct {
@@ -105,7 +118,7 @@ func mountRuntimeTmpfsWith(
 // selection and injected secrets) and writes any helper scripts (such as
 // git-askpass) into baseDir on tmpfs so secrets never touch /work.
 func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, error) {
-	var env []string
+	env := []string{"CODEGRAPH_TELEMETRY=0", "DO_NOT_TRACK=1"}
 	if input.Model != "" {
 		env = append(env, "HATCHERY_MODEL="+input.Model, "AGY_MODEL="+input.Model)
 	}
@@ -114,7 +127,7 @@ func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, erro
 			env = append(env, key+"="+value)
 		}
 	}
-	agentEnv, err := prepareAgentHomeEnv(baseDir, input.Secrets)
+	agentEnv, err := prepareAgentHomeEnv(baseDir, input.Secrets, input.EnableCodeGraph)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +145,7 @@ func prepareRuntimeEnv(baseDir string, input microvm.GuestInput) ([]string, erro
 	return env, nil
 }
 
-func prepareAgentHomeEnv(baseDir string, secrets map[string]string) ([]string, error) {
+func prepareAgentHomeEnv(baseDir string, secrets map[string]string, enableCodeGraph bool) ([]string, error) {
 	agyToken := secrets["AGY_OAUTH_TOKEN"]
 	meliousKey := secrets["MELIOUS_API_KEY"]
 	mobbinToken := secrets["MOBBIN_OAUTH_TOKEN"]
@@ -143,6 +156,10 @@ func prepareAgentHomeEnv(baseDir string, secrets map[string]string) ([]string, e
 	if err != nil {
 		return nil, err
 	}
+	cgBin := ""
+	if enableCodeGraph {
+		cgBin = lookPathCodeGraph()
+	}
 	var env []string
 	if agyToken != "" {
 		if err := writeAgyOAuthToken(homeDir, agyToken); err != nil {
@@ -150,7 +167,7 @@ func prepareAgentHomeEnv(baseDir string, secrets map[string]string) ([]string, e
 		}
 	}
 	if meliousKey != "" {
-		cfgPath, err := writeOpenCodeConfig(homeDir)
+		cfgPath, err := writeOpenCodeConfig(homeDir, cgBin)
 		if err != nil {
 			return nil, err
 		}
@@ -160,7 +177,13 @@ func prepareAgentHomeEnv(baseDir string, secrets map[string]string) ([]string, e
 		return nil, err
 	}
 	if mobbinToken != "" {
-		if err := seedMobbinPluginAndAuth(homeDir, defaultMobbinPluginStore, mobbinToken); err != nil {
+		if err := seedMobbinPluginAndAuth(homeDir, defaultMobbinPluginStore, mobbinToken, cgBin); err != nil {
+			return nil, err
+		}
+	} else if cgBin != "" {
+		if err := writeGlobalMCPConfig(homeDir, map[string]mobbinMCPServer{
+			"codegraph": codeGraphMCPServer(cgBin),
+		}); err != nil {
 			return nil, err
 		}
 	}
@@ -195,12 +218,15 @@ func writeAgyOAuthToken(homeDir, token string) error {
 	return nil
 }
 
-func writeOpenCodeConfig(homeDir string) (string, error) {
+func writeOpenCodeConfig(homeDir, codeGraphBin string) (string, error) {
 	cfgDir := filepath.Join(homeDir, ".config", "opencode")
 	if err := os.MkdirAll(cfgDir, 0700); err != nil {
 		return "", fmt.Errorf("create opencode config dir: %w", err)
 	}
-	data, err := microvm.OpenCodeMeliousConfigJSON()
+	data, err := microvm.OpenCodeMeliousConfigJSONWithOptions(microvm.OpenCodeConfigOptions{
+		EnableCodeGraph:  codeGraphBin != "",
+		CodeGraphCommand: codeGraphBin,
+	})
 	if err != nil {
 		return "", fmt.Errorf("marshal opencode config: %w", err)
 	}
@@ -216,10 +242,42 @@ func writeOpenCodeConfig(homeDir string) (string, error) {
 	return cfgPath, nil
 }
 
+func codeGraphMCPServer(codeGraphBin string) mobbinMCPServer {
+	return mobbinMCPServer{
+		Command: codeGraphBin,
+		Args:    []string{"serve", "--mcp", "--no-telemetry"},
+	}
+}
+
+func writeGlobalMCPConfig(homeDir string, servers map[string]mobbinMCPServer) error {
+	cfgBytes, err := json.MarshalIndent(mobbinMCPConfig{MCPServers: servers}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal global mcp_config.json: %w", err)
+	}
+	cfgBytes = append(cfgBytes, '\n')
+	globalCfgDir := filepath.Join(homeDir, ".gemini", "config")
+	if err := os.MkdirAll(globalCfgDir, 0700); err != nil {
+		return fmt.Errorf("create global gemini config dir: %w", err)
+	}
+	for _, dir := range []string{filepath.Join(homeDir, ".gemini"), globalCfgDir} {
+		if err := chownGuest(dir); err != nil {
+			return fmt.Errorf("chown global gemini config dir %s: %w", dir, err)
+		}
+	}
+	mcpConfigPath := filepath.Join(globalCfgDir, "mcp_config.json")
+	if err := os.WriteFile(mcpConfigPath, cfgBytes, 0600); err != nil {
+		return fmt.Errorf("write global mcp_config.json %s: %w", mcpConfigPath, err)
+	}
+	if err := chownGuest(mcpConfigPath); err != nil {
+		return fmt.Errorf("chown global mcp_config.json %s: %w", mcpConfigPath, err)
+	}
+	return nil
+}
+
 // seedMobbinPluginAndAuth stages the pinned Mobbin plugin metadata, skill
 // symlinks, Streamable HTTP MCP config, and OAuth credential state strictly
 // under the ephemeral tmpfs homeDir without touching /work.
-func seedMobbinPluginAndAuth(homeDir, pluginStore, mobbinToken string) error {
+func seedMobbinPluginAndAuth(homeDir, pluginStore, mobbinToken, codeGraphBin string) error {
 	pluginDir, err := stageMobbinPlugin(homeDir, pluginStore)
 	if err != nil {
 		return err
@@ -227,7 +285,7 @@ func seedMobbinPluginAndAuth(homeDir, pluginStore, mobbinToken string) error {
 	if err := symlinkMobbinSkills(homeDir, pluginStore, pluginDir); err != nil {
 		return err
 	}
-	return writeMobbinAuthConfig(homeDir, pluginDir, mobbinToken)
+	return writeMobbinAuthConfig(homeDir, pluginDir, mobbinToken, codeGraphBin)
 }
 
 func stageMobbinPlugin(homeDir, pluginStore string) (string, error) {
@@ -322,7 +380,7 @@ func symlinkSkillEntries(skillsSrc, dstRoot string, entries []os.DirEntry) error
 	return nil
 }
 
-func writeMobbinAuthConfig(homeDir, pluginDir, mobbinToken string) error {
+func writeMobbinAuthConfig(homeDir, pluginDir, mobbinToken, codeGraphBin string) error {
 	trimmed := strings.TrimSpace(mobbinToken)
 	parsed := parseGuestMobbinToken(trimmed)
 
@@ -335,34 +393,27 @@ func writeMobbinAuthConfig(homeDir, pluginDir, mobbinToken string) error {
 			"Authorization": "Bearer " + parsed.accessToken,
 		}
 	}
-	cfgBytes, err := json.MarshalIndent(mobbinMCPConfig{
+	globalServers := map[string]mobbinMCPServer{"mobbin": server}
+	if codeGraphBin != "" {
+		globalServers["codegraph"] = codeGraphMCPServer(codeGraphBin)
+	}
+	if err := writeGlobalMCPConfig(homeDir, globalServers); err != nil {
+		return err
+	}
+
+	pluginBytes, err := json.MarshalIndent(mobbinMCPConfig{
 		MCPServers: map[string]mobbinMCPServer{"mobbin": server},
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal mobbin mcp_config.json: %w", err)
 	}
-	cfgBytes = append(cfgBytes, '\n')
-
-	globalCfgDir := filepath.Join(homeDir, ".gemini", "config")
-	if err := os.MkdirAll(globalCfgDir, 0700); err != nil {
-		return fmt.Errorf("create global gemini config dir: %w", err)
+	pluginBytes = append(pluginBytes, '\n')
+	pluginMCPPath := filepath.Join(pluginDir, "mcp_config.json")
+	if err := os.WriteFile(pluginMCPPath, pluginBytes, 0600); err != nil {
+		return fmt.Errorf("write mobbin mcp_config.json %s: %w", pluginMCPPath, err)
 	}
-	for _, dir := range []string{filepath.Join(homeDir, ".gemini"), globalCfgDir} {
-		if err := chownGuest(dir); err != nil {
-			return fmt.Errorf("chown global gemini config dir %s: %w", dir, err)
-		}
-	}
-
-	for _, mcpConfigPath := range []string{
-		filepath.Join(globalCfgDir, "mcp_config.json"),
-		filepath.Join(pluginDir, "mcp_config.json"),
-	} {
-		if err := os.WriteFile(mcpConfigPath, cfgBytes, 0600); err != nil {
-			return fmt.Errorf("write mobbin mcp_config.json %s: %w", mcpConfigPath, err)
-		}
-		if err := chownGuest(mcpConfigPath); err != nil {
-			return fmt.Errorf("chown mobbin mcp_config.json %s: %w", mcpConfigPath, err)
-		}
+	if err := chownGuest(pluginMCPPath); err != nil {
+		return fmt.Errorf("chown mobbin mcp_config.json %s: %w", pluginMCPPath, err)
 	}
 
 	if parsed.isOAuthBundle {

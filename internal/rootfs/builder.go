@@ -676,7 +676,46 @@ func hashHarness(h hash.Hash, harnessDir string) error {
 			return err
 		}
 	}
+	if err := hashOptionalCodeGraph(h, harnessDir); err != nil {
+		return err
+	}
 	return hashOptionalSkills(h, harnessDir)
+}
+
+func hashOptionalCodeGraph(h hash.Hash, harnessDir string) error {
+	cgDir := filepath.Join(harnessDir, "codegraph")
+	info, err := os.Stat(cgDir)
+	if errors.Is(err, os.ErrNotExist) {
+		writeHashField(h, "harness-codegraph", "absent")
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat optional codegraph: %w", err)
+	}
+	if !info.IsDir() {
+		return errors.New("harness codegraph must be a directory")
+	}
+	writeHashField(h, "harness-codegraph", "present")
+	for _, rel := range []string{"bin/codegraph", "node", "lib/package.json"} {
+		full := filepath.Join(cgDir, filepath.FromSlash(rel))
+		fi, statErr := os.Stat(full)
+		if errors.Is(statErr, os.ErrNotExist) {
+			writeHashField(h, "codegraph-"+rel, "absent")
+			continue
+		}
+		if statErr != nil {
+			return fmt.Errorf("stat codegraph %s: %w", rel, statErr)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("codegraph %s is not a regular file", rel)
+		}
+		digest, hashErr := sha256FileHex(full)
+		if hashErr != nil {
+			return fmt.Errorf("hash codegraph %s: %w", rel, hashErr)
+		}
+		writeHashField(h, "codegraph-"+rel, digest)
+	}
+	return nil
 }
 
 func hashOptionalHarnessFile(h hash.Hash, harnessDir, name string) error {

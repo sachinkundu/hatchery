@@ -480,24 +480,25 @@ func (r HatchetMacSandboxRunner) RunStep(ctx hatchet.Context, stage string, cycl
 		r.Workers = NewMacJobWorkerRegistry()
 	}
 	input := microvm.StepInput{
-		Command:       req.Command,
-		Bundle:        req.Bundle,
-		ResumeFrom:    req.ResumeFrom,
-		Stage:         stage,
-		Cycle:         cycle,
-		Model:         req.Model,
-		Credentials:   req.Credentials,
-		CacheKey:      r.cacheKey,
-		DeveloperDir:  r.developerDir,
-		ParentRunID:   SafeWorkflowRunID(ctx, ""),
-		IssueID:       r.issueID,
-		Repo:          cmp.Or(r.repo, r.cacheKey),
-		Phase:         cmp.Or(r.phase, PhaseForStage("", stage)),
-		GitRemote:     r.gitRemote,
-		GitBranch:     r.gitBranch,
-		GitBaseBranch: r.gitBaseBranch,
-		GitCredential: r.GitCredential,
-		StreamBundles: req.StreamBundles,
+		Command:         req.Command,
+		Bundle:          req.Bundle,
+		ResumeFrom:      req.ResumeFrom,
+		Stage:           stage,
+		Cycle:           cycle,
+		Model:           req.Model,
+		Credentials:     req.Credentials,
+		CacheKey:        r.cacheKey,
+		DeveloperDir:    r.developerDir,
+		ParentRunID:     SafeWorkflowRunID(ctx, ""),
+		IssueID:         r.issueID,
+		Repo:            cmp.Or(r.repo, r.cacheKey),
+		Phase:           cmp.Or(r.phase, PhaseForStage("", stage)),
+		GitRemote:       r.gitRemote,
+		GitBranch:       r.gitBranch,
+		GitBaseBranch:   r.gitBaseBranch,
+		GitCredential:   r.GitCredential,
+		StreamBundles:   req.StreamBundles,
+		EnableCodeGraph: req.EnableCodeGraph,
 	}
 	// Strip hatchet.DurableContext so ios-sandbox-job executes outside the parent task's
 	// positional durable replay log (matching HTTPSandboxRunner on Firecracker and ios-read-log).
@@ -600,23 +601,24 @@ func ReadChunkedMacLog(
 }
 
 type AgyStepSpec struct {
-	Workflow      string
-	Stage         string
-	Cycle         int
-	Model         string
-	Mode          string
-	Credentials   []string
-	PromptName    prompts.Name
-	PromptSHA256  string
-	Prompt        string
-	JSONSchema    string
-	ResumeFrom    string
-	Image         string
-	RestoreState  string
-	IssueID       string
-	Repo          string
-	WorkflowRunID string
-	StreamBundles []microvm.StreamBundle
+	Workflow        string
+	Stage           string
+	Cycle           int
+	Model           string
+	Mode            string
+	Credentials     []string
+	PromptName      prompts.Name
+	PromptSHA256    string
+	Prompt          string
+	JSONSchema      string
+	ResumeFrom      string
+	Image           string
+	RestoreState    string
+	IssueID         string
+	Repo            string
+	WorkflowRunID   string
+	StreamBundles   []microvm.StreamBundle
+	EnableCodeGraph bool
 }
 
 type PreparedAgentStep struct {
@@ -700,16 +702,87 @@ func appendResolvePromptScratchDirCommands(parts []string) []string {
 	)
 }
 
+func appendCodeGraphPrepCommands(parts []string) []string {
+	return append(parts,
+		`if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then`,
+		`  hatchery_cg_excl="$(git rev-parse --git-path info/exclude 2>/dev/null || true)"`,
+		`  if [ -n "$hatchery_cg_excl" ]; then`,
+		`    mkdir -p "$(dirname "$hatchery_cg_excl")"`,
+		`    for hatchery_cg_pat in '.codegraph/' '.codegraph-*'; do`,
+		`      if ! grep -qxF "$hatchery_cg_pat" "$hatchery_cg_excl" 2>/dev/null; then`,
+		`        printf '%s\n' "$hatchery_cg_pat" >> "$hatchery_cg_excl"`,
+		`      fi`,
+		`    done`,
+		`  fi`,
+		`fi`,
+		`if command -v codegraph >/dev/null 2>&1; then`,
+		`  hatchery_cg_mode="init"`,
+		`  if [ -f .codegraph/codegraph.db ]; then hatchery_cg_mode="sync"; fi`,
+		`  hatchery_cg_t0="$(date +%s%3N 2>/dev/null || true)"`,
+		`  case "$hatchery_cg_t0" in ''|*[!0-9]*) hatchery_cg_t0="$(($(date +%s) * 1000))" ;; esac`,
+		`  hatchery_cg_ok=0`,
+		`  if [ "$hatchery_cg_mode" = "sync" ]; then`,
+		`    if command -v timeout >/dev/null 2>&1; then`,
+		`      if CODEGRAPH_TELEMETRY=0 DO_NOT_TRACK=1 timeout 60 codegraph sync >/dev/null 2>&1; then hatchery_cg_ok=1; fi`,
+		`    else`,
+		`      if CODEGRAPH_TELEMETRY=0 DO_NOT_TRACK=1 codegraph sync >/dev/null 2>&1; then hatchery_cg_ok=1; fi`,
+		`    fi`,
+		`  else`,
+		`    if command -v timeout >/dev/null 2>&1; then`,
+		`      if CODEGRAPH_TELEMETRY=0 DO_NOT_TRACK=1 timeout 60 codegraph init --yes --local-only >/dev/null 2>&1; then hatchery_cg_ok=1; fi`,
+		`    else`,
+		`      if CODEGRAPH_TELEMETRY=0 DO_NOT_TRACK=1 codegraph init --yes --local-only >/dev/null 2>&1; then hatchery_cg_ok=1; fi`,
+		`    fi`,
+		`  fi`,
+		`  hatchery_cg_t1="$(date +%s%3N 2>/dev/null || true)"`,
+		`  case "$hatchery_cg_t1" in ''|*[!0-9]*) hatchery_cg_t1="$(($(date +%s) * 1000))" ;; esac`,
+		`  hatchery_cg_ms=$((hatchery_cg_t1 - hatchery_cg_t0))`,
+		`  if [ "$hatchery_cg_ms" -lt 0 ]; then hatchery_cg_ms=0; fi`,
+		`  if [ "$hatchery_cg_ok" -eq 1 ]; then`,
+		`    printf '[hatchery:codegraph] status=ok mode=%s duration_ms=%s\n' "$hatchery_cg_mode" "$hatchery_cg_ms" >&2`,
+		`  else`,
+		`    printf '[hatchery:codegraph] status=error mode=%s duration_ms=%s\n' "$hatchery_cg_mode" "$hatchery_cg_ms" >&2`,
+		`  fi`,
+		`else`,
+		`  printf '[hatchery:codegraph] status=missing mode=none duration_ms=0\n' >&2`,
+		`fi`,
+	)
+}
+
+func appendCodeGraphPromptGuidance(prompt, runner string) string {
+	mcpTool := "`codegraph_explore`"
+	if strings.EqualFold(strings.TrimSpace(runner), models.RunnerOpenCode) {
+		mcpTool = "`codegraph_codegraph_explore`"
+	}
+	block := "\n\n## CodeGraph Semantic Index\n" +
+		"When a `.codegraph/` directory exists at the workspace root, reach for CodeGraph BEFORE `rg`/`grep` or multi-file reads for structural questions (how a flow works, callers/callees, blast radius, or locating symbols):\n" +
+		"- **MCP tool (preferred):** " + mcpTool + " returns verbatim line-numbered source, call paths (including dynamic dispatch), and blast radius in one call. Treat returned source as already read — do not re-verify with grep/read.\n" +
+		"- **CLI fallback / subagents:** `codegraph explore \"<symbol or question>\"`, `codegraph impact <symbol>`, or `git diff --name-only | codegraph affected --stdin`.\n" +
+		"If `.codegraph/` is absent, skip CodeGraph and use normal search/read tools. Never commit `.codegraph/`.\n"
+	return strings.TrimRight(prompt, "\n") + block
+}
+
 func buildAgyCommand(prompt, mode, jsonSchema string) string {
+	return buildAgyCommandWithOptions(prompt, mode, jsonSchema, false)
+}
+
+func buildAgyCommandWithOptions(prompt, mode, jsonSchema string, enableCodeGraph bool) string {
+	effectivePrompt := prompt
+	if enableCodeGraph {
+		effectivePrompt = appendCodeGraphPromptGuidance(effectivePrompt, models.RunnerAgy)
+	}
 	var parts []string
 	parts = append(parts, "set -eu")
-	promptB64 := base64.StdEncoding.EncodeToString([]byte(prompt))
+	promptB64 := base64.StdEncoding.EncodeToString([]byte(effectivePrompt))
 	parts = append(parts,
 		`prompt_file="${HATCHERY_SCRATCH_DIR:-${TMPDIR:-/tmp}}/hatchery-prompt.txt"`,
 		`mkdir -p "$(dirname "$prompt_file")"`,
 	)
 	parts = append(parts, fmt.Sprintf(`printf '%%s' %s | base64 -d > "$prompt_file"`, ShellQuote(promptB64)))
 	parts = appendResolvePromptScratchDirCommands(parts)
+	if enableCodeGraph {
+		parts = appendCodeGraphPrepCommands(parts)
+	}
 	parts = append(parts, `set -- -p "$(cat "$prompt_file")" --output-format stream-json --dangerously-skip-permissions`)
 	if strings.TrimSpace(mode) != "" {
 		parts = append(parts, fmt.Sprintf(`set -- "$@" --mode %s`, ShellQuote(strings.TrimSpace(mode))))
@@ -739,7 +812,15 @@ func AppendOpenCodeJSONContract(prompt, jsonSchema string) string {
 }
 
 func BuildOpenCodeCommand(prompt, mode, jsonSchema string) string {
-	effectivePrompt := AppendOpenCodeJSONContract(prompt, jsonSchema)
+	return buildOpenCodeCommandWithOptions(prompt, mode, jsonSchema, false)
+}
+
+func buildOpenCodeCommandWithOptions(prompt, mode, jsonSchema string, enableCodeGraph bool) string {
+	effectivePrompt := prompt
+	if enableCodeGraph {
+		effectivePrompt = appendCodeGraphPromptGuidance(effectivePrompt, models.RunnerOpenCode)
+	}
+	effectivePrompt = AppendOpenCodeJSONContract(effectivePrompt, jsonSchema)
 	promptB64 := base64.StdEncoding.EncodeToString([]byte(effectivePrompt))
 	isReadOnly := strings.TrimSpace(mode) == AgyModePlan
 
@@ -750,6 +831,9 @@ func BuildOpenCodeCommand(prompt, mode, jsonSchema string) string {
 		fmt.Sprintf(`printf '%%s' %s | base64 -d > "$prompt_file"`, ShellQuote(promptB64)),
 	}
 	parts = appendResolvePromptScratchDirCommands(parts)
+	if enableCodeGraph {
+		parts = appendCodeGraphPrepCommands(parts)
+	}
 	if isReadOnly {
 		parts = append(parts,
 			`hatchery_ro_before=""`,
@@ -788,7 +872,7 @@ func PrepareAgentStep(rt Runtime, spec AgyStepSpec) (PreparedAgentStep, error) {
 		return PreparedAgentStep{
 			Runner:     models.RunnerAgy,
 			Credential: microvm.CredentialAgy,
-			Command:    buildAgyCommand(spec.Prompt, spec.Mode, spec.JSONSchema),
+			Command:    buildAgyCommandWithOptions(spec.Prompt, spec.Mode, spec.JSONSchema, spec.EnableCodeGraph),
 		}, nil
 	}
 
@@ -803,14 +887,14 @@ func PrepareAgentStep(rt Runtime, spec AgyStepSpec) (PreparedAgentStep, error) {
 			Runner:     models.RunnerAgy,
 			Credential: cmp.Or(rm.Credential, microvm.CredentialAgy),
 			Model:      rm.Slug,
-			Command:    buildAgyCommand(spec.Prompt, spec.Mode, spec.JSONSchema),
+			Command:    buildAgyCommandWithOptions(spec.Prompt, spec.Mode, spec.JSONSchema, spec.EnableCodeGraph),
 		}, nil
 	case models.RunnerOpenCode:
 		return PreparedAgentStep{
 			Runner:     models.RunnerOpenCode,
 			Credential: cmp.Or(rm.Credential, microvm.CredentialMelious),
 			Model:      rm.ID,
-			Command:    BuildOpenCodeCommand(spec.Prompt, spec.Mode, spec.JSONSchema),
+			Command:    buildOpenCodeCommandWithOptions(spec.Prompt, spec.Mode, spec.JSONSchema, spec.EnableCodeGraph),
 		}, nil
 	default:
 		return PreparedAgentStep{}, fmt.Errorf("unsupported agent runner %q for model %q", rm.Runner, spec.Model)
@@ -1766,6 +1850,9 @@ func applyStateDefaultsToStepSpec(state *DevFlowState, spec AgyStepSpec) AgyStep
 	if spec.Image == "" {
 		spec.Image = state.EffectiveRootfsImage()
 	}
+	if !spec.EnableCodeGraph && state.CodeGraphEnabled {
+		spec.EnableCodeGraph = true
+	}
 	return spec
 }
 
@@ -1835,12 +1922,13 @@ func executeAgentAttemptWithAuth(
 	}
 	runnerLabel := cmp.Or(prep.Runner, models.RunnerAgy)
 	req := microvm.Request{
-		Command:       prep.Command,
-		ResumeFrom:    spec.ResumeFrom,
-		Image:         spec.Image,
-		Model:         prep.Model,
-		Credentials:   mergeStepCredentials(prep.Credential, spec.Credentials),
-		StreamBundles: spec.StreamBundles,
+		Command:         prep.Command,
+		ResumeFrom:      spec.ResumeFrom,
+		Image:           spec.Image,
+		Model:           prep.Model,
+		Credentials:     mergeStepCredentials(prep.Credential, spec.Credentials),
+		StreamBundles:   spec.StreamBundles,
+		EnableCodeGraph: spec.EnableCodeGraph,
 	}
 	phase := PhaseForStage(spec.Workflow, spec.Stage)
 	stepRT := rt.WithSandboxStream(spec.IssueID, spec.Repo, phase)
@@ -1873,6 +1961,7 @@ func executeAgentAttemptWithAuth(
 		EndTime:    endTime,
 		Result:     res,
 		Stdout:     stdout,
+		Stderr:     stderr,
 		Parsed:     parsed,
 		AttemptErr: finalErr,
 	})

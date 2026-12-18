@@ -308,6 +308,7 @@ type ProjectConfig struct {
 	CIMode            string            `json:"ci_mode,omitempty"`             // "forge" (default) or "local"
 	Env               string            `json:"env,omitempty"`                 // "prod" (default) or "staging"
 	StagingCD         bool              `json:"staging_cd,omitempty"`          // deploy origin/main to Staging before Done/Testing
+	CodeGraphEnabled  bool              `json:"codegraph_enabled,omitempty"`   // opt-in CodeGraph MCP + workspace indexing
 	SetupCommand      string            `json:"setup_command,omitempty"`       // optional command run once after checkout on code_runner
 	VerifyCommand     string            `json:"verify_command,omitempty"`      // full verification command used by ci_mode=local and CI
 	FastVerifyCommand string            `json:"fast_verify_command,omitempty"` // optional fast local check (fast static + unit checks) used by agents in ci_mode=forge

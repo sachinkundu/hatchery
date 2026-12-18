@@ -166,16 +166,17 @@ func StepJobID(workflowRunID, stage string, cycle int) (string, error) {
 }
 
 type Request struct {
-	Source        string         `json:"source,omitempty"`
-	Command       string         `json:"command,omitempty"`
-	Bundle        string         `json:"bundle,omitempty"`
-	ResumeFrom    string         `json:"resume_from,omitempty"`
-	Image         string         `json:"image,omitempty"`
-	Model         string         `json:"model,omitempty"`
-	Credentials   []string       `json:"credentials,omitempty"`
-	TenantEnv     string         `json:"tenant_env,omitempty"`
-	StreamBundles []StreamBundle `json:"stream_bundles,omitempty"`
-	Fixture       bool           `json:"timeout_fixture,omitempty"`
+	Source          string         `json:"source,omitempty"`
+	Command         string         `json:"command,omitempty"`
+	Bundle          string         `json:"bundle,omitempty"`
+	ResumeFrom      string         `json:"resume_from,omitempty"`
+	Image           string         `json:"image,omitempty"`
+	Model           string         `json:"model,omitempty"`
+	Credentials     []string       `json:"credentials,omitempty"`
+	TenantEnv       string         `json:"tenant_env,omitempty"`
+	StreamBundles   []StreamBundle `json:"stream_bundles,omitempty"`
+	EnableCodeGraph bool           `json:"enable_codegraph,omitempty"`
+	Fixture         bool           `json:"timeout_fixture,omitempty"`
 }
 
 // StepInput is the Hatchet task input schema shared by sandbox-job (Firecracker)
@@ -185,23 +186,24 @@ type StepInput struct {
 	Bundle     string `json:"bundle,omitempty"`
 	ResumeFrom string `json:"resume_from,omitempty"`
 	// Image selects an optional custom Firecracker rootfs image (.ext4); ignored by macOS runners.
-	Image         string         `json:"image,omitempty"`
-	Stage         string         `json:"stage,omitempty"`
-	Cycle         int            `json:"cycle,omitempty"`
-	Model         string         `json:"model,omitempty"`
-	Credentials   []string       `json:"credentials,omitempty"`
-	WorkingDir    string         `json:"working_dir,omitempty"`
-	CacheKey      string         `json:"cache_key,omitempty"`
-	DeveloperDir  string         `json:"developer_dir,omitempty"`
-	ParentRunID   string         `json:"parent_run_id,omitempty"`
-	IssueID       string         `json:"issue_id,omitempty"`
-	Repo          string         `json:"repo,omitempty"`
-	Phase         string         `json:"phase,omitempty"`
-	GitRemote     string         `json:"git_remote,omitempty"`
-	GitBranch     string         `json:"git_branch,omitempty"`
-	GitBaseBranch string         `json:"git_base_branch,omitempty"`
-	GitCredential string         `json:"git_credential,omitempty"`
-	StreamBundles []StreamBundle `json:"stream_bundles,omitempty"`
+	Image           string         `json:"image,omitempty"`
+	Stage           string         `json:"stage,omitempty"`
+	Cycle           int            `json:"cycle,omitempty"`
+	Model           string         `json:"model,omitempty"`
+	Credentials     []string       `json:"credentials,omitempty"`
+	WorkingDir      string         `json:"working_dir,omitempty"`
+	CacheKey        string         `json:"cache_key,omitempty"`
+	DeveloperDir    string         `json:"developer_dir,omitempty"`
+	ParentRunID     string         `json:"parent_run_id,omitempty"`
+	IssueID         string         `json:"issue_id,omitempty"`
+	Repo            string         `json:"repo,omitempty"`
+	Phase           string         `json:"phase,omitempty"`
+	GitRemote       string         `json:"git_remote,omitempty"`
+	GitBranch       string         `json:"git_branch,omitempty"`
+	GitBaseBranch   string         `json:"git_base_branch,omitempty"`
+	GitCredential   string         `json:"git_credential,omitempty"`
+	StreamBundles   []StreamBundle `json:"stream_bundles,omitempty"`
+	EnableCodeGraph bool           `json:"enable_codegraph,omitempty"`
 }
 
 // LogReadInput identifies a saved log stream for a completed or running job.
@@ -477,8 +479,26 @@ type openCodeConfig struct {
 	Share       string                      `json:"share"`
 	Automations bool                        `json:"automations"`
 	WebSearch   openCodeWebSearch           `json:"websearch"`
+	MCP         *openCodeMCPConfig          `json:"mcp,omitempty"`
 	Providers   map[string]openCodeProvider `json:"providers"`
 	Agents      map[string]openCodeAgent    `json:"agents"`
+}
+
+type openCodeMCPConfig struct {
+	Servers map[string]openCodeMCPServer `json:"servers"`
+}
+
+type openCodeMCPServer struct {
+	Type     string   `json:"type"`
+	Command  []string `json:"command"`
+	Disabled bool     `json:"disabled"`
+	CodeMode bool     `json:"codemode"`
+}
+
+// OpenCodeConfigOptions controls optional MCP integrations in generated OpenCode configs.
+type OpenCodeConfigOptions struct {
+	EnableCodeGraph  bool
+	CodeGraphCommand string
 }
 
 type openCodeWebSearch struct {
@@ -525,6 +545,29 @@ type openCodePermission struct {
 // configuration for the Melious provider and read-only reviewer agent.
 // API keys are referenced via {env:MELIOUS_API_KEY} so raw secrets never touch disk.
 func OpenCodeMeliousConfigJSON() ([]byte, error) {
+	return OpenCodeMeliousConfigJSONWithOptions(OpenCodeConfigOptions{})
+}
+
+// OpenCodeMeliousConfigJSONWithOptions returns the ephemeral OpenCode v2 JSON
+// configuration with optional MCP servers such as CodeGraph enabled.
+func OpenCodeMeliousConfigJSONWithOptions(opts OpenCodeConfigOptions) ([]byte, error) {
+	var mcpCfg *openCodeMCPConfig
+	if opts.EnableCodeGraph {
+		cgBin := strings.TrimSpace(opts.CodeGraphCommand)
+		if cgBin == "" {
+			cgBin = "codegraph"
+		}
+		mcpCfg = &openCodeMCPConfig{
+			Servers: map[string]openCodeMCPServer{
+				"codegraph": {
+					Type:     "local",
+					Command:  []string{cgBin, "serve", "--mcp", "--no-telemetry"},
+					Disabled: false,
+					CodeMode: false,
+				},
+			},
+		}
+	}
 	cfg := openCodeConfig{
 		Update:      false,
 		Share:       "disabled",
@@ -532,6 +575,7 @@ func OpenCodeMeliousConfigJSON() ([]byte, error) {
 		WebSearch: openCodeWebSearch{
 			Provider: "exa",
 		},
+		MCP: mcpCfg,
 		Providers: map[string]openCodeProvider{
 			"melious": {
 				Package: "@ai-sdk/openai-compatible",

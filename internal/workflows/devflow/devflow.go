@@ -285,6 +285,7 @@ func initDevFlowStateFromInput(rt workflowrt.Runtime, in workflowrt.DevFlowInput
 		DeveloperDir:      strings.TrimSpace(in.DeveloperDir),
 		Dockerfile:        rt.ResolveProjectDockerfile(in.Repo, in.Dockerfile),
 		StagingCD:         in.StagingCD || rt.ResolveProjectStagingCD(in.Repo),
+		CodeGraphEnabled:  rt.ResolveProjectCodeGraphEnabled(in.Repo, in.CodeGraphEnabled),
 		UIDesign:          rt.ResolveProjectUIDesign(in.Repo, in.UIDesign),
 		FastTrack:         in.FastTrack,
 		FastTrackReason:   strings.TrimSpace(in.FastTrackReason),

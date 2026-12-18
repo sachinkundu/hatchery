@@ -276,3 +276,111 @@ def test_empty_or_legacy_stdout_and_size_limit() -> None:
     shrunk = enforce_atif_size_limit(huge_doc, max_bytes=8192)
     assert len(json.dumps(shrunk).encode("utf-8")) <= 8192
     assert len(marshal_atif_json(shrunk).encode("utf-8")) <= 16384
+
+
+def test_discovery_and_codegraph_metrics_in_atif() -> None:
+    stream = "\n".join(
+        [
+            json.dumps({"event": "init", "conversation_id": "cg-1", "init": {"model": "gemini-4-neon-high"}}),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 1,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "codegraph_explore",
+                        "tool_info": {"name": "codegraph_explore", "parameters": {"query": "RunStep"}, "output": "ok"},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 2,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "call_mcp_tool",
+                        "tool_info": {
+                            "name": "call_mcp_tool",
+                            "parameters": {"ServerName": "codegraph", "ToolName": "codegraph_explore"},
+                            "output": "ok",
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 3,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "read_file",
+                        "tool_info": {
+                            "name": "read_file",
+                            "parameters": {"Path": "/workspace/main.go"},
+                            "output": "ok",
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 4,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "run_command",
+                        "tool_info": {
+                            "name": "run_command",
+                            "parameters": {"command": "rg foo . && cat go.mod && codegraph affected --stdin"},
+                            "output": "ok",
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 5,
+                        "state": "DONE",
+                        "step_type": "agent_response",
+                        "text_delta": "done",
+                        "usage": {"input_tokens": 1100, "output_tokens": 40},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "step_index": 6,
+                        "state": "DONE",
+                        "step_type": "agent_response",
+                        "text_delta": "done2",
+                        "usage": {"input_tokens": 3900, "output_tokens": 60},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "event": "result",
+                    "result": {"conversation_id": "cg-1", "status": "SUCCESS", "response": "ok"},
+                }
+            ),
+        ]
+    )
+    parsed, atif_doc = convert_stream_to_atif(stream, prompt="explore")
+    assert parsed.summary.codegraph_calls == 3
+    assert parsed.summary.file_read_calls == 2
+    assert parsed.summary.search_calls == 1
+    assert parsed.summary.peak_turn_input_tokens == 3900
+    meta = atif_doc["extra"]["hatchery"]
+    assert meta["codegraph_calls"] == 3
+    assert meta["file_read_calls"] == 2
+    assert meta["search_calls"] == 1
+    assert meta["peak_turn_input_tokens"] == 3900

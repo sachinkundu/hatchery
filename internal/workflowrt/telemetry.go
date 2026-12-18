@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -375,6 +376,7 @@ type AgyTelemetryEvent struct {
 	EndTime    time.Time
 	Result     microvm.Result
 	Stdout     string
+	Stderr     string
 	Parsed     AgyJSONOutput
 	AttemptErr error
 }
@@ -471,6 +473,70 @@ func RecordAgyAttemptTelemetry(ctx hatchet.Context, rt Runtime, evt AgyTelemetry
 	comment := fmt.Sprintf("stage=%s cycle=%d errors=%d/%d",
 		evt.Spec.Stage, evt.Spec.Cycle, traj.Summary.ToolErrorCount, traj.Summary.ToolCallCount)
 	rt.PostScoreNonFatal(ctx, traceID, workflowRunID, langfuse.ScoreToolErrorRate, rate, comment)
+	postDiscoveryTelemetryScores(ctx, rt, traceID, workflowRunID, evt, traj.Summary)
+}
+
+type codeGraphIndexTelemetry struct {
+	Observed   bool
+	OK         bool
+	Mode       string
+	DurationMS int64
+}
+
+func parseCodeGraphIndexTelemetry(stderr string) codeGraphIndexTelemetry {
+	var out codeGraphIndexTelemetry
+	for line := range strings.SplitSeq(stderr, "\n") {
+		trimmed := strings.TrimSpace(line)
+		rest, ok := strings.CutPrefix(trimmed, "[hatchery:codegraph]")
+		if !ok {
+			continue
+		}
+		out.Observed = true
+		for field := range strings.FieldsSeq(rest) {
+			k, v, found := strings.Cut(field, "=")
+			if !found {
+				continue
+			}
+			switch k {
+			case "status":
+				out.OK = v == "ok"
+			case "mode":
+				out.Mode = v
+			case "duration_ms":
+				if ms, err := strconv.ParseInt(v, 10, 64); err == nil && ms >= 0 {
+					out.DurationMS = ms
+				}
+			}
+		}
+	}
+	return out
+}
+
+func postDiscoveryTelemetryScores(
+	ctx hatchet.Context,
+	rt Runtime,
+	traceID, workflowRunID string,
+	evt AgyTelemetryEvent,
+	summary trajectory.Summary,
+) {
+	if summary.ToolCallCount == 0 && !evt.Spec.EnableCodeGraph && summary.PeakTurnInputTokens == 0 {
+		return
+	}
+	cgTag := "off"
+	if evt.Spec.EnableCodeGraph {
+		cgTag = "on"
+	}
+	baseComment := fmt.Sprintf("stage=%s cycle=%d codegraph=%s", evt.Spec.Stage, evt.Spec.Cycle, cgTag)
+	if evt.Spec.EnableCodeGraph || summary.CodeGraphCallCount > 0 {
+		rt.PostScoreNonFatal(ctx, traceID, workflowRunID, langfuse.ScoreCodeGraphCalls, float64(summary.CodeGraphCallCount), baseComment)
+	}
+	if summary.ToolCallCount > 0 || evt.Spec.EnableCodeGraph {
+		rt.PostScoreNonFatal(ctx, traceID, workflowRunID, langfuse.ScoreFileReadCalls, float64(summary.FileReadCallCount), baseComment)
+		rt.PostScoreNonFatal(ctx, traceID, workflowRunID, langfuse.ScoreSearchCalls, float64(summary.SearchCallCount), baseComment)
+	}
+	if summary.PeakTurnInputTokens > 0 {
+		rt.PostScoreNonFatal(ctx, traceID, workflowRunID, langfuse.ScorePeakTurnInputTokens, float64(summary.PeakTurnInputTokens), baseComment)
+	}
 }
 
 func emitAgyCockpitStepSummary(
@@ -548,18 +614,22 @@ func persistATIFNonFatal(
 	if strings.TrimSpace(traj.AgentName) == "" {
 		traj.AgentName = resolveTelemetryAgentName(traj, evt.Runner, evt.Spec.Model)
 	}
+	cgIdx := parseCodeGraphIndexTelemetry(evt.Stderr)
 	doc := trajectory.BuildATIF(traj, trajectory.BuildOptions{
-		Model:         evt.Spec.Model,
-		Prompt:        evt.Spec.Prompt,
-		StartTime:     evt.StartTime,
-		JobID:         jobID,
-		WorkflowRunID: workflowRunID,
-		IssueID:       evt.Spec.IssueID,
-		Repo:          evt.Spec.Repo,
-		Stage:         evt.Spec.Stage,
-		Cycle:         evt.Spec.Cycle,
-		PromptName:    string(evt.Spec.PromptName),
-		PromptSHA256:  promptSHA,
+		Model:            evt.Spec.Model,
+		Prompt:           evt.Spec.Prompt,
+		StartTime:        evt.StartTime,
+		JobID:            jobID,
+		WorkflowRunID:    workflowRunID,
+		IssueID:          evt.Spec.IssueID,
+		Repo:             evt.Spec.Repo,
+		Stage:            evt.Spec.Stage,
+		Cycle:            evt.Spec.Cycle,
+		PromptName:       string(evt.Spec.PromptName),
+		PromptSHA256:     promptSHA,
+		CodeGraphEnabled: evt.Spec.EnableCodeGraph,
+		CodeGraphIndexOK: cgIdx.OK,
+		CodeGraphIndexMS: cgIdx.DurationMS,
 	})
 	if _, err := trajectory.WriteATIFFile(trajDir, jobID, doc); err != nil {
 		SafeLog(ctx, fmt.Sprintf("[telemetry] write ATIF trajectory for %s failed: %v", jobID, err))
@@ -669,12 +739,24 @@ func buildAgentSpanAttributes(
 		attribute.StringSlice("hatchery.instructions_read", nonNilStrings(traj.Summary.InstructionsRead)),
 		attribute.Int("hatchery.tool_call_count", traj.Summary.ToolCallCount),
 		attribute.Int("hatchery.tool_error_count", traj.Summary.ToolErrorCount),
+		attribute.Bool("hatchery.codegraph.enabled", evt.Spec.EnableCodeGraph),
+		attribute.Int("hatchery.codegraph.calls", traj.Summary.CodeGraphCallCount),
+		attribute.Int("hatchery.tool.file_read_calls", traj.Summary.FileReadCallCount),
+		attribute.Int("hatchery.tool.search_calls", traj.Summary.SearchCallCount),
+		attribute.Int("hatchery.tokens.peak_turn_input", traj.Summary.PeakTurnInputTokens),
 		attribute.Int("hatchery.subagent_count", len(traj.Summary.Subagents)),
 		attribute.Int("gen_ai.usage.input_tokens", traj.Summary.Usage.InputTokens),
 		attribute.Int("gen_ai.usage.output_tokens", traj.Summary.Usage.OutputTokens),
 		attribute.String("langfuse.observation.usage_details", formatLangfuseUsageJSON(traj.Summary.Usage)),
 		attribute.String("langfuse.observation.input", trajectory.TruncateSpanIO(evt.Spec.Prompt)),
 		attribute.String("langfuse.observation.output", trajectory.TruncateSpanIO(selectAgentSpanOutput(evt.Parsed, traj))),
+	}
+	if cgIdx := parseCodeGraphIndexTelemetry(evt.Stderr); cgIdx.Observed {
+		attrs = append(attrs,
+			attribute.Bool("hatchery.codegraph.index_ok", cgIdx.OK),
+			attribute.Int64("hatchery.codegraph.index_ms", cgIdx.DurationMS),
+			attribute.String("hatchery.codegraph.index_mode", cgIdx.Mode),
+		)
 	}
 	attrs = appendTraceContextAttributes(attrs, evt.Spec, workflowRunID, modelName)
 	if verdict := extractTelemetryVerdict(evt.Spec, evt.Parsed); verdict != "" {
@@ -716,6 +798,11 @@ func appendTraceContextAttributes(
 		tags = append(tags, stage)
 	}
 	tags = append(tags, fmt.Sprintf("cycle:%d", spec.Cycle))
+	if spec.EnableCodeGraph {
+		tags = append(tags, "codegraph:on")
+	} else {
+		tags = append(tags, "codegraph:off")
+	}
 	attrs = append(attrs, attribute.StringSlice("langfuse.trace.tags", tags))
 	if modelName != "" {
 		attrs = append(attrs, attribute.String("gen_ai.request.model", modelName))

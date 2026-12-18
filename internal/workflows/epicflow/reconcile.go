@@ -723,6 +723,11 @@ func buildProjectTriggerTemplate(
 	}
 	ui := projCfg.UIDesign
 	ui.MobbinCollections = slices.Clone(projCfg.UIDesign.MobbinCollections)
+	var cgEnabled *bool
+	if projCfg.CodeGraphEnabled {
+		v := true
+		cgEnabled = &v
+	}
 	return linear.TriggerPayload{
 		Platform:          projCfg.EffectivePlatform(),
 		GitProvider:       projCfg.GitProvider,
@@ -743,6 +748,7 @@ func buildProjectTriggerTemplate(
 		DeveloperDir:      projCfg.DeveloperDir,
 		Dockerfile:        projCfg.Dockerfile,
 		StagingCD:         projCfg.StagingCD,
+		CodeGraphEnabled:  cgEnabled,
 		UIDesign:          ui,
 	}
 }

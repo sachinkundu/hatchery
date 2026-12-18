@@ -16,23 +16,30 @@ type FailedCommand struct {
 
 // Summary aggregates behavioral telemetry extracted from a parsed trajectory.
 type Summary struct {
-	SkillsRead       []string        `json:"skills_read,omitempty"`
-	InstructionsRead []string        `json:"instructions_read,omitempty"`
-	ToolCallCount    int             `json:"tool_call_count"`
-	ToolErrorCount   int             `json:"tool_error_count"`
-	FailedCommands   []FailedCommand `json:"failed_commands,omitempty"`
-	Subagents        []SubagentRef   `json:"subagents,omitempty"`
-	Usage            TokenUsage      `json:"usage"`
-	DurationSeconds  float64         `json:"duration_seconds"`
+	SkillsRead          []string        `json:"skills_read,omitempty"`
+	InstructionsRead    []string        `json:"instructions_read,omitempty"`
+	ToolCallCount       int             `json:"tool_call_count"`
+	ToolErrorCount      int             `json:"tool_error_count"`
+	CodeGraphCallCount  int             `json:"codegraph_calls,omitempty"`
+	FileReadCallCount   int             `json:"file_read_calls,omitempty"`
+	SearchCallCount     int             `json:"search_calls,omitempty"`
+	PeakTurnInputTokens int             `json:"peak_turn_input_tokens,omitempty"`
+	FailedCommands      []FailedCommand `json:"failed_commands,omitempty"`
+	Subagents           []SubagentRef   `json:"subagents,omitempty"`
+	Usage               TokenUsage      `json:"usage"`
+	DurationSeconds     float64         `json:"duration_seconds"`
 }
 
 var (
-	canonicalSkillPattern = regexp.MustCompile(`(?:^|/)(?:skills|\.agents/skills)/([^/]+)/SKILL\.md$`)
-	anySkillPattern       = regexp.MustCompile(`(?:^|/)([^/]+)/SKILL\.md$`)
-	instructionPattern    = regexp.MustCompile(`(?:^|/)(AGENTS\.md|CLAUDE\.md|GEMINI\.md|architecture\.md|openspec/config\.yaml|\.agents/rules/[^\s"'` + "`" + `;|&)]+)$`)
-	nonZeroExitPattern    = regexp.MustCompile(`(?i)\b(?:command exited with code|exited with status|exit status|exit code:?)\s+([1-9][0-9]*)\b`)
-	shellReadVerbPattern  = regexp.MustCompile(`(?:^|[;|&\s(])(?:cat|head|tail|sed|awk|less|more|bat|nl|grep|rg)\b`)
-	shellTokenSplit       = regexp.MustCompile(`[\s"'` + "`" + `;|&<>()]+`)
+	canonicalSkillPattern  = regexp.MustCompile(`(?:^|/)(?:skills|\.agents/skills)/([^/]+)/SKILL\.md$`)
+	anySkillPattern        = regexp.MustCompile(`(?:^|/)([^/]+)/SKILL\.md$`)
+	instructionPattern     = regexp.MustCompile(`(?:^|/)(AGENTS\.md|CLAUDE\.md|GEMINI\.md|architecture\.md|openspec/config\.yaml|\.agents/rules/[^\s"'` + "`" + `;|&)]+)$`)
+	nonZeroExitPattern     = regexp.MustCompile(`(?i)\b(?:command exited with code|exited with status|exit status|exit code:?)\s+([1-9][0-9]*)\b`)
+	shellReadVerbPattern   = regexp.MustCompile(`(?:^|[;|&\s(])(?:cat|head|tail|sed|awk|less|more|bat|nl|grep|rg)\b`)
+	shellFileReadPattern   = regexp.MustCompile(`(?:^|[;|&\s(])(?:cat|head|tail|sed|awk|less|more|bat|nl)\b`)
+	shellSearchVerbPattern = regexp.MustCompile(`(?:^|[;|&\s(])(?:rg|grep|egrep|fgrep|find|fd)\b`)
+	shellCodeGraphPattern  = regexp.MustCompile(`(?:^|[;|&\s(])(?:[^\s;|&()]*\/)?codegraph\s+(?:explore|query|node|callers|callees|impact|implementations|affected|context|files|cycles)\b`)
+	shellTokenSplit        = regexp.MustCompile(`[\s"'` + "`" + `;|&<>()]+`)
 )
 
 func buildSummary(p Parsed) Summary {
@@ -48,6 +55,9 @@ func buildSummary(p Parsed) Summary {
 			sumUsage.ThinkingTokens += step.Usage.ThinkingTokens
 			sumUsage.CacheReadTokens += step.Usage.CacheReadTokens
 			sumUsage.TotalTokens += step.Usage.TotalTokens
+			if step.Usage.InputTokens > s.PeakTurnInputTokens {
+				s.PeakTurnInputTokens = step.Usage.InputTokens
+			}
 		}
 		for _, sub := range step.Subagents {
 			s.Subagents = appendUniqueSubagent(s.Subagents, sub)
@@ -86,6 +96,7 @@ func inspectToolStep(s *Summary, step Step) {
 	if step.Tool != nil {
 		params = step.Tool.Parameters
 	}
+	classifyDiscoveryToolStep(s, toolName, params)
 
 	for _, candidate := range extractReadTargets(toolName, params) {
 		if skill := classifySkillPath(candidate); skill != "" {
@@ -151,6 +162,56 @@ func isFileReadTool(lowerTool string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func isSearchTool(lowerTool string) bool {
+	switch lowerTool {
+	case "grep", "grep_search", "find", "find_by_name", "glob", "list_dir", "search", "search_files", "ripgrep":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCodeGraphTool(lowerTool string, params map[string]any) bool {
+	if strings.Contains(lowerTool, "codegraph") {
+		return true
+	}
+	if lowerTool == "call_mcp_tool" {
+		if srv, ok := params["ServerName"].(string); ok && strings.EqualFold(strings.TrimSpace(srv), "codegraph") {
+			return true
+		}
+		if srv, ok := params["server_name"].(string); ok && strings.EqualFold(strings.TrimSpace(srv), "codegraph") {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyDiscoveryToolStep(s *Summary, toolName string, params map[string]any) {
+	lower := strings.ToLower(strings.TrimSpace(toolName))
+	switch {
+	case isCodeGraphTool(lower, params):
+		s.CodeGraphCallCount++
+	case isFileReadTool(lower):
+		s.FileReadCallCount++
+	case isSearchTool(lower):
+		s.SearchCallCount++
+	case isShellCommandTool(lower):
+		cmd := extractCommandString(params)
+		if cmd == "" {
+			return
+		}
+		if shellCodeGraphPattern.MatchString(cmd) {
+			s.CodeGraphCallCount++
+		}
+		if shellSearchVerbPattern.MatchString(cmd) {
+			s.SearchCallCount++
+		}
+		if shellFileReadPattern.MatchString(cmd) {
+			s.FileReadCallCount++
+		}
 	}
 }
 

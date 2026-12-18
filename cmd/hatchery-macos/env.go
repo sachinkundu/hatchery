@@ -114,6 +114,8 @@ func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir, scratchDir str
 	env = setEnvVar(env, "OPENSPEC_TELEMETRY", "0")
 	env = setEnvVar(env, "OPENSPEC_NO_COMPLETIONS", "1")
 	env = setEnvVar(env, "OPENSPEC_NO_UPDATE_CHECK", "1")
+	env = setEnvVar(env, "CODEGRAPH_TELEMETRY", "0")
+	env = setEnvVar(env, "DO_NOT_TRACK", "1")
 	env = setEnvVar(env, "NO_COLOR", "1")
 
 	if model := strings.TrimSpace(input.Model); model != "" {
@@ -131,7 +133,7 @@ func prepareJobEnv(input microvm.StepInput, cacheDir, runtimeDir, scratchDir str
 	secrets := make(map[string]string)
 	for _, cred := range input.Credentials {
 		var err error
-		env, err = applyMacCredential(env, secrets, cred, runtimeDir)
+		env, err = applyMacCredential(env, secrets, cred, runtimeDir, input.EnableCodeGraph)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -184,7 +186,7 @@ func resolveSlotSimUDID(slot int) string {
 	return strings.TrimSpace(parts[slot])
 }
 
-func applyMacCredential(env []string, secrets map[string]string, cred, runtimeDir string) ([]string, error) {
+func applyMacCredential(env []string, secrets map[string]string, cred, runtimeDir string, enableCodeGraph bool) ([]string, error) {
 	switch cred {
 	case microvm.CredentialAgy:
 		return applyHeadlessAgyCredential(env, secrets, runtimeDir)
@@ -193,7 +195,11 @@ func applyMacCredential(env []string, secrets map[string]string, cred, runtimeDi
 		if err != nil {
 			return nil, err
 		}
-		cfgPath, err := writeMacOpenCodeConfig(runtimeDir)
+		cgBin := ""
+		if enableCodeGraph {
+			cgBin = resolveMacCodeGraphBin(env)
+		}
+		cfgPath, err := writeMacOpenCodeConfig(runtimeDir, cgBin)
 		if err != nil {
 			return nil, err
 		}
@@ -548,8 +554,34 @@ func parseKeychainQuoted(raw string) string {
 	return ""
 }
 
-func writeMacOpenCodeConfig(runtimeDir string) (string, error) {
-	data, err := microvm.OpenCodeMeliousConfigJSON()
+func resolveMacCodeGraphBin(env []string) string {
+	pathVal := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			pathVal = v
+			break
+		}
+	}
+	for dir := range strings.SplitSeq(pathVal, string(os.PathListSeparator)) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, "codegraph")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode().Perm()&0111 != 0 {
+			return cand
+		}
+	}
+	if p, err := exec.LookPath("codegraph"); err == nil {
+		return p
+	}
+	return ""
+}
+
+func writeMacOpenCodeConfig(runtimeDir, codeGraphBin string) (string, error) {
+	data, err := microvm.OpenCodeMeliousConfigJSONWithOptions(microvm.OpenCodeConfigOptions{
+		EnableCodeGraph:  codeGraphBin != "",
+		CodeGraphCommand: codeGraphBin,
+	})
 	if err != nil {
 		return "", fmt.Errorf("marshal opencode config: %w", err)
 	}

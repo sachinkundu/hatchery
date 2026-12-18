@@ -61,16 +61,35 @@ _NON_ZERO_EXIT_RE = re.compile(
     r"(?i)\b(?:command exited with code|exited with status|exit status|exit code:?)\s+([1-9][0-9]*)\b"
 )
 _SHELL_READ_VERB_RE = re.compile(r"(?:^|[;|&\s(])(?:cat|head|tail|sed|awk|less|more|bat|nl|grep|rg)\b")
+_SHELL_FILE_READ_RE = re.compile(r"(?:^|[;|&\s(])(?:cat|head|tail|sed|awk|less|more|bat|nl)\b")
+_SHELL_SEARCH_VERB_RE = re.compile(r"(?:^|[;|&\s(])(?:rg|grep|egrep|fgrep|find|fd)\b")
+_SHELL_CODEGRAPH_RE = re.compile(
+    r"(?:^|[;|&\s(])(?:[^\s;|&()]*/)?codegraph\s+(?:explore|query|node|callers|callees|impact|implementations|affected|context|files|cycles)\b"
+)
 _SHELL_TOKEN_SPLIT_RE = re.compile(r"""[\s"'`;|&<>()]+""")
 
 _FILE_READ_TOOLS = frozenset(
     {
+        "read",
         "read_file",
         "view_file",
         "sed_file",
         "read_resource",
         "view_file_outline",
         "view_code_item",
+    }
+)
+_SEARCH_TOOLS = frozenset(
+    {
+        "grep",
+        "grep_search",
+        "find",
+        "find_by_name",
+        "glob",
+        "list_dir",
+        "search",
+        "search_files",
+        "ripgrep",
     }
 )
 _SHELL_COMMAND_TOOLS = frozenset(
@@ -332,6 +351,10 @@ class TrajectorySummary:
     instructions_read: list[str] = field(default_factory=list)
     tool_call_count: int = 0
     tool_error_count: int = 0
+    codegraph_calls: int = 0
+    file_read_calls: int = 0
+    search_calls: int = 0
+    peak_turn_input_tokens: int = 0
     failed_commands: list[FailedCommand] = field(default_factory=list)
     subagents: list[SubagentRef] = field(default_factory=list)
     structured_output: Any = None
@@ -737,6 +760,35 @@ def _extract_structured_output(res: ResultEnvelope | None) -> Any:
     return None
 
 
+def _is_codegraph_tool(lower_tool: str, params: Mapping[str, Any]) -> bool:
+    if "codegraph" in lower_tool:
+        return True
+    if lower_tool == "call_mcp_tool":
+        srv = params.get("ServerName") or params.get("server_name") or ""
+        return isinstance(srv, str) and srv.strip().lower() == "codegraph"
+    return False
+
+
+def _classify_discovery_tool(summary: TrajectorySummary, tool_name: str, params: Mapping[str, Any]) -> None:
+    lower = tool_name.strip().lower()
+    if _is_codegraph_tool(lower, params):
+        summary.codegraph_calls += 1
+    elif lower in _FILE_READ_TOOLS:
+        summary.file_read_calls += 1
+    elif lower in _SEARCH_TOOLS:
+        summary.search_calls += 1
+    elif lower in _SHELL_COMMAND_TOOLS:
+        cmd = _extract_command_string(params)
+        if not cmd:
+            return
+        if _SHELL_CODEGRAPH_RE.search(cmd):
+            summary.codegraph_calls += 1
+        if _SHELL_SEARCH_VERB_RE.search(cmd):
+            summary.search_calls += 1
+        if _SHELL_FILE_READ_RE.search(cmd):
+            summary.file_read_calls += 1
+
+
 def _build_summary(parsed: ParsedTrajectory) -> TrajectorySummary:
     summary = TrajectorySummary()
     sum_duration = 0.0
@@ -750,6 +802,8 @@ def _build_summary(parsed: ParsedTrajectory) -> TrajectorySummary:
             sum_usage.thinking_tokens += step.usage.thinking_tokens
             sum_usage.cache_read_tokens += step.usage.cache_read_tokens
             sum_usage.total_tokens += step.usage.total_tokens
+            if step.usage.input_tokens > summary.peak_turn_input_tokens:
+                summary.peak_turn_input_tokens = step.usage.input_tokens
         for sub in step.subagents:
             _append_unique_subagent(summary.subagents, sub)
 
@@ -757,6 +811,7 @@ def _build_summary(parsed: ParsedTrajectory) -> TrajectorySummary:
             summary.tool_call_count += 1
             tool_name = _resolve_tool_name(step)
             params = step.tool_info.parameters if step.tool_info is not None else {}
+            _classify_discovery_tool(summary, tool_name, params)
 
             for candidate in _extract_read_targets(tool_name, params):
                 skill = classify_skill_path(candidate)
@@ -965,6 +1020,10 @@ def build_atif_dict(
     hatchery_meta: dict[str, Any] = {
         "tool_call_count": parsed.summary.tool_call_count,
         "tool_error_count": parsed.summary.tool_error_count,
+        "codegraph_calls": parsed.summary.codegraph_calls,
+        "file_read_calls": parsed.summary.file_read_calls,
+        "search_calls": parsed.summary.search_calls,
+        "peak_turn_input_tokens": parsed.summary.peak_turn_input_tokens,
         "duration_seconds": parsed.summary.duration_seconds,
         "usage": asdict(parsed.summary.usage),
     }
