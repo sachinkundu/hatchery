@@ -178,6 +178,15 @@ func validateDevFlowStageRange(startFrom, stopAfter string) error {
 	return nil
 }
 
+func devFlowStartsAfterStage(raw workflowrt.DevFlowInput, stage string) bool {
+	stageIdx, okStage := devFlowStageIndex(stage)
+	if !okStage {
+		return false
+	}
+	startIdx, okStart := devFlowStageIndex(raw.StartFrom)
+	return okStart && startIdx > stageIdx
+}
+
 func shouldSkipDevFlowStage(raw workflowrt.DevFlowInput, currentStage string) bool {
 	currIdx, okCurr := devFlowStageIndex(currentStage)
 	if !okCurr {
@@ -252,7 +261,7 @@ func initDevFlowStateFromInput(rt workflowrt.Runtime, in workflowrt.DevFlowInput
 	if changeID == "" {
 		changeID = workflowrt.OpenSpecChangeID(in.IssueID)
 	}
-	resumeExistingBranch := shouldSkipDevFlowStage(in, workflowrt.DevFlowOpenWIPPRNode) || in.PRNumber > 0
+	resumeExistingBranch := devFlowStartsAfterStage(in, workflowrt.DevFlowOpenWIPPRNode) || in.PRNumber > 0
 	state := workflowrt.DevFlowState{
 		IssueID:           in.IssueID,
 		Title:             in.Title,
@@ -324,7 +333,7 @@ func cloneIntakeWorkspace(
 		return nil
 	}
 	state.Trace = append(state.Trace, "intake:checkout-existing")
-	if shouldSkipDevFlowStage(in, "apply-change") || in.PRNumber > 0 {
+	if devFlowStartsAfterStage(in, workflowrt.DevFlowOpenWIPPRNode) || in.PRNumber > 0 {
 		seedIntakeOpenPR(ctx, rt, in, state)
 	}
 	return nil
