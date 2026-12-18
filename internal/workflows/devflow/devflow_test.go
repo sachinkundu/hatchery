@@ -4280,44 +4280,94 @@ func TestDevFlowIntakeStartFromSeedsBranchAndOpenPR(t *testing.T) {
 	}
 }
 
-func TestDevFlowIntakeStartFromDesignClonesBaseBranch(t *testing.T) {
-	var cloneCmd string
-	sb := &flowtest.FakeSandboxRunner{
-		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
-			if call.Stage == "intake" {
-				cloneCmd = call.Req.Command
-				return microvm.Result{ID: "ws-intake-base", State: "completed", Stdout: "HEAD_SHA=abc123\n"}, nil
-			}
-			return microvm.Result{}, fmt.Errorf("unexpected sandbox call %s", call.Stage)
+func TestDevFlowIntakeStartFromAndStopAfterCloneSelection(t *testing.T) {
+	tests := []struct {
+		name             string
+		startFrom        string
+		stopAfter        string
+		wantExisting     bool
+		wantLinearMoves  int
+		wantTraceElement string
+	}{
+		{
+			name:             "start_from design-and-review clones base branch",
+			startFrom:        "design-and-review",
+			wantExisting:     false,
+			wantLinearMoves:  0,
+			wantTraceElement: "intake:clone",
+		},
+		{
+			name:             "stop_after propose-and-review without start_from clones base branch",
+			stopAfter:        "propose-and-review",
+			wantExisting:     false,
+			wantLinearMoves:  1,
+			wantTraceElement: "intake:clone",
+		},
+		{
+			name:             "start_from design-and-review with stop_after design-and-review clones base branch",
+			startFrom:        "design-and-review",
+			stopAfter:        "design-and-review",
+			wantExisting:     false,
+			wantLinearMoves:  0,
+			wantTraceElement: "intake:clone",
+		},
+		{
+			name:             "start_from apply-change checks out existing branch",
+			startFrom:        "apply-change",
+			wantExisting:     true,
+			wantLinearMoves:  0,
+			wantTraceElement: "intake:checkout-existing",
 		},
 	}
-	lin := &flowtest.FakeLinearClient{}
-	rt := workflowrt.Runtime{
-		Sandbox: sb,
-		Linear:  lin,
-	}
-	in := workflowrt.DevFlowInput{
-		IssueID:     "SAC-366",
-		Title:       "Slice 7.1",
-		Repo:        "sachin/polestr",
-		GitProvider: "forgejo",
-		GitRemote:   "https://forge.example/sachin/polestr.git",
-		BaseBranch:  "main",
-		StartFrom:   "design-and-review",
-	}
 
-	st, err := handleIntake(&flowtest.FakeDurableContext{}, in, rt)
-	if err != nil {
-		t.Fatalf("handleIntake: %v", err)
-	}
-	if !strings.Contains(cloneCmd, "'--base' 'main'") || !strings.Contains(cloneCmd, "'--branch' 'hatchery/sac-366'") {
-		t.Fatalf("expected base-branch clone creating local hatchery/sac-366 for start_from=design-and-review, got %q", cloneCmd)
-	}
-	if !slices.Contains(st.Trace, "intake:clone") {
-		t.Fatalf("expected intake:clone trace, got %v", st.Trace)
-	}
-	if len(lin.Moves) != 0 {
-		t.Fatalf("expected intake not to move Linear to Planning when start_from=design-and-review, got moves=%+v", lin.Moves)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var cloneCmd string
+			sb := &flowtest.FakeSandboxRunner{
+				RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+					if call.Stage == "intake" {
+						cloneCmd = call.Req.Command
+						return microvm.Result{ID: "ws-intake", State: "completed", Stdout: "HEAD_SHA=abc123\n"}, nil
+					}
+					return microvm.Result{}, fmt.Errorf("unexpected sandbox call %s", call.Stage)
+				},
+			}
+			lin := &flowtest.FakeLinearClient{}
+			rt := workflowrt.Runtime{
+				Sandbox: sb,
+				Linear:  lin,
+			}
+			in := workflowrt.DevFlowInput{
+				IssueID:     "SAC-366",
+				Title:       "Slice 7.1",
+				Repo:        "sachin/polestr",
+				GitProvider: "forgejo",
+				GitRemote:   "https://forge.example/sachin/polestr.git",
+				BaseBranch:  "main",
+				StartFrom:   tc.startFrom,
+				StopAfter:   tc.stopAfter,
+			}
+
+			st, err := handleIntake(&flowtest.FakeDurableContext{}, in, rt)
+			if err != nil {
+				t.Fatalf("handleIntake: %v", err)
+			}
+			if tc.wantExisting {
+				if !strings.Contains(cloneCmd, "'--base' 'hatchery/sac-366'") || strings.Contains(cloneCmd, "'--branch'") {
+					t.Fatalf("expected existing-branch checkout, got %q", cloneCmd)
+				}
+			} else {
+				if !strings.Contains(cloneCmd, "'--base' 'main'") || !strings.Contains(cloneCmd, "'--branch' 'hatchery/sac-366'") {
+					t.Fatalf("expected base-branch clone creating local hatchery/sac-366, got %q", cloneCmd)
+				}
+			}
+			if !slices.Contains(st.Trace, tc.wantTraceElement) {
+				t.Fatalf("expected %q in trace, got %v", tc.wantTraceElement, st.Trace)
+			}
+			if len(lin.Moves) != tc.wantLinearMoves {
+				t.Fatalf("len(lin.Moves) = %d, want %d (moves=%+v)", len(lin.Moves), tc.wantLinearMoves, lin.Moves)
+			}
+		})
 	}
 }
 
