@@ -634,6 +634,55 @@ func TestForgejoFindPRsForBranch(t *testing.T) {
 	}
 }
 
+func TestForgejoFindPRsForBranchDeletedHeadRefFallback(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/repos/sachin/polestr/pulls" && r.URL.Query().Get("state") == "all":
+			// When Forgejo merges a PR with default_delete_branch_after_merge=true,
+			// it rewrites head.ref to "refs/pull/<N>/head" and keeps the branch name in head.label.
+			_, _ = w.Write([]byte(`[
+				{"number":67,"title":"[Proposal] SAC-366","html_url":"https://forgejo.local/67","state":"closed","merged":true,"head":{"ref":"refs/pull/67/head","label":"hatchery/sac-366-proposal","sha":"342aad93"},"base":{"ref":"main"}},
+				{"number":68,"title":"[Proposal] SAC-366 (owner label)","html_url":"https://forgejo.local/68","state":"closed","merged":true,"head":{"ref":"refs/pull/68/head","label":"sachin:hatchery/sac-366-proposal","sha":"442aad93"},"base":{"ref":"main"}},
+				{"number":69,"title":"[Proposal] SAC-366 (fork)","html_url":"https://forgejo.local/69","state":"closed","merged":false,"head":{"ref":"refs/pull/69/head","label":"otheruser:hatchery/sac-366-proposal","sha":"542aad93"},"base":{"ref":"main"}}
+			]`))
+		case r.URL.Path == "/api/v1/repos/sachin/polestr/pulls/67":
+			_, _ = w.Write([]byte(`{"number":67,"title":"[Proposal] SAC-366","html_url":"https://forgejo.local/67","state":"closed","merged":true,"head":{"ref":"refs/pull/67/head","label":"hatchery/sac-366-proposal","sha":"342aad93"},"base":{"ref":"main"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewForgejoClient(ForgejoConfig{BaseURL: srv.URL, Token: "test-tok", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewForgejoClient: %v", err)
+	}
+
+	prs, err := client.FindPRsForBranch(context.Background(), "sachin/polestr", "hatchery/sac-366-proposal", "main")
+	if err != nil {
+		t.Fatalf("FindPRsForBranch: %v", err)
+	}
+	if len(prs) != 2 || prs[0].Number != 68 || prs[1].Number != 67 {
+		t.Fatalf("FindPRsForBranch = %+v, want [#68, #67] (excluding fork #69)", prs)
+	}
+	for _, pr := range prs {
+		if pr.Head != "hatchery/sac-366-proposal" || !pr.Merged {
+			t.Fatalf("PR #%d = %+v, want normalized head hatchery/sac-366-proposal and merged=true", pr.Number, pr)
+		}
+	}
+
+	got, err := client.GetPR(context.Background(), "sachin/polestr", 67)
+	if err != nil {
+		t.Fatalf("GetPR(67): %v", err)
+	}
+	if got.Head != "hatchery/sac-366-proposal" {
+		t.Fatalf("GetPR(67).Head = %q, want hatchery/sac-366-proposal", got.Head)
+	}
+}
+
 func TestForgejoClient_ListBranchCommits(t *testing.T) {
 	t.Parallel()
 

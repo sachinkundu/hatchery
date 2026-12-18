@@ -87,21 +87,51 @@ type forgejoPR struct {
 	Merged         bool   `json:"merged"`
 	MergeCommitSHA string `json:"merge_commit_sha"`
 	Head           struct {
-		Ref string `json:"ref"`
-		SHA string `json:"sha"`
+		Ref   string `json:"ref"`
+		Label string `json:"label"`
+		SHA   string `json:"sha"`
 	} `json:"head"`
 	Base struct {
 		Ref string `json:"ref"`
 	} `json:"base"`
 }
 
+// resolveForgejoHeadBranch extracts the logical head branch name for a Forgejo PR.
+// When Forgejo merges a PR and deletes its head branch (default_delete_branch_after_merge),
+// it rewrites head.ref to "refs/pull/<N>/head" while preserving the original branch name
+// in head.label ("branch" for same-repo PRs, or "owner:branch").
+func resolveForgejoHeadBranch(ref, label, repoOwner string) string {
+	trimmedRef := strings.TrimSpace(ref)
+	if trimmedRef != "" && !strings.HasPrefix(strings.ToLower(trimmedRef), "refs/pull/") {
+		return trimmedRef
+	}
+	trimmedLabel := strings.TrimSpace(label)
+	if trimmedLabel == "" {
+		return trimmedRef
+	}
+	prefix, rest, hasOwner := strings.Cut(trimmedLabel, ":")
+	if !hasOwner {
+		return trimmedLabel
+	}
+	if repoOwner != "" && strings.EqualFold(strings.TrimSpace(prefix), strings.TrimSpace(repoOwner)) {
+		if branch := strings.TrimSpace(rest); branch != "" {
+			return branch
+		}
+	}
+	return trimmedRef
+}
+
 func (p forgejoPR) toPullRequest() PullRequest {
+	return p.toPullRequestForOwner("")
+}
+
+func (p forgejoPR) toPullRequestForOwner(repoOwner string) PullRequest {
 	return PullRequest{
 		Number:         p.Number,
 		Title:          p.Title,
 		Body:           p.Body,
 		HTMLURL:        p.HTMLURL,
-		Head:           p.Head.Ref,
+		Head:           resolveForgejoHeadBranch(p.Head.Ref, p.Head.Label, repoOwner),
 		HeadSHA:        p.Head.SHA,
 		MergeCommitSHA: strings.TrimSpace(p.MergeCommitSHA),
 		Base:           p.Base.Ref,
@@ -182,9 +212,10 @@ func (c *ForgejoClient) findPRsByState(ctx context.Context, repo, head, base, st
 	}
 	var matches []PullRequest
 	for _, item := range items {
-		if strings.EqualFold(strings.TrimSpace(item.Head.Ref), wantHead) &&
+		headBranch := resolveForgejoHeadBranch(item.Head.Ref, item.Head.Label, owner)
+		if strings.EqualFold(headBranch, wantHead) &&
 			strings.EqualFold(strings.TrimSpace(item.Base.Ref), wantBase) {
-			matches = append(matches, item.toPullRequest())
+			matches = append(matches, item.toPullRequestForOwner(owner))
 		}
 	}
 	slices.SortFunc(matches, func(a, b PullRequest) int {
@@ -208,7 +239,7 @@ func (c *ForgejoClient) GetPR(ctx context.Context, repo string, number int) (Pul
 	if err := c.doJSON(ctx, http.MethodGet, endpoint, nil, &current); err != nil {
 		return PullRequest{}, fmt.Errorf("forge: fetch PR #%d: %w", number, err)
 	}
-	return current.toPullRequest(), nil
+	return current.toPullRequestForOwner(owner), nil
 }
 
 // UpdatePRBody updates the Markdown description of an existing Forgejo pull request.
@@ -306,7 +337,7 @@ func (c *ForgejoClient) MarkPRReady(ctx context.Context, repo string, number int
 
 	cleanTitle := stripWIPPrefix(current.Title)
 	if !current.Draft && cleanTitle == current.Title {
-		return current.toPullRequest(), nil
+		return current.toPullRequestForOwner(owner), nil
 	}
 
 	var updated forgejoPR

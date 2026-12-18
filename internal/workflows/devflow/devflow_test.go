@@ -4280,6 +4280,47 @@ func TestDevFlowIntakeStartFromSeedsBranchAndOpenPR(t *testing.T) {
 	}
 }
 
+func TestDevFlowIntakeStartFromDesignClonesBaseBranch(t *testing.T) {
+	var cloneCmd string
+	sb := &flowtest.FakeSandboxRunner{
+		RunFn: func(call flowtest.RecordedSandboxCall) (microvm.Result, error) {
+			if call.Stage == "intake" {
+				cloneCmd = call.Req.Command
+				return microvm.Result{ID: "ws-intake-base", State: "completed", Stdout: "HEAD_SHA=abc123\n"}, nil
+			}
+			return microvm.Result{}, fmt.Errorf("unexpected sandbox call %s", call.Stage)
+		},
+	}
+	lin := &flowtest.FakeLinearClient{}
+	rt := workflowrt.Runtime{
+		Sandbox: sb,
+		Linear:  lin,
+	}
+	in := workflowrt.DevFlowInput{
+		IssueID:     "SAC-366",
+		Title:       "Slice 7.1",
+		Repo:        "sachin/polestr",
+		GitProvider: "forgejo",
+		GitRemote:   "https://forge.example/sachin/polestr.git",
+		BaseBranch:  "main",
+		StartFrom:   "design-and-review",
+	}
+
+	st, err := handleIntake(&flowtest.FakeDurableContext{}, in, rt)
+	if err != nil {
+		t.Fatalf("handleIntake: %v", err)
+	}
+	if !strings.Contains(cloneCmd, "'--base' 'main'") || !strings.Contains(cloneCmd, "'--branch' 'hatchery/sac-366'") {
+		t.Fatalf("expected base-branch clone creating local hatchery/sac-366 for start_from=design-and-review, got %q", cloneCmd)
+	}
+	if !slices.Contains(st.Trace, "intake:clone") {
+		t.Fatalf("expected intake:clone trace, got %v", st.Trace)
+	}
+	if len(lin.Moves) != 0 {
+		t.Fatalf("expected intake not to move Linear to Planning when start_from=design-and-review, got moves=%+v", lin.Moves)
+	}
+}
+
 func TestDevFlowStartFromPassesStateThroughSkippedNodes(t *testing.T) {
 	// Zero sandbox, forge, or linear dependencies configured: skipped nodes must
 	// pass parent state through without touching external services or VMs.

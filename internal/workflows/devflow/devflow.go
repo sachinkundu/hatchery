@@ -252,8 +252,7 @@ func initDevFlowStateFromInput(rt workflowrt.Runtime, in workflowrt.DevFlowInput
 	if changeID == "" {
 		changeID = workflowrt.OpenSpecChangeID(in.IssueID)
 	}
-	startIdx, hasStartFrom := devFlowStageIndex(in.StartFrom)
-	resumeExistingBranch := hasStartFrom && startIdx > 0
+	resumeExistingBranch := shouldSkipDevFlowStage(in, workflowrt.DevFlowOpenWIPPRNode) || in.PRNumber > 0
 	state := workflowrt.DevFlowState{
 		IssueID:           in.IssueID,
 		Title:             in.Title,

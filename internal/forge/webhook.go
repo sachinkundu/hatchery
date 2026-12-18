@@ -116,7 +116,8 @@ type forgejoWebhookEnvelope struct {
 		Title  string `json:"title"`
 		Merged bool   `json:"merged"`
 		Head   *struct {
-			Ref string `json:"ref"`
+			Ref   string `json:"ref"`
+			Label string `json:"label"`
 		} `json:"head"`
 	} `json:"pull_request"`
 	Issue *struct {
@@ -377,7 +378,13 @@ func extractPRNumber(env forgejoWebhookEnvelope) int {
 
 func extractForgejoPRHead(env forgejoWebhookEnvelope) string {
 	if env.PullRequest != nil && env.PullRequest.Head != nil {
-		return strings.TrimSpace(env.PullRequest.Head.Ref)
+		repoOwner := ""
+		if env.Repository != nil {
+			if owner, _, err := splitRepo(env.Repository.FullName); err == nil {
+				repoOwner = owner
+			}
+		}
+		return resolveForgejoHeadBranch(env.PullRequest.Head.Ref, env.PullRequest.Head.Label, repoOwner)
 	}
 	return ""
 }

@@ -170,3 +170,17 @@ func TestClassifyForgejoWebhook(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyForgejoWebhookDeletedHeadBranchFallsBackToLabel(t *testing.T) {
+	body := `{"action":"closed","repository":{"full_name":"sachin/polestr"},"sender":{"login":"sachin"},"pull_request":{"number":67,"merged":true,"head":{"ref":"refs/pull/67/head","label":"hatchery/sac-366-proposal"}}}`
+	got, err := ClassifyForgejoWebhook("pull_request", []byte(body), "hatchery-bot")
+	if err != nil {
+		t.Fatalf("ClassifyForgejoWebhook: %v", err)
+	}
+	if got.Kind != WebhookActionPREvent || got.PREvent == nil {
+		t.Fatalf("unexpected classification: %+v", got)
+	}
+	if got.PREvent.HeadBranch != "hatchery/sac-366-proposal" {
+		t.Fatalf("HeadBranch = %q, want hatchery/sac-366-proposal", got.PREvent.HeadBranch)
+	}
+}
